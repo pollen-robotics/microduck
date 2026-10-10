@@ -797,17 +797,35 @@ enum RobotCommand {
 fn run_quack(socket: &Path) -> Result<(), Failure> {
     let mut client = Client::connect_to("robotd", socket)?;
     client.hello()?;
-    let result = result_of(client.call(&proto::Call::RobotSound(proto::SoundParams {
-        tag: proto::SoundTag::Chirp,
-        hold: None,
-    }))?)?;
-    let outcome: proto::IntentResult = decode(&result)?;
+    // A pad quack opens the beak — either trigger holds the mouth for the press — so a quack
+    // over the wire reads the same way: open the beak first, chirp, then shut it after the
+    // chirp's 200 ms. The mouth is a never-refused intent, so a duck that cannot move it
+    // still quacks as before.
+    const BEAK_OPEN: Duration = Duration::from_millis(200);
+    let _ = client.call(&proto::Call::RobotMouth(proto::MouthParams { open: 1.0 }));
+    let outcome = (|| -> Result<proto::IntentResult, Failure> {
+        let result = result_of(client.call(&proto::Call::RobotSound(proto::SoundParams {
+            tag: proto::SoundTag::Chirp,
+            hold: None,
+        }))?)?;
+        decode(&result)
+    })();
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = client.call(&proto::Call::RobotMouth(proto::MouthParams { open: 0.0 }));
+            return Err(error);
+        }
+    };
     if !outcome.accepted {
+        let _ = client.call(&proto::Call::RobotMouth(proto::MouthParams { open: 0.0 }));
         let reason = outcome
             .reason
             .unwrap_or_else(|| "the robot refused".to_owned());
         return Err(Failure::new(exit::REFUSED, reason));
     }
+    std::thread::sleep(BEAK_OPEN);
+    let _ = client.call(&proto::Call::RobotMouth(proto::MouthParams { open: 0.0 }));
     println!("🦆");
     Ok(())
 }
