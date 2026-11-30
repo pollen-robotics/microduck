@@ -1844,6 +1844,10 @@ pub struct AudioParams {
     /// Probability above which petting starts, and below which it ends (hysteresis).
     pub pet_enter_threshold: f32,
     pub pet_exit_threshold: f32,
+    /// Speaker level, percent: 100 is the codec's full digital level, 0 mutes the speaker.
+    /// `robotd` writes it to the mixer at startup, and `robotctl configure` writes it as its
+    /// slider moves ([`set_speaker_volume`]), on the AIC3104 or the RK809 ([`SpeakerCodec`]).
+    pub volume: u8,
 }
 
 impl Default for AudioParams {
@@ -1857,6 +1861,7 @@ impl Default for AudioParams {
             pet_model: None,
             pet_enter_threshold: 0.95,
             pet_exit_threshold: 0.85,
+            volume: 100,
         }
     }
 }
@@ -1909,6 +1914,23 @@ impl AudioParams {
                 capture: self.capture_device(),
                 missing_card: None,
             },
+        }
+    }
+
+    /// Where [`Self::volume`] is written on a board whose ALSA cards are `cards`: the card the
+    /// configured device names when the board has it, and otherwise — the same fallback
+    /// [`Self::resolve_devices`] takes to ALSA's `default` — the board's own codec, the first
+    /// card that is one [`SpeakerCodec`] knows. `None` for a codec it does not know.
+    pub fn speaker_mixer(&self, cards: &[String]) -> Option<SpeakerMixer> {
+        let mixer = |card: &str| {
+            SpeakerCodec::of_card(card).map(|codec| SpeakerMixer {
+                card: card.to_owned(),
+                codec,
+            })
+        };
+        match named_card(&self.device) {
+            Some(card) if cards.iter().any(|c| c == card) => mixer(card),
+            _ => cards.iter().find_map(|card| mixer(card)),
         }
     }
 
@@ -2117,9 +2139,80 @@ pub struct SkillDef {
     #[serde(default)]
     pub chain: bool,
 
+    /// The pose it starts from, and so the only pose it may be started in. **Standing unless
+    /// said otherwise** — every skill before this field existed was one, and is still.
+    ///
+    /// See [`EntryPose`]. Written only when seated, so a table of standing skills reads as it
+    /// always did.
+    #[serde(default, skip_serializing_if = "EntryPose::is_standing")]
+    pub entry_pose: EntryPose,
+
     /// What this skill changes about the robot while it runs, and only while it runs.
     #[serde(default)]
     pub params: SkillOverrides,
+}
+
+/// The pose a skill starts from — what its network was trained from — and so the only pose the
+/// robot will start it in.
+///
+/// **A network handed a pose it was never trained from is the failure this guards against**, in
+/// both directions. A kick or a roll from the seat throws the robot over, and a pad button pressed
+/// by accident while the duck sits is how that used to happen. A policy trained *from* the seat —
+/// the MicroDock's scoot, which shuffles on its seat from the pose `alpha_sitstand` sits in — has
+/// the mirror problem: on a standing robot it is the one with no idea where it is.
+///
+/// A seated skill hands back to the seat: when its window ends the sitstand network holds the
+/// seat again, and standing up is still the sit toggle's. A standing one hands back to the gait,
+/// as every skill always has.
+///
+/// The manifest's `entry_pose` says which ([`EntryPose::from_manifest`]); absent is standing, so
+/// nothing published before the field existed changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryPose {
+    #[default]
+    Standing,
+    Seated,
+}
+
+impl EntryPose {
+    pub fn is_standing(&self) -> bool {
+        *self == EntryPose::Standing
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntryPose::Standing => "standing",
+            EntryPose::Seated => "seated",
+        }
+    }
+
+    /// A manifest's `entry_pose`, or `None` when it is not one of the two words.
+    ///
+    /// `"sitting"` is taken for seated because it is what people write. Anything else — prose
+    /// such as "standing, feet together" included — is not a claim this can act on, and the
+    /// caller treats it as absent and says so; a sentence is for a person, and the guard it
+    /// would switch off is not something to infer from one.
+    pub fn from_manifest(value: &str) -> Option<EntryPose> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standing" => Some(EntryPose::Standing),
+            "seated" | "sitting" => Some(EntryPose::Seated),
+            _ => None,
+        }
+    }
+}
+
+/// Lenient, because this is read from `robotd.toml` and an official set's manifest: a value this
+/// build does not know is standing — the default, and the pose every skill had before the field —
+/// never a file refused over it.
+impl<'de> Deserialize<'de> for EntryPose {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(d)?;
+        Ok(EntryPose::from_manifest(&value).unwrap_or_else(|| {
+            tracing::warn!(entry_pose = %value, "unknown entry_pose; taken as standing");
+            EntryPose::Standing
+        }))
+    }
 }
 
 /// Parameters a skill changes for its duration, restored when it ends.
@@ -2233,6 +2326,9 @@ pub struct SetPolicy {
     pub mode: Option<Mode>,
     /// The command block: how the daemon is meant to drive this network.
     pub command: Option<SetCommand>,
+    /// The pose it starts from. Absent, and any value but the two [`EntryPose`] words, is
+    /// standing — what every set entry has been.
+    pub entry_pose: Option<String>,
 }
 
 /// The machine-readable half of a manifest's command block.
@@ -2440,6 +2536,11 @@ fn builtin_skills(manifest: Option<&SetManifest>) -> Vec<SkillDef> {
                     path: Some(PathBuf::from(POLICY_DIR).join(&p.file)),
                     duration: p.duration_s?,
                     chain: p.chain,
+                    entry_pose: p
+                        .entry_pose
+                        .as_deref()
+                        .and_then(EntryPose::from_manifest)
+                        .unwrap_or_default(),
                     unwind: p.command.as_ref().and_then(|c| c.idle).unwrap_or_default(),
                     unwind_s: p.unwind_s.unwrap_or(0.0),
                     params: SkillOverrides {
@@ -2469,6 +2570,7 @@ fn fallback_skills() -> Vec<SkillDef> {
         path: Some(PathBuf::from(POLICY_DIR).join(file)),
         duration: 0.5,
         chain: false,
+        entry_pose: EntryPose::Standing,
         command: [0.0; 3],
         unwind: [0.0; 3],
         unwind_s: 0.0,
@@ -2483,6 +2585,7 @@ fn fallback_skills() -> Vec<SkillDef> {
             // Holding the button chains rolls, which is how the prototype maps a held trigger
             // onto a one-shot.
             chain: true,
+            entry_pose: EntryPose::Standing,
             command: [0.0; 3],
             unwind: [0.0; 3],
             unwind_s: 0.0,
@@ -2633,13 +2736,18 @@ impl PolicyParams {
     ///
     /// For `updaterd`, before every fetch, the way it reads the board
     /// ([`board::Board::declared`]): so `robotctl configure` applies without a restart, and a file
-    /// that is invalid somewhere else still answers. Missing, unreadable or not a bool is `false`
-    /// — the default, and the answer that downloads nothing.
+    /// that is invalid somewhere else still answers. Both layers, the user's winning — that is
+    /// where `robotctl configure` writes it. Missing, unreadable or not a bool is `false` — the
+    /// default, and the answer that downloads nothing.
     pub fn community_allowed(path: &Path) -> bool {
-        let Some(text) = std::fs::read_to_string(path).ok() else {
+        let Ok(text) = layered_text(path) else {
             return false;
         };
-        let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        Self::community_allowed_in(&text)
+    }
+
+    fn community_allowed_in(text: &str) -> bool {
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
             return false;
         };
         table
@@ -3025,6 +3133,12 @@ pub struct Bus {
     /// values, the gear-breakage bench's, made a walking robot fall. Changing them is how a robot
     /// test looks for a guard that keeps the gears whole and still lets the policy walk.
     pub impact_guard: bool,
+    /// Cap Goal PWM at `6 V / battery` so the motors see at most ~6 V whatever the charge: 73 %
+    /// on a full 8.2 V pack, nearly 100 % on a flat one. Follows the battery EMA every ten
+    /// seconds; written to Goal PWM (RAM) rather than PWM Limit (EEPROM), which would need a
+    /// reboot per servo. **Off by default**, and off writes Goal PWM back to 100 % once at
+    /// startup, so a cap left by an earlier run does not outlive the setting.
+    pub battery_voltage_based_pwm_limit: bool,
     /// V Min, rad/s: an impact counts only while the servo moves toward its goal faster.
     pub impact_guard_v_min: u8,
     /// Brake Time, ms: how long the H-bridge is shorted after an impact.
@@ -3156,6 +3270,7 @@ impl Default for Bus {
             port: "/dev/ttyS2".into(),
             fast_sync_read: true,
             impact_guard: false,
+            battery_voltage_based_pwm_limit: false,
             impact_guard_v_min: 6,
             impact_guard_brake_ms: 20,
             impact_guard_decel: 400,
@@ -3251,6 +3366,8 @@ pub enum ParamsError {
     },
     #[error("{path}: {reason}")]
     Netpad { path: String, reason: String },
+    #[error("{path}: {reason}")]
+    Audio { path: String, reason: String },
     #[error(
         "{path}: pad_drive.{axis}_min must be zero or negative and pad_drive.{axis}_max zero or \
          positive, got {min} and {max} — the bounds are signed, so full stick back at 0.2 m/s is \
@@ -3537,6 +3654,12 @@ impl Params {
         // Refused rather than clamped, like `control.hz`: the editor should say which value it
         // was not going to guess at. The floor is 10 because netpadd's 100 ms fallback tick must
         // not be faster than the cap, and below a few Hz a held stick would outrun robotd's deadman.
+        if self.audio.volume > 100 {
+            return Err(ParamsError::Audio {
+                path: path.display().to_string(),
+                reason: format!("audio.volume ({}) must be 0–100", self.audio.volume),
+            });
+        }
         if !(10..=100).contains(&self.netpad.max_hz) {
             return Err(ParamsError::Netpad {
                 path: path.display().to_string(),
@@ -3651,6 +3774,10 @@ impl Params {
 fn prune_fields(prefix: &str, fields: &mut toml::Table, ignored: &mut Vec<String>) {
     fields.retain(|key, value| {
         let path = format!("{prefix}.{key}");
+        if path == "policy.skill" {
+            prune_skills(value, ignored);
+            return true;
+        }
         if registry::entry_for(&path).is_some() {
             return true;
         }
@@ -3666,6 +3793,62 @@ fn prune_fields(prefix: &str, fields: &mut toml::Table, ignored: &mut Vec<String
         ignored.push(path);
         false
     });
+}
+
+/// Every key a `[[policy.skill]]` entry may carry, and its `params` table's — [`SkillDef`] and
+/// [`SkillOverrides`] as serde names them. Pinned to the structs by
+/// `skill_keys_are_every_skill_field`.
+const SKILL_KEYS: &[&str] = &[
+    "name",
+    "path",
+    "duration",
+    "command",
+    "unwind",
+    "unwind_s",
+    "chain",
+    "entry_pose",
+    "params",
+];
+const SKILL_PARAMS_KEYS: &[&str] = &["action_scale", "gain_ratio"];
+
+/// [`prune_fields`] for the skill table, which the registry knows only as one entry.
+///
+/// **A skill entry is where a newer build's key is likeliest to land**, because `robotctl policy
+/// add` writes it there: `entry_pose`, written by a build that has it, used to make an older build
+/// refuse the whole file — and a `robotd` that will not start, over a skill nobody pressed.
+/// Dropped and named instead, the skill still loads with what this build understands of it.
+fn prune_skills(value: &mut toml::Value, ignored: &mut Vec<String>) {
+    let Some(entries) = value.as_array_mut() else {
+        return;
+    };
+    for entry in entries {
+        let Some(fields) = entry.as_table_mut() else {
+            continue;
+        };
+        let name = fields
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("?")
+            .to_owned();
+        fields.retain(|key, value| {
+            if key == "params"
+                && let Some(params) = value.as_table_mut()
+            {
+                params.retain(|k, _| {
+                    let known = SKILL_PARAMS_KEYS.contains(&k);
+                    if !known {
+                        ignored.push(format!("policy.skill[{name}].params.{k}"));
+                    }
+                    known
+                });
+            }
+            let known = SKILL_KEYS.contains(&key);
+            if !known {
+                ignored.push(format!("policy.skill[{name}].{key}"));
+            }
+            known
+        });
+    }
 }
 
 /// Re-parse a file that `deny_unknown_fields` rejected, dropping the keys this build has no
@@ -3734,6 +3917,85 @@ pub struct ResolvedAudio {
     pub capture: String,
     /// The card the configured device named and this board lacks, when the fallback was taken.
     pub missing_card: Option<String>,
+}
+
+/// A speaker codec this crate knows how to set the level of, and the controls it does it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerCodec {
+    /// The Zero 3W HAT's TLV320AIC3104 (card `aic3104`): `PCM Playback Volume`, 0–127, 0.5 dB
+    /// a step with 127 at 0 dB, and `Line Playback Switch` on the output stage.
+    Aic3104,
+    /// The RK809 on the beta and face boards (card `rockchiprk809`): `DAC Playback Volume`,
+    /// 0–255 over −95 to −1.1 dB, about 0.37 dB a step.
+    Rk809,
+}
+
+impl SpeakerCodec {
+    /// The codec behind an ALSA card id, if it is one of these.
+    pub fn of_card(card: &str) -> Option<Self> {
+        match card {
+            "aic3104" => Some(Self::Aic3104),
+            "rockchiprk809" => Some(Self::Rk809),
+            _ => None,
+        }
+    }
+
+    /// The `amixer cset` writes that put the speaker at `percent`.
+    ///
+    /// Both scales span the codec's top 45 dB rather than its whole range: a linear walk over
+    /// all of it puts half the slider below anything audible across a room, and 1 % at −45 dB
+    /// is quiet and still there. 0 % is a real mute — the output stage off on the AIC3104, the
+    /// DAC at its floor (−95 dB) on the RK809, which has no mute of its own on this path.
+    pub fn writes(self, percent: u8) -> Vec<(&'static str, String)> {
+        let percent = u32::from(percent.min(100));
+        // (register at full, register steps in 45 dB)
+        let (top, span) = match self {
+            Self::Aic3104 => (127, 90),
+            Self::Rk809 => (255, 122),
+        };
+        let register = if percent == 0 {
+            0
+        } else {
+            top - ((100 - percent) * span + 50) / 100
+        };
+        let pair = format!("{register},{register}");
+        match self {
+            Self::Aic3104 => vec![
+                ("PCM Playback Volume", pair),
+                (
+                    "Line Playback Switch",
+                    if percent == 0 { "off,off" } else { "on,on" }.to_owned(),
+                ),
+            ],
+            Self::Rk809 => vec![("DAC Playback Volume", pair)],
+        }
+    }
+}
+
+/// Where the speaker level is written: a card, and which codec it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakerMixer {
+    pub card: String,
+    pub codec: SpeakerCodec,
+}
+
+/// Write `percent` to the speaker's mixer, through `amixer` as `aic3104-init.sh` does.
+/// Effective immediately, on whatever is playing.
+pub fn set_speaker_volume(mixer: &SpeakerMixer, percent: u8) -> Result<(), String> {
+    let card = &mixer.card;
+    for (control, value) in mixer.codec.writes(percent) {
+        let output = std::process::Command::new("amixer")
+            .args(["-q", "-c", card, "cset", &format!("name={control}"), &value])
+            .output()
+            .map_err(|e| format!("cannot run amixer: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "amixer -c {card} {control}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The card id an ALSA device string names, when it names one by id: `plughw:aic3104`,
@@ -3870,6 +4132,34 @@ mod tests {
                 ("new_trick.onnx", 2.0)
             ],
             "gaits and perpetual one-shots are not skills on their own"
+        );
+    }
+
+    /// An official set entry says its pose the way a single-policy repo does, and the skill
+    /// carries it; an entry that says nothing, or prose, is standing.
+    #[test]
+    fn a_set_entry_says_whether_it_starts_seated() {
+        let manifest: super::SetManifest = serde_json::from_value(serde_json::json!({
+            "policies": [
+                { "file": "scoot.onnx", "kind": "episodic", "duration_s": 2.0,
+                  "entry_pose": "seated" },
+                { "file": "roulade.onnx", "kind": "episodic", "duration_s": 1.0 },
+                { "file": "bow.onnx", "kind": "episodic", "duration_s": 4.0,
+                  "entry_pose": "standing, feet together" }
+            ]
+        }))
+        .unwrap();
+        let poses: Vec<(String, EntryPose)> = builtin_skills(Some(&manifest))
+            .into_iter()
+            .map(|s| (s.name, s.entry_pose))
+            .collect();
+        assert_eq!(
+            poses,
+            vec![
+                ("scoot".to_owned(), EntryPose::Seated),
+                ("roulade".to_owned(), EntryPose::Standing),
+                ("bow".to_owned(), EntryPose::Standing),
+            ]
         );
     }
 
@@ -4127,6 +4417,88 @@ mod tests {
         assert_eq!(pad.y, "excited");
         assert_eq!(pad.lb, "yes");
         assert_eq!(pad.rb, "no");
+    }
+
+    /// **A key a newer build wrote into a skill entry is dropped, not fatal** — the skill loads
+    /// with what this build knows of it, and the rest of the file with it.
+    #[test]
+    fn an_unknown_key_in_a_skill_entry_drops_the_key_not_the_file() {
+        let text = "[control]\nhz = 50\n\n[[policy.skill]]\nname = \"scoot\"\nduration = 2.5\n\
+                    entry_pose = \"seated\"\nsomething_newer = 3\n[policy.skill.params]\ngain_ratio = 0.5\n\
+                    later = 1\n";
+        let (params, ignored) = Params::parse(text).expect("parses");
+        assert_eq!(
+            ignored,
+            vec![
+                "policy.skill[scoot].params.later".to_owned(),
+                "policy.skill[scoot].something_newer".to_owned(),
+            ]
+        );
+        let scoot = &params.policy.skills[0];
+        assert!(scoot.entry_pose == EntryPose::Seated && scoot.duration == 2.5);
+        assert_eq!(scoot.params.gain_ratio, Some(0.5));
+    }
+
+    /// A pose this build does not know is standing — the default — not a file refused. A
+    /// future build adding a third pose must not stop an older `robotd` from starting.
+    #[test]
+    fn an_unknown_entry_pose_is_standing_not_fatal() {
+        let text = "[[policy.skill]]\nname = \"x\"\nduration = 1.0\nentry_pose = \"lying\"\n";
+        let (params, ignored) = Params::parse(text).expect("parses");
+        assert!(ignored.is_empty());
+        assert_eq!(params.policy.skills[0].entry_pose, EntryPose::Standing);
+    }
+
+    /// The manifest's two words, and what people write for the second. Prose is not a claim.
+    #[test]
+    fn entry_pose_reads_the_two_words_and_nothing_else() {
+        assert_eq!(EntryPose::from_manifest("seated"), Some(EntryPose::Seated));
+        assert_eq!(
+            EntryPose::from_manifest(" Sitting "),
+            Some(EntryPose::Seated)
+        );
+        assert_eq!(
+            EntryPose::from_manifest("standing"),
+            Some(EntryPose::Standing)
+        );
+        assert_eq!(
+            EntryPose::from_manifest(
+                "sitting, after the official alpha_sitstand policy sits the duck down"
+            ),
+            None
+        );
+    }
+
+    /// The pruner's list of skill keys is every field serde knows, and nothing else — or a key a
+    /// build *does* understand would be pruned, or one it does not would still be fatal.
+    #[test]
+    fn skill_keys_are_every_skill_field() {
+        let full = SkillDef {
+            name: "x".into(),
+            path: Some(PathBuf::from("/x.onnx")),
+            duration: 1.0,
+            command: [1.0; 3],
+            unwind: [1.0; 3],
+            unwind_s: 1.0,
+            chain: true,
+            entry_pose: EntryPose::Seated,
+            params: SkillOverrides {
+                action_scale: Some(1.0),
+                gain_ratio: Some(1.0),
+            },
+        };
+        let table = toml::Table::try_from(&full).expect("serialises");
+        let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        let mut expected = SKILL_KEYS.to_vec();
+        keys.sort();
+        expected.sort();
+        assert_eq!(keys, expected);
+        let params = table["params"].as_table().expect("params");
+        let mut keys: Vec<&str> = params.keys().map(String::as_str).collect();
+        let mut expected = SKILL_PARAMS_KEYS.to_vec();
+        keys.sort();
+        expected.sort();
+        assert_eq!(keys, expected);
     }
 
     /// **The D-pad stopped being bindable, and a robot still carrying the old key boots.** It is
@@ -4998,6 +5370,64 @@ mod tests {
         }
     }
 
+    /// The volume is a percentage: over 100 is refused, and the register mapping spans the
+    /// audible part of the codec's range with 0 a real mute rather than the bottom of it.
+    #[test]
+    fn the_volume_is_a_percentage_and_zero_mutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "[audio]\nvolume = 101\n");
+        let error = Params::load(&path, true).expect_err("refused").to_string();
+        assert!(error.contains("audio.volume"), "{error}");
+        let path = write(dir.path(), "[audio]\nvolume = 40\n");
+        assert_eq!(Params::load(&path, true).expect("valid").audio.volume, 40);
+
+        use SpeakerCodec::{Aic3104, Rk809};
+        let w = |codec: SpeakerCodec, p| codec.writes(p);
+        let pair = |v: &str| {
+            vec![
+                ("PCM Playback Volume", format!("{v},{v}")),
+                ("Line Playback Switch", "on,on".to_owned()),
+            ]
+        };
+        assert_eq!(w(Aic3104, 100), pair("127"), "full is the codec's 0 dB");
+        assert_eq!(w(Aic3104, 1), pair("38"), "1 % is −44.5 dB, still on");
+        assert_eq!(w(Aic3104, 250), pair("127"));
+        assert_eq!(w(Aic3104, 0)[1].1, "off,off", "0 % mutes the output stage");
+        assert_eq!(
+            w(Rk809, 100),
+            vec![("DAC Playback Volume", "255,255".to_owned())]
+        );
+        assert_eq!(w(Rk809, 1)[0].1, "134,134", "about −45 dB");
+        assert_eq!(w(Rk809, 0)[0].1, "0,0", "the DAC's floor");
+    }
+
+    /// The speaker's mixer is the configured card where the board has it, and the board's own
+    /// codec where it does not — the face board names no card and plays on `default`, and its
+    /// RK809 is where its level goes.
+    #[test]
+    fn the_speaker_mixer_follows_the_card_the_board_has() {
+        let cards = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let audio = AudioParams::default();
+        let zero3 = audio.speaker_mixer(&cards(&["aic3104"])).unwrap();
+        assert_eq!(
+            (zero3.card.as_str(), zero3.codec),
+            ("aic3104", SpeakerCodec::Aic3104)
+        );
+        let face = audio
+            .speaker_mixer(&cards(&["rockchiprk809", "facemic"]))
+            .unwrap();
+        assert_eq!(
+            (face.card.as_str(), face.codec),
+            ("rockchiprk809", SpeakerCodec::Rk809)
+        );
+        assert_eq!(
+            audio.speaker_mixer(&cards(&["facemic"])),
+            None,
+            "a mic is not a speaker"
+        );
+        assert_eq!(audio.speaker_mixer(&[]), None);
+    }
+
     /// A stale limit at or past the deadman would keep re-sending a stalled client's last stick
     /// until robotd stops the robot anyway — it would protect nothing. The client counts as gone
     /// no sooner than it is stopped. Only checked when netpad is on: robotd loads this file too,
@@ -5266,6 +5696,10 @@ mod tests {
         assert_eq!(from_file.bus.port, built_in.bus.port);
         assert_eq!(from_file.bus.fast_sync_read, built_in.bus.fast_sync_read);
         assert_eq!(from_file.bus.impact_guard, built_in.bus.impact_guard);
+        assert_eq!(
+            from_file.bus.battery_voltage_based_pwm_limit,
+            built_in.bus.battery_voltage_based_pwm_limit
+        );
         let guard = |b: &Bus| {
             (
                 b.impact_guard_v_min,
@@ -5601,6 +6035,28 @@ mod tests {
         assert!(!read("not toml ["));
         std::fs::remove_file(&path).expect("remove");
         assert!(!PolicyParams::community_allowed(&path));
+    }
+
+    /// `robotctl configure` writes the user layer, so that is where the answer has to come from:
+    /// reading the base alone kept refusing community fetches after the user had turned them on.
+    #[test]
+    fn community_allowed_lets_the_user_layer_win() {
+        let layered = |base: &str, user: &str| {
+            let merged = merge_layers(base.parse().unwrap(), user.parse().unwrap()).to_string();
+            PolicyParams::community_allowed_in(&merged)
+        };
+        assert!(layered(
+            "[policy]\nwalk = \"x\"\n",
+            "[policy]\nallow_community = true\n"
+        ));
+        assert!(layered(
+            "[policy]\nallow_community = false\n",
+            "[policy]\nallow_community = true\n"
+        ));
+        assert!(!layered(
+            "[policy]\nallow_community = true\n",
+            "[policy]\nallow_community = false\n"
+        ));
     }
 
     /// `updaterd` asks this before every revert, so it must answer from a file `robotd` would

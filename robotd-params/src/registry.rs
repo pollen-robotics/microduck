@@ -121,6 +121,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Impact guard on V3 and V4 servos; off = factory firmware with Current Limit only",
     ),
+    feature(
+        "bus.battery_voltage_based_pwm_limit",
+        Kind::Bool,
+        "Cap motor PWM so the motors see ~6 V whatever the battery charge",
+    ),
     entry(
         "bus.impact_guard_v_min",
         Kind::Integer,
@@ -921,6 +926,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "…and ends below this one (hysteresis)",
     ),
+    entry(
+        "audio.volume",
+        Kind::Integer,
+        "Speaker level, 0–100 % (0 mutes) — ←→ on the slider at the top of this editor",
+    ),
     // ── [emotions] ───────────────────────────────────────────────────────────
     entry(
         "emotions.dir",
@@ -1661,6 +1671,7 @@ mod tests {
         assert_eq!(
             features,
             vec![
+                "bus.battery_voltage_based_pwm_limit",
                 "policy.enabled",
                 "policy.mode",
                 "policy.voltage_adapt",

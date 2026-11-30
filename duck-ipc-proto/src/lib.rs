@@ -614,7 +614,86 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::NFC_READ`]: `nfcd` reads the next tag touched and says what is on it, on the same
 /// socket as [`method::NFC_WRITE`]. A v60 `nfcd` answers it METHOD_NOT_FOUND, by name; nothing
 /// else on the wire changed.
-pub const API_VERSION: u32 = 61;
+///
+/// # v62 — the flashlight's brightness, and the battery's PWM cap
+///
+/// [`FlashlightParams::brightness`]: how bright, 0 to 1 of the LED's full brightness, so the light
+/// can be on without dazzling the person it points at. Absent is full, as before, and is not sent:
+/// a client that does not set it still works against an older `robotd`, which refuses the field by
+/// name when one does. A board whose LEDs are on/off only (the beta's GPIO expander) lights any
+/// brightness above zero fully.
+///
+/// [`HealthResult::goal_pwm`]: the Goal PWM `robotd` writes when
+/// `bus.battery_voltage_based_pwm_limit` is on. Optional and absent when off, so a v61 client
+/// reading a v62 robot ignores it and a v62 client reading a v61 robot shows nothing. (Numbered
+/// v62 on `main` and on the photo branch both; merged here under one heading.)
+///
+/// # v63 — `bwep`
+///
+/// [`SoundTag::Bwep`]: a tiny cute retch, which the photo sequence plays as the robot lets go of
+/// the e-ink display in its beak. An older `robotd` refuses the tag as unknown; its voice bank is
+/// re-rendered on install (bank v6) so the robot has the sound in its own voice.
+///
+/// # v64 — `photo.list`, `photo.get`, `photo.delete`
+///
+/// [`method::PHOTO_LIST`], [`method::PHOTO_GET`] and [`method::PHOTO_DELETE`]: the photos the photo
+/// sequence keeps in `/var/lib/robot/photos`, listed, read a chunk at a time — the picture or a
+/// small preview of it — and deleted, so a phone can show and keep them. Answered by `nfcd`,
+/// which takes them. An older `nfcd` answers METHOD_NOT_FOUND, by name.
+///
+/// # v65 — the pad's battery
+///
+/// [`Pad::battery`]: how full the connected pad's battery is, and whether it is charging, on
+/// `pad.status`. `padd` asks the pad and writes [`pad_battery::FILE`]; `configd` reads it. Optional
+/// and absent when unknown — a pad that is not a Nintendo one, a `padd` too old to ask, a reading
+/// gone stale — so a v64 client reading a v65 robot ignores it, and a v65 client reading a v64
+/// robot shows nothing.
+///
+/// # v66 — the speaker volume
+///
+/// `robot.volume` reads the speaker level and `robot.setVolume` sets it ([`VolumeParams`],
+/// [`VolumeResult`]): a percentage, written to `[audio] volume` and to the codec's mixer at once,
+/// so it is heard as it is set and kept across a restart. An older `robotd` answers
+/// METHOD_NOT_FOUND, by name.
+///
+/// # v67 — every switch in `robot.mode`, and the play modes over Bluetooth
+///
+/// [`ModeResult::laser`], [`ModeResult::theremin`] and [`ModeResult::flashlight`]: `robot.mode`
+/// says which of the robot's switches are on, so a phone on Bluetooth — which has no
+/// `robot.state` stream — can show the one game the duck is playing. Absent while off, so a v66
+/// client reading a v67 robot ignores them, and a v67 client reading a v66 robot reads them off.
+///
+/// `btd` now routes `robot.mode`, `robot.laserTrack`, `robot.soccer` and `robot.autonomous`, as
+/// well as `robot.theremin` and `robot.flashlight`. A route opening, not a wire change: an older
+/// `btd` refuses them with PERMISSION_DENIED, by name, which is how the app tells.
+///
+/// # v68 — `photo.take`
+///
+/// [`method::PHOTO_TAKE`]: the photo sequence asked for from a phone — the pose, the flashlight
+/// countdown and the picture, kept with the others in `/var/lib/robot/photos`, without the e-ink
+/// display the tag's sequence ends with. No params; [`IntentResult`] once it has started, so a
+/// client watches [`method::PHOTO_LIST`] for the picture. Answered by `nfcd`; an older one answers
+/// METHOD_NOT_FOUND, by name, which is how a client tells a robot that cannot.
+///
+/// # v69 — seated skills
+///
+/// [`SkillParams::entry_pose`] and [`PolicyFetchResult::entry_pose`]: the pose a skill starts
+/// from, `"standing"` or `"seated"`, and the only one the robot will start it in. A seated skill
+/// runs from the seat and hands the seat back; a standing one is refused from the seat as every
+/// skill was. Absent means standing on both, so a v68 client reading a v69 robot sees every skill
+/// as before, and a v69 client writing to a v68 robot is refused for the unknown field — by
+/// `deny_unknown_fields` on `SkillParams`, which names it — rather than seeing a seated skill
+/// silently stored as standing.
+///
+/// # v70 — the chorale beacon carries its performance
+///
+/// [`ChoraleBeacon`] grew [`ChoraleBeacon::conductor`], [`ChoraleBeacon::round`] and
+/// [`ChoraleBeacon::timed`], and every singing duck — not only the conductor — now advertises one.
+/// The over-the-air layout changed with it, under a new tag (`0xC1`): **a duck on v69 or older does
+/// not hear a v70 duck, nor the reverse,** so every duck that should sing together needs this
+/// release. On the socket the new fields default when absent, so `btd` and `robotd` — which ship
+/// together — tolerate each other either way.
+pub const API_VERSION: u32 = 70;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -694,9 +773,17 @@ pub mod socket {
     /// recorder or perception process on the robot, not a multi-megabyte WebRTC control reply.
     pub const MEDIA: &str = "/run/mediad/media.sock";
 
-    /// `nfcd`'s — [`super::method::NFC_WRITE`] and [`super::method::NFC_READ`], and nothing else. Under `/run/nfcd/`, its
+    /// `nfcd`'s — [`super::method::NFC_WRITE`] and [`super::method::NFC_READ`], and the photos it
+    /// takes: [`super::method::PHOTO_LIST`], [`super::method::PHOTO_GET`],
+    /// [`super::method::PHOTO_DELETE`]. Under `/run/nfcd/`, its
     /// `RuntimeDirectory=`, for the same reason as the pad's.
     pub const NFC: &str = "/run/nfcd/nfc.sock";
+
+    /// `btd`'s wifi lane: a `btd` session — Bluetooth's routing table, word for word — for a phone
+    /// on the robot's network. Not for clients on the robot: `duck-gateway` is the only one, and
+    /// it connects only after the phone has proved the setup code. Under `/run/btd/`, `btd`'s
+    /// `RuntimeDirectory=`, mode 0600, owned by `btd`, which `duck-gateway` also runs as.
+    pub const BTD_LANE: &str = "/run/btd/lane.sock";
 }
 
 /// Where each daemon publishes what it is running: `/run/<service>/identity.json`.
@@ -962,6 +1049,26 @@ pub mod method {
     /// While a read waits, the tag touched is read rather than acted on: reading a pairing tag
     /// does not pair, reading a mode tag does not switch the mode.
     pub const NFC_READ: &str = "nfc.read";
+    /// The photos the photo sequence has kept, newest first: a name, a size and when each was
+    /// taken; see [`super::PhotoListResult`]. Answered by `nfcd`, from its photo directory, while
+    /// a sequence runs too. No params.
+    pub const PHOTO_LIST: &str = "photo.list";
+    /// A chunk of one photo, base64, at an offset: the picture as kept, or with `preview` a small
+    /// JPEG of it made on first asking. At most [`super::PhotoGetParams::MAX_LEN`] bytes a call, so
+    /// a reply fits a BLE line; see [`super::PhotoChunk`]. Answered by `nfcd`.
+    pub const PHOTO_GET: &str = "photo.get";
+    /// Delete one photo, and its preview. Answered by `nfcd`; see [`super::PhotoDeleteResult`].
+    pub const PHOTO_DELETE: &str = "photo.delete";
+    /// Take a photo: the photo tag's pose, flashlight countdown and picture, without the e-ink
+    /// display — the head back to the centre after, the robot left standing or seated as it was.
+    /// No params; the answer is [`super::IntentResult`], given once the sequence has started, not
+    /// once the picture is kept: the picture shows up in [`PHOTO_LIST`] about seven seconds later.
+    ///
+    /// Refused while a photo is being taken (asked, or a tag's), when `robotd` cannot be asked,
+    /// and when the robot is busy with something it would be wrong to interrupt — a skill, a
+    /// ground pick, a rest — the tag's own rule. A robot that is not driving is started first,
+    /// as for the tag. Answered by `nfcd`, which takes them. (v68)
+    pub const PHOTO_TAKE: &str = "photo.take";
     /// Soccer mode, and autonomous soccer on top of it. Discrete; send as a request, idempotent;
     /// the answer is [`super::IntentResult`]. Params are [`super::SoccerParams`].
     ///
@@ -1025,6 +1132,11 @@ pub mod method {
     /// Another daemon's counts and records since its last report, for the vet book — see
     /// [`crate::vetbook::VetbookTallyParams`]. Local daemons only.
     pub const ROBOT_VETBOOK_TALLY: &str = "robot.vetbookTally";
+
+    /// The speaker level, percent — see [`VolumeResult`]. A read.
+    pub const ROBOT_VOLUME: &str = "robot.volume";
+    /// Set the speaker level: heard at once, and kept in `[audio] volume`.
+    pub const ROBOT_SET_VOLUME: &str = "robot.setVolume";
 
     /// Put a different `.onnx` in one slot, or drop an override and go back to the default.
     ///
@@ -1425,6 +1537,10 @@ pub enum Call {
     RobotVetbookNote(vetbook::VetbookNoteParams),
     /// Add another daemon's counts to it; see [`method::ROBOT_VETBOOK_TALLY`].
     RobotVetbookTally(vetbook::VetbookTallyParams),
+    /// The speaker level; see [`method::ROBOT_VOLUME`].
+    RobotVolume,
+    /// Set it; see [`method::ROBOT_SET_VOLUME`].
+    RobotSetVolume(VolumeParams),
     /// Load one slot, or reset it; see [`method::ROBOT_LOAD_POLICY`].
     RobotLoadPolicy(LoadPolicyParams),
     /// Re-read every slot from disk; see [`method::ROBOT_RELOAD_POLICIES`].
@@ -1521,6 +1637,14 @@ pub enum Call {
     NfcWrite(NfcWriteParams),
     /// Read the next tag touched; see [`method::NFC_READ`]. Answered by `nfcd`.
     NfcRead(NfcReadParams),
+    /// The photos kept; see [`method::PHOTO_LIST`]. Answered by `nfcd`.
+    PhotoList,
+    /// A chunk of one photo; see [`method::PHOTO_GET`]. Answered by `nfcd`.
+    PhotoGet(PhotoGetParams),
+    /// Delete one photo; see [`method::PHOTO_DELETE`]. Answered by `nfcd`.
+    PhotoDelete(PhotoDeleteParams),
+    /// Take a photo; see [`method::PHOTO_TAKE`]. Answered by `nfcd`.
+    PhotoTake,
     /// Answered by `mapd`; see [`method::MAP_STATUS`].
     MapStatus,
     MapStream,
@@ -1618,6 +1742,10 @@ impl Call {
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
+            Call::PhotoList => method::PHOTO_LIST,
+            Call::PhotoGet(_) => method::PHOTO_GET,
+            Call::PhotoDelete(_) => method::PHOTO_DELETE,
+            Call::PhotoTake => method::PHOTO_TAKE,
             Call::RobotSoccer(_) => method::ROBOT_SOCCER,
             Call::RobotAutonomous(_) => method::ROBOT_AUTONOMOUS,
             Call::RobotChorale(_) => method::ROBOT_CHORALE,
@@ -1632,6 +1760,8 @@ impl Call {
             Call::RobotVetbook => method::ROBOT_VETBOOK,
             Call::RobotVetbookNote(_) => method::ROBOT_VETBOOK_NOTE,
             Call::RobotVetbookTally(_) => method::ROBOT_VETBOOK_TALLY,
+            Call::RobotVolume => method::ROBOT_VOLUME,
+            Call::RobotSetVolume(_) => method::ROBOT_SET_VOLUME,
             Call::RobotLoadPolicy(_) => method::ROBOT_LOAD_POLICY,
             Call::RobotReloadPolicies => method::ROBOT_RELOAD_POLICIES,
             Call::PolicyCheck => method::POLICY_CHECK,
@@ -1832,6 +1962,8 @@ impl Call {
             Call::RobotVetbookNote(_) => (Robot, Prompt),
             // A merge into the book under its lock, and nothing else.
             Call::RobotVetbookTally(_) => (Robot, Prompt),
+            // A read of the config, and a small write to it plus two `amixer` calls.
+            Call::RobotVolume | Call::RobotSetVolume(_) => (Robot, Prompt),
             // Intents and one-shot skills. All fast: they store a value the control loop reads on
             // its next tick, and none of them waits for the robot to finish anything.
             Call::RobotMove(_)
@@ -1911,6 +2043,12 @@ impl Call {
             // Waits for somebody to touch a tag, up to the timeout it was given: seconds, so its
             // own lane.
             Call::NfcWrite(_) | Call::NfcRead(_) => (Nfc, Operation),
+            // A directory listing and a file read: milliseconds, and a preview's first making is
+            // one JPEG decoded and shrunk, well under a second.
+            Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) => (Nfc, Prompt),
+            // Answered once the sequence has started — one `robot.state` read to see the robot is
+            // free — not once the picture is kept.
+            Call::PhotoTake => (Nfc, Prompt),
             // ── mapd ────────────────────────────────────────────────────────
             //
             // Status and grid are lookups of what the mapper already holds; the grid is rendered
@@ -1986,10 +2124,13 @@ impl Call {
             Call::RobotFlashlight(p) => encode(p),
             Call::RobotVetbookNote(p) => encode(p),
             Call::RobotVetbookTally(p) => encode(p),
+            Call::RobotSetVolume(p) => encode(p),
             Call::RobotTheremin(p) => encode(p),
             Call::RobotLaserTrack(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
+            Call::PhotoGet(p) => encode(p),
+            Call::PhotoDelete(p) => encode(p),
             Call::RobotSoccer(p) => encode(p),
             Call::RobotAutonomous(p) => encode(p),
             Call::RobotChorale(p) => encode(p),
@@ -2020,6 +2161,7 @@ impl Call {
             | Call::RobotPolicies
             | Call::RobotModel
             | Call::RobotVetbook
+            | Call::RobotVolume
             | Call::RobotReloadPolicies
             | Call::PolicyCheck
             | Call::DetectorCheck
@@ -2044,6 +2186,8 @@ impl Call {
             | Call::MapStatus
             | Call::MapStream
             | Call::MapWipe
+            | Call::PhotoList
+            | Call::PhotoTake
             | Call::ChoraleSubscribe => Value::Object(serde_json::Map::new()),
             Call::MapGrid(p) => encode(p),
         }
@@ -2097,6 +2241,10 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::NfcRead(decode(params.or(Some(&empty)))?)
             }
+            method::PHOTO_LIST => Call::PhotoList,
+            method::PHOTO_TAKE => Call::PhotoTake,
+            method::PHOTO_GET => Call::PhotoGet(decode(params)?),
+            method::PHOTO_DELETE => Call::PhotoDelete(decode(params)?),
             method::ROBOT_SOCCER => Call::RobotSoccer(decode(params)?),
             method::ROBOT_AUTONOMOUS => Call::RobotAutonomous(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
@@ -2111,6 +2259,8 @@ impl Call {
             method::ROBOT_VETBOOK => Call::RobotVetbook,
             method::ROBOT_VETBOOK_NOTE => Call::RobotVetbookNote(decode(params)?),
             method::ROBOT_VETBOOK_TALLY => Call::RobotVetbookTally(decode(params)?),
+            method::ROBOT_VOLUME => Call::RobotVolume,
+            method::ROBOT_SET_VOLUME => Call::RobotSetVolume(decode(params)?),
             method::ROBOT_LOAD_POLICY => Call::RobotLoadPolicy(decode(params)?),
             method::ROBOT_RELOAD_POLICIES => Call::RobotReloadPolicies,
             method::POLICY_CHECK => Call::PolicyCheck,
@@ -2297,6 +2447,7 @@ pub mod test_support {
                 on: true,
                 toggle: false,
                 color: FlashlightColor::Cyan,
+                brightness: Some(0.25),
             }),
             Call::RobotShutdown,
             Call::RobotAutonomous(AutonomyParams { active: true }),
@@ -2307,6 +2458,8 @@ pub mod test_support {
             Call::RobotVetbookNote(vetbook::VetbookNoteParams {
                 text: "reglued the beak".into(),
             }),
+            Call::RobotVolume,
+            Call::RobotSetVolume(VolumeParams { volume: 40 }),
             Call::RobotVetbookTally(vetbook::VetbookTallyParams {
                 tallies: [(vetbook::key::PHOTOS.to_owned(), 1.0)].into(),
                 ..Default::default()
@@ -2403,6 +2556,17 @@ pub mod test_support {
             Call::NfcRead(NfcReadParams {
                 timeout_s: Some(30),
             }),
+            Call::PhotoList,
+            Call::PhotoGet(PhotoGetParams {
+                name: "2026-11-11_14-03-27".into(),
+                preview: true,
+                offset: 16384,
+                len: Some(4096),
+            }),
+            Call::PhotoDelete(PhotoDeleteParams {
+                name: "2026-11-11_14-03-27-2".into(),
+            }),
+            Call::PhotoTake,
             Call::MapStatus,
             Call::MapStream,
             Call::MapGrid(MapGridParams { res_m: Some(0.05) }),
@@ -2798,6 +2962,8 @@ pub enum SoundTag {
     Coo,
     /// The held joy ride: start → loop while held → end.
     Wheee,
+    /// A tiny cute retch and a bubble — letting go of what the beak held. (v63)
+    Bwep,
 }
 
 impl SoundTag {
@@ -2811,6 +2977,7 @@ impl SoundTag {
             SoundTag::Chirp => "chirp",
             SoundTag::Coo => "coo",
             SoundTag::Wheee => "wheee",
+            SoundTag::Bwep => "bwep",
         }
     }
 }
@@ -2858,13 +3025,17 @@ impl FlashlightColor {
 
 /// See [`method::ROBOT_FLASHLIGHT`]. Shaped like [`EnableParams`]: `toggle` wins over `on`, so a
 /// button that does not know the light's state can still flip it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlashlightParams {
     pub on: bool,
     pub toggle: bool,
     /// The colour it lights in. Ignored when the call switches it off.
     pub color: FlashlightColor,
+    /// How bright, 0 to 1 of the LED's full brightness, clamped by the robot. Absent is full.
+    /// Ignored when the call switches it off. (v62)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
 }
 
 /// See [`method::ROBOT_THEREMIN`].
@@ -3030,6 +3201,95 @@ pub struct NfcReadResult {
     /// holds no NDEF message: a blank tag, one lifted during a write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Answer to [`Call::PhotoList`]: every photo kept, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhotoListResult {
+    pub photos: Vec<Photo>,
+}
+
+/// One photo the photo sequence kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Photo {
+    /// The file's name without `.jpg`: the robot's local time it was taken at,
+    /// `2026-11-11_14-03-27`, with `-2`, `-3`, … for a second one in the same second. What
+    /// [`Call::PhotoGet`] and [`Call::PhotoDelete`] name it by, and what a phone keeps it under.
+    pub name: String,
+    /// The picture's size in bytes, which is what reading it to the end takes.
+    pub bytes: u64,
+    /// When it was written, in seconds since the epoch: the file's modification time. A robot
+    /// that had no clock yet when it took the photo says so with a time in 1970, and the name has
+    /// the same wrong time in it.
+    pub taken_s: u64,
+}
+
+/// See [`method::PHOTO_GET`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotoGetParams {
+    /// A [`Photo::name`] from [`Call::PhotoList`]. Anything that is not one — a path, a `..` — is
+    /// refused rather than looked for.
+    pub name: String,
+    /// The small preview rather than the picture: a JPEG [`PhotoGetParams::PREVIEW_SIDE`] pixels
+    /// on its longer side, about a single chunk. Made on first asking and kept beside the photo.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// Where to start, in bytes.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub offset: u64,
+    /// How many bytes, at most. Absent, or more than [`PhotoGetParams::MAX_LEN`], is that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u32>,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+impl PhotoGetParams {
+    /// The most one call answers with. 16 KiB is about 22 KB of base64, well inside a BLE reply
+    /// line (`duck_ble::framing::MAX_REPLY_LINE`, 64 KiB) and a second or so on the air at a
+    /// phone's MTU, so a long download stays a series of short answers that each say how far it
+    /// got.
+    pub const MAX_LEN: u32 = 16 * 1024;
+    /// The preview's longer side, in pixels: a grid tile on a phone at 3x.
+    pub const PREVIEW_SIDE: u32 = 360;
+
+    /// The length this asks for, defaulted and capped.
+    pub fn chunk_len(&self) -> u32 {
+        self.len.unwrap_or(Self::MAX_LEN).clamp(1, Self::MAX_LEN)
+    }
+}
+
+/// Answer to [`Call::PhotoGet`]: one chunk of the file, and how big the whole of it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhotoChunk {
+    pub name: String,
+    /// The whole file's size — the picture's, or the preview's — so a reader knows when it is
+    /// done and how far along it is.
+    pub total: u64,
+    /// Where this chunk starts, as asked.
+    pub offset: u64,
+    /// The bytes, base64 (standard alphabet, padded). Empty at or past the end.
+    pub data: String,
+}
+
+/// See [`method::PHOTO_DELETE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotoDeleteParams {
+    /// A [`Photo::name`]; refused as [`PhotoGetParams::name`] is.
+    pub name: String,
+}
+
+/// Answer to [`Call::PhotoDelete`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhotoDeleteResult {
+    /// False when there was no such photo — already deleted, say — which is not an error.
+    pub deleted: bool,
 }
 
 /// One NDEF record on a tag, as a person wrote it: `{"type": "text", "value": "walk_mode"}`.
@@ -3414,6 +3674,17 @@ pub struct ModeResult {
     /// quiet until its pad is touched. Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
+    /// Laser tracking is switched on ([`method::ROBOT_LASER_TRACK`]), whether or not a dot is in
+    /// sight. Absent while off. (v67)
+    #[serde(default, skip_serializing_if = "not")]
+    pub laser: bool,
+    /// A theremin is up ([`method::ROBOT_THEREMIN`]): armed or playing. Absent while down — the
+    /// loop puts it down by itself when the robot walks or goes over. (v67)
+    #[serde(default, skip_serializing_if = "not")]
+    pub theremin: bool,
+    /// The flashlight is lit ([`method::ROBOT_FLASHLIGHT`]). Absent while off. (v67)
+    #[serde(default, skip_serializing_if = "not")]
+    pub flashlight: bool,
 }
 
 /// Which slot to change, and to what, for [`Call::RobotLoadPolicy`].
@@ -3631,6 +3902,11 @@ pub struct PolicyFetchResult {
     pub chain: bool,
     /// The manifest's `schema_version`, so a client can say which convention it read.
     pub schema_version: Option<u32>,
+    /// The manifest's `entry_pose`, verbatim: `"standing"` or `"seated"` is the vocabulary, and
+    /// what decides which pose the robot will start the skill in. Verbatim rather than parsed, so
+    /// a client can tell "said nothing" from "said something this build does not understand" and
+    /// ask the publisher for the word. Absent from an older `updaterd`.
+    pub entry_pose: Option<String>,
 }
 
 /// What to search the Hub for, for [`Call::PolicySearch`].
@@ -4661,6 +4937,12 @@ pub struct HealthResult {
     /// it as an empty battery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery: Option<Battery>,
+    /// The Goal PWM `robotd` last wrote to every servo, out of 885 (100 % duty), when
+    /// `bus.battery_voltage_based_pwm_limit` is on: it follows the battery so the motors see
+    /// ~6 V. Absent when the switch is off, before the first write, and from an older `robotd`.
+    /// Reported, never judged — same rule as the battery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_pwm: Option<u16>,
     /// Hottest servo, when temperatures have been read. Same rule as the battery: reported,
     /// never judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4900,6 +5182,12 @@ impl Battery {
     /// so `robotctl monitor` and `duckctl udp-pad` cannot disagree about the same pack.
     pub const LOW_PCT: f64 = 30.0;
     pub const CRITICAL_PCT: f64 = 15.0;
+}
+
+impl HealthResult {
+    /// [`Self::goal_pwm`] at 100 % duty: the XL330's factory PWM Limit, which
+    /// `duck_control::model::GOAL_PWM_MAX` also names — that crate does not depend on this one.
+    pub const GOAL_PWM_FULL: u16 = 885;
 }
 
 /// Answer to a discrete intent — [`Call::RobotStop`], [`Call::RobotEnable`].
@@ -5496,6 +5784,126 @@ pub struct Pad {
     pub trusted: bool,
     /// Connected right now. This is the one that answers "why is the robot not moving".
     pub connected: bool,
+    /// How full its battery is, when the robot knows: a connected pad `padd` could ask, read
+    /// recently. Absent otherwise — which is most pads, and says nothing about the battery. (v65)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<PadBattery>,
+}
+
+/// A pad's battery, as the pad reports it: a level, not a percentage.
+///
+/// A Switch pad says one of five levels in every subcommand reply, and a clone answers nothing
+/// finer — the voltage query that a genuine one answers comes back empty. So the steps are the
+/// pad's own and nothing here pretends to more precision than it gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadBattery {
+    pub level: PadBatteryLevel,
+    /// On a cable and charging.
+    pub charging: bool,
+}
+
+/// See [`PadBattery`]. The names are the levels the pad reports, from the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadBatteryLevel {
+    Full,
+    Medium,
+    Low,
+    Critical,
+    Empty,
+}
+
+impl PadBatteryLevel {
+    /// From the high nibble of a Switch report's battery byte with its charging bit (the lowest)
+    /// cleared: 8, 6, 4, 2, 0. An odd step a pad never sends is read as the one below it.
+    pub fn from_switch(step: u8) -> Self {
+        match step & 0x0e {
+            8.. => Self::Full,
+            6 => Self::Medium,
+            4 => Self::Low,
+            2 => Self::Critical,
+            _ => Self::Empty,
+        }
+    }
+
+    /// Worth telling someone about before the pad dies mid-drive.
+    pub fn is_low(self) -> bool {
+        matches!(self, Self::Low | Self::Critical | Self::Empty)
+    }
+
+    /// As a person would say it: "full", "low".
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::Critical => "critical",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+impl PadBattery {
+    /// From a Switch report's battery byte (byte 2 of a `0x21` or `0x30` input report): the high
+    /// nibble is the level, its lowest bit charging; the low nibble is connection info, ignored.
+    pub fn from_switch_byte(byte: u8) -> Self {
+        let high = byte >> 4;
+        Self {
+            level: PadBatteryLevel::from_switch(high),
+            charging: high & 1 == 1,
+        }
+    }
+}
+
+/// How a pad's battery gets from `padd`, which can ask the pad, to `configd`, which answers
+/// `pad.status` — and to `robotctl monitor`, on the robot.
+///
+/// **A file, because `configd` cannot ask the pad itself.** It runs with `PrivateDevices=yes`: its
+/// `/dev` is made once when it starts, and a pad's hidraw node appears when the pad connects. `padd`
+/// is already following the pad from connect to disconnect, so it asks, and writes what it heard
+/// here; a reader takes it only while it is fresh ([`read_fresh`]).
+pub mod pad_battery {
+    use super::PadBattery;
+    use serde::{Deserialize, Serialize};
+
+    /// Under `padd`'s `RuntimeDirectory=`, so it is gone with the daemon and with the boot.
+    pub const FILE: &str = "/run/padd/pad-battery.json";
+
+    /// How old a reading may be and still be shown. `padd` asks every minute; five missed answers
+    /// is a `padd` that stopped, or a pad that stopped answering, and a level from then is a guess.
+    pub const STALE_S: u64 = 300;
+
+    /// What [`FILE`] holds.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Reading {
+        /// The pad's address, as BlueZ writes it: `98:B6:E9:5E:BB:DB`. What a reader matches the
+        /// reading to its pad by.
+        pub mac: String,
+        #[serde(flatten)]
+        pub battery: PadBattery,
+        /// When the pad said it, in seconds since the epoch.
+        pub read_s: u64,
+    }
+
+    /// The reading in `path`, if there is one, it parses, and it is no older than [`STALE_S`] at
+    /// `now_s`. A reading from the future — a clock that stepped back — is taken: refusing it would
+    /// hide the battery until the clock caught up, for no better answer.
+    pub fn read_fresh(path: &std::path::Path, now_s: u64) -> Option<Reading> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let reading: Reading = serde_json::from_str(&text).ok()?;
+        (now_s.saturating_sub(reading.read_s) <= STALE_S).then_some(reading)
+    }
+
+    /// `pads` with the reading put on the connected pad it is about, if any.
+    pub fn attach(pads: &mut [super::Pad], reading: Option<&Reading>) {
+        let Some(reading) = reading else { return };
+        if let Some(pad) = pads
+            .iter_mut()
+            .find(|p| p.connected && p.mac.eq_ignore_ascii_case(&reading.mac))
+        {
+            pad.battery = Some(reading.battery);
+        }
+    }
 }
 
 /// Whether one of the robot's units is running, as systemd sees it.
@@ -5708,6 +6116,11 @@ pub struct SkillParams {
     /// Servo gain relative to the gait's, when this skill wants its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain_ratio: Option<f64>,
+    /// The pose it starts from, and the only one the robot starts it in: `"standing"` or
+    /// `"seated"`. Absent is standing on the way in and is what a standing skill answers; on a
+    /// `robot.setSkill` for a skill that exists, absent keeps what it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_pose: Option<String>,
     /// Read-only: whether config has an opinion about this skill, or it is one the release ships.
     /// Ignored on the way in — a client cannot make a built-in an override by saying so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5731,6 +6144,25 @@ pub struct SkillsResult {
     /// listing what a robot can do needs both, and neither can be edited here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub built_in: Vec<String>,
+}
+
+/// Parameters for [`Call::RobotSetVolume`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeParams {
+    /// Percent: 100 is the codec's full level, 0 mutes the speaker. Over 100 is refused.
+    pub volume: u8,
+}
+
+/// Answer to [`Call::RobotVolume`] and [`Call::RobotSetVolume`]: the level as stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeResult {
+    /// Percent, 0–100.
+    pub volume: u8,
+    /// Whether this board has a speaker mixer the level is written to — the Zero 3W HAT's
+    /// AIC3104, or the beta and face boards' RK809. False on any other codec: the level is kept,
+    /// and changes nothing it can hear.
+    pub applies: bool,
 }
 
 /// Parameters for [`Call::PadBind`].
@@ -6371,8 +6803,29 @@ pub struct ChoraleBeacon {
     /// conductor's byte, everyone merged the two into one duck, and it dropped the conductor's
     /// beacons as its own reflection and could never join.
     pub id: u16,
+    /// Whose performance this is: the conducting duck's [`ChoraleBeacon::id`]. Equal to `id` on the
+    /// conductor's own beacon; meaningless on an idle one.
+    ///
+    /// **Every singing duck says which performance it is in**, not just the conductor. That is what
+    /// makes a chorale converge on a radio where discovery is slow and one-sided: a duck that has
+    /// not yet found the conductor still finds *somebody* singing, and learns from them what is
+    /// being sung, by whom, and where the beat is. Two performances in one room meet as soon as any
+    /// duck of one hears any duck of the other, and the lower conductor id is the one that stays.
+    #[serde(default)]
+    pub conductor: u16,
+    /// Which of the conductor's performances: bumped every time it starts a piece, wrapping.
+    ///
+    /// What tells "the conductor has moved on to the next piece" (or was restarted) from a duck still
+    /// relaying the last one — the beat counter going backwards could not, once followers relay it.
+    #[serde(default)]
+    pub round: u8,
+    /// Whether [`ChoraleBeacon::beat`] is a beat. Always on the conductor's beacon; on a follower's
+    /// only once its phase lock has settled, because a relayed beat is only as good as the lock
+    /// that produced it.
+    #[serde(default)]
+    pub timed: bool,
     /// Who is singing, in seating order — `(register, id)` per duck. Empty from a duck that is only
-    /// listening.
+    /// listening. A follower relays the roster it last had from its performance.
     ///
     /// **This is what stops two ducks singing each other's part.** Seating depends on join order
     /// (`sounds::chorale::seat`), so a duck that seats itself from whatever it happened to hear
@@ -6380,8 +6833,8 @@ pub struct ChoraleBeacon {
     /// keeps the roster and broadcasts it; everyone else replays `seat_all` over it. One source of
     /// truth, which is what a conductor is for.
     ///
-    /// There is room: the controller reports a 251-byte advertising budget and a full quartet's
-    /// roster is eight bytes.
+    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 22 at
+    /// most — or BlueZ switches the instance to extended PDUs, which a legacy scanner cannot see.
     pub roster: Vec<(u8, u16)>,
 }
 
@@ -6406,7 +6859,14 @@ impl ChoraleBeacon {
     /// The advertisement's service UUID already says "this is a duck", so this only has to separate
     /// *this* payload from the address field the other advertising instance carries — a scanner
     /// reading four bytes of IPv4 as a beacon would hear a beat in `192.168.1.42`.
-    pub const TAG: u8 = 0xC0;
+    ///
+    /// `0xC1` since the beacon grew a conductor, a round and the `timed` flag. The first layout was
+    /// `0xC0`; a duck running it reads this as somebody else's advertisement and ignores it, which
+    /// is the right failure for two ducks that cannot sing together.
+    pub const TAG: u8 = 0xC1;
+
+    /// The flag in the roster-count byte that carries [`ChoraleBeacon::timed`].
+    const TIMED: u8 = 0x80;
 
     /// Quantise a pitch centre into [`ChoraleBeacon::register`].
     pub fn quantise_register(pitch_center_hz: f64) -> u8 {
@@ -6433,13 +6893,16 @@ impl ChoraleBeacon {
     /// hardware, this and the roster guard in `robotd`'s chorale are the two places that cap it.
     pub const MAX_ROSTER: usize = 4;
 
-    /// The manufacturer-data payload: tag, the fixed fields, then the roster length and its
-    /// entries. Ids are big-endian u16 — see [`ChoraleBeacon::id`] for why they grew.
+    /// The manufacturer-data payload: tag, the fixed fields, then the roster length (with the
+    /// `timed` flag in its top bit) and its entries. Ids are big-endian u16 — see
+    /// [`ChoraleBeacon::id`] for why they grew.
     pub fn to_bytes(&self) -> Vec<u8> {
         let roster = &self.roster[..self.roster.len().min(Self::MAX_ROSTER)];
         let mut bytes = vec![Self::TAG, self.piece, self.beat, self.register];
         bytes.extend(self.id.to_be_bytes());
-        bytes.push(roster.len() as u8);
+        bytes.extend(self.conductor.to_be_bytes());
+        bytes.push(self.round);
+        bytes.push(roster.len() as u8 | if self.timed { Self::TIMED } else { 0 });
         for (register, id) in roster {
             bytes.push(*register);
             bytes.extend(id.to_be_bytes());
@@ -6462,13 +6925,17 @@ impl ChoraleBeacon {
             register,
             id_hi,
             id_lo,
+            conductor_hi,
+            conductor_lo,
+            round,
             count,
             rest @ ..,
         ] = bytes
         else {
             return None;
         };
-        let count = usize::from(*count);
+        let timed = count & Self::TIMED != 0;
+        let count = usize::from(count & !Self::TIMED);
         if count > Self::MAX_ROSTER || rest.len() != count * 3 {
             return None;
         }
@@ -6477,6 +6944,9 @@ impl ChoraleBeacon {
             beat: *beat,
             register: *register,
             id: u16::from_be_bytes([*id_hi, *id_lo]),
+            conductor: u16::from_be_bytes([*conductor_hi, *conductor_lo]),
+            round: *round,
+            timed,
             roster: rest
                 .as_chunks::<3>()
                 .0
@@ -7169,11 +7639,100 @@ mod tests {
         assert!(blank.records.is_empty());
     }
 
+    /// The byte the Pro Controller on duck-d556 answered with, and the others it can send.
+    #[test]
+    fn a_switch_battery_byte_is_a_level_and_a_charging_bit() {
+        let read = PadBattery::from_switch_byte;
+        assert_eq!(
+            read(0x80),
+            PadBattery {
+                level: PadBatteryLevel::Full,
+                charging: false
+            }
+        );
+        assert_eq!(
+            read(0x91),
+            PadBattery {
+                level: PadBatteryLevel::Full,
+                charging: true
+            }
+        );
+        assert_eq!(read(0x6e).level, PadBatteryLevel::Medium);
+        assert_eq!(read(0x40).level, PadBatteryLevel::Low);
+        assert_eq!(read(0x20).level, PadBatteryLevel::Critical);
+        assert_eq!(read(0x0e).level, PadBatteryLevel::Empty);
+        assert!(read(0x40).level.is_low() && !read(0x60).level.is_low());
+    }
+
+    #[test]
+    fn a_pad_without_a_battery_says_nothing_about_one() {
+        let pad = Pad {
+            mac: "98:B6:E9:5E:BB:DB".into(),
+            name: "Pro Controller".into(),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery: None,
+        };
+        let wire = serde_json::to_value(&pad).unwrap();
+        assert!(wire.get("battery").is_none());
+        // And a v64 robot's answer reads as no battery.
+        let old: Pad = serde_json::from_value(serde_json::json!({
+            "mac": "98:B6:E9:5E:BB:DB", "name": "Pro Controller",
+            "paired": true, "trusted": true, "connected": true
+        }))
+        .unwrap();
+        assert_eq!(old, pad);
+    }
+
+    #[test]
+    fn a_battery_reading_is_taken_while_fresh_and_for_its_own_pad() {
+        let dir = std::env::temp_dir().join(format!("pad-battery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pad-battery.json");
+        std::fs::write(
+            &file,
+            r#"{"mac":"98:b6:e9:5e:bb:db","level":"low","charging":false,"read_s":1000}"#,
+        )
+        .unwrap();
+
+        assert!(pad_battery::read_fresh(&file, 1000 + pad_battery::STALE_S).is_some());
+        assert!(pad_battery::read_fresh(&file, 1001 + pad_battery::STALE_S).is_none());
+        assert!(
+            pad_battery::read_fresh(&file, 10).is_some(),
+            "a clock stepped back"
+        );
+        assert!(pad_battery::read_fresh(&dir.join("absent.json"), 1000).is_none());
+
+        let reading = pad_battery::read_fresh(&file, 1000).unwrap();
+        let pad = |mac: &str, connected| Pad {
+            mac: mac.into(),
+            name: String::new(),
+            paired: true,
+            trusted: true,
+            connected,
+            battery: None,
+        };
+        let mut pads = vec![
+            pad("78:86:2E:BB:13:28", true),
+            pad("98:B6:E9:5E:BB:DB", true),
+        ];
+        pad_battery::attach(&mut pads, Some(&reading));
+        assert_eq!(pads[0].battery, None);
+        assert_eq!(pads[1].battery.unwrap().level, PadBatteryLevel::Low);
+
+        // The pad it is about, switched off: a reading from before is not shown on it.
+        let mut off = vec![pad("98:B6:E9:5E:BB:DB", false)];
+        pad_battery::attach(&mut off, Some(&reading));
+        assert_eq!(off[0].battery, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            85,
+            91,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -7637,13 +8196,36 @@ mod tests {
             beat: 217,
             register: 56,
             id: 0x9F,
+            conductor: 0x02,
+            round: 201,
+            timed: true,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71)],
         };
         let bytes = beacon.to_bytes();
         assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(beacon.clone()));
         assert!(beacon.singing());
-        // A trio's beacon is a dozen bytes — nowhere near even a legacy advertisement's budget.
-        assert!(bytes.len() <= 20, "{} bytes: {bytes:?}", bytes.len());
+        // A full quartet stays a legacy advertisement: 22 bytes of payload, plus the AD header
+        // (length, type, company id) and room for BlueZ's flags field, inside 31.
+        let quartet = ChoraleBeacon {
+            roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71), (90, 0xFFFF)],
+            ..beacon.clone()
+        };
+        let quartet_bytes = quartet.to_bytes();
+        assert_eq!(ChoraleBeacon::from_bytes(&quartet_bytes), Some(quartet));
+        assert!(
+            quartet_bytes.len() + 4 + 3 <= 31,
+            "{} bytes: {quartet_bytes:?}",
+            quartet_bytes.len()
+        );
+        // The flag is not the count: an untimed relay round-trips as untimed.
+        let untimed = ChoraleBeacon {
+            timed: false,
+            ..beacon.clone()
+        };
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&untimed.to_bytes()),
+            Some(untimed)
+        );
 
         // Idle: willing, but nothing under way, and nobody seated. What a duck waiting for company
         // advertises.
@@ -7682,6 +8264,9 @@ mod tests {
             beat: 0,
             register: 56,
             id: 1,
+            conductor: 1,
+            round: 0,
+            timed: true,
             roster: vec![(56, 1), (140, 2)],
         };
         let bytes = good.to_bytes();
@@ -7692,8 +8277,9 @@ mod tests {
         long.push(0);
         assert_eq!(ChoraleBeacon::from_bytes(&long), None);
         let mut lying = bytes.clone();
-        // The count byte sits after tag, piece, beat, register and the two id bytes.
-        lying[6] = 4;
+        // The count byte sits after tag, piece, beat, register, the two id bytes, the two
+        // conductor bytes and the round.
+        lying[9] = 4;
         assert_eq!(ChoraleBeacon::from_bytes(&lying), None);
         // More ducks than there are parts is not a chorale.
         let crowd = ChoraleBeacon {
@@ -7720,6 +8306,12 @@ mod tests {
             );
         }
         assert_eq!(ChoraleBeacon::from_bytes(&[0x00, 1, 2, 3, 4, 0]), None);
+        // The first layout — tag `0xC0`, no conductor or round — is not this beacon. A duck on an
+        // older release is somebody else's advertisement, not a performance to join.
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&[0xC0, 1, 5, 56, 0x12, 0x34, 1, 56, 0x12, 0x34]),
+            None
+        );
     }
 
     /// The register byte has to be fine enough to cast from and wide enough for every duck, or two
@@ -7732,6 +8324,9 @@ mod tests {
                 beat: 0,
                 register: ChoraleBeacon::quantise_register(hz),
                 id: 0,
+                conductor: 0,
+                round: 0,
+                timed: false,
                 roster: Vec::new(),
             }
             .pitch_center_hz()
@@ -7795,7 +8390,7 @@ mod tests {
         let off = serde_json::to_string(&ModeResult {
             mode: "walk".into(),
             soccer: None,
-            autonomous: false,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(off, r#"{"mode":"walk"}"#);
