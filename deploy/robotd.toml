@@ -625,7 +625,7 @@ mode = "walk"
 # Following another duck or a person: the head stays on it, and the legs walk after it to a distance
 # — 20 cm from a duck, 30 cm from a person. Off by default. **Everything here applies live**, `enabled`
 # included. While it is on, mediad runs the detectors it needs (no need to enable them below), and
-# `robotctl state` carries what it sees in its `follow` block.
+# `robotctl monitor --json` carries what it sees in its `follow` block.
 #
 # It locks on: once it has a target it keeps that one, matched look to look by where it stands on the
 # floor, and only takes another once it has been out of sight for `memory_ms`. Ducks following ducks
@@ -665,7 +665,7 @@ mode = "walk"
 # vx_max = 0.2
 # vyaw_max = 0.8
 
-# Raises the floor under the trunk, metres — for distances in `robotctl state` consistently off.
+# Raises the floor under the trunk, metres — for distances in the `follow` block consistently off.
 # floor_offset_m = 0.0
 # socket = "/run/mediad/media.sock"
 

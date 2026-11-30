@@ -1084,7 +1084,7 @@ others). If neither is known, the readout says so instead of guessing.
 ```
 sudo robotctl detector update person     # once, to follow people
 sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
-robotctl state | jq .follow              # what it sees and does
+robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
 ```
 
 The head stays on the duck or person, and while the robot walks it walks after them, stopping
@@ -1100,7 +1100,7 @@ a person target runs the duck detector too, because the person model calls a dis
 and the duck's boxes are how those are dropped (`duck_veto`). Two models at 8 Hz is about half the
 NPU and ~20% of one core.
 
-`robotctl state`'s `follow` block is the readout: `camera` says what is running — and which
+The `follow` block of `robotctl monitor --json` is the readout: `camera` says what is running — and which
 detector is not, e.g. a person model never installed — `target` and `target_m` what it is locked on
 and where (+x ahead, +y left), `seen` how many of each the last look found. The web console draws the
 boxes it is acting on, dashed — ducks green, people amber. `clipped` means the target's feet are
