@@ -684,7 +684,16 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// as before, and a v69 client writing to a v68 robot is refused for the unknown field — by
 /// `deny_unknown_fields` on `SkillParams`, which names it — rather than seeing a seated skill
 /// silently stored as standing.
-pub const API_VERSION: u32 = 69;
+///
+/// # v70 — the owner's say over automatic OS updates
+///
+/// [`method::OS_SET`]: whether the robot installs the OS updates Pollen's fleet server sends it,
+/// and which early ring of those rollouts it joins ([`OsSetParams`]). [`OsStatus::auto_updates`]
+/// and [`OsStatus::ring`] read them back. New route: an `updaterd` predating it answers
+/// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
+/// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
+/// as "this robot has no switch", not as off.
+pub const API_VERSION: u32 = 70;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -1221,6 +1230,14 @@ pub mod method {
     pub const OS_APPLY: &str = "os.apply";
     /// Reboot into the other slot as it is, with no download: the way back from an OS update.
     pub const OS_SWITCH: &str = "os.switch";
+    /// The owner's switch for automatic OS updates, and the early ring of rollouts the robot
+    /// joins. Answers with the [`crate::OsStatus`] that reads them back.
+    ///
+    /// Automatic updates come from Pollen's fleet server: installed in the background, started
+    /// at the next boot. Off is for a demo that must not change over several boots, or an owner
+    /// who updates by hand only ([`OS_APPLY`] still works); turning it off also puts back an
+    /// update already waiting for the next boot. Both take effect at the robot's next check.
+    pub const OS_SET: &str = "os.set";
 
     // ── telemetry.* ──────────────────────────────────────────────────────────
     //
@@ -1572,6 +1589,8 @@ pub enum Call {
     OsApply(OsApplyParams),
     /// Reboot into the other slot; see [`method::OS_SWITCH`].
     OsSwitch(OsSwitchParams),
+    /// Automatic updates on or off, and the early ring; see [`method::OS_SET`].
+    OsSet(OsSetParams),
 
     // ── telemetry.* ──────────────────────────────────────────────────────────
     /// Whether usage data is shared; see [`method::TELEMETRY_STATUS`].
@@ -1769,6 +1788,7 @@ impl Call {
             Call::OsCheck => method::OS_CHECK,
             Call::OsApply(_) => method::OS_APPLY,
             Call::OsSwitch(_) => method::OS_SWITCH,
+            Call::OsSet(_) => method::OS_SET,
             Call::TelemetryStatus => method::TELEMETRY_STATUS,
             Call::TelemetrySet(_) => method::TELEMETRY_SET,
             Call::RobotSubscribe(_) => method::ROBOT_SUBSCRIBE,
@@ -1845,6 +1865,9 @@ impl Call {
                 // and `os.check` are reads and stay ungated, like `update.check`.
                 | Call::OsApply(_)
                 | Call::OsSwitch(_)
+                // Whether the OS updates itself, which is `update.pin`'s kind of decision: it
+                // settles what software the robot runs for every boot after it.
+                | Call::OsSet(_)
                 // Signing the robot in binds it to a Hugging Face account, and signing it out
                 // takes it away again. That is the most consequential pair here by one measure
                 // nothing else in this list shares: it decides who can reach the robot *from
@@ -1936,6 +1959,9 @@ impl Call {
             // worth of waiting, so a refusal the script makes at once comes back as an error
             // rather than as a phase. Long enough to want its own lane, and they change the robot.
             Call::OsApply(_) | Call::OsSwitch(_) => (Updater, Operation),
+            // Writes a file or two, puts back at most one waiting update (`rauc status
+            // mark-active`), then reads the status.
+            Call::OsSet(_) => (Updater, Prompt),
             // A small file and a flag; the sending happens in a task `updaterd` owns.
             Call::TelemetryStatus | Call::TelemetrySet(_) => (Updater, Prompt),
             // Owns its connection until the peer goes away and never reads another request.
@@ -2110,6 +2136,7 @@ impl Call {
             Call::VetbookShare(p) => encode(p),
             Call::OsApply(p) => encode(p),
             Call::OsSwitch(p) => encode(p),
+            Call::OsSet(p) => encode(p),
             Call::TelemetrySet(p) => encode(p),
             Call::RobotSound(p) => encode(p),
             Call::RobotFlashlight(p) => encode(p),
@@ -2281,6 +2308,7 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::OsSwitch(decode(params.or(Some(&empty)))?)
             }
+            method::OS_SET => Call::OsSet(decode(params)?),
             method::TELEMETRY_STATUS => Call::TelemetryStatus,
             method::TELEMETRY_SET => Call::TelemetrySet(decode(params)?),
             method::ROBOT_SUBSCRIBE => Call::RobotSubscribe(decode(params)?),
@@ -2484,6 +2512,10 @@ pub mod test_support {
             }),
             Call::OsSwitch(OsSwitchParams {
                 interrupt_sessions: true,
+            }),
+            Call::OsSet(OsSetParams {
+                auto_updates: Some(false),
+                ring: Some(OsRing::BetaTester),
             }),
             Call::TelemetryStatus,
             Call::TelemetrySet(TelemetrySetParams { enabled: false }),
@@ -4047,6 +4079,41 @@ pub struct OsSwitchParams {
     pub interrupt_sessions: bool,
 }
 
+/// Parameters of [`Call::OsSet`]. Each is optional; what is absent stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsSetParams {
+    /// Whether the robot installs the OS updates Pollen's fleet server sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring of the fleet's rollouts this robot joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
+}
+
+/// An early ring of the fleet's OS rollouts: its robots get a release before everyone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OsRing {
+    /// No early ring: updates arrive with everyone's.
+    None,
+    /// Volunteers, second.
+    BetaTester,
+    /// Pollen's own robots, first.
+    AlphaTester,
+}
+
+impl OsRing {
+    /// The name on the wire, which is also what `microduck-osupdate rings` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OsRing::None => "none",
+            OsRing::BetaTester => "beta-tester",
+            OsRing::AlphaTester => "alpha-tester",
+        }
+    }
+}
+
 /// Parameters of [`Call::TelemetrySet`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4097,6 +4164,14 @@ pub struct OsStatus {
     /// How the last update ended, written on the boot after it: `updated to …`, `switched to …`,
     /// or `rolled back: … did not come up`.
     pub last_result: Option<String>,
+    /// Whether the robot installs the fleet server's updates by itself; see [`Call::OsSet`].
+    /// Absent from an image that predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring the robot joined, [`OsRing::None`] for none. Absent from an image that
+    /// predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
 }
 
 /// A build the channel offers.
@@ -7685,7 +7760,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            91,
+            92,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -7913,6 +7988,8 @@ mod tests {
                 // list, like `update.check`.
                 method::OS_APPLY,
                 method::OS_SWITCH,
+                // Whether the OS updates itself from now on, `update.pin`'s kind of decision.
+                method::OS_SET,
                 method::NET_CONNECT,
                 method::NET_FORGET,
                 method::SYSTEM_SET_NAME,

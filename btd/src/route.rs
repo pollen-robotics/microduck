@@ -140,6 +140,10 @@ fn permits(call: &proto::Call) -> bool {
         // of builds; `apply` and `switch` end in a reboot, so the link drops after the answer.
         OsStatus | OsCheck => true,
         OsApply(_) | OsSwitch(_) => true,
+        // The owner's switch for automatic OS updates, and the early ring. Less than either of
+        // the above: nothing is installed or booted, and the phone is where an owner looks for
+        // it. Off also puts back an update waiting for the next boot.
+        OsSet(_) => true,
 
         // The owner's switch for anonymous usage data. The phone is where an owner looks for a
         // privacy setting, and the reply is two booleans.
@@ -680,6 +684,8 @@ mod tests {
                 // owner has no other way to replace an image, and the slot switch is the undo.
                 proto::method::OS_APPLY,
                 proto::method::OS_SWITCH,
+                // The owner's switch for automatic OS updates; less than either above.
+                proto::method::OS_SET,
                 proto::method::NET_CONNECT,
                 proto::method::NET_FORGET,
                 proto::method::SYSTEM_SET_NAME,

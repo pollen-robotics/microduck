@@ -774,6 +774,12 @@ impl Server {
                 Ok(status) => Response::ok(Some(id), &status),
                 Err(e) => Response::err(Some(id), e),
             },
+            // No engine lock: two small files the script owns, and a refusal of its own while an
+            // OS update runs.
+            Call::OsSet(params) => match crate::os::set(&self.os, &params).await {
+                Ok(status) => Response::ok(Some(id), &status),
+                Err(e) => Response::err(Some(id), e),
+            },
             // `try_lock` and `BUSY`, like every other mutation: an OS update started under a
             // daemon release being installed would reboot the board in the middle of its swap.
             // Held until the answer, so neither can start while the other is getting going.
