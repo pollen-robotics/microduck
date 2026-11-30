@@ -28,6 +28,8 @@ pub const SCRIPT: &str = "/usr/bin/microduck-osupdate";
 pub const STATE_DIR: &str = "/var/lib/robot/osupdate";
 /// The transient unit an update runs in. The 8090 page starts the same one.
 const APPLY_UNIT: &str = "microduck-osupdate-apply";
+/// The image's once-per-boot hawkBit poll, which installs what the fleet server assigns.
+const HAWKBIT_UNIT: &str = "microduck-osupdate-hawkbit";
 
 /// `status` runs `rauc status` three times over and reads a few files.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -127,6 +129,32 @@ pub async fn check(tools: &Tools) -> Result<OsStatus, proto::Error> {
     status(tools).await
 }
 
+/// The owner's switches, then the status that reads them back.
+///
+/// Refused on an image whose script predates them: its status carries no `auto_updates`, and its
+/// `auto` would be a usage error. Turning updates off while an update runs is refused too: the
+/// script would put back the very update it is installing. That includes hawkBit's poll, which
+/// installs in its own unit rather than the one `os.apply` starts.
+pub async fn set(tools: &Tools, params: &proto::OsSetParams) -> Result<OsStatus, proto::Error> {
+    if status(tools).await?.auto_updates.is_none() {
+        return Err(proto::Error::new(
+            proto::code::NOT_SUPPORTED,
+            "this robot's OS predates the automatic-updates switch; update the OS first",
+        ));
+    }
+    if let Some(on) = params.auto_updates {
+        if !on && (running(tools).await || active(tools, HAWKBIT_UNIT).await) {
+            return Err(busy());
+        }
+        let arg = if on { "on" } else { "off" };
+        run(&tools.script, &["auto", arg], STATUS_TIMEOUT).await?;
+    }
+    if let Some(ring) = params.ring {
+        run(&tools.script, &["rings", ring.as_str()], STATUS_TIMEOUT).await?;
+    }
+    status(tools).await
+}
+
 /// Start an update or a slot switch, and answer once it is under way.
 ///
 /// "Under way" is a phase past the script's checks — `downloading`, `installing` or
@@ -211,7 +239,11 @@ fn busy() -> proto::Error {
 /// Whether the update unit exists and has not finished. `--collect` removes it once it has,
 /// failed or not, so anything but these two states is "not running".
 pub async fn running(tools: &Tools) -> bool {
-    let unit = format!("{APPLY_UNIT}.service");
+    active(tools, APPLY_UNIT).await
+}
+
+async fn active(tools: &Tools, unit: &str) -> bool {
+    let unit = format!("{unit}.service");
     match run(
         &tools.systemctl,
         &["show", "-p", "ActiveState", "--value", &unit],
@@ -296,6 +328,9 @@ struct RawStatus {
     progress: u64,
     message: String,
     last_result: String,
+    // Absent from a script that predates the switch, which is not the same as off.
+    auto_updates: Option<bool>,
+    ring: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -351,6 +386,14 @@ fn parse_status(json: &str) -> Result<OsStatus, proto::Error> {
         progress: raw.progress.min(100) as u8,
         message: known(raw.message),
         last_result: known(raw.last_result),
+        auto_updates: raw.auto_updates,
+        // The script prints the ring joined, or "" for none.
+        ring: raw.ring.and_then(|r| match r.trim() {
+            "" => Some(proto::OsRing::None),
+            "beta-tester" => Some(proto::OsRing::BetaTester),
+            "alpha-tester" => Some(proto::OsRing::AlphaTester),
+            _ => None,
+        }),
     })
 }
 
@@ -445,6 +488,110 @@ exit 0
             systemctl,
         };
         (dir, tools)
+    }
+
+    /// A script with the switch: `auto` and `rings` keep their value in files, as the real one
+    /// does, and `status` prints them back.
+    fn switch_stub() -> (tempfile::TempDir, Tools) {
+        let (dir, mut tools) = stubs("	exit 0");
+        let script = dir.path().join("microduck-osupdate-switch");
+        write_exec(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+S={state}
+case "$1" in
+status)
+	auto=true; [ ! -e $S/manual ] || auto=false
+	printf '{{"machine":"microduck-face-board-v1","channel":"stable","slot":"A","phase":"idle","auto_updates":%s,"ring":"%s"}}\n' $auto "$(cat $S/ring 2>/dev/null)" ;;
+auto) case $2 in on) rm -f $S/manual ;; off) : > $S/manual ;; *) exit 2 ;; esac ;;
+rings) case $2 in none) : > $S/ring ;; *) echo $2 > $S/ring ;; esac ;;
+*) exit 2 ;;
+esac
+"#,
+                state = tools.state_dir.display(),
+            ),
+        );
+        tools.script = script;
+        (dir, tools)
+    }
+
+    #[test]
+    fn the_switch_reads_back_and_an_old_script_has_none() {
+        let s = parse_status(r#"{"auto_updates":false,"ring":"beta-tester"}"#).unwrap();
+        assert_eq!(s.auto_updates, Some(false));
+        assert_eq!(s.ring, Some(proto::OsRing::BetaTester));
+        let s = parse_status(r#"{"auto_updates":true,"ring":""}"#).unwrap();
+        assert_eq!(s.ring, Some(proto::OsRing::None));
+        // An image predating the switch prints neither: unknown, not off.
+        let s = parse_status(r#"{"phase":"idle"}"#).unwrap();
+        assert_eq!((s.auto_updates, s.ring), (None, None));
+    }
+
+    #[tokio::test]
+    async fn the_owner_turns_automatic_updates_off_and_joins_a_ring() {
+        let (_dir, tools) = switch_stub();
+        let s = set(
+            &tools,
+            &proto::OsSetParams {
+                auto_updates: Some(false),
+                ring: Some(proto::OsRing::BetaTester),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.auto_updates, Some(false));
+        assert_eq!(s.ring, Some(proto::OsRing::BetaTester));
+        // What is not named stays as it is.
+        let s = set(
+            &tools,
+            &proto::OsSetParams {
+                auto_updates: Some(true),
+                ring: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.auto_updates, Some(true));
+        assert_eq!(s.ring, Some(proto::OsRing::BetaTester));
+    }
+
+    #[tokio::test]
+    async fn an_image_without_the_switch_says_so() {
+        let (_dir, tools) = stubs("	exit 0");
+        let e = set(
+            &tools,
+            &proto::OsSetParams {
+                auto_updates: Some(false),
+                ring: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, proto::code::NOT_SUPPORTED, "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn updates_cannot_be_turned_off_while_one_runs() {
+        // An update from os.apply or the page, then one hawkBit's poll is installing.
+        for unit in ["microduck-osupdate-apply", "microduck-osupdate-hawkbit"] {
+            let (dir, mut tools) = switch_stub();
+            let systemctl = dir.path().join("systemctl-active");
+            write_exec(
+                &systemctl,
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in *{unit}.service*) echo active ;; *) echo inactive ;; esac\n"
+                ),
+            );
+            tools.systemctl = systemctl;
+            let off = proto::OsSetParams {
+                auto_updates: Some(false),
+                ring: None,
+            };
+            let e = set(&tools, &off).await.unwrap_err();
+            assert_eq!(e.code, proto::code::BUSY, "{unit}: {}", e.message);
+            assert!(!tools.state_dir.join("manual").exists(), "{unit}");
+        }
     }
 
     #[tokio::test]
