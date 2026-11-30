@@ -392,6 +392,15 @@ when you do, since removing the entry only removes the override.
 The robot must be driving for a skill to run — press **Start** on the pad first, or the request
 is refused saying so.
 
+Each skill starts from one pose — standing, or the seat — and is refused in the other: a kick
+from the seat throws the robot over, and a policy trained from the seat is lost standing. The
+manifest's `entry_pose` says which; standing when it does not, and `policy add` says so when it had
+to assume. A seated skill ends seated, and standing up is still A. To set it yourself:
+
+```
+sudo robotctl policy add scoot HannesVonEssen/microduck-backwards-scoot --entry-pose seated --hold 2.5 --command=-0.05,0,0
+```
+
 #### Putting a skill on a button
 
 ```
@@ -771,7 +780,7 @@ the thumb:
 | **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off. The release afterwards does nothing more |
 
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
-seated robot only accepts A (stand up). Stopping the policy while it sits keeps it seated; cutting
+seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
 torque or rebooting the servos forgets the seat entirely.
 
 The D-pad selects rather than toggles: a press lands in the mode its arrow names, whatever mode
@@ -936,18 +945,26 @@ that has not opted in puts nothing on the air, rather than politely declining.
 
 How it works, in the order the questions come up:
 
-- **Nobody is in charge.** Both ducks see the same beacons and the lower id conducts, so there is no
-  election to lose and no message that has to arrive.
-- **There is no shared clock.** The boards have no NTP and no RTC agreement, so the conductor's beat
-  counter *is* the timebase: it bumps a byte in a BLE advertisement once per beat, and the arrival of
-  a new value is the downbeat. Followers average the phase over about 25 beats, which brings the
-  radio's jitter inside the ±20 ms an ensemble needs.
+- **Nobody is in charge.** Ducks that hear only idle ducks let the lowest id conduct — and if that
+  duck never starts (it may have heard nobody yet), the next one up takes over after a moment.
+- **Every singer says what it is singing.** Not just the conductor: each duck in a performance
+  advertises whose it is, the piece, the roster and the beat. So a duck arriving joins the moment it
+  hears *anyone* singing, and two halves of a room that started separately end on one song as soon
+  as any two of their ducks hear each other — the lower conductor id's.
+- **There is no shared clock.** The conductor's beat counter *is* the timebase: it bumps a byte in a
+  BLE advertisement once per beat, and the arrival of a new value is the downbeat. Followers average
+  the phase over about 25 beats; a duck that cannot hear the conductor takes the beat from a duck
+  that can.
+- **Every piece starts with a silent count-in** of a few beats, so everyone comes in on the first
+  note together. Pieces follow each other with a breath between them, on the same beat.
 - **Parts are worked out, not assigned.** The lowest duck sings bass. The conductor broadcasts the
-  roster and everyone replays the same seating over it — which is what stops two ducks singing the
-  same line when they can each see a different subset of the room.
-- **Joining changes nobody's part.** A duck arriving takes the part that is free. A duck that leaves
-  keeps its *seat* — its line simply goes unsung, exactly as in a choir somebody walked out of —
-  because reseating the survivors is the one thing worth avoiding mid-piece.
+  roster and everyone replays the same seating over it. A duck the conductor cannot hear is proposed
+  for a seat by the ducks that can; failing that, it takes the part it would be given rather than
+  sitting the piece out.
+- **Joining changes nobody's part** mid-piece, and a duck that leaves keeps its seat — its line simply
+  goes unsung. Its seat is given up between pieces.
+- **All ducks need the same release.** The beacon's layout changed in v70 (`0xC1`); a duck on an older
+  one does not hear a newer one at all.
 
 The readout names the part as soon as it is settled, so what a duck ended up singing survives in the
 scrollback:
@@ -958,8 +975,8 @@ listening for other ducks — Ctrl-C to stop
   tenor    bar   12  beat  45.2  3 voices
 ```
 
-The conductor picks the piece per performance, and a performance *ends* — after the last
-note everyone goes back to listening, re-settles, and sings something else after a breath.
+The conductor picks the piece per performance, and after the last note and a breath it goes
+straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
 refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
@@ -1228,6 +1245,7 @@ robotctl led blink cam:red
 robotctl led trigger green1:green heartbeat
 robotctl flashlight on --color cyan
 robotctl flashlight toggle
+robotctl flashlight on --brightness 0.1   # a tenth of full; PWM boards only, a beta is on/off
 ```
 
 The beta board's face has twelve LEDs (`face:<place>:<colour>`, on a GPIO expander), and `led`
