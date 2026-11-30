@@ -960,9 +960,9 @@ pub struct DuckDetectorParams {
     pub hz: f64,
     /// Confidence a detection needs, against **this** model.
     ///
-    /// A quantised model's output tensor carries one scale for boxes and scores together. duck-v1
-    /// quantised its boxes in pixels, which collapsed its scores to 0 or ~1.3; from duck-v2 the
-    /// boxes are fractions of the input and the scores keep their 0..1 range
+    /// A quantised model's output tensor carries one scale for boxes and scores together. Models
+    /// before v3 quantised their boxes in pixels, which collapsed their scores to 0 or ~1.3; from v3
+    /// the boxes are fractions of the input and the scores keep their 0..1 range
     /// (`docs/project/npu-bringup.md`). Still tuned on the board, not inherited from training.
     pub threshold: f32,
 }

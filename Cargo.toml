@@ -65,7 +65,7 @@ version = "v10"
 # dataset lives under `datasets/`, so the shared name cannot be confused on the wire.
 [workspace.metadata.detector]
 repo    = "pollen-robotics/microduck-duck-detector"
-version = "duck-v1"
+version = "v3"
 
 # The prebuilt GStreamer plugins `mediad` needs, built in CI from pinned upstream sources at
 # https://github.com/pollen-robotics/microduck-gst-plugins — `mpph264enc` (hardware H.264 through

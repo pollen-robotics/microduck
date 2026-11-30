@@ -152,7 +152,7 @@ pub fn decode(raw: &[f32], letterbox: Letterbox, threshold: f32, iou_limit: f32)
 /// tensor one scale. In pixels the box rows reach ~450, so a step is ~1.8 and every score under
 /// ~0.9 rounds to zero: the quantised model drops most of the ducks the float one sees.
 /// `duck_detector`'s `to_rknn.py` therefore divides the box rows by the input side before
-/// quantising (from v2), so boxes and scores share a 0..~1.4 range. The `.onnx` CPU fallback
+/// quantising (from model v3), so boxes and scores share a 0..~1.4 range. The `.onnx` CPU fallback
 /// stays in pixels.
 ///
 /// **Told apart by the data, not a flag**, so every model on either side of that change decodes.

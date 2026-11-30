@@ -429,7 +429,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "duck_detector.threshold",
         Kind::Float,
-        "Confidence a detection needs (0..1 from duck-v2; duck-v1's int8 scores read 0 or ~1.3)",
+        "Confidence a detection needs (0..1 from model v3; earlier int8 scores read 0 or ~1.3)",
     ),
     // ── [chorale] ────────────────────────────────────────────────────────────
     feature(
