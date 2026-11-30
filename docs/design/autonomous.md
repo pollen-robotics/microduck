@@ -167,10 +167,11 @@ Across all states:
 **The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
 playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
 head only while no client asks for them. So the brain's part is the switches (`robot.laserTrack`,
-`robot.soccer`, held as levels by `main.rs` and asked again at most every 3 s when refused) and
-standing aside while one drives: it then sends a zero twist and a centred head, which `robotd`
-reads as nobody asking, rather than going silent and leaving its last command winning until it
-goes stale. `robotd` runs one of the two at a time, and switching soccer on switches the laser off.
+`robot.soccer`, held as levels by `main.rs` and asked again at most every 3 s when refused, 0.5 s
+for the laser going off) and standing aside while one drives: it then sends a zero twist and a
+centred head, which `robotd` reads as nobody asking, rather than going silent and leaving its last
+command winning until it goes stale. `robotd` runs one of the two at a time, and switching soccer
+on switches the laser off.
 
 - **The laser is on whenever the duck could chase**: not tired, not being petted (a dot would walk
   it out from under the hand), not playing ball. A dot being followed interrupts any standing or
@@ -192,8 +193,12 @@ goes stale. `robotd` runs one of the two at a time, and switching soccer on swit
   - **Boredom**, 0 to 1, fills over 5 minutes of play (half as fast while only searching) and
     wears off over 20 minutes of not playing.
 
-There is no obstacle avoidance while `robotd` drives the dot or the ball: the ToF gate is the
-brain's, and the brain is standing aside. Both are games somebody is watching.
+While `robotd` drives the dot or the ball, the brain still stops at an edge the ToF sees. A drop
+ahead (§5) ends the chase or the game, and so does coming back near an edge that stopped the duck,
+since soccer also steps back and sideways where the ToF does not look; the duck then turns away
+from it. Neither starts within 0.45 m of such an edge, the laser comes back only 0.6 m from it,
+and it stays off for 30 s after a dot walked the duck to one. Walls are left alone. A game started
+from the pad is not the brain's and has no edge stop: somebody is watching it.
 
 **Left behind on purpose:**
 

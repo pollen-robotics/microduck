@@ -244,6 +244,9 @@ const BLOCKED_M: f64 = 0.4;
 /// `EDGE_CORNER_RAD` in a corner: the ToF only sees ahead, and a turn in place drifts.
 const EDGE_S: f64 = 60.0;
 const EDGE_NEAR_M: f64 = 0.45;
+/// Off next to such a spot, the laser comes back only this far from it, or it flaps at the edge
+/// of `EDGE_NEAR_M` while the duck wanders along a ledge.
+const LASER_EDGE_CLEAR_M: f64 = 0.6;
 const EDGE_FACING_RAD: f64 = 1.3;
 const EDGE_CORNER_RAD: f64 = 1.0;
 
@@ -271,6 +274,9 @@ const LASER_TIRED_E: f64 = 0.2;
 const LASER_RESTED_E: f64 = 0.45;
 /// A chase ends once no dot has been followed for this long: whoever held the laser stopped.
 const LASER_LOST_S: f64 = 2.0;
+/// After a chase that ended at an edge the laser stays off this long, so a dot held past the edge
+/// does not walk the duck straight back to it.
+const LASER_EDGE_S: f64 = 30.0;
 
 /// Ball play needs this much energy to start, and ends below `BALL_TIRED_E`.
 const BALL_MIN_E: f64 = 0.35;
@@ -480,6 +486,10 @@ pub struct Brain {
     decay_tick: u64,
     /// Too tired for the laser: tracking stays off until energy is back above `LASER_RESTED_E`.
     laser_tired: bool,
+    /// The laser stays off until then: a chase ended at an edge.
+    laser_edge_until: f64,
+    /// Near an edge that stopped the duck: the laser stays off until `LASER_EDGE_CLEAR_M` away.
+    laser_near_edge: bool,
     /// Laser: when (state time) a dot was last followed.
     laser_seen_at: f64,
     /// Ball: 0..1, how much of the ball the duck has had lately.
@@ -570,6 +580,8 @@ impl Brain {
             last_pose: [0.0; 3],
             decay_tick: 0,
             laser_tired: false,
+            laser_edge_until: 0.0,
+            laser_near_edge: false,
             laser_seen_at: 0.0,
             ball_boredom: 0.0,
             // Not in the first minute: a duck just switched on looks around first.
@@ -606,15 +618,45 @@ impl Brain {
 
     /// Bearings, off the nose, of the drops that stopped the duck lately and are still close.
     fn edges_near(&self) -> Vec<f64> {
+        self.edges_within(EDGE_NEAR_M)
+    }
+
+    fn edges_within(&self, radius: f64) -> Vec<f64> {
         let [x, y, yaw] = self.last_pose;
         let bearing = |(p, at): &([f64; 2], f64)| {
             let (dx, dy) = (p[0] - x, p[1] - y);
-            (self.clock - at <= EDGE_S && dx.hypot(dy) < EDGE_NEAR_M)
+            (self.clock - at <= EDGE_S && dx.hypot(dy) < radius)
                 .then(|| wrap_angle(dy.atan2(dx) - yaw))
         };
         let mut near: Vec<f64> = self.edges.iter().filter_map(bearing).collect();
         near.sort_by(f64::total_cmp);
         near
+    }
+
+    /// Laser and soccer walk the duck from `robotd`, around the gate, so a drop ahead is caught
+    /// here: the gate remembers the edge and turns away, and leaving the state hands the legs back.
+    /// Soccer also steps sideways and back, where the ToF does not look, so a game that has come
+    /// back near an edge ends too. A drop counts however long ago the path ahead was looked at:
+    /// the model keeps only fresh hits, and robotd walks on where the gate would wait.
+    fn stop_at_edge(&mut self, obstacle: &Option<Obstacle>) {
+        let was = self.state;
+        let near = self.edges_near();
+        if let Some(o) = obstacle.filter(|o| o.drop_m < STOP_M) {
+            tracing::info!(state = ?was, "an edge ahead — taking the legs back");
+            self.apply_obstacle_gate(0.0, 0.0, &Some(Obstacle { age_s: 0.0, ..o }));
+        } else if matches!(was, State::Laser | State::BallPlay) && !near.is_empty() {
+            let side: f64 = near.iter().map(|b| b.sin()).sum();
+            tracing::info!(state = ?was, "back near an edge — taking the legs back");
+            self.enter(State::TurnInPlace);
+            self.turn_rate = self.turn_rate.abs() * if side > 0.0 { -1.0 } else { 1.0 };
+        } else {
+            return;
+        }
+        if was == State::BallPlay {
+            self.ball_next_try = self.clock + BALL_RETRY_S;
+        } else {
+            self.laser_edge_until = self.clock + LASER_EDGE_S;
+        }
     }
 
     /// A step `bearing` off the nose is a step toward a drop that stopped the duck.
@@ -861,6 +903,11 @@ impl Brain {
         self.back_prev = Some(world.pose);
         self.last_pose = world.pose;
         self.take_fix(world.map);
+        if !self.edges_near().is_empty() {
+            self.laser_near_edge = true;
+        } else if self.edges_within(LASER_EDGE_CLEAR_M).is_empty() {
+            self.laser_near_edge = false;
+        }
         // Backing up: said once per stretch, with what was moving the robot, and stopped at once
         // with a wall behind.
         let backing = self.back_v < BACK_V;
@@ -987,6 +1034,14 @@ impl Brain {
             self.enter(State::Laser);
             self.start_quack_burst();
             sound = Some(Sound::Chirp);
+        }
+
+        // The laser drives whenever it is on with a dot and the duck's own twist is zero, in
+        // Survey and Brace too, not only in Laser. Not a seated duck: it does not walk.
+        if matches!(self.state, State::Laser | State::BallPlay)
+            || (world.laser.on && world.laser.dot && !world.sitting)
+        {
+            self.stop_at_edge(&world.obstacle);
         }
 
         match self.state {
@@ -1626,7 +1681,9 @@ impl Brain {
                     .obstacle
                     .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m > 1.2);
             let can_nap = world.can_sit_stand && !world.sitting;
-            let can_ball = self.clock >= self.ball_next_try && self.energy > BALL_MIN_E;
+            let can_ball = self.clock >= self.ball_next_try
+                && self.energy > BALL_MIN_E
+                && self.edges_near().is_empty();
             let next = if std::mem::take(&mut self.survey_next) {
                 State::Survey
             } else if self.lost_mode() {
@@ -1663,9 +1720,10 @@ impl Brain {
     /// Laser tracking is on whenever the duck could chase: not too tired, not being petted (a dot
     /// would walk it out from under the hand), and not playing with the ball, which `robotd` would
     /// not run beside it anyway. On through a nap, so a dot can wake it — unless the nap is the
-    /// rest after a chase, which `laser_tired` already keeps the laser off for.
+    /// rest after a chase, which `laser_tired` already keeps the laser off for. Off next to an
+    /// edge that stopped the duck: a chase walks past the gate.
     fn wants_laser(&self) -> bool {
-        !self.laser_tired
+        self.wants_laser_standing()
             && !matches!(
                 self.state,
                 State::Petted | State::BallPlay | State::GroundPick
@@ -1675,6 +1733,9 @@ impl Brain {
     /// Whether a duck now standing up would chase: `wants_laser` without the state it is leaving.
     fn wants_laser_standing(&self) -> bool {
         !self.laser_tired
+            && self.clock >= self.laser_edge_until
+            && !self.laser_near_edge
+            && self.edges_near().is_empty()
     }
 
     /// The head target with its animation overlays: each quack throws the head up with the open
@@ -3051,5 +3112,204 @@ mod tests {
         assert!(!bench.brain.lost_mode());
         assert!(surveys >= 1, "surveyed to settle it");
         assert!(walked, "and got on with its life");
+    }
+
+    /// Laser and soccer walk the duck from `robotd`, past the gate, so a drop ends them: the legs
+    /// come back to `autod` that tick, the edge is remembered and the duck turns away from it. Next
+    /// to that edge neither starts again.
+    #[test]
+    fn a_drop_ends_the_chase_and_the_ball_game() {
+        let on = |w: &mut World| {
+            w.laser = Laser {
+                on: true,
+                dot: true,
+            };
+            w.ball.on = true;
+            w.ball.seen = true;
+        };
+        for playing in [State::Laser, State::BallPlay] {
+            let mut bench = Bench::new(7);
+            bench.brain.enter(playing);
+            assert!(bench.tick(on).hands_off, "{playing:?} drives");
+            let out = bench.tick(|w| {
+                on(w);
+                w.obstacle = stopped_by(0.10, 0.10, 1.0);
+            });
+            assert_eq!(bench.brain.state(), State::TurnInPlace, "{playing:?}");
+            assert!(
+                !out.hands_off && !out.laser && !out.soccer,
+                "{playing:?}: the legs are back"
+            );
+            assert!(
+                out.cmd[0] == 0.0 && out.cmd[2] > 0.0,
+                "turning to the clear side"
+            );
+            assert_eq!(bench.brain.edges_near().len(), 1, "{playing:?}");
+            if playing == State::BallPlay {
+                assert!(bench.brain.ball_next_try - bench.brain.clock >= BALL_RETRY_S - 0.1);
+            }
+            let mut near_ticks = 0;
+            let mut laser_again = false;
+            let stopped_at = bench.brain.clock;
+            for _ in 0..50 * 40 {
+                let out = bench.tick(|w| {
+                    on(w);
+                    w.obstacle = clear_ahead();
+                });
+                let near = !bench.brain.edges_near().is_empty();
+                if near {
+                    near_ticks += 1;
+                    assert!(!out.laser && !out.hands_off, "{playing:?}: by the edge");
+                } else if out.laser {
+                    assert!(
+                        playing == State::BallPlay
+                            || bench.brain.clock - stopped_at >= LASER_EDGE_S,
+                        "the laser waits after a chase that ended at an edge"
+                    );
+                    laser_again = true;
+                }
+            }
+            assert!(near_ticks > 50, "{playing:?}: {near_ticks}");
+            assert!(
+                laser_again,
+                "{playing:?}: away from the edge, the laser is back"
+            );
+        }
+    }
+
+    /// Off next to an edge, the laser comes back only well clear of it, not on and off along the
+    /// line.
+    #[test]
+    fn the_laser_comes_back_only_well_clear_of_an_edge() {
+        let mut bench = Bench::new(7);
+        bench.brain.edges.push(([0.0, 0.0], 0.0));
+        let at = |x: f64| move |w: &mut World| w.pose = [x, 0.0, 0.0];
+        assert!(!bench.tick(at(0.3)).laser, "next to it");
+        assert!(!bench.tick(at(0.5)).laser, "just past the near radius");
+        assert!(bench.tick(at(0.7)).laser, "well clear");
+        assert!(bench.tick(at(0.5)).laser, "and on again until near");
+    }
+
+    /// A seated duck does not walk, so a dot seen from a nap is no edge stop.
+    #[test]
+    fn a_seated_duck_is_not_stopped_at_an_edge() {
+        let mut bench = Bench::new(7);
+        bench.sitting = true;
+        bench.brain.enter(State::Nap);
+        let out = bench.tick(|w| {
+            w.laser = Laser {
+                on: true,
+                dot: true,
+            };
+            w.obstacle = stopped_by(0.10, 0.10, 1.0);
+        });
+        assert_ne!(bench.brain.state(), State::TurnInPlace);
+        assert_eq!(out.cmd[2], 0.0);
+    }
+
+    /// A wall is part of the game: the ball ends up against one, and a chase may run up to one.
+    #[test]
+    fn a_wall_does_not_end_the_chase_or_the_ball_game() {
+        for playing in [State::Laser, State::BallPlay] {
+            let mut bench = Bench::new(8);
+            bench.brain.enter(playing);
+            let out = bench.tick(|w| {
+                w.laser = Laser {
+                    on: true,
+                    dot: true,
+                };
+                w.ball.on = true;
+                w.ball.seen = true;
+                w.obstacle = stopped_by(0.05, f64::INFINITY, 1.0);
+            });
+            assert_eq!(bench.brain.state(), playing);
+            assert!(out.hands_off);
+        }
+    }
+
+    /// A drop ends a game however long ago the path ahead was looked at: the head follows the
+    /// ball, and robotd walks on where the gate would have waited.
+    #[test]
+    fn a_drop_ends_the_ball_game_however_old_the_look_ahead() {
+        for age_s in [0.0, STALE_S + 0.05, f64::INFINITY] {
+            let mut bench = Bench::new(9);
+            bench.brain.enter(State::BallPlay);
+            bench.tick(|w| {
+                w.ball.on = true;
+                w.obstacle = Some(Obstacle {
+                    age_s,
+                    ..stopped_by(0.10, 0.10, 1.0).unwrap()
+                });
+            });
+            assert_eq!(bench.brain.state(), State::TurnInPlace, "{age_s} s old");
+        }
+    }
+
+    /// Soccer steps sideways and back, where the ToF does not look: a game that comes back near
+    /// an edge the duck stopped at ends, turning away from it.
+    #[test]
+    fn a_game_that_comes_back_near_an_edge_ends() {
+        for playing in [State::Laser, State::BallPlay] {
+            let mut bench = Bench::new(11);
+            bench.brain.enter(playing);
+            bench.brain.edges = vec![([0.0, 0.3], bench.brain.clock)];
+            let out = bench.tick(|w| {
+                w.laser = Laser {
+                    on: true,
+                    dot: true,
+                };
+                w.ball.on = playing == State::BallPlay;
+            });
+            assert_eq!(bench.brain.state(), State::TurnInPlace, "{playing:?}");
+            assert!(
+                !out.hands_off && out.cmd[2] < 0.0,
+                "{playing:?}: away from the edge on the left"
+            );
+        }
+    }
+
+    /// The laser walks the duck to a dot in any state whose own twist is zero, not only in Laser.
+    #[test]
+    fn a_dot_past_an_edge_stops_a_surveying_duck() {
+        let mut bench = Bench::new(12);
+        bench.brain.enter(State::Survey);
+        let out = bench.tick(|w| {
+            w.laser = Laser {
+                on: true,
+                dot: true,
+            };
+            w.obstacle = stopped_by(0.10, 0.10, 1.0);
+        });
+        assert_eq!(bench.brain.state(), State::TurnInPlace);
+        assert!(!out.laser, "and the laser goes off");
+    }
+
+    /// The duck does not pick a ball game next to an edge it stopped at: soccer steps sideways
+    /// and back, where the ToF does not look.
+    #[test]
+    fn no_ball_game_next_to_an_edge() {
+        let games = |edge: bool| {
+            let mut bench = Bench::new(10);
+            bench.brain.ball_next_try = 0.0;
+            let mut games = 0;
+            for _ in 0..50 * 6000 {
+                bench.brain.energy = 1.0;
+                bench.brain.ball_boredom = 0.0;
+                if edge {
+                    let [x, y, _] = bench.pose;
+                    bench.brain.edges = vec![([x + 0.2, y], bench.brain.clock)];
+                }
+                let was = bench.brain.state();
+                bench.tick(|w| w.obstacle = clear_ahead());
+                if bench.brain.state() == State::BallPlay {
+                    games += usize::from(was != State::BallPlay);
+                    bench.brain.enter(State::Chill);
+                    bench.brain.ball_next_try = 0.0;
+                }
+            }
+            games
+        };
+        assert!(games(false) > 0, "the bench plays at all");
+        assert_eq!(games(true), 0);
     }
 }
