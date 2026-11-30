@@ -392,6 +392,15 @@ when you do, since removing the entry only removes the override.
 The robot must be driving for a skill to run — press **Start** on the pad first, or the request
 is refused saying so.
 
+Each skill starts from one pose — standing, or the seat — and is refused in the other: a kick
+from the seat throws the robot over, and a policy trained from the seat is lost standing. The
+manifest's `entry_pose` says which; standing when it does not, and `policy add` says so when it had
+to assume. A seated skill ends seated, and standing up is still A. To set it yourself:
+
+```
+sudo robotctl policy add scoot HannesVonEssen/microduck-backwards-scoot --entry-pose seated --hold 2.5 --command=-0.05,0,0
+```
+
 #### Putting a skill on a button
 
 ```
@@ -771,7 +780,7 @@ the thumb:
 | **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off. The release afterwards does nothing more |
 
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
-seated robot only accepts A (stand up). Stopping the policy while it sits keeps it seated; cutting
+seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
 torque or rebooting the servos forgets the seat entirely.
 
 The D-pad selects rather than toggles: a press lands in the mode its arrow names, whatever mode
@@ -954,7 +963,7 @@ How it works, in the order the questions come up:
   sitting the piece out.
 - **Joining changes nobody's part** mid-piece, and a duck that leaves keeps its seat — its line simply
   goes unsung. Its seat is given up between pieces.
-- **All ducks need the same release.** The beacon's layout changed in v69 (`0xC1`); a duck on an older
+- **All ducks need the same release.** The beacon's layout changed in v70 (`0xC1`); a duck on an older
   one does not hear a newer one at all.
 
 The readout names the part as soon as it is settled, so what a duck ended up singing survives in the
