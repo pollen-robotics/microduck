@@ -21,6 +21,7 @@
 mod chorale;
 mod control;
 mod emotion;
+mod follow;
 mod head_imu;
 mod idle_head;
 mod intents;
@@ -2729,6 +2730,9 @@ async fn control_loop<T: RobotIo>(
     // Autonomous soccer, the laser's sibling: likewise one sleeping thread until it is switched
     // on, and `[soccer]` re-read live while it is.
     let mut soccer = soccer::Soccer::spawn(params.soccer.clone(), params_path.clone());
+    // Following a duck or a person, the laser's sibling again: one sleeping thread until `[follow]`
+    // is on, and `[follow]` re-read live while it is — `enabled` included.
+    let mut follow = follow::Follow::spawn(params.follow.clone(), params_path.clone());
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -2985,6 +2989,45 @@ async fn control_loop<T: RobotIo>(
                     soccer_kick = Some(kick);
                 }
                 soccer_state = Some(block);
+            }
+        }
+
+        // Following, after the laser and soccer and sharing the robot the same way: each half only
+        // when nobody else is asking for it. The two before it count as somebody — they leave a
+        // fresh, non-zero command — so the follower never drives against them. While the robot is
+        // not walking, the twist goes nowhere and following is the head alone.
+        let mut follow_state = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            if let Some(drive) = follow.tick(&pose, snapshot.command.head[0], tick_start) {
+                let mut block = drive.state;
+                let client_twist = snapshot.twist_age
+                    < Duration::from_millis(params.safety.deadman_ms)
+                    && snapshot.command.twist.iter().any(|v| *v != 0.0);
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.head = true;
+                }
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    // Live for the deadman: the target is as fresh as `[follow] memory_ms`
+                    // allows, and the reader drops it the moment `mediad` goes quiet.
+                    snapshot.twist_age = Duration::ZERO;
+                    block.walk = true;
+                }
+                follow_state = Some(block);
             }
         }
 
@@ -4674,6 +4717,7 @@ async fn control_loop<T: RobotIo>(
                 theremin: theremin_state.clone(),
                 laser: laser_state.clone(),
                 soccer: soccer_state.clone(),
+                follow: follow_state.clone(),
                 autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,

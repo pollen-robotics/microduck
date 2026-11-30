@@ -24,27 +24,43 @@ use crate::source::http;
 /// Where the sets live. Matches `robotd_params::POLICY_DIR`'s parent and the seeder's default.
 pub const POLICY_ROOT: &str = "/opt/robot/policies";
 
-/// Where the duck detector lives. Matches `robotd_params::DETECTOR_DIR`'s parent and
-/// `scripts/seed-detector.sh`'s default — the same layout as the policies, one directory over,
-/// so [`check`], [`install_set`] and the seeder's rules apply unchanged.
-pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
+// The detectors live under `robotd_params::DETECTOR_ROOT`, one directory each
+// (`DetectorKind::root`) with the same layout as the policies, so [`check`], [`install_set`] and
+// the seeder's rules apply unchanged. A detector's repo carries no manifest — its file names are
+// fixed (`DetectorKind::files`) — so that list is the download list.
+//
+// The duck's model repo shares its name with the dataset repo. Everything here addresses the model
+// (`resolve/` without a `datasets/` prefix, `api/models/`), so the shared name cannot cross.
 
-/// What a detector set holds, NPU first. The detector's repo carries no manifest — its file
-/// names are fixed — so this list is the download list, and `scripts/seed-detector.sh` and
-/// `robotd_params::DETECTOR_FILES` carry the same one; an xtask test holds the three together.
-///
-/// The model repo shares its name with the dataset repo. Everything here addresses the model
-/// (`resolve/` without a `datasets/` prefix, `api/models/`), so the shared name cannot cross.
-pub const DETECTOR_FILES: [&str; 2] = ["duck_detect.rknn", "duck_detect.onnx"];
-
-/// Where a set's file list comes from.
+/// Where a set's file list comes from, and which repo when nothing is installed to say.
 #[derive(Debug, Clone, Copy)]
-pub enum Contents {
+pub enum Contents<'a> {
     /// The revision's `manifest.json`, falling back to what the installed set holds — the
     /// official policy set, whose list can grow with a tag.
     Manifest,
-    /// A fixed list — the detector, whose two files have fixed names and no manifest.
-    Fixed(&'static [&'static str]),
+    /// A fixed list, from a fixed repo — a detector, whose two files have fixed names and no
+    /// manifest. The repo is the table's (`DetectorKind::repo`), used only when nothing is
+    /// installed: an installed set's own `.source` is what it is updated from, so a board
+    /// pointed at a fork stays on the fork.
+    Fixed { files: &'a [String], repo: &'a str },
+}
+
+/// What [`install_set`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The revision now live.
+    pub version: String,
+    /// The one it replaced; `None` when it was already live, or nothing was.
+    pub previous: Option<String>,
+    /// Nothing was installed before: the directory was created by this install.
+    pub first: bool,
+}
+
+impl Installed {
+    /// Whether `current` moved — what decides whether the daemon that reads it must restart.
+    pub fn changed(&self) -> bool {
+        self.first || self.previous.is_some()
+    }
 }
 
 /// The provenance record the seeder writes beside a set.
@@ -188,16 +204,28 @@ async fn tags(client: &reqwest::Client, repo: &str) -> Result<Vec<String>, Error
 
 /// What is installed against what the repo offers.
 pub async fn check(root: &Path) -> crate::proto::PolicyCheckResult {
+    check_or(root, None).await
+}
+
+/// [`check`], and for a set that is not installed, what `fallback` offers.
+///
+/// A detector other than the duck's is never seeded, so "nothing installed" is its ordinary state
+/// until somebody wants it — and the useful answer then is what the Hub has: `repo` set and
+/// `installed` absent. Without a fallback (the policies), nothing installed stays an empty answer.
+pub async fn check_or(root: &Path, fallback: Option<&str>) -> crate::proto::PolicyCheckResult {
     // Nothing installed is not a network problem, and saying so through `unreachable` reported a
     // healthy Hub as unreachable on a board whose only fault was having no set yet. An empty
     // `repo` says it on its own, unambiguously — there is no other way to get one.
-    let Some(source) = installed(root) else {
-        return crate::proto::PolicyCheckResult::default();
+    let source = installed(root);
+    let repo = match (&source, fallback) {
+        (Some(source), _) => source.repo.clone(),
+        (None, Some(fallback)) => fallback.to_owned(),
+        (None, None) => return crate::proto::PolicyCheckResult::default(),
     };
 
     let mut result = crate::proto::PolicyCheckResult {
-        repo: Some(source.repo.clone()),
-        installed: Some(source.version.clone()),
+        repo: Some(repo.clone()),
+        installed: source.map(|s| s.version),
         ..Default::default()
     };
 
@@ -208,7 +236,7 @@ pub async fn check(root: &Path) -> crate::proto::PolicyCheckResult {
             return result;
         }
     };
-    match tags(&client, &source.repo).await {
+    match tags(&client, &repo).await {
         // An unreachable Hub is a fact about the network, not a failure of the question. The
         // robot is walking either way, and a caller shown "could not reach the Hub" beside what
         // is installed knows more than one shown an error.
@@ -268,10 +296,7 @@ fn files_in_manifest(bytes: &[u8]) -> Vec<String> {
 }
 
 /// Download one revision of the official policy set into `root`, and point `current` at it.
-pub async fn install(
-    root: &Path,
-    version: Option<&str>,
-) -> Result<(String, Option<String>), Error> {
+pub async fn install(root: &Path, version: Option<&str>) -> Result<Installed, Error> {
     install_set(root, version, Contents::Manifest).await
 }
 
@@ -283,11 +308,22 @@ pub async fn install(
 pub async fn install_set(
     root: &Path,
     version: Option<&str>,
-    contents: Contents,
-) -> Result<(String, Option<String>), Error> {
-    let source = installed(root).ok_or_else(|| {
-        Error::Network("no policy set is installed, so there is no repo to install from".into())
-    })?;
+    contents: Contents<'_>,
+) -> Result<Installed, Error> {
+    let live = installed(root);
+    let source = match (&live, contents) {
+        (Some(live), _) => live.clone(),
+        // Nothing here yet: a detector fetched for the first time, from the table's repo.
+        (None, Contents::Fixed { repo, .. }) => Source {
+            repo: repo.to_owned(),
+            version: String::new(),
+        },
+        (None, Contents::Manifest) => {
+            return Err(Error::Network(
+                "no policy set is installed, so there is no repo to install from".into(),
+            ));
+        }
+    };
     let client = http::client()?;
 
     let version = match version {
@@ -307,9 +343,14 @@ pub async fn install_set(
             })?,
     };
 
-    let previous = Some(source.version.clone()).filter(|v| *v != version);
-    if previous.is_none() {
-        return Ok((version, None));
+    let first = live.is_none();
+    let previous = live.map(|live| live.version).filter(|v| *v != version);
+    if !first && previous.is_none() {
+        return Ok(Installed {
+            version,
+            previous: None,
+            first,
+        });
     }
 
     let (files, manifest) = match contents {
@@ -320,7 +361,7 @@ pub async fn install_set(
                 true => (installed_files(root), None),
             }
         }
-        Contents::Fixed(names) => (names.iter().map(|n| (*n).to_owned()).collect(), None),
+        Contents::Fixed { files, .. } => (files.to_vec(), None),
     };
     if files.is_empty() {
         return Err(Error::Network(format!(
@@ -389,7 +430,11 @@ pub async fn install_set(
 
     swap_current(root, &name)?;
     prune(root, &name, previous.as_deref());
-    Ok((version, previous))
+    Ok(Installed {
+        version,
+        previous,
+        first,
+    })
 }
 
 /// Drop older sets, keeping the live one and the one it replaced.

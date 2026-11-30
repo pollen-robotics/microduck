@@ -50,15 +50,89 @@ pub const RELEASE_DIR: &str = "/opt/robot/daemon/current";
 /// atomically. See `docs/design/policy-channel-design.md` §9.
 pub const POLICY_DIR: &str = "/opt/robot/policies/current";
 
-/// Where the duck detector lives — outside the release, the way [`POLICY_DIR`] is, and for the
-/// same reason: the model is trained and published elsewhere (`pollen-robotics/duck_detector`,
-/// on the Hub as `pollen-robotics/microduck-duck-detector`), a retrain is a tag rather than a
-/// daemon release, and a daemon fix should not re-ship fourteen megabytes of unchanged weights.
+/// Where the detectors live — outside the release, the way [`POLICY_DIR`] is, and for the same
+/// reason: a model is trained and published elsewhere (`pollen-robotics/duck_detector`), a
+/// retrain is a tag on the Hub rather than a daemon release, and a daemon fix should not re-ship
+/// megabytes of unchanged weights.
 ///
-/// Seeded by the release's own `scripts/seed-detector.sh`, moved past with
-/// `robotctl duck-detector update`; `current` is a symlink beside a `releases/` directory, the layout
-/// the policies use and the updater swaps atomically.
-pub const DETECTOR_DIR: &str = "/opt/robot/detector/current";
+/// One directory per detector, `<root>/<name>/`, each holding `current` as a symlink beside a
+/// `releases/` directory — the layout the policies use and the updater swaps atomically. See
+/// [`DetectorKind`].
+pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
+
+/// One neural detector a robot can run: what it finds, and where it is published.
+///
+/// **The table, [`DETECTORS`], is the whole of "which detectors exist".** Everything else derives
+/// from a row: the install directory, the file names, the Hub repo `robotctl detector update`
+/// fetches from, the `[<name>_detector]` section `mediad` reads, the label on what it finds. A new
+/// detector is a row here, a field on [`Params`] for its section, and that section's registry
+/// entries — the completeness tests name whichever of the last two is missing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectorKind {
+    /// What it finds, and the label on every box: `duck`, `person`.
+    pub name: &'static str,
+    /// The Hub model repo its sets come from. It holds `<name>_detect.rknn` and `.onnx` under
+    /// version tags (`v1`, …); `pollen-robotics/duck_detector`'s `model push` writes them.
+    pub repo: &'static str,
+    /// The confidence a detection needs when its section leaves `threshold` unset — a property
+    /// of the model, so it lives with the model.
+    pub threshold: f32,
+}
+
+impl DetectorKind {
+    /// `<DETECTOR_ROOT>/<name>` — what holds `current` and `releases/`.
+    pub fn root(&self) -> PathBuf {
+        PathBuf::from(DETECTOR_ROOT).join(self.name)
+    }
+
+    /// The installed set `mediad` loads from.
+    pub fn dir(&self) -> PathBuf {
+        self.root().join("current")
+    }
+
+    /// The two files a set holds, NPU first. The `.rknn` is why the detector is cheap; the `.onnx`
+    /// is the CPU fallback for a board whose NPU is switched off in its device tree, which is how
+    /// Armbian ships the Radxa Zero 3. A revision missing either is not ready for robots.
+    pub fn files(&self) -> [String; 2] {
+        [
+            format!("{}_detect.rknn", self.name),
+            format!("{}_detect.onnx", self.name),
+        ]
+    }
+}
+
+/// Every detector this build knows. The first is the one an unnamed `detector.*` call means.
+///
+/// **Only the duck is seeded at install** (`scripts/seed-detector.sh`, pinned by
+/// `[workspace.metadata.detector]`): the postinstall hook runs under a timeout the policies
+/// already spend most of, and a second download there would be paid on every update by every
+/// robot for a detector most never switch on. The others are fetched from their repo by
+/// `robotctl detector update <name>` the first time somebody wants one.
+pub const DETECTORS: &[DetectorKind] = &[
+    DetectorKind {
+        name: "duck",
+        repo: "pollen-robotics/microduck-duck-detector",
+        // From v3 the .rknn carries its boxes as fractions of the input and its scores keep
+        // their 0..1 range (`docs/project/npu-bringup.md`).
+        threshold: 0.35,
+    },
+    DetectorKind {
+        name: "person",
+        repo: "pollen-robotics/microduck-person-detector",
+        // Higher than the duck's: COCO's person class calls a distant Microduck a person at up
+        // to ~0.66, and real people from a duck's height score 0.6–0.9.
+        threshold: 0.45,
+    },
+];
+
+/// The detector a name means, or `None` for one this build does not know. `None` names the duck,
+/// the meaning of every `detector.*` call made before there was a second one.
+pub fn detector_kind(name: Option<&str>) -> Option<&'static DetectorKind> {
+    match name {
+        None => DETECTORS.first(),
+        Some(name) => DETECTORS.iter().find(|kind| kind.name == name),
+    }
+}
 
 /// Where policies fetched from the Hub one at a time live — `robotctl policy load <slot> <repo>`.
 ///
@@ -205,6 +279,9 @@ pub struct Params {
     /// Soccer mode's autonomous half: finding the purple ball, walking to it, kicking it. Re-read
     /// live while autonomous soccer is on — see [`SoccerParams`].
     pub soccer: SoccerParams,
+    /// Following another duck or a person: the head on it, and walking after it to a distance.
+    /// Re-read live while it is on — see [`FollowParams`].
+    pub follow: FollowParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -217,7 +294,9 @@ pub struct Params {
     /// from `chorale.accept`. Named for what it detects. The alias keeps a file written under the
     /// old name loading; the editor renames the section the next time it saves that file.
     #[serde(alias = "detect")]
-    pub duck_detector: DuckDetectorParams,
+    pub duck_detector: DetectorParams,
+    /// `[person_detector]` — the same switches, for people. See [`DETECTORS`].
+    pub person_detector: DetectorParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -935,49 +1014,6 @@ impl Default for MediaParams {
     }
 }
 
-/// `[duck_detector]` — finding other ducks in the camera.
-///
-/// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
-/// `mediad`'s tee and perception belongs next to the sensor. It lives here anyway, because this is
-/// the file `robotctl configure` edits and a robot has one place where its switches are — a second
-/// config file for the second daemon that wants one is how a fleet ends up with settings nobody can
-/// find.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct DuckDetectorParams {
-    /// Off by default. The detector costs ~50 ms of CPU per frame and some heat; a robot that
-    /// nothing asks to look for ducks should not be paying for it.
-    pub enabled: bool,
-    /// Where to look, and therefore *what runs it*: a `.rknn` goes to the NPU, an `.onnx` runs on
-    /// the CPU. Absent means the installed set under [`DETECTOR_DIR`], NPU first — see
-    /// [`DuckDetectorParams::models`].
-    pub model: Option<PathBuf>,
-    /// Frames per second to run the detector at.
-    ///
-    /// **2 Hz is a thermal number, not a taste.** Flat out on a Radxa Zero 3 this reaches 95 °C and
-    /// the CPU throttles to 408 MHz, which is a robot that walks badly to see well. Two looks a
-    /// second is plenty for "is there a duck over there", and costs about a tenth of one core.
-    pub hz: f64,
-    /// Confidence a detection needs, against **this** model.
-    ///
-    /// A quantised model's output tensor carries one scale for boxes and scores together. Models
-    /// before v3 quantised their boxes in pixels, which collapsed their scores to 0 or ~1.3; from v3
-    /// the boxes are fractions of the input and the scores keep their 0..1 range
-    /// (`docs/project/npu-bringup.md`). Still tuned on the board, not inherited from training.
-    pub threshold: f32,
-}
-
-impl Default for DuckDetectorParams {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            model: None,
-            hz: 2.0,
-            threshold: 0.35,
-        }
-    }
-}
-
 impl MediaParams {
     /// The bitrate the daemon will actually start at.
     pub fn bitrate_resolved(&self) -> u32 {
@@ -1002,8 +1038,44 @@ impl MediaParams {
     }
 }
 
-impl DuckDetectorParams {
-    /// The models to try, best first. Empty when the detector is off.
+/// `[duck_detector]`, `[person_detector]` — one neural detector each, running on the camera all
+/// the time so the console can draw what it finds.
+///
+/// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
+/// `mediad`'s tee and perception belongs next to the sensor. It lives here anyway, because this is
+/// the file `robotctl configure` edits and a robot has one place where its switches are — a second
+/// config file for the second daemon that wants one is how a fleet ends up with settings nobody can
+/// find.
+///
+/// `enabled` is the always-on overlay only. A consumer that needs boxes — `robotd`'s follower —
+/// subscribes to `media.detect` and the detectors run for as long as it is subscribed, enabled
+/// here or not, at its own rate. `threshold` and `model` apply to both.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DetectorParams {
+    /// Off by default. A detector costs ~25 ms of NPU and ~10 ms of CPU per look and some heat;
+    /// a robot nothing asks to look should not be paying for it.
+    pub enabled: bool,
+    /// Where to look, and therefore *what runs it*: a `.rknn` goes to the NPU, an `.onnx` runs on
+    /// the CPU. Absent means the installed set, NPU first — see [`DetectorParams::models`].
+    pub model: Option<PathBuf>,
+    /// Looks per second for the always-on overlay. Absent is 2.
+    ///
+    /// **2 Hz is a thermal number, not a taste.** Flat out on a Radxa Zero 3 a detector reaches
+    /// 95 °C and the CPU throttles to 408 MHz, which is a robot that walks badly to see well.
+    pub hz: Option<f64>,
+    /// Confidence a detection needs, against **this** model. Absent is the model's own
+    /// ([`DetectorKind::threshold`]). Tuned on the board, not inherited from training: a quantised
+    /// model's scores are on their own scale.
+    pub threshold: Option<f32>,
+}
+
+/// The overlay's rate when `hz` is unset.
+pub const DETECTOR_HZ: f64 = 2.0;
+
+impl DetectorParams {
+    /// The models to try, best first, ignoring `enabled` — a subscriber asks for a detector
+    /// whether or not the overlay is on.
     ///
     /// **A list, not a choice**, because whether the NPU works is not something this file can know.
     /// The `.rknn` is preferred — it is why the detector is cheap — but a board whose NPU is
@@ -1011,31 +1083,50 @@ impl DuckDetectorParams {
     /// `setup-npu.sh` has no runtime to load it with. Falling through to the `.onnx` means such a
     /// board still sees, on the CPU, instead of logging one warning and doing nothing for ever.
     ///
-    /// An explicit `model` is the operator being specific, so it is tried alone.
+    /// An explicit `model` is the operator being specific, so it is tried alone; the `"none"`
+    /// sentinel is no model at all.
     ///
-    /// **Not filtered on existence.** A board whose set was never seeded — first install with no
-    /// network — has neither file, and an empty list here would read as "detector off" in
-    /// `mediad`'s journal when the truth is "detector on, model missing". Letting the loader fail
-    /// on the path names the directory and what fills it.
-    pub fn models(&self) -> Vec<PathBuf> {
-        if !self.enabled {
-            return Vec::new();
-        }
+    /// **Not filtered on existence.** A board whose set was never installed has neither file, and
+    /// letting the loader fail on the path names the directory and what fills it.
+    pub fn models_for(&self, kind: &DetectorKind) -> Vec<PathBuf> {
         if let Some(path) = &self.model {
             if is_none_sentinel(path) {
                 return Vec::new();
             }
             return vec![path.clone()];
         }
-        let set = PathBuf::from(DETECTOR_DIR);
-        DETECTOR_FILES.iter().map(|name| set.join(name)).collect()
+        let set = kind.dir();
+        kind.files().iter().map(|name| set.join(name)).collect()
+    }
+
+    /// The overlay's models: [`DetectorParams::models_for`], or none while `enabled` is off.
+    pub fn models(&self, kind: &DetectorKind) -> Vec<PathBuf> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.models_for(kind)
+    }
+
+    pub fn hz(&self) -> f64 {
+        self.hz.unwrap_or(DETECTOR_HZ)
+    }
+
+    pub fn threshold(&self, kind: &DetectorKind) -> f32 {
+        self.threshold.unwrap_or(kind.threshold)
     }
 }
 
-/// The two files a detector set holds, NPU first. `scripts/seed-detector.sh` and
-/// `updater::policy::DETECTOR_FILES` download exactly this list, and a test in each place holds
-/// them together.
-pub const DETECTOR_FILES: [&str; 2] = ["duck_detect.rknn", "duck_detect.onnx"];
+impl Params {
+    /// A detector's section, by its name in [`DETECTORS`]. `None` for a name with no section —
+    /// a row added to the table without its field, which a test refuses.
+    pub fn detector(&self, name: &str) -> Option<&DetectorParams> {
+        match name {
+            "duck" => Some(&self.duck_detector),
+            "person" => Some(&self.person_detector),
+            _ => None,
+        }
+    }
+}
 
 /// `[chorale]` — several ducks singing one piece.
 ///
@@ -1439,6 +1530,167 @@ impl LaserParams {
         }
         if !self.floor_offset_m.is_finite() || self.floor_offset_m.abs() > 0.2 {
             return Some(("floor_offset_m", "must be within ±0.2 m"));
+        }
+        None
+    }
+}
+
+/// What the follower follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowTarget {
+    /// Whichever it finds first, duck or person — and then that one, until it is gone.
+    #[default]
+    Any,
+    /// Other ducks only: with several ducks doing it, a line of them.
+    Duck,
+    /// People only.
+    Person,
+}
+
+/// Every target, in the order an editor cycles them — and the strings the file uses.
+pub const FOLLOW_TARGET_LABELS: &[&str] = &["any", "duck", "person"];
+
+impl FollowTarget {
+    /// The detectors this target needs `mediad` to run. **A person target runs the duck's too**:
+    /// COCO's person class calls a distant duck a person, and the duck detector is what says
+    /// which "people" are ducks (`[follow] duck_veto`).
+    pub fn detectors(self) -> Vec<String> {
+        match self {
+            Self::Duck => vec!["duck".to_owned()],
+            Self::Any | Self::Person => vec!["duck".to_owned(), "person".to_owned()],
+        }
+    }
+
+    /// Whether a box with this label may be followed.
+    pub fn accepts(self, label: &str) -> bool {
+        match self {
+            Self::Any => label == "duck" || label == "person",
+            Self::Duck => label == "duck",
+            Self::Person => label == "person",
+        }
+    }
+}
+
+/// `[follow]` — following another duck or a person (`robotd/src/follow.rs`).
+///
+/// Off by default, like every camera consumer: while it is on, `mediad` runs the detectors it
+/// needs (`media.detect`) at `search_hz`, and at `track_hz` while something is in sight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FollowParams {
+    /// Following is on from boot, and editing it switches following live.
+    pub enabled: bool,
+    /// `mediad`'s local socket, where `media.detect` is served.
+    pub socket: PathBuf,
+    /// What to follow: `any`, `duck` or `person`.
+    pub target: FollowTarget,
+    /// Point the head at it — the whole of following while the robot is not walking.
+    pub head: bool,
+    /// Walk after it.
+    pub walk: bool,
+    /// Looks per second while nothing is in sight.
+    pub search_hz: f64,
+    /// Looks per second while following.
+    pub track_hz: f64,
+    /// How long a target out of sight is still followed — and how long the follower stays locked
+    /// on it rather than taking another — milliseconds.
+    pub memory_ms: u64,
+    /// How far a target may have moved between two looks and still be the same one, metres.
+    /// Another duck or person farther than this from where the target was is somebody else.
+    pub gate_m: f64,
+    /// Distance kept from a duck, metres, trunk to its foot.
+    pub duck_stop_m: f64,
+    /// Distance kept from a person, metres, trunk to their feet.
+    pub person_stop_m: f64,
+    /// Ignore anything whose foot projects farther than this, metres.
+    pub max_range_m: f64,
+    /// A person box this much covered by a duck box is the duck, 0–1.
+    pub duck_veto: f64,
+    /// Forward speed per metre of distance left, 1/s.
+    pub k_dist: f64,
+    /// Turn rate per radian of bearing, 1/s.
+    pub k_yaw: f64,
+    /// Fastest forward speed, m/s.
+    pub vx_max: f64,
+    /// Fastest turn, rad/s.
+    pub vyaw_max: f64,
+    /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
+    pub floor_offset_m: f64,
+}
+
+impl Default for FollowParams {
+    fn default() -> Self {
+        let detect = duck_ipc_proto::DetectParams::default();
+        Self {
+            enabled: false,
+            socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
+            target: FollowTarget::Any,
+            head: true,
+            walk: true,
+            search_hz: detect.search_hz,
+            track_hz: detect.track_hz,
+            memory_ms: 1500,
+            gate_m: 0.5,
+            duck_stop_m: 0.20,
+            person_stop_m: 0.30,
+            max_range_m: 3.0,
+            duck_veto: 0.5,
+            k_dist: 1.0,
+            k_yaw: 1.5,
+            vx_max: 0.2,
+            vyaw_max: 0.8,
+            floor_offset_m: 0.0,
+        }
+    }
+}
+
+impl FollowParams {
+    /// The half of this section `mediad` needs, as the wire carries it.
+    pub fn detect(&self) -> duck_ipc_proto::DetectParams {
+        duck_ipc_proto::DetectParams {
+            detectors: self.target.detectors(),
+            search_hz: self.search_hz,
+            track_hz: self.track_hz,
+        }
+    }
+
+    /// The distance to keep from a target with this label.
+    pub fn stop_for(&self, label: &str) -> f64 {
+        if label == "person" {
+            self.person_stop_m
+        } else {
+            self.duck_stop_m
+        }
+    }
+
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if !positive(self.search_hz) || self.search_hz > 15.0 {
+            return Some(("search_hz", "must be above 0 and at most 15"));
+        }
+        if !positive(self.track_hz) || self.track_hz > 15.0 {
+            return Some(("track_hz", "must be above 0 and at most 15"));
+        }
+        for (key, v) in [
+            ("gate_m", self.gate_m),
+            ("duck_stop_m", self.duck_stop_m),
+            ("person_stop_m", self.person_stop_m),
+            ("max_range_m", self.max_range_m),
+            ("k_dist", self.k_dist),
+            ("k_yaw", self.k_yaw),
+            ("vx_max", self.vx_max),
+            ("vyaw_max", self.vyaw_max),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.duck_veto) {
+            return Some(("duck_veto", "must be between 0 and 1"));
+        }
+        if !self.floor_offset_m.is_finite() {
+            return Some(("floor_offset_m", "must be a number"));
         }
         None
     }
@@ -3404,6 +3656,12 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: follow.{key} {reason}")]
+    Follow {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -3594,6 +3852,13 @@ impl Params {
         }
         if let Some((key, reason)) = self.soccer.check() {
             return Err(ParamsError::Soccer {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.follow.check() {
+            return Err(ParamsError::Follow {
                 path: path.display().to_string(),
                 key,
                 reason,
@@ -4912,6 +5177,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// **Every row of `DETECTORS` has its section**, and nothing else does: a row without one is a
+    /// detector `mediad` can never be told the threshold of, and `Params::detector` the only map.
+    #[test]
+    fn every_detector_has_a_section() {
+        let params = Params::default();
+        for kind in DETECTORS {
+            assert!(
+                params.detector(kind.name).is_some(),
+                "[{}_detector] is missing from Params",
+                kind.name
+            );
+            assert!(
+                crate::registry::has_section(&format!("{}_detector", kind.name)),
+                "[{}_detector] is missing from the registry",
+                kind.name
+            );
+            assert_eq!(kind.files()[0], format!("{}_detect.rknn", kind.name));
+        }
+        assert_eq!(params.detector("cat"), None);
+        // The overlay is off and the follower's subscription is not: a section off still names
+        // its models.
+        let duck = detector_kind(Some("duck")).unwrap();
+        assert!(params.duck_detector.models(duck).is_empty());
+        assert_eq!(
+            params.duck_detector.models_for(duck)[0],
+            PathBuf::from("/opt/robot/detector/duck/current/duck_detect.rknn")
+        );
+        assert_eq!(
+            params
+                .person_detector
+                .threshold(detector_kind(Some("person")).unwrap()),
+            0.45
+        );
+    }
 
     fn write(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
         let path = dir.join("robotd.toml");

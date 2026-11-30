@@ -72,6 +72,19 @@ impl Geometry {
         }
     }
 
+    /// The ray for a pixel of the *upright* picture — where a detector's boxes are — given the
+    /// delivered frame's size: [`Geometry::ray`] after undoing [`Geometry::upright_px`].
+    pub fn ray_upright(&self, ux: f64, uy: f64, width: usize, height: usize) -> [f64; 2] {
+        let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
+        let (u, v) = match self.turn {
+            Turn::None => (ux, uy),
+            Turn::Right => (uy, h - ux),
+            Turn::Half => (w - ux, h - uy),
+            Turn::Left => (w - uy, ux),
+        };
+        self.ray(u, v)
+    }
+
     /// Where a pixel of the delivered frame lands in the upright picture, for a readout.
     pub fn upright_px(&self, u: f64, v: f64, width: usize, height: usize) -> [f64; 2] {
         let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
@@ -262,6 +275,10 @@ pub struct Hub {
     pub geometry: std::sync::OnceLock<Geometry>,
     pub dots: tokio::sync::broadcast::Sender<std::sync::Arc<LaserDot>>,
     pub balls: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::BallSeen>>,
+    /// `media.detect`'s looks, and what it may run — set by `main` from the config.
+    pub objects: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::ObjectsSeen>>,
+    #[cfg(any(target_os = "linux", feature = "gstreamer"))]
+    pub catalog: std::sync::OnceLock<crate::detect::Catalog>,
 }
 
 impl Default for Hub {
@@ -271,6 +288,9 @@ impl Default for Hub {
             // A handful: a console that falls behind wants the newest dot, not a queue of old ones.
             dots: tokio::sync::broadcast::channel(4).0,
             balls: tokio::sync::broadcast::channel(4).0,
+            objects: tokio::sync::broadcast::channel(4).0,
+            #[cfg(any(target_os = "linux", feature = "gstreamer"))]
+            catalog: std::sync::OnceLock::new(),
         }
     }
 }
@@ -455,6 +475,32 @@ mod tests {
     }
 
     const RED_RIM: [u8; 3] = [200, 110, 200];
+
+    /// A box's corner, given in the upright picture, gets the ray of the delivered pixel it came
+    /// from — for every mount. A wrong case here sends a follower the wrong way with no error.
+    #[test]
+    fn a_ray_from_the_upright_picture_is_the_delivered_pixels_ray() {
+        let (w, h) = (1280usize, 720usize);
+        for turn in [Turn::None, Turn::Right, Turn::Half, Turn::Left] {
+            let geometry = Geometry {
+                fx: 600.0,
+                fy: 610.0,
+                cx: 640.0,
+                cy: 360.0,
+                distortion: vec![-0.2, 0.05, 0.001, -0.001, 0.0],
+                turn,
+            };
+            for (u, v) in [(10.0, 20.0), (1000.0, 700.0), (640.0, 360.0)] {
+                let [ux, uy] = geometry.upright_px(u, v, w, h);
+                let [ax, ay] = geometry.ray_upright(ux, uy, w, h);
+                let [bx, by] = geometry.ray(u, v);
+                assert!(
+                    (ax - bx).abs() < 1e-9 && (ay - by).abs() < 1e-9,
+                    "{turn:?} ({u},{v})"
+                );
+            }
+        }
+    }
 
     /// The ordinary case: a small, bright, red patch is found where it is.
     #[test]
