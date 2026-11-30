@@ -51,6 +51,18 @@ it could not be cross-compiled in CI. `robotd` reaches ONNX Runtime the same way
 point. `rknn_outputs_get` will convert to float if asked, and it is asked — the alternative is
 carrying the scale into the decoder and getting it wrong once, quietly.
 
+**One scale for the whole head, so the boxes are fractions from v2 on.** The output is one
+`[1, 5, 2100]` tensor, box rows and score row together, and INT8 gives a tensor one scale. With the
+boxes in pixels (up to ~450) a step is ~1.8 and every score below ~0.9 rounds to zero: duck-v1's
+"every detection reads about 1.3" was that, and duck-v2 in pixels kept 2 of the 25 held-out ducks
+its float model found. `duck_detector`'s `to_rknn.py` now divides the head's stride constant by the
+input side before quantising, so the `.rknn` emits boxes as fractions of the input, scores keep
+their real 0..1 values, and the same model kept 27 of 30. `decode` (`box_unit`) tells pixel and
+fractional models apart from the data — a pixel model's anchor centres reach ~316, a fractional
+one's ~1 — so v1, v2 and the pixel-unit `.onnx` CPU fallback all decode. A daemon without it reads
+fractions as pixels and boxes every duck in the top-left corner, which is why v2 is tagged only
+once this ships.
+
 ## Running the benchmark
 
 The driver is the gate: it is part of the vendor kernel, mainline has none, and nothing in userspace

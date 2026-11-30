@@ -647,10 +647,10 @@ mode = "walk"
 # Radxa Zero 3 and the CPU throttles to 408 MHz, which is a robot that walks badly to see well.
 # hz = 2.0
 
-# Confidence a detection needs, on this model's own scale. The shipped model is quantised to INT8
-# and its scores are not probabilities — every real detection reads about 1.3, and nothing else
-# reads anything at all, because the output tensor shares one quantisation scale with the box
-# coordinates. So this is a yes/no threshold rather than a dial.
+# Confidence a detection needs. From duck-v2 the .rknn carries its boxes as fractions of the input,
+# so the score row keeps its own 0..1 range and this is a real dial. duck-v1 quantised its boxes in
+# pixels, which collapsed every score to 0 or about 1.3 — a yes/no threshold on that model
+# (docs/project/npu-bringup.md).
 # threshold = 0.35
 
 [head_imu]
