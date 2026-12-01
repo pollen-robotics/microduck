@@ -253,11 +253,11 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &LaserDetectParams) -> 
     for (gy, marks) in mark.chunks_exact_mut(grid.w).enumerate() {
         let row = gy * STEP * stride;
         // U Y0 V Y1 per macropixel: a dot's core clips either luma.
-        for (m, px) in marks
+        for (m, &[_, y0, _, y1]) in marks
             .iter_mut()
-            .zip(data[row..row + stride].chunks_exact(4))
+            .zip(data[row..row + stride].as_chunks::<4>().0)
         {
-            if px[1].max(px[3]) >= p.core_y {
+            if y0.max(y1) >= p.core_y {
                 *m = 1;
             }
         }
