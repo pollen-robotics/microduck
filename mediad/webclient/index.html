@@ -172,7 +172,7 @@
   #boxes rect.person { stroke: #ffb300; }
   #boxes text.person { fill: #ffb300; }
   #boxes rect.follow { stroke-dasharray: 6 4; }
-  /* The laser dot: solid when it passed, dashed amber when a candidate was rejected by size. */
+  /* The laser dot: solid when it passed, dashed amber on the best rejected candidate. */
   #laser circle, #laser line { fill: none; stroke: #ff1744; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #laser .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
   #laser text { fill: #ff1744; font: 600 11px ui-monospace, monospace; }
@@ -1819,10 +1819,10 @@ function drawDetections() {
 
 // ── the laser dot ──────────────────────────────────────────────────────────────
 //
-// For tuning `[laser]`: what passed is a red ring with a crosshair, a candidate that was bright and
-// red enough but the wrong size is a dashed amber ring with the reason, and the stats row carries
-// the colour of the best candidate whether it passed or not — the number the thresholds are set
-// against. Coordinates are in the upright frame, like the duck boxes.
+// For tuning `[laser]`: what passed is a red ring with a crosshair, the best near miss — a white
+// core whose halo failed a test — is a dashed amber ring with the reason, and the stats row carries
+// the halo's colour, red share and contrast whether it passed or not: the numbers the thresholds
+// are set against. Coordinates are in the upright frame, like the duck boxes.
 let laserStale = null;
 
 // Looks come at 1 Hz at the slowest (by default), so two and a half seconds of silence is tracking
@@ -1870,7 +1870,11 @@ function onLaserDot(dot) {
     }
   }
 
-  const peak = dot.peak_yuv ? ` · peak Y${dot.peak_yuv[0]} U${dot.peak_yuv[1]} V${dot.peak_yuv[2]}` : "";
+  const colour = dot.peak_yuv ? ` Y${dot.peak_yuv[0]} U${dot.peak_yuv[1]} V${dot.peak_yuv[2]}` : "";
+  // `red` and `contrast` are absent from an older mediad, whose colour is its reddest pixel.
+  const peak = dot.red != null
+    ? ` · halo${colour} red=${dot.red.toFixed(2)} ${dot.contrast >= 0 ? "+" : ""}${dot.contrast}`
+    : colour ? ` · peak${colour}` : "";
   const what = dot.seen ? `dot n=${dot.pixels}` : dot.rejected ? `${dot.rejected} n=${dot.pixels}` : "none";
   $("laserdot").textContent = `${what}${peak} (${dot.hz.toFixed(0)} Hz, ${dot.took_ms.toFixed(1)} ms)`;
 }

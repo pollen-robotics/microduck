@@ -709,7 +709,17 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// - `label` on each box of `media.detections`, the console's overlay: additive.
 /// - [`RobotState::follow`]: what the follower sees and does while it is on (`[follow]`). Absent
 ///   otherwise.
-pub const API_VERSION: u32 = 71;
+///
+/// # v72 — the laser dot is a core with a red halo
+///
+/// [`LaserDetectParams`] judges a dot by its saturated core and the red ring around it, not by
+/// its brightest red pixel (#633): `y_min`, `min_pixels`, `max_pixels` and `radius_px` are gone,
+/// and `core_y`, `core_min`, `core_max`, `min_red` and `min_contrast` are new. Local to the robot
+/// — `robotd` asks, `mediad` answers, and they ship together — so a mismatched pair can only be a
+/// half-installed update: an older `mediad` refuses the new keys by name, and `robotctl
+/// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
+/// `mediad`, and `peak_yuv` is now the halo's colour.
+pub const API_VERSION: u32 = 72;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -3383,24 +3393,28 @@ pub struct LaserTrackState {
 /// [`method::MEDIA_LASER`]'s params: what counts as a laser dot, and how often to look.
 ///
 /// Thresholds are in the camera's own YUV (BT.601, 0–255; chroma 128 is grey). The stream runs
-/// at its normal auto-exposure — nothing here touches the sensor — so a dot's core saturates
-/// towards white and its *rim* is where the red is: bright and red both, which is what these
-/// gate on.
+/// at its normal auto-exposure — nothing here touches the sensor — so a dot is a **saturated core
+/// with a red halo**: the core clips to white, and the red is in a ring a few pixels wide around
+/// it, often darker than the floor. A dot is a small core whose halo is red on every side and
+/// redder than what surrounds it; `mediad/src/laser.rs` says why each of those is there.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LaserDetectParams {
-    /// Luma a dot pixel must reach.
-    pub y_min: u8,
-    /// Red chroma (Cr / V) a dot pixel must reach.
+    /// Luma a core pixel must reach — saturated, or nearly.
+    pub core_y: u8,
+    /// Fewest sampled pixels in a core: fewer is a glint, not a dot.
+    pub core_min: u32,
+    /// Most sampled pixels in a core: more is a lamp, a window or a white wall.
+    pub core_max: u32,
+    /// Red chroma (Cr / V) a halo pixel must reach to count as red.
     pub v_min: u8,
-    /// Blue chroma (Cb / U) a dot pixel must stay under — rejects bright whites and pinks.
+    /// Blue chroma (Cb / U) a halo pixel must stay at or under to count as red — not pink.
     pub u_max: u8,
-    /// Fewest pixels around the brightest hit for it to be a dot rather than noise.
-    pub min_pixels: u32,
-    /// Most pixels around the brightest hit for it to still be a dot rather than a red lamp.
-    pub max_pixels: u32,
-    /// How far around the brightest hit belongs to the same dot, pixels of the full frame.
-    pub radius_px: u32,
+    /// Share of the halo that must be red, 0–1.
+    pub min_red: f64,
+    /// How much redder the halo must be than the ring beyond it: median V against median V. A
+    /// glint on something red is red all round; a dot is red only near itself.
+    pub min_contrast: u8,
     /// Looks per second with no dot in sight.
     pub search_hz: f64,
     /// Looks per second while a dot is being seen, and for a second after.
@@ -3409,13 +3423,19 @@ pub struct LaserDetectParams {
 
 impl Default for LaserDetectParams {
     fn default() -> Self {
+        // Set from 125 frames on a face-board-v1 (#633): dots from 0.3 to about 1 m on a wood
+        // floor, the room without one, and decoys — red packaging, red and pink print, colour
+        // fringes on a white shelf edge. No decoy had red on all four sides of a core of three or
+        // more; every dot that was not a motion streak did, with a red share of at least 0.26 and
+        // a contrast of at least 13.
         Self {
-            y_min: 150,
-            v_min: 165,
-            u_max: 140,
-            min_pixels: 3,
-            max_pixels: 600,
-            radius_px: 24,
+            core_y: 245,
+            core_min: 3,
+            core_max: 400,
+            v_min: 160,
+            u_max: 135,
+            min_red: 0.2,
+            min_contrast: 8,
             // Measured on a face-board-v1: 3 Hz cost 3.4% of a core in mediad, and each look costs
             // the same, so 1 Hz is about a third of that — for half a second's wait, on average,
             // before a dot is first noticed. Tracking itself is unaffected.
@@ -3429,7 +3449,7 @@ impl Default for LaserDetectParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaserDot {
-    /// A dot passed every threshold. False is still a message: the tracker needs to hear it.
+    /// A dot passed every test. False is still a message: the tracker needs to hear it.
     pub seen: bool,
     /// The dot's direction as a cv2 camera ray `[x, y, 1]` (+x right, +y down, +z out of the
     /// lens) of the camera **upright** — the board's mount turn and the lens's intrinsics already
@@ -3443,18 +3463,24 @@ pub struct LaserDot {
     /// display can scale them without knowing the camera or its mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
-    /// Where a candidate that passed the colour thresholds but was then rejected by size sat, in
-    /// the upright picture's pixels — what an overlay draws to show a near miss.
+    /// Where the best rejected candidate sat, in the upright picture's pixels — what an overlay
+    /// draws to show a near miss. Absent when a dot passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_px: Option<[f64; 2]>,
-    /// Pixels counted in the dot (sampled, so a fraction of the real area), or 0.
+    /// Sampled pixels in the dot's core (or the candidate's), or 0.
     pub pixels: u32,
-    /// The best candidate's colour, `[Y, U, V]` — the brightest red-leaning pixel in the frame,
-    /// reported **whether or not it passed**. Point the laser, read this, set the thresholds a
-    /// little below it.
+    /// The halo's median colour, `[Y, U, V]`, of the dot or of the best candidate — reported
+    /// **whether or not it passed**, because it is what `v_min` and `u_max` are set against.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_yuv: Option<[u8; 3]>,
-    /// Why a candidate was rejected, when there was one and it was: `"too small"`, `"too big"`.
+    /// Share of the halo that was red, 0–1, of the dot or of the best candidate. Since v72.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub red: Option<f64>,
+    /// Median V of the halo minus median V of the ring beyond it. Since v72.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<i32>,
+    /// Why the best candidate was rejected, when there was one and it was: `"not red enough"`,
+    /// `"no contrast"`, `"red on n sides"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
     /// The rate this look was taken at, looks per second.
@@ -8627,7 +8653,7 @@ mod tests {
     fn laser_detect_params_default_and_refuse_unknown_keys() {
         let empty: LaserDetectParams = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, LaserDetectParams::default());
-        assert!(serde_json::from_str::<LaserDetectParams>(r#"{"y_mn": 10}"#).is_err());
+        assert!(serde_json::from_str::<LaserDetectParams>(r#"{"core_mn": 10}"#).is_err());
     }
 
     #[test]
