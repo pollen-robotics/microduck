@@ -298,9 +298,10 @@ enum Namespace {
     /// the dot whenever a stick is pushed. With no argument, or after `on`, this watches what the
     /// camera sees until Ctrl-C (which leaves tracking as it is).
     ///
-    /// The readout is how `[laser]` is tuned (`robotctl configure`, applies live): `peak` is the
-    /// colour of the reddest bright thing in the picture whether it passed or not — point the
-    /// laser, read it, and set y_min / v_min a little below and u_max a little above.
+    /// The readout is how `[laser]` is tuned (`robotctl configure`, applies live): for the dot, or
+    /// the best near miss and why it missed, the colour of the halo around its white core, the
+    /// share of that halo that is red (`red=`, against min_red) and how much redder it is than
+    /// beyond it (`+N`, against min_contrast).
     LaserTrack {
         /// `on` or `off`. Absent: just watch.
         #[arg(value_parser = ["on", "off"])]
@@ -1088,11 +1089,15 @@ fn laser_line(laser: &proto::LaserTrackState) -> String {
                 (_, _, Some(why)) => format!("{why} (n={})", dot.pixels),
                 _ => "no dot".to_owned(),
             };
-            let peak = dot
-                .peak_yuv
-                .map(|[y, u, v]| format!("peak Y{y:3} U{u:3} V{v:3}"))
-                .unwrap_or_default();
-            format!("{seen:<24} {peak}  {:2.0}Hz", dot.hz)
+            let halo = match (dot.peak_yuv, dot.red, dot.contrast) {
+                (Some([y, u, v]), Some(red), Some(contrast)) => {
+                    format!("halo Y{y:3} U{u:3} V{v:3} red={red:.2} {contrast:+3}")
+                }
+                // An older mediad: the colour alone, of its reddest bright pixel.
+                (Some([y, u, v]), ..) => format!("peak Y{y:3} U{u:3} V{v:3}"),
+                _ => String::new(),
+            };
+            format!("{seen:<24} {halo:<34} {:2.0}Hz", dot.hz)
         }
     };
     let target = match laser.target_m {

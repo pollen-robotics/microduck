@@ -1061,19 +1061,21 @@ on at boot — and, like every `[laser]` key, an edit to it applies within a sec
 The readout is how the thresholds are tuned:
 
 ```
-  DOT ( 412, 903) n=14     peak Y231 U112 V196  15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
-  no dot                   peak Y174 U121 V151   3Hz
+  DOT ( 412, 903) n=14     halo Y131 U116 V178 red=0.48 +18   15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
+  red on 2 sides (n=9)     halo Y160 U125 V171 red=0.15  -4    1Hz
 ```
 
 The web console shows the same thing over the video while tracking is on: a red ring on a dot
-that passed, a dashed amber ring on a candidate rejected for its size, and the `laser` entry in the
-stats row with the peak colour.
+that passed, a dashed amber ring on the best near miss with the reason, and the `laser` entry in
+the stats row.
 
-`peak` is the reddest bright thing in the picture, **whether it passed or not**. Point the laser at
-the floor, read it, and set `y_min` and `v_min` a little below it and `u_max` a little above; then
-take the laser away and check that `peak` for the empty room sits clearly short of them. Chasing a
-red object: raise `v_min`, or lower `max_pixels`. `too small` / `too big` say which size bound
-rejected a candidate. Distances consistently off against a tape measure: `floor_offset_m`. Then
+A dot is a white core — the laser clips the sensor — with a red halo around it, and that is what
+is tested: a core of `core_min`–`core_max` sampled pixels, whose halo is red on **all four sides**,
+at least `min_red` red, and at least `min_contrast` redder than the ring beyond it. The readout is
+for the dot, or for the best near miss: its core size `n`, the halo's median colour, its red share
+and its contrast. Chasing something red: raise `min_contrast`, then `min_red`. Missing a far dot:
+lower `min_red`, or `core_min`. `v_min`/`u_max` decide which halo pixels count as red — set them
+against the halo colour of a dot that passed. Distances consistently off against a tape measure: `floor_offset_m`. Then
 `k_yaw`, `k_dist`, `vx_max`, `vyaw_max` and `stop_m` for how it walks; `head` and `walk` switch either
 half off.
 

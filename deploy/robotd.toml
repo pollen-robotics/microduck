@@ -511,20 +511,22 @@ mode = "walk"
 # mediad's local socket.
 # socket = "/run/mediad/media.sock"
 
-# What a dot pixel is, in the camera's YUV (0-255, chroma 128 = grey). At normal exposure a dot is
-# a white core with a red rim, and these gate on the rim: bright, red, not blue. Point the laser,
-# read `peak` in `robotctl laser-track`, and set each a little on the safe side of it. If it
-# chases red objects, raise y_min and v_min; if it misses the dot, lower them.
-# y_min = 150
-# v_min = 165
-# u_max = 140
-
-# How big a dot is, in sampled pixels (every other row and column of the frame) around the
-# brightest hit, within radius_px of it. Fewer than min_pixels is noise; more than max_pixels is
-# a red lamp or a jumper, not a laser.
-# min_pixels = 3
-# max_pixels = 600
-# radius_px = 24
+# What a dot is. At normal exposure a laser dot is a white core — the sensor clipped — with a red
+# halo a few pixels wide around it, often darker than the floor. A dot is a core of core_min to
+# core_max sampled pixels (every other row and column) at luma core_y or more, whose halo is red
+# on all four sides, at least min_red of it red, and at least min_contrast redder (median V) than
+# the ring beyond it. A halo pixel is red at V >= v_min and U <= u_max (0-255, 128 = grey).
+#
+# `robotctl laser-track` prints, for the dot or the best near miss, the halo's colour, its red
+# share (red=) and its contrast (+N). If it chases something red, raise min_contrast or min_red;
+# if it misses a far dot, lower min_red or core_min; v_min/u_max are set against the halo colour.
+# core_y = 245
+# core_min = 3
+# core_max = 400
+# v_min = 160
+# u_max = 135
+# min_red = 0.2
+# min_contrast = 8
 
 # Looks per second, searching and tracking. Each look copies one frame (~1.8 MB) out of the camera
 # pipeline and scans a quarter of it — about 5 ms on a face-board-v1 — so the cost is the rate:

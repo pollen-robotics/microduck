@@ -1323,18 +1323,20 @@ pub struct LaserParams {
     pub enabled: bool,
     /// `mediad`'s local socket, where `media.laser` is served.
     pub socket: PathBuf,
-    /// Luma a dot pixel must reach, 0–255.
-    pub y_min: u8,
-    /// Red chroma (V / Cr) a dot pixel must reach, 0–255; 128 is grey.
+    /// Luma a dot's core must reach, 0–255: saturated, or nearly.
+    pub core_y: u8,
+    /// Fewest sampled pixels in a dot's core — fewer is a glint.
+    pub core_min: u32,
+    /// Most sampled pixels in a dot's core — more is a lamp or a window.
+    pub core_max: u32,
+    /// Red chroma (V / Cr) a halo pixel must reach to count as red, 0–255; 128 is grey.
     pub v_min: u8,
-    /// Blue chroma (U / Cb) a dot pixel must stay below, 0–255; 128 is grey.
+    /// Blue chroma (U / Cb) a halo pixel must stay at or under to count as red, 0–255.
     pub u_max: u8,
-    /// Fewest sampled pixels that make a dot.
-    pub min_pixels: u32,
-    /// Most sampled pixels that are still a dot rather than something red and lit.
-    pub max_pixels: u32,
-    /// How far from the brightest hit still belongs to the dot, pixels of the full frame.
-    pub radius_px: u32,
+    /// Share of the halo around the core that must be red, 0–1.
+    pub min_red: f64,
+    /// How much redder (median V) the halo must be than the ring beyond it.
+    pub min_contrast: u8,
     /// Looks per second while nothing is in sight.
     pub search_hz: f64,
     /// Looks per second while following a dot.
@@ -1370,12 +1372,13 @@ impl Default for LaserParams {
         Self {
             enabled: false,
             socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
-            y_min: detect.y_min,
+            core_y: detect.core_y,
+            core_min: detect.core_min,
+            core_max: detect.core_max,
             v_min: detect.v_min,
             u_max: detect.u_max,
-            min_pixels: detect.min_pixels,
-            max_pixels: detect.max_pixels,
-            radius_px: detect.radius_px,
+            min_red: detect.min_red,
+            min_contrast: detect.min_contrast,
             search_hz: detect.search_hz,
             track_hz: detect.track_hz,
             head: true,
@@ -1396,12 +1399,13 @@ impl LaserParams {
     /// The half of this section `mediad` needs, as the wire carries it.
     pub fn detect(&self) -> duck_ipc_proto::LaserDetectParams {
         duck_ipc_proto::LaserDetectParams {
-            y_min: self.y_min,
+            core_y: self.core_y,
+            core_min: self.core_min,
+            core_max: self.core_max,
             v_min: self.v_min,
             u_max: self.u_max,
-            min_pixels: self.min_pixels,
-            max_pixels: self.max_pixels,
-            radius_px: self.radius_px,
+            min_red: self.min_red,
+            min_contrast: self.min_contrast,
             search_hz: self.search_hz,
             track_hz: self.track_hz,
         }
@@ -1415,14 +1419,14 @@ impl LaserParams {
         if !positive(self.track_hz) || self.track_hz > 30.0 {
             return Some(("track_hz", "must be above 0 and at most 30"));
         }
-        if self.min_pixels == 0 || self.max_pixels < self.min_pixels {
+        if self.core_min == 0 || self.core_max < self.core_min {
             return Some((
-                "max_pixels",
-                "must be at least min_pixels, and min_pixels at least 1",
+                "core_max",
+                "must be at least core_min, and core_min at least 1",
             ));
         }
-        if self.radius_px == 0 {
-            return Some(("radius_px", "must be at least 1"));
+        if !(0.0..=1.0).contains(&self.min_red) {
+            return Some(("min_red", "must be between 0 and 1"));
         }
         for (key, v) in [
             ("stop_m", self.stop_m),

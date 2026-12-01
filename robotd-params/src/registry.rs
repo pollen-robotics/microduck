@@ -641,34 +641,39 @@ pub const REGISTRY: &[Entry] = &[
         "mediad's local socket (media.laser)",
     ),
     entry(
-        "laser.y_min",
+        "laser.core_y",
         Kind::Integer,
-        "Luma a dot pixel must reach, 0-255 — read peak Y in robotctl laser-track",
+        "Luma a dot's white core must reach, 0-255",
+    ),
+    entry(
+        "laser.core_min",
+        Kind::Integer,
+        "Fewest sampled pixels in a dot's core — fewer is a glint",
+    ),
+    entry(
+        "laser.core_max",
+        Kind::Integer,
+        "Most sampled pixels in a dot's core — more is a lamp",
     ),
     entry(
         "laser.v_min",
         Kind::Integer,
-        "Red chroma (V) a dot pixel must reach, 0-255, 128 = grey",
+        "Red chroma (V) a halo pixel must reach to count as red, 128 = grey",
     ),
     entry(
         "laser.u_max",
         Kind::Integer,
-        "Blue chroma (U) a dot pixel must stay below, 0-255, 128 = grey",
+        "Blue chroma (U) a halo pixel must stay under to count as red, 128 = grey",
     ),
     entry(
-        "laser.min_pixels",
-        Kind::Integer,
-        "Fewest sampled pixels that make a dot — raise if it chases noise",
+        "laser.min_red",
+        Kind::Float,
+        "Share of the halo that must be red, 0-1 — read red= in robotctl laser-track",
     ),
     entry(
-        "laser.max_pixels",
+        "laser.min_contrast",
         Kind::Integer,
-        "Most sampled pixels still a dot — lower if it chases red lamps",
-    ),
-    entry(
-        "laser.radius_px",
-        Kind::Integer,
-        "How far from the brightest hit is still the dot, pixels",
+        "How much redder the halo must be than beyond it — raise if it chases red things",
     ),
     entry(
         "laser.search_hz",
