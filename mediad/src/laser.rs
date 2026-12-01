@@ -56,6 +56,10 @@ const BEYOND: usize = 8;
 /// reports what it has.
 const MAX_CANDIDATES: usize = 1024;
 
+/// How long after the last sighting the detector stays at its tracking rate. Long enough to ride
+/// over a dot that blinks out for a frame or two, short enough that a laser put away stops costing.
+pub const TRACK_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What turns a pixel of the frame the camera delivered into a direction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Geometry {
