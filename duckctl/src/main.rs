@@ -181,6 +181,8 @@ struct Seen {
     address: Address,
     /// Whether this is the extended twin of a robot's legacy advertisement — see [`one_per_robot`].
     extended: bool,
+    /// The name on the robot's label, which only the extended twin carries — see `duck_ble::adv`.
+    first_name: Option<String>,
 }
 
 /// What a device said about its IPv4 address, which is three answers rather than two.
@@ -282,6 +284,35 @@ fn answers_to(reported: &str, wanted: &str) -> bool {
     }
 }
 
+/// The advertised half of a name [`answers_to`] would split, or the whole name when there is one.
+fn advertised_half(reported: &str) -> &str {
+    reported
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once(" ["))
+        .map_or(reported, |(_, advertised)| advertised)
+}
+
+/// The robot a name on its label points at, once it has been renamed: the advertised name of the
+/// one robot whose twin carried `wanted` as its first name.
+///
+/// `born` is `(first name, reported name)` per advertisement that carried one. `None` when the name
+/// is not a first name in range, or when it already answers as an advertised name — a robot never
+/// renamed advertises its first name, and nothing needs translating. Two robots claiming one first
+/// name is `None` too, for [`choose`]'s reason: there is nothing to prefer.
+fn renamed_from(born: &[(String, String)], wanted: &str) -> Option<String> {
+    let mut names: Vec<&str> = born
+        .iter()
+        .filter(|(first, _)| first == wanted)
+        .map(|(_, reported)| advertised_half(reported))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    match names.as_slice() {
+        [name] if *name != wanted => Some((*name).to_owned()),
+        _ => None,
+    }
+}
+
 /// The default PIN, which every robot has until somebody sets one.
 const DEFAULT_PIN: &str = "000000";
 
@@ -337,11 +368,12 @@ impl Target {
     }
 
     /// Is this the device the name points at? Answers the question a listing is read to ask.
-    fn marks(&self, local_name: Option<&str>) -> bool {
-        match (self.wanted(), local_name) {
-            (Some(wanted), Some(reported)) => answers_to(reported, wanted),
-            _ => false,
-        }
+    fn marks(&self, local_name: Option<&str>, first_name: Option<&str>) -> bool {
+        let Some(wanted) = self.wanted() else {
+            return false;
+        };
+        local_name.is_some_and(|reported| answers_to(reported, wanted))
+            || first_name == Some(wanted)
     }
 
     /// What to blame for the name, in a line that points at one device.
@@ -833,8 +865,8 @@ async fn device_list(mut devices: Vec<&Seen>, target: &Target) -> String {
     // holds more devices than that: sorted by identity alone, the one line the reader is looking for
     // lands in "… and 6 more" as often as not, and a marker nobody can see is not an answer.
     devices.sort_by(|a, b| {
-        (!target.marks(a.local_name.as_deref()))
-            .cmp(&!target.marks(b.local_name.as_deref()))
+        (!target.marks(a.local_name.as_deref(), a.first_name.as_deref()))
+            .cmp(&!target.marks(b.local_name.as_deref(), b.first_name.as_deref()))
             .then(a.local_name.is_none().cmp(&b.local_name.is_none()))
             .then(a.identity.cmp(&b.identity))
     });
@@ -845,6 +877,16 @@ async fn device_list(mut devices: Vec<&Seen>, target: &Target) -> String {
         // The leading note, because it is what the line is read for: `scan` is how someone finds the
         // robot to ssh into or point a browser at, and the service count is diagnosis by comparison.
         notes.extend(device.address.note());
+        // The name on its label, when it is not the name it advertises: the one way to recognise a
+        // renamed robot from the QR in hand.
+        if let Some(first) = device.first_name.as_deref().filter(|first| {
+            device
+                .local_name
+                .as_deref()
+                .is_none_or(|name| advertised_half(name) != *first)
+        }) {
+            notes.push(format!("first name {first}"));
+        }
         if device.services > 0 {
             notes.push(format!("{} service(s)", device.services));
         }
@@ -861,7 +903,7 @@ async fn device_list(mut devices: Vec<&Seen>, target: &Target) -> String {
         // The line the reader is looking for, marked. `scan` with a default set is read to answer
         // "is my robot here", and that is otherwise a string comparison done by eye against a list
         // of hex — worse on macOS, where the robot is reported under two names joined together.
-        let mark = if target.marks(device.local_name.as_deref()) {
+        let mark = if target.marks(device.local_name.as_deref(), device.first_name.as_deref()) {
             format!("  ← {}", target.source())
         } else {
             String::new()
@@ -1050,6 +1092,22 @@ async fn missed_the_named_robot(seen: &[Seen], target: &Target) -> String {
     message
 }
 
+/// What to add when nothing answered to a name that is the first name in a setup code held here.
+///
+/// That name is on the robot's label, and a renamed robot advertises its new one. A current robot
+/// pairs the two in its extended twin and the search follows the rename by itself, so reaching this
+/// means a robot on a release from before that, or a scan that never saw the twin — and then the
+/// only way to it is the name it advertises.
+fn first_name_hint(contents: &str, wanted: &str) -> Option<String> {
+    setup_code::by_id(contents, wanted)?;
+    Some(format!(
+        "{wanted} is the first name in a setup code held here — the name on the robot's label. A \
+         renamed robot advertises its new name, and this scan did not see one pair it with \
+         {wanted}. Use the name it advertises, one of those above, and file the code under it \
+         too: `duckctl --name '<new name>' setup-code add`."
+    ))
+}
+
 /// Run one step with a budget, naming it if the budget runs out.
 async fn step<T>(
     what: &str,
@@ -1080,7 +1138,8 @@ struct Cli {
     /// robot found wins.
     ///
     /// The advertised name, which is what `system.info` reports and what `name` below sets: a
-    /// board that has never been renamed answers to its derived default, `duck-7f3a`.
+    /// board that has never been renamed answers to its derived default, `duck-7f3a`. That first
+    /// name, the one on the label, still reaches a renamed robot whose advertisement carries it.
     ///
     /// `export DUCK_ROBOT=duck-c51b` in a shell profile makes that the robot every command talks
     /// to. `DUCK_ROBOT= duckctl …` ignores it for one command.
@@ -1745,7 +1804,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Read once, here, so everything below asks `target` rather than the environment: which robot
     // was chosen and who chose it is one decision, and a second reader of `DUCK_ROBOT` could
     // disagree with the first.
-    let target = Target::new(cli.name.clone(), std::env::var("DUCK_ROBOT").ok());
+    let mut target = Target::new(cli.name.clone(), std::env::var("DUCK_ROBOT").ok());
     let pin = resolve_pin(cli.pin.clone(), std::env::var("DUCK_PIN").ok());
 
     // Local bookkeeping, before anything Bluetooth.
@@ -1835,6 +1894,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // learned this on the other side — a failed `pad pair` lists what the radio saw, because the
     // escape hatch needs an address nobody has otherwise.
     let mut seen: Vec<Seen> = Vec::new();
+    // `(first name, reported name)` for each robot whose twin carried its first name.
+    let mut born: Vec<(String, String)> = Vec::new();
     let deadline = Instant::now() + SCAN_TIME;
 
     loop {
@@ -1846,6 +1907,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // everything known to this scan session rather than only what arrived since the last poll,
         // so the final sweep is the fullest one.
         seen.clear();
+        born.clear();
 
         for peripheral in adapter.peripherals().await? {
             let Some(properties) = peripheral.properties().await? else {
@@ -1877,8 +1939,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let duck = properties.services.contains(&SERVICE_UUID);
             let address = Address::read(&properties, duck);
             let extended = duck && adv::is_extended(&properties.manufacturer_data);
+            let first_name = duck
+                .then(|| adv::first_name_in(&properties.service_data))
+                .flatten();
             if duck {
                 addresses_raw.push((address, name.clone(), address, extended));
+            }
+            if let Some(first) = &first_name {
+                born.push((first.clone(), name.clone()));
             }
             seen.push(Seen {
                 peripheral: peripheral.clone(),
@@ -1888,6 +1956,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 duck,
                 address,
                 extended,
+                first_name,
             });
 
             if list_only {
@@ -1908,6 +1977,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // an explicit name suppresses the tier entirely rather than being merged into it.
                 connected.push((peripheral, name));
             }
+        }
+
+        // A name from the robot's label, for a robot that has since been renamed: from here on the
+        // search is for the name it advertises, which is what every rule below matches on.
+        if let Some(wanted) = target.wanted().map(str::to_owned)
+            && !advertised_raw
+                .iter()
+                .any(|(_, name, ..)| answers_to(name, &wanted))
+            && let Some(advertised) = renamed_from(&born, &wanted)
+        {
+            eprintln!("{wanted} is the first name of {advertised}, which it was renamed to");
+            target.name = Some(advertised);
         }
 
         // Whether the candidate already includes an extended twin, before the collapse hides which
@@ -1941,6 +2022,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(SCAN_POLL).await;
     }
     let _ = adapter.stop_scan().await;
+    // A setup code is filed under the robot's first name, and found by the name it advertises. A
+    // twin that carried both is what links them, so the code is filed under the advertised name
+    // too — what `duckctl name` does after a rename this laptop made, for one made anywhere else.
+    setup_code::alias_renamed(
+        born.iter()
+            .map(|(first, reported)| (first.as_str(), advertised_half(reported))),
+    );
 
     if list_only {
         // Nothing at all is a fault on this machine rather than a report about robots, and
@@ -2023,9 +2111,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (peripheral, name) = match choose(found, &target) {
         Ok(chosen) => chosen,
         Err(why) if missed => {
-            return Err(
-                format!("{why}\n\n{}", missed_the_named_robot(&seen, &target).await).into(),
-            );
+            let label = target
+                .wanted()
+                .and_then(|wanted| first_name_hint(&setup_code::read(), wanted))
+                .map(|hint| format!("\n\n{hint}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "{why}{label}\n\n{}",
+                missed_the_named_robot(&seen, &target).await
+            )
+            .into());
         }
         Err(why) => return Err(why.into()),
     };
@@ -3467,6 +3562,41 @@ mod tests {
         assert!(!answers_to("duck-c51b", "duck-ffff"));
     }
 
+    /// The name on a renamed robot's label finds it, through the first name its twin carries.
+    #[test]
+    fn the_name_on_the_label_finds_the_renamed_robot() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        let born = pairs(&[("duck-7bf7", "First!"), ("duck-511a", "duck-511a")]);
+        assert_eq!(renamed_from(&born, "duck-7bf7").as_deref(), Some("First!"));
+        // Never renamed: the name already answers, and there is nothing to translate.
+        assert_eq!(renamed_from(&born, "duck-511a"), None);
+        assert_eq!(renamed_from(&born, "duck-0000"), None);
+        // The macOS composite and the plain name are one robot.
+        let mac = pairs(&[
+            ("duck-7bf7", "radxa-zero3 [First!]"),
+            ("duck-7bf7", "First!"),
+        ]);
+        assert_eq!(renamed_from(&mac, "duck-7bf7").as_deref(), Some("First!"));
+        // Two robots claiming one first name: nothing to prefer.
+        let two = pairs(&[("duck-7bf7", "First!"), ("duck-7bf7", "Second")]);
+        assert_eq!(renamed_from(&two, "duck-7bf7"), None);
+    }
+
+    /// Nothing answered to a name in a setup code held here: say it is the label's, and what to do.
+    #[test]
+    fn a_label_name_nothing_answers_to_is_explained() {
+        let code =
+            setup_code::SetupCode::parse(&format!("md1:duck-7bf7:{}", "ab".repeat(32))).unwrap();
+        let file = setup_code::with("", &code, &["duck-7bf7"]);
+        let hint = first_name_hint(&file, "duck-7bf7").unwrap();
+        assert!(hint.contains("setup-code add"), "{hint}");
+        assert_eq!(first_name_hint(&file, "duck-0000"), None);
+    }
+
     /// The case that made `--name` unusable: the exact string a person types is *neither* of the
     /// names macOS reported, so `wifi status` failed against a robot the same message listed.
     #[test]
@@ -3875,18 +4005,22 @@ mod tests {
     fn a_listing_marks_the_robot_the_default_names() {
         let target = Target::new(None, Some("duck-c51b".to_owned()));
 
-        assert!(target.marks(Some("duck-c51b")));
+        assert!(target.marks(Some("duck-c51b"), None));
         assert!(
-            target.marks(Some("radxa-zero3 [duck-c51b]")),
+            target.marks(Some("radxa-zero3 [duck-c51b]"), None),
             "the macOS pair"
         );
-        assert!(!target.marks(Some("duck-ffff")));
+        assert!(!target.marks(Some("duck-ffff"), None));
         assert!(
-            !target.marks(None),
+            target.marks(Some("First!"), Some("duck-c51b")),
+            "renamed, and the twin carried the first name"
+        );
+        assert!(
+            !target.marks(None, None),
             "an unnamed device is not the named one"
         );
         assert!(
-            !Target::new(None, None).marks(Some("duck-c51b")),
+            !Target::new(None, None).marks(Some("duck-c51b"), Some("duck-c51b")),
             "with no default there is nothing to mark"
         );
     }

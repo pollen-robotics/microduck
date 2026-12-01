@@ -193,6 +193,11 @@ A robot that has never been renamed calls itself `duck-` plus four characters de
 serial, so `duck-c51b`. Either half of a robot reported under two names at once — macOS shows
 `radxa-zero3 [duck-c51b]` — works as `--name`.
 
+That first name is the one on the robot's label, and it keeps working as `--name` after a rename:
+`scan` lists the robot as `First! … first name duck-7bf7`, and `--name duck-7bf7` reaches it. The
+robot needs a daemon newer than 0.23.1 for this. If `scan` shows no `first name` on a renamed robot,
+use the name it advertises.
+
 A robot that scanned as `duck-c51b` and then, after one connection, only as `radxa-zero3` is on a
 release that gave its name to the advertisement but not to the adapter, and the client cached the
 adapter's. Update the robot. That does not clear what the client already cached, so clear it too:
@@ -292,11 +297,19 @@ terminal app, and a refusal stays refused until it is allowed in System Settings
 Security › Camera.
 
 `duckctl ssh` needs no code, since the address comes from the advertisement — so a robot already on
-a network is where to copy it from. The text under the QR works too, label serial and all. Given
-`--name` (or `DUCK_ROBOT`) that differs from the id in the code, `add` files it under both, and
-`duckctl name` files it under the new name; `setup-code list` shows what is held and `setup-code
-remove <name>` forgets one. The file is `~/.config/duckctl/setup-codes`, mode `0600`, and it is a
-credential: whoever copies it can talk to the robot.
+a network is where to copy it from. The text under the QR works too, label serial and all.
+
+The code is stored under the robot's first name, the one on its label. A renamed robot is still
+found by that name, and the code is filed under its new name the first time a scan sees it — on
+a daemon newer than 0.23.1. On an older robot, file the code under its new name yourself:
+
+```bash
+duckctl --name 'First!' setup-code add
+```
+
+`setup-code list` shows what is held and `setup-code remove <name>` forgets one. The file is
+`~/.config/duckctl/setup-codes`, mode `0600`, and it is a credential: whoever copies it can talk to
+the robot.
 
 A wrong key is a silence, not a refusal — the robot drops the link — so a stale code shows up as a
 failed handshake that names both causes: the wrong code, or a robot with no code at all.

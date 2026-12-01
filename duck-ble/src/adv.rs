@@ -40,6 +40,21 @@
 //!
 //! [`EXTENDED_MARK`] after the address is how it tells. The extended advertisement has no 31-byte
 //! budget, so the byte costs nothing there, and the legacy payload is unchanged.
+//!
+//! ## The extended twin also carries the robot's first name
+//!
+//! A robot advertises the name it was given, and its label carries the one it was born with
+//! (`duck-7bf7`) — the id in its setup code. Once it is renamed the two differ, and a client
+//! holding the label could not tell which robot in range it belongs to. So the twin carries the
+//! first name too, as service data under [`crate::gatt::SERVICE_UUID`]: [`first_name_data`] and
+//! [`first_name_in`].
+//!
+//! **Only the twin**, because the legacy advertisement has 2 bytes left and a new field costs at
+//! least 3, and the address field cannot grow without every client already installed losing the
+//! address — [`address_in`] reads four bytes or five, nothing else. A separate field in the twin is
+//! one those clients never look at. What that costs: a busy robot broadcasts no twin, and a central
+//! that does not scan extended advertising never sees the first name. Both still have the
+//! advertised name.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -121,8 +136,40 @@ pub fn has_address_field(manufacturer_data: &HashMap<u16, Vec<u8>>) -> bool {
     address_bytes(manufacturer_data).is_some()
 }
 
+/// The robot's first name as it goes into the twin's service data — see this module's docs.
+pub fn first_name_data(first_name: &str) -> HashMap<uuid::Uuid, Vec<u8>> {
+    HashMap::from([(crate::gatt::SERVICE_UUID, first_name.as_bytes().to_vec())])
+}
+
+/// The first name a scan reported, if the advertisement carried one.
+///
+/// Held to the bounds `btd` puts on the id it binds — ASCII, no whitespace, 1 to 128 bytes — so a
+/// name this returns is one a setup code could carry.
+pub fn first_name_in(service_data: &HashMap<uuid::Uuid, Vec<u8>>) -> Option<String> {
+    let name = std::str::from_utf8(service_data.get(&crate::gatt::SERVICE_UUID)?).ok()?;
+    let valid = (1..=128).contains(&name.len())
+        && name.is_ascii()
+        && !name.contains(|c: char| c.is_whitespace() || c.is_control());
+    valid.then(|| name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_first_name_survives_the_twin() {
+        use super::*;
+        assert_eq!(
+            first_name_in(&first_name_data("duck-7bf7")).as_deref(),
+            Some("duck-7bf7")
+        );
+        assert_eq!(first_name_in(&HashMap::new()), None);
+        for bad in ["", "duck 7bf7", "dück", "duck\n"] {
+            assert_eq!(first_name_in(&first_name_data(bad)), None, "{bad:?}");
+        }
+        let other = HashMap::from([(crate::gatt::RPC_UUID, b"duck-7bf7".to_vec())]);
+        assert_eq!(first_name_in(&other), None, "another service's data");
+    }
+
     #[test]
     fn a_busy_broadcast_keeps_its_address_but_is_never_a_connectable_twin() {
         use super::*;
