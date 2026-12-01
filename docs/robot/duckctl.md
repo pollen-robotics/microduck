@@ -474,8 +474,9 @@ MD-7K3Q9X
 ```
 
 It reads the robot's health, services, software and wifi status, whether its Hugging Face account
-is signed in (never which account), its vet book, and the `robotd` log plus that of any service
-not simply running, and sends them with your note to the microduck reports drop box
+is signed in (never which account), its vet book, its policies, mode and gamepads, the log of
+every installed daemon, and `robotd`'s log from the boot before (what it said before a crash or a
+reboot), and sends them with your note to the microduck reports drop box
 ([`pollen-robotics/microduck-reports`](https://huggingface.co/spaces/pollen-robotics/microduck-reports)),
 which keeps them private to the team. It is the same report the app's **Get help** sends, so the
 README there describes both. A part the robot cannot answer goes into the report as an error

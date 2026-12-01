@@ -30,6 +30,12 @@ nothing matches, say so and stop: do not guess at a report.
   the board or hardware, not the release**, so updating or rolling back cannot fix it.
 - Read the logs against the code that printed them: grep this repo for a line's text to find
   what it means and what leads to it. `-- … --` lines are the robot's own markers (a restart).
+- `robot.policies` says what each slot runs and whether a load failed and fell back; with
+  `robot.mode` (walk or roller), it is the first thing to check when the symptom is about how the
+  robot moves, before blaming a motor.
+- `logs_previous_boot.robotd` is what `robotd` said before the last restart. If the person
+  mentions the robot stopping, rebooting or going limp, the cause is more likely there than in
+  `logs`, which starts after it.
 - `errors` lists calls that failed. A failure is a finding too (a daemon down, a robot too old
   for a method).
 - Check versions (`greeting`, `services[].identity`, `os_status`) against what the docs and the

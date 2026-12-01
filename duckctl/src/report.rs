@@ -3,7 +3,8 @@
 //!
 //! **The same report the phone app sends** (`microduck-app/src/robot/report.ts`), field for field,
 //! so the team reads one shape whichever way it came: `kind` and `version`, a `source`, the
-//! person's `user_note`, one key under `robot` per call, `logs` by unit, and `errors` for every
+//! person's `user_note`, one key under `robot` per call, `logs` by unit (and `robotd`'s from the
+//! boot before, under `logs_previous_boot`), and `errors` for every
 //! call that failed — written down rather than failing the report, because a robot that cannot
 //! answer half of these is the robot somebody wants help with. The drop box's README
 //! (huggingface.co/spaces/pollen-robotics/microduck-reports) describes the shape.
@@ -29,8 +30,11 @@ use super::{REPLY_TIMEOUT, SLOW_REPLY_TIMEOUT, Waited, next_chunk, open_line, se
 /// `DUCK_REPORTS_URL` points it elsewhere, for trying a change to the Space locally.
 pub const REPORTS_URL: &str = "https://pollen-robotics-microduck-reports.hf.space/report";
 
-/// Per unit, as the app reads. Enough to see a restart loop, and far under the drop box's limit.
+/// Per unit, as the app reads: `robotd` and anything not simply running get the long tail, enough
+/// to see a restart loop; a daemon that is running gets the short one. The robot caps each answer
+/// at `MAX_LOG_BYTES` too, so even every unit at its cap stays under the drop box's 1 MB.
 const LOG_LINES: u32 = 200;
+const QUIET_LOG_LINES: u32 = 100;
 
 /// One open, authenticated link, and the next request id on it.
 pub struct Link<'a, S> {
@@ -117,7 +121,7 @@ where
     let mut robot = serde_json::Map::new();
     let mut errors = serde_json::Map::new();
 
-    let calls: [(&str, &str, &str, Value); 8] = [
+    let calls: [(&str, &str, &str, Value); 11] = [
         (
             "greeting",
             "saying hello",
@@ -166,6 +170,21 @@ where
             method::ROBOT_VETBOOK,
             json!({}),
         ),
+        // "It walks wrong" starts here: which policy is in each slot, whether a load failed, and
+        // walk or roller.
+        (
+            "policies",
+            "checking its policies",
+            method::ROBOT_POLICIES,
+            json!({}),
+        ),
+        ("mode", "checking its mode", method::ROBOT_MODE, json!({})),
+        (
+            "pads",
+            "checking its gamepads",
+            method::PAD_STATUS,
+            json!({}),
+        ),
     ];
     for (key, what, method, params) in calls {
         eprintln!("· {what}");
@@ -181,25 +200,22 @@ where
     redact(&mut robot);
 
     let mut logs = serde_json::Map::new();
-    for unit in units_to_read(robot.get("services")) {
+    for (unit, lines) in log_plan(robot.get("services")) {
         eprintln!("· reading the {unit} log");
-        let params = json!({ "unit": unit, "lines": LOG_LINES, "boot": 0 });
-        match link
-            .call(method::SYSTEM_LOGS, params, SLOW_REPLY_TIMEOUT)
-            .await
-        {
-            Ok(result) => {
-                let name = result["unit"].as_str().unwrap_or(&unit).to_owned();
-                logs.insert(
-                    name,
-                    json!({ "lines": result["lines"], "truncated": result["truncated"] }),
-                );
-            }
-            Err(e) => {
-                errors.insert(format!("logs:{unit}"), e.into());
-            }
-        }
+        read_log(link, &unit, lines, 0, &mut logs, &mut errors).await;
     }
+    // What robotd said before a crash, a brown-out or a reboot, which this boot's log starts after.
+    let mut logs_previous_boot = serde_json::Map::new();
+    eprintln!("· reading the log from before its last restart");
+    read_log(
+        link,
+        "robotd",
+        LOG_LINES,
+        -1,
+        &mut logs_previous_boot,
+        &mut errors,
+    )
+    .await;
 
     json!({
         "kind": "microduck-report",
@@ -213,24 +229,67 @@ where
         "user_note": note.trim(),
         "robot": robot,
         "logs": logs,
+        "logs_previous_boot": logs_previous_boot,
         "errors": errors,
     })
 }
 
-/// `robotd` always; then any service that is not simply running, since a unit stuck restarting is
-/// usually the story. Absent units are not installed, so there is no log to ask for.
-fn units_to_read(services: Option<&Value>) -> Vec<String> {
-    let mut units = vec!["robotd".to_owned()];
+/// One unit's journal into `into`, keyed by the unit the robot resolved; a failure into `errors`.
+async fn read_log<S>(
+    link: &mut Link<'_, S>,
+    unit: &str,
+    lines: u32,
+    boot: i32,
+    into: &mut serde_json::Map<String, Value>,
+    errors: &mut serde_json::Map<String, Value>,
+) where
+    S: futures::Stream<Item = btleplug::api::ValueNotification> + Unpin,
+{
+    let params = json!({ "unit": unit, "lines": lines, "boot": boot });
+    match link
+        .call(method::SYSTEM_LOGS, params, SLOW_REPLY_TIMEOUT)
+        .await
+    {
+        Ok(result) => {
+            let name = result["unit"].as_str().unwrap_or(unit).to_owned();
+            into.insert(
+                name,
+                json!({ "lines": result["lines"], "truncated": result["truncated"] }),
+            );
+        }
+        Err(e) => {
+            let key = if boot == 0 {
+                "logs"
+            } else {
+                "logs_previous_boot"
+            };
+            errors.insert(format!("{key}:{unit}"), e.into());
+        }
+    }
+}
+
+/// Which logs, and how much of each: `robotd` first, then every installed daemon — the long tail
+/// for one not simply running, since a unit stuck restarting is usually the story, and the short
+/// one for the rest, since a daemon can run and still be the problem (a gamepad that will not
+/// drive is `padd`, up and unhappy). Absent units are not installed: there is no log to ask for.
+fn log_plan(services: Option<&Value>) -> Vec<(String, u32)> {
+    let mut plan = vec![("robotd".to_owned(), LOG_LINES)];
     for service in services.and_then(Value::as_array).into_iter().flatten() {
         let (Some(unit), Some(state)) = (service["unit"].as_str(), service["state"].as_str())
         else {
             continue;
         };
-        if state != "active" && state != "absent" && !units.iter().any(|u| u == unit) {
-            units.push(unit.to_owned());
+        if state == "absent" || plan.iter().any(|(u, _)| u == unit) {
+            continue;
         }
+        let lines = if state == "active" {
+            QUIET_LOG_LINES
+        } else {
+            LOG_LINES
+        };
+        plan.push((unit.to_owned(), lines));
     }
-    units
+    plan
 }
 
 /// Takes out what the report has no use for and the person did not mean to send.
@@ -308,7 +367,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_robotd_and_every_unit_not_simply_running() {
+    fn reads_every_installed_unit_longest_where_not_simply_running() {
         let services = json!([
             { "unit": "robotd", "state": "active" },
             { "unit": "mediad", "state": "restarting" },
@@ -316,8 +375,17 @@ mod tests {
             { "unit": "padd", "state": "absent" },
             { "unit": "configd", "state": "active" },
         ]);
-        assert_eq!(units_to_read(Some(&services)), ["robotd", "mediad", "tofd"]);
-        assert_eq!(units_to_read(None), ["robotd"]);
+        let plan = |s| {
+            log_plan(s)
+                .into_iter()
+                .map(|(u, n)| format!("{u}:{n}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            plan(Some(&services)),
+            ["robotd:200", "mediad:200", "tofd:200", "configd:100"]
+        );
+        assert_eq!(plan(None), ["robotd:200"]);
     }
 
     #[test]
