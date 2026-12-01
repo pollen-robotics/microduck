@@ -14,13 +14,21 @@ kept 2 of 2 detections at 95% box overlap against the float model on the desk.
 [`pollen-robotics/microduck-duck-detector`](https://huggingface.co/pollen-robotics/microduck-duck-detector)
 — `duck_detect.rknn` for the NPU and `duck_detect.onnx` for the CPU fallback, at the repo root under
 fixed names, one tag per run. Nothing in this repository carries the weights: `mediad` reads them
-from `/opt/robot/detector/current`, and what fills that is
+from `/opt/robot/detector/duck/current` (`/opt/robot/detector/current` until 2026-11, when a second
+detector arrived and the seeder moved the set under `duck/`), and what fills that is
 
 | | |
 |---|---|
 | `scripts/seed-detector.sh` | run by the release's postinstall hook; installs the pin in `[workspace.metadata.detector]` on a board that has nothing, and never touches a set it did not install |
-| `robotctl duck-detector check` | what is installed against what the repo offers |
-| `sudo robotctl duck-detector update [--version <tag>]` | installs a revision and restarts `mediad` onto it |
+| `robotctl detector check` | what is installed against what the repo offers |
+| `sudo robotctl detector update [--version <tag>]` | installs a revision and restarts `mediad` onto it |
+
+**A person detector joined it in 2026-11**: Ultralytics' COCO `yolo11n` with its head cut to the
+person class, so its output is this model's `[1, 5, N]` and the same code runs it
+(`pollen-robotics/microduck-person-detector`, made by `scripts/person_onnx.py` in `duck_detector`).
+~22 ms a look on the NPU, like the duck's; 97% of the float model's people kept after INT8 on 1,181
+of a duck's own frames. Not seeded — `sudo robotctl detector update person` — and it calls a
+distant duck a person, which is why `[follow]` runs both. `robotd_params::DETECTORS` is the list.
 
 It is `seed-policies.sh` and `robotctl policy check/update` with a different root and a fixed file
 list, served by the same `updaterd` calls (`detector.check`, `detector.install`), and
