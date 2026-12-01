@@ -250,6 +250,46 @@ The camera and the drive controls are on WebRTC and nothing else, so a robot wit
 has no console. Join it to one over the radio first — `duckctl wifi connect` below needs no network
 of its own.
 
+## Recording video and sound
+
+```bash
+duckctl record clip.mp4
+```
+
+Ctrl-C stops it, and the file is written. To stop after a set time:
+
+```bash
+duckctl record clip.mp4 --duration 30
+```
+
+`.mp4` plays anywhere, QuickTime included. `.mkv` is the same recording with Opus audio. While it
+runs, the recording is in `clip.mp4.part.mkv`, which plays as it stands if anything goes wrong
+before the end.
+
+It needs the setup code, like `open`, and GStreamer on this machine:
+
+```bash
+brew install gstreamer
+```
+
+On Linux, GStreamer's `-good`, `-bad` and `libav` plugins, and gst-plugins-rs's `webrtc` plugin
+for `webrtcsrc`, which not every distribution packages. `duckctl record` names whatever is missing
+before it looks for the robot.
+
+The sound is read over ssh, so it also needs the ssh access `duckctl ssh` needs, with the same
+`--user` and `DUCK_BOARD_USER`. Without it, record the picture alone:
+
+```bash
+duckctl record clip.mp4 --no-audio
+```
+
+`--audio-device` picks another ALSA capture device than `default`, which is the face microphone
+on a beta board. If the sound is out of step with the picture, `--av-offset 120` moves it 120 ms
+later and `--av-offset -120` earlier.
+
+How the two tracks get there and are lined up:
+[`record.rs`](../../duckctl/src/record.rs)'s module comment.
+
 ## Always the same robot
 
 Put the name in the environment instead of on every command line:
