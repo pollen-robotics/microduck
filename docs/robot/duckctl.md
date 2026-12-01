@@ -276,8 +276,8 @@ On Linux, GStreamer's `-good`, `-bad` and `libav` plugins, and gst-plugins-rs's 
 for `webrtcsrc`, which not every distribution packages. `duckctl record` names whatever is missing
 before it looks for the robot.
 
-The sound is read over ssh, so it also needs the ssh access `duckctl ssh` needs, with the same
-`--user` and `DUCK_BOARD_USER`. Without it, record the picture alone:
+The sound is read over ssh, so it also needs the ssh access `duckctl ssh` needs. Without it,
+record the picture alone:
 
 ```bash
 duckctl record clip.mp4 --no-audio
