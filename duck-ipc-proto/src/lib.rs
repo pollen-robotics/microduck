@@ -685,22 +685,31 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `deny_unknown_fields` on `SkillParams`, which names it — rather than seeing a seated skill
 /// silently stored as standing.
 ///
-/// # v70 — more than one detector, and following what they see
+/// # v70 — the chorale beacon carries its performance
+///
+/// [`ChoraleBeacon`] grew [`ChoraleBeacon::conductor`], [`ChoraleBeacon::round`] and
+/// [`ChoraleBeacon::timed`], and every singing duck — not only the conductor — now advertises one.
+/// The over-the-air layout changed with it, under a new tag (`0xC1`): **a duck on v69 or older does
+/// not hear a v70 duck, nor the reverse,** so every duck that should sing together needs this
+/// release. On the socket the new fields default when absent, so `btd` and `robotd` — which ship
+/// together — tolerate each other either way.
+///
+/// # v71 — more than one detector, and following what they see
 ///
 /// The detector stops being only the duck's. `robotd_params::DETECTORS` names each one (`duck`,
 /// `person`) and the Hub repo it comes from, and every place that said "the duck detector" now
 /// takes a name:
 ///
 /// - [`DetectorSelect`] on [`method::DETECTOR_CHECK`] and [`DetectorInstallParams::detector`] on
-///   [`method::DETECTOR_INSTALL`]: which detector. Absent is `duck`, so a v69 client asks what it
-///   always asked. A v70 client naming one to a v69 `updaterd` is refused for the unknown field.
+///   [`method::DETECTOR_INSTALL`]: which detector. Absent is `duck`, so a v70 client asks what it
+///   always asked. A v71 client naming one to a v70 `updaterd` is refused for the unknown field.
 /// - [`method::MEDIA_DETECT`]: the laser's local subscription, for the neural detectors — one
 ///   [`ObjectsSeen`] per look, each object labelled and carrying the camera rays of its box's
 ///   centre and foot. Its client is `robotd`'s follower; an older `mediad` refuses the method.
 /// - `label` on each box of `media.detections`, the console's overlay: additive.
 /// - [`RobotState::follow`]: what the follower sees and does while it is on (`[follow]`). Absent
 ///   otherwise.
-pub const API_VERSION: u32 = 70;
+pub const API_VERSION: u32 = 71;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -897,7 +906,7 @@ pub mod method {
     /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
     /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
     /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s follower.
-    /// Params are [`super::DetectParams`]. (v70)
+    /// Params are [`super::DetectParams`]. (v71)
     pub const MEDIA_DETECT: &str = "media.detect";
     /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
     /// anything was found.
@@ -2284,7 +2293,7 @@ impl Call {
             method::POLICY_INSTALL => Call::PolicyInstall(decode(params)?),
             method::POLICY_FETCH => Call::PolicyFetch(decode(params)?),
             method::POLICY_SEARCH => Call::PolicySearch(decode(params)?),
-            // Both optional throughout, so an absent `params` is the v69 call: the duck.
+            // Both optional throughout, so an absent `params` is the v70 call: the duck.
             method::DETECTOR_CHECK => {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::DetectorCheck(decode(params.or(Some(&empty)))?)
@@ -3610,7 +3619,7 @@ pub struct BallSeen {
     pub took_ms: f64,
 }
 
-/// [`method::MEDIA_DETECT`]'s params: which detectors, and how often to look. (v70)
+/// [`method::MEDIA_DETECT`]'s params: which detectors, and how often to look. (v71)
 ///
 /// What counts as a detection — each model's confidence threshold — is not here: it belongs to
 /// the model, and `mediad` reads it from that detector's own section (`[duck_detector]`,
@@ -3636,7 +3645,7 @@ impl Default for DetectParams {
     }
 }
 
-/// One thing a detector found, in [`ObjectsSeen`]. (v70)
+/// One thing a detector found, in [`ObjectsSeen`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeenObject {
@@ -3658,7 +3667,7 @@ pub struct SeenObject {
     pub clipped: bool,
 }
 
-/// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v70)
+/// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ObjectsSeen {
@@ -3676,7 +3685,7 @@ pub struct ObjectsSeen {
     pub took_ms: f64,
 }
 
-/// What the follower sees and does, in [`RobotState::follow`]. (v70)
+/// What the follower sees and does, in [`RobotState::follow`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FollowState {
@@ -3937,7 +3946,7 @@ pub struct PolicyInstallParams {
     pub version: Option<String>,
 }
 
-/// Which detector, for [`Call::DetectorCheck`]. (v70)
+/// Which detector, for [`Call::DetectorCheck`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DetectorSelect {
@@ -3953,7 +3962,7 @@ pub struct DetectorSelect {
 pub struct DetectorInstallParams {
     /// A revision in the detector's repo — a tag like `v2`. Absent means the newest version tag.
     pub version: Option<String>,
-    /// Which detector, as [`DetectorSelect::detector`]. Absent is `duck`. (v70)
+    /// Which detector, as [`DetectorSelect::detector`]. Absent is `duck`. (v71)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
 }
@@ -3988,7 +3997,7 @@ pub struct PolicyInstallResult {
     /// What was live before, when it was something else. Absent when nothing changed — and on a
     /// first install, which `first` says.
     pub previous: Option<String>,
-    /// Nothing was installed before this: a detector fetched for the first time. (v70)
+    /// Nothing was installed before this: a detector fetched for the first time. (v71)
     #[serde(default, skip_serializing_if = "not")]
     pub first: bool,
     /// Whether `robotd` picked the new set up. False means the files are in place and the robot
@@ -5477,7 +5486,7 @@ pub struct RobotState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soccer: Option<SoccerState>,
     /// What the follower sees and does, while `[follow]` is on. Absent otherwise — see
-    /// [`FollowState`]. (v70)
+    /// [`FollowState`]. (v71)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowState>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
@@ -6961,8 +6970,29 @@ pub struct ChoraleBeacon {
     /// conductor's byte, everyone merged the two into one duck, and it dropped the conductor's
     /// beacons as its own reflection and could never join.
     pub id: u16,
+    /// Whose performance this is: the conducting duck's [`ChoraleBeacon::id`]. Equal to `id` on the
+    /// conductor's own beacon; meaningless on an idle one.
+    ///
+    /// **Every singing duck says which performance it is in**, not just the conductor. That is what
+    /// makes a chorale converge on a radio where discovery is slow and one-sided: a duck that has
+    /// not yet found the conductor still finds *somebody* singing, and learns from them what is
+    /// being sung, by whom, and where the beat is. Two performances in one room meet as soon as any
+    /// duck of one hears any duck of the other, and the lower conductor id is the one that stays.
+    #[serde(default)]
+    pub conductor: u16,
+    /// Which of the conductor's performances: bumped every time it starts a piece, wrapping.
+    ///
+    /// What tells "the conductor has moved on to the next piece" (or was restarted) from a duck still
+    /// relaying the last one — the beat counter going backwards could not, once followers relay it.
+    #[serde(default)]
+    pub round: u8,
+    /// Whether [`ChoraleBeacon::beat`] is a beat. Always on the conductor's beacon; on a follower's
+    /// only once its phase lock has settled, because a relayed beat is only as good as the lock
+    /// that produced it.
+    #[serde(default)]
+    pub timed: bool,
     /// Who is singing, in seating order — `(register, id)` per duck. Empty from a duck that is only
-    /// listening.
+    /// listening. A follower relays the roster it last had from its performance.
     ///
     /// **This is what stops two ducks singing each other's part.** Seating depends on join order
     /// (`sounds::chorale::seat`), so a duck that seats itself from whatever it happened to hear
@@ -6970,8 +7000,8 @@ pub struct ChoraleBeacon {
     /// keeps the roster and broadcasts it; everyone else replays `seat_all` over it. One source of
     /// truth, which is what a conductor is for.
     ///
-    /// There is room: the controller reports a 251-byte advertising budget and a full quartet's
-    /// roster is eight bytes.
+    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 22 at
+    /// most — or BlueZ switches the instance to extended PDUs, which a legacy scanner cannot see.
     pub roster: Vec<(u8, u16)>,
 }
 
@@ -6996,7 +7026,14 @@ impl ChoraleBeacon {
     /// The advertisement's service UUID already says "this is a duck", so this only has to separate
     /// *this* payload from the address field the other advertising instance carries — a scanner
     /// reading four bytes of IPv4 as a beacon would hear a beat in `192.168.1.42`.
-    pub const TAG: u8 = 0xC0;
+    ///
+    /// `0xC1` since the beacon grew a conductor, a round and the `timed` flag. The first layout was
+    /// `0xC0`; a duck running it reads this as somebody else's advertisement and ignores it, which
+    /// is the right failure for two ducks that cannot sing together.
+    pub const TAG: u8 = 0xC1;
+
+    /// The flag in the roster-count byte that carries [`ChoraleBeacon::timed`].
+    const TIMED: u8 = 0x80;
 
     /// Quantise a pitch centre into [`ChoraleBeacon::register`].
     pub fn quantise_register(pitch_center_hz: f64) -> u8 {
@@ -7023,13 +7060,16 @@ impl ChoraleBeacon {
     /// hardware, this and the roster guard in `robotd`'s chorale are the two places that cap it.
     pub const MAX_ROSTER: usize = 4;
 
-    /// The manufacturer-data payload: tag, the fixed fields, then the roster length and its
-    /// entries. Ids are big-endian u16 — see [`ChoraleBeacon::id`] for why they grew.
+    /// The manufacturer-data payload: tag, the fixed fields, then the roster length (with the
+    /// `timed` flag in its top bit) and its entries. Ids are big-endian u16 — see
+    /// [`ChoraleBeacon::id`] for why they grew.
     pub fn to_bytes(&self) -> Vec<u8> {
         let roster = &self.roster[..self.roster.len().min(Self::MAX_ROSTER)];
         let mut bytes = vec![Self::TAG, self.piece, self.beat, self.register];
         bytes.extend(self.id.to_be_bytes());
-        bytes.push(roster.len() as u8);
+        bytes.extend(self.conductor.to_be_bytes());
+        bytes.push(self.round);
+        bytes.push(roster.len() as u8 | if self.timed { Self::TIMED } else { 0 });
         for (register, id) in roster {
             bytes.push(*register);
             bytes.extend(id.to_be_bytes());
@@ -7052,13 +7092,17 @@ impl ChoraleBeacon {
             register,
             id_hi,
             id_lo,
+            conductor_hi,
+            conductor_lo,
+            round,
             count,
             rest @ ..,
         ] = bytes
         else {
             return None;
         };
-        let count = usize::from(*count);
+        let timed = count & Self::TIMED != 0;
+        let count = usize::from(count & !Self::TIMED);
         if count > Self::MAX_ROSTER || rest.len() != count * 3 {
             return None;
         }
@@ -7067,6 +7111,9 @@ impl ChoraleBeacon {
             beat: *beat,
             register: *register,
             id: u16::from_be_bytes([*id_hi, *id_lo]),
+            conductor: u16::from_be_bytes([*conductor_hi, *conductor_lo]),
+            round: *round,
+            timed,
             roster: rest
                 .as_chunks::<3>()
                 .0
@@ -8316,13 +8363,36 @@ mod tests {
             beat: 217,
             register: 56,
             id: 0x9F,
+            conductor: 0x02,
+            round: 201,
+            timed: true,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71)],
         };
         let bytes = beacon.to_bytes();
         assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(beacon.clone()));
         assert!(beacon.singing());
-        // A trio's beacon is a dozen bytes — nowhere near even a legacy advertisement's budget.
-        assert!(bytes.len() <= 20, "{} bytes: {bytes:?}", bytes.len());
+        // A full quartet stays a legacy advertisement: 22 bytes of payload, plus the AD header
+        // (length, type, company id) and room for BlueZ's flags field, inside 31.
+        let quartet = ChoraleBeacon {
+            roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71), (90, 0xFFFF)],
+            ..beacon.clone()
+        };
+        let quartet_bytes = quartet.to_bytes();
+        assert_eq!(ChoraleBeacon::from_bytes(&quartet_bytes), Some(quartet));
+        assert!(
+            quartet_bytes.len() + 4 + 3 <= 31,
+            "{} bytes: {quartet_bytes:?}",
+            quartet_bytes.len()
+        );
+        // The flag is not the count: an untimed relay round-trips as untimed.
+        let untimed = ChoraleBeacon {
+            timed: false,
+            ..beacon.clone()
+        };
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&untimed.to_bytes()),
+            Some(untimed)
+        );
 
         // Idle: willing, but nothing under way, and nobody seated. What a duck waiting for company
         // advertises.
@@ -8361,6 +8431,9 @@ mod tests {
             beat: 0,
             register: 56,
             id: 1,
+            conductor: 1,
+            round: 0,
+            timed: true,
             roster: vec![(56, 1), (140, 2)],
         };
         let bytes = good.to_bytes();
@@ -8371,8 +8444,9 @@ mod tests {
         long.push(0);
         assert_eq!(ChoraleBeacon::from_bytes(&long), None);
         let mut lying = bytes.clone();
-        // The count byte sits after tag, piece, beat, register and the two id bytes.
-        lying[6] = 4;
+        // The count byte sits after tag, piece, beat, register, the two id bytes, the two
+        // conductor bytes and the round.
+        lying[9] = 4;
         assert_eq!(ChoraleBeacon::from_bytes(&lying), None);
         // More ducks than there are parts is not a chorale.
         let crowd = ChoraleBeacon {
@@ -8399,6 +8473,12 @@ mod tests {
             );
         }
         assert_eq!(ChoraleBeacon::from_bytes(&[0x00, 1, 2, 3, 4, 0]), None);
+        // The first layout — tag `0xC0`, no conductor or round — is not this beacon. A duck on an
+        // older release is somebody else's advertisement, not a performance to join.
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&[0xC0, 1, 5, 56, 0x12, 0x34, 1, 56, 0x12, 0x34]),
+            None
+        );
     }
 
     /// The register byte has to be fine enough to cast from and wide enough for every duck, or two
@@ -8411,6 +8491,9 @@ mod tests {
                 beat: 0,
                 register: ChoraleBeacon::quantise_register(hz),
                 id: 0,
+                conductor: 0,
+                round: 0,
+                timed: false,
                 roster: Vec::new(),
             }
             .pitch_center_hz()
@@ -8469,7 +8552,7 @@ mod tests {
 
     /// Soccer mode is absent from `robot.mode` and `robot.state` while it is off, so an older
     /// client reads the frames it always did, and `{"active": true}` is manual soccer.
-    /// A v69 client's `detector.*` — no params at all, or only a version — still decodes, and
+    /// A v70 client's `detector.*` — no params at all, or only a version — still decodes, and
     /// means the duck: naming a detector is the only new thing on the wire.
     #[test]
     fn detector_calls_without_a_name_are_the_duck() {
