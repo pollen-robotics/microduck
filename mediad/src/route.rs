@@ -183,7 +183,7 @@ fn permits(call: &proto::Call) -> bool {
 
         // The detector's set, the same way. Installing one restarts *this* daemon, which ends the
         // session that asked — the answer is sent before the restart, and the peer reconnects.
-        DetectorCheck | DetectorInstall(_) => true,
+        DetectorCheck(_) | DetectorInstall(_) => true,
 
         // ── the account, permitted, and this one is worth reading ────────────
         //
@@ -606,8 +606,8 @@ mod tests {
                 query: "microduck".to_owned(),
             }),
             proto::Call::PolicyInstall(proto::PolicyInstallParams::default()),
-            proto::Call::DetectorCheck,
-            proto::Call::DetectorInstall(proto::PolicyInstallParams::default()),
+            proto::Call::DetectorCheck(proto::DetectorSelect::default()),
+            proto::Call::DetectorInstall(proto::DetectorInstallParams::default()),
         ] {
             assert!(
                 matches!(route_for(&call), Route::To(..)),

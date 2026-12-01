@@ -167,6 +167,11 @@
   #videobox > svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   #boxes rect { fill: none; stroke: #00e676; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #boxes text { fill: #00e676; font: 600 11px ui-monospace, monospace; }
+  /* People in amber, so a duck and a person are told apart at a glance; what the follower is
+     acting on is dashed, drawn over the overlay's own boxes rather than instead of them. */
+  #boxes rect.person { stroke: #ffb300; }
+  #boxes text.person { fill: #ffb300; }
+  #boxes rect.follow { stroke-dasharray: 6 4; }
   /* The laser dot: solid when it passed, dashed amber on the best rejected candidate. */
   #laser circle, #laser line { fill: none; stroke: #ff1744; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #laser .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
@@ -249,7 +254,7 @@
     </div>
     <div class="row stats">
       <span><b>bitrate</b> <span id="bitrate">–</span></span>
-      <span><b>ducks</b> <span id="detections">–</span></span>
+      <span><b>seen</b> <span id="detections">–</span></span>
       <span><b>laser</b> <span id="laserdot">–</span></span>
       <span><b>ball</b> <span id="ballseen">–</span></span>
       <span><b>fps</b> <span id="fps">–</span></span>
@@ -1727,11 +1732,15 @@ function sizeVideoBox(uw, uh) {
   box.style.width = uh > uw ? `calc(${PORTRAIT_HEIGHT} * ${uw} / ${uh})` : "100%";
 }
 
-// ── the duck detector's boxes ──────────────────────────────────────────────────
+// ── the detectors' boxes ───────────────────────────────────────────────────────
 //
 // Coordinates arrive in the *upright* frame, which is the wrapper's own space — so these boxes need
 // to know nothing about the mount rotation, and neither does `aim` below.
-let detectionsStale = null;
+//
+// **One set of boxes per source.** Each detector sends its own `media.detections` (`source`: `duck`,
+// `person`), and the follower's looks come as `follow`; drawing only the newest message would have
+// each erase the others twice a second. A message without a source is an older mediad's duck.
+const detectionSets = new Map();
 
 // **Boxes expire.** At 2 Hz, two and a half seconds of silence means the detector stopped — turned
 // off in `robotctl configure`, or mediad restarted — and the alternative to clearing is the last
@@ -1739,46 +1748,72 @@ let detectionsStale = null;
 const DETECTION_TIMEOUT_MS = 2500;
 
 function clearDetections(reason) {
+  for (const set of detectionSets.values()) clearTimeout(set.stale);
+  detectionSets.clear();
   $("boxes").replaceChildren();
   const detail = $("detections");
   if (detail) detail.textContent = reason;
 }
 
-function onDetections({ width, height, boxes, took_ms }) {
-  clearTimeout(detectionsStale);
-  detectionsStale = setTimeout(() => clearDetections("–"), DETECTION_TIMEOUT_MS);
+function onDetections({ source, width, height, boxes, took_ms }) {
+  const key = source || "duck";
+  const previous = detectionSets.get(key);
+  if (previous) clearTimeout(previous.stale);
+  const stale = setTimeout(() => {
+    detectionSets.delete(key);
+    drawDetections();
+  }, DETECTION_TIMEOUT_MS);
+  detectionSets.set(key, { width, height, boxes: boxes || [], took_ms, stale });
+  drawDetections();
+}
 
+function drawDetections() {
   const svg = $("boxes");
-  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-
-  // Rebuilt rather than diffed: two frames a second, a handful of boxes, and a diff would be more
-  // code than it saves.
+  // Rebuilt rather than diffed: a few frames a second, a handful of boxes, and a diff would be
+  // more code than it saves.
   svg.replaceChildren();
-  for (const b of boxes || []) {
-    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-    rect.setAttribute("x", b.x0);
-    rect.setAttribute("y", b.y0);
-    rect.setAttribute("width", Math.max(0, b.x1 - b.x0));
-    rect.setAttribute("height", Math.max(0, b.y1 - b.y0));
-    svg.appendChild(rect);
+  const counts = new Map();
+  let took = 0;
+  for (const [source, set] of detectionSets) {
+    svg.setAttribute("viewBox", `0 0 ${set.width} ${set.height}`);
+    took = Math.max(took, set.took_ms || 0);
+    for (const b of set.boxes) {
+      const what = b.label || "duck";
+      if (source !== "follow") counts.set(what, (counts.get(what) || 0) + 1);
+      const classes = [what === "person" ? "person" : "", source === "follow" ? "follow" : ""]
+        .join(" ").trim();
+      const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      rect.setAttribute("x", b.x0);
+      rect.setAttribute("y", b.y0);
+      rect.setAttribute("width", Math.max(0, b.x1 - b.x0));
+      rect.setAttribute("height", Math.max(0, b.y1 - b.y0));
+      if (classes) rect.setAttribute("class", classes);
+      svg.appendChild(rect);
 
-    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    label.setAttribute("x", b.x0);
-    // Above the box, unless the box is at the top of the frame — a label off-screen is a label
-    // nobody reads.
-    label.setAttribute("y", b.y0 > 16 ? b.y0 - 4 : b.y1 + 14);
-    // **No number.** The quantised model's output tensor shares one scale with the box
-    // coordinates, so every real detection reads about 1.3 and a "confidence" of 1.3 is worse than
-    // no confidence at all. The count and the time are in the stats row, where they mean something.
-    label.textContent = "duck";
-    svg.appendChild(label);
+      const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      label.setAttribute("x", b.x0);
+      // Above the box, unless the box is at the top of the frame — a label off-screen is a label
+      // nobody reads.
+      label.setAttribute("y", b.y0 > 16 ? b.y0 - 4 : b.y1 + 14);
+      if (classes) label.setAttribute("class", classes);
+      label.textContent = what;
+      svg.appendChild(label);
+    }
+  }
+  // The follower's boxes are counted only when nothing else is running: they are the same things.
+  if (counts.size === 0) {
+    for (const b of detectionSets.get("follow")?.boxes || []) {
+      const what = b.label || "duck";
+      counts.set(what, (counts.get(what) || 0) + 1);
+    }
   }
 
   const detail = $("detections");
   if (detail) {
-    detail.textContent = boxes.length
-      ? `${boxes.length} (${took_ms.toFixed(0)} ms)`
-      : `none (${took_ms.toFixed(0)} ms)`;
+    const parts = [...counts].map(([what, n]) => `${n} ${what}`);
+    detail.textContent = detectionSets.size === 0
+      ? "–"
+      : `${parts.length ? parts.join(", ") : "none"} (${took.toFixed(0)} ms)`;
   }
 }
 
