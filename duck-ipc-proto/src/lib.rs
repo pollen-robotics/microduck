@@ -694,7 +694,23 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// release. On the socket the new fields default when absent, so `btd` and `robotd` — which ship
 /// together — tolerate each other either way.
 ///
-/// # v71 — the laser dot is a core with a red halo
+/// # v71 — more than one detector, and following what they see
+///
+/// The detector stops being only the duck's. `robotd_params::DETECTORS` names each one (`duck`,
+/// `person`) and the Hub repo it comes from, and every place that said "the duck detector" now
+/// takes a name:
+///
+/// - [`DetectorSelect`] on [`method::DETECTOR_CHECK`] and [`DetectorInstallParams::detector`] on
+///   [`method::DETECTOR_INSTALL`]: which detector. Absent is `duck`, so a v70 client asks what it
+///   always asked. A v71 client naming one to a v70 `updaterd` is refused for the unknown field.
+/// - [`method::MEDIA_DETECT`]: the laser's local subscription, for the neural detectors — one
+///   [`ObjectsSeen`] per look, each object labelled and carrying the camera rays of its box's
+///   centre and foot. Its client is `robotd`'s follower; an older `mediad` refuses the method.
+/// - `label` on each box of `media.detections`, the console's overlay: additive.
+/// - [`RobotState::follow`]: what the follower sees and does while it is on (`[follow]`). Absent
+///   otherwise.
+///
+/// # v72 — the laser dot is a core with a red halo
 ///
 /// [`LaserDetectParams`] judges a dot by its saturated core and the red ring around it, not by
 /// its brightest red pixel (#633): `y_min`, `min_pixels`, `max_pixels` and `radius_px` are gone,
@@ -703,7 +719,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// half-installed update: an older `mediad` refuses the new keys by name, and `robotctl
 /// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
 /// `mediad`, and `peak_yuv` is now the halo's colour.
-pub const API_VERSION: u32 = 71;
+pub const API_VERSION: u32 = 72;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -896,6 +912,15 @@ pub mod method {
     /// `mediad` → subscriber: one look's answer, [`super::BallSeen`], sent whether or not a ball
     /// was found.
     pub const MEDIA_BALL_SEEN: &str = "media.ballSeen";
+
+    /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
+    /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
+    /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s follower.
+    /// Params are [`super::DetectParams`]. (v70)
+    pub const MEDIA_DETECT: &str = "media.detect";
+    /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
+    /// anything was found.
+    pub const MEDIA_DETECTED: &str = "media.detected";
 
     pub const CHECK: &str = "update.check";
     pub const APPLY: &str = "update.apply";
@@ -1185,9 +1210,10 @@ pub mod method {
     // The duck detector's set, served by `updaterd` for `policy.*`'s reason. The answers are
     // `policy.*`'s types: a set is a set, whatever is in it.
 
-    /// Is there a newer duck detector than the one installed?
+    /// Is there a newer detector than the one installed? Params [`super::DetectorSelect`].
     pub const DETECTOR_CHECK: &str = "detector.check";
-    /// Install a duck detector from the Hub, and restart `mediad` onto it.
+    /// Install a detector from the Hub, and restart `mediad` onto it. Params
+    /// [`super::DetectorInstallParams`].
     pub const DETECTOR_INSTALL: &str = "detector.install";
 
     // ── account.* ────────────────────────────────────────────────────────────
@@ -1568,9 +1594,9 @@ pub enum Call {
 
     // ── detector.* ───────────────────────────────────────────────────────────
     /// What detector is installed and what the Hub offers; see [`method::DETECTOR_CHECK`].
-    DetectorCheck,
+    DetectorCheck(DetectorSelect),
     /// Install a detector and restart `mediad` onto it; see [`method::DETECTOR_INSTALL`].
-    DetectorInstall(PolicyInstallParams),
+    DetectorInstall(DetectorInstallParams),
 
     // ── account.* ────────────────────────────────────────────────────────────
     /// Start a device-code login; see [`method::ACCOUNT_LOGIN`].
@@ -1778,7 +1804,7 @@ impl Call {
             Call::PolicyInstall(_) => method::POLICY_INSTALL,
             Call::PolicyFetch(_) => method::POLICY_FETCH,
             Call::PolicySearch(_) => method::POLICY_SEARCH,
-            Call::DetectorCheck => method::DETECTOR_CHECK,
+            Call::DetectorCheck(_) => method::DETECTOR_CHECK,
             Call::DetectorInstall(_) => method::DETECTOR_INSTALL,
             Call::AccountLogin(_) => method::ACCOUNT_LOGIN,
             Call::AccountStatus => method::ACCOUNT_STATUS,
@@ -1929,7 +1955,7 @@ impl Call {
             Call::PolicyCheck | Call::PolicyInstall(_) => (Updater, Prompt),
             // The same two, for the detector: one round trip, or a fourteen-megabyte download
             // and a `mediad` restart.
-            Call::DetectorCheck | Call::DetectorInstall(_) => (Updater, Prompt),
+            Call::DetectorCheck(_) | Call::DetectorInstall(_) => (Updater, Prompt),
             // `fetch` downloads one file and `search` is a single query; both are bounded and
             // neither streams.
             Call::PolicyFetch(_) | Call::PolicySearch(_) => (Updater, Prompt),
@@ -2122,6 +2148,7 @@ impl Call {
             Call::RobotSetMode(p) => encode(p),
             Call::RobotLoadPolicy(p) => encode(p),
             Call::PolicyInstall(p) => encode(p),
+            Call::DetectorCheck(p) => encode(p),
             Call::DetectorInstall(p) => encode(p),
             Call::PolicyFetch(p) => encode(p),
             Call::PolicySearch(p) => encode(p),
@@ -2174,7 +2201,6 @@ impl Call {
             | Call::RobotVolume
             | Call::RobotReloadPolicies
             | Call::PolicyCheck
-            | Call::DetectorCheck
             | Call::AccountStatus
             | Call::AccountLogout
             | Call::OsStatus
@@ -2277,8 +2303,15 @@ impl Call {
             method::POLICY_INSTALL => Call::PolicyInstall(decode(params)?),
             method::POLICY_FETCH => Call::PolicyFetch(decode(params)?),
             method::POLICY_SEARCH => Call::PolicySearch(decode(params)?),
-            method::DETECTOR_CHECK => Call::DetectorCheck,
-            method::DETECTOR_INSTALL => Call::DetectorInstall(decode(params)?),
+            // Both optional throughout, so an absent `params` is the v69 call: the duck.
+            method::DETECTOR_CHECK => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::DetectorCheck(decode(params.or(Some(&empty)))?)
+            }
+            method::DETECTOR_INSTALL => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::DetectorInstall(decode(params.or(Some(&empty)))?)
+            }
             method::ACCOUNT_LOGIN => Call::AccountLogin(decode(params)?),
             method::ACCOUNT_STATUS => Call::AccountStatus,
             method::ACCOUNT_LOGOUT => Call::AccountLogout,
@@ -2487,9 +2520,12 @@ pub mod test_support {
             Call::PolicySearch(PolicySearchParams {
                 query: "microduck".into(),
             }),
-            Call::DetectorCheck,
-            Call::DetectorInstall(PolicyInstallParams {
+            Call::DetectorCheck(DetectorSelect {
+                detector: Some("person".into()),
+            }),
+            Call::DetectorInstall(DetectorInstallParams {
                 version: Some("v2".into()),
+                detector: Some("person".into()),
             }),
             Call::AccountLogin(AccountLoginParams { force: false }),
             Call::AccountStatus,
@@ -3437,10 +3473,10 @@ pub struct LaserDot {
     /// **whether or not it passed**, because it is what `v_min` and `u_max` are set against.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_yuv: Option<[u8; 3]>,
-    /// Share of the halo that was red, 0–1, of the dot or of the best candidate. Since v71.
+    /// Share of the halo that was red, 0–1, of the dot or of the best candidate. Since v72.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub red: Option<f64>,
-    /// Median V of the halo minus median V of the ring beyond it. Since v71.
+    /// Median V of the halo minus median V of the ring beyond it. Since v72.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contrast: Option<i32>,
     /// Why the best candidate was rejected, when there was one and it was: `"not red enough"`,
@@ -3607,6 +3643,108 @@ pub struct BallSeen {
     pub hz: f64,
     /// Scan time for this look, milliseconds.
     pub took_ms: f64,
+}
+
+/// [`method::MEDIA_DETECT`]'s params: which detectors, and how often to look. (v70)
+///
+/// What counts as a detection — each model's confidence threshold — is not here: it belongs to
+/// the model, and `mediad` reads it from that detector's own section (`[duck_detector]`,
+/// `[person_detector]`), the one place it is tuned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectParams {
+    /// Detector names, as `robotd_params::DETECTORS` has them. Every one runs on every look.
+    pub detectors: Vec<String>,
+    /// Looks per second with nothing in sight.
+    pub search_hz: f64,
+    /// Looks per second while something is seen, and for a second after.
+    pub track_hz: f64,
+}
+
+impl Default for DetectParams {
+    fn default() -> Self {
+        Self {
+            detectors: vec!["duck".to_owned()],
+            search_hz: 2.0,
+            track_hz: 8.0,
+        }
+    }
+}
+
+/// One thing a detector found, in [`ObjectsSeen`]. (v70)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenObject {
+    /// Which detector found it: `duck`, `person`.
+    pub label: String,
+    /// The model's confidence, against that detector's own threshold.
+    pub score: f32,
+    /// The box in the upright picture, pixels: `[x0, y0, x1, y1]`.
+    pub box_px: [f64; 4],
+    /// The box centre's direction as a cv2 ray `[x, y, 1]` of the camera upright — mount and
+    /// intrinsics undone, as [`LaserDot::ray`].
+    pub ray: [f64; 2],
+    /// The middle of the box's bottom edge, the same way: where a thing standing on the floor
+    /// touches it, so the ray a follower projects onto the floor for a distance.
+    pub foot_ray: [f64; 2],
+    /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
+    /// it is *nearer* than `foot_ray` lands, never farther.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+}
+
+/// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v70)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectsSeen {
+    /// Everything every requested detector found this look, best first within each.
+    pub objects: Vec<SeenObject>,
+    /// The upright picture's size, `[width, height]`.
+    pub frame: [u32; 2],
+    /// Requested detectors that are not running, each with why — a model not installed, a
+    /// name this `mediad` does not know. The first line to read when nothing is ever seen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Inference for this look, every detector together, milliseconds.
+    pub took_ms: f64,
+}
+
+/// What the follower sees and does, in [`RobotState::follow`]. (v70)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FollowState {
+    /// The camera side, as a line — `looking at 8 Hz`, or why it is not.
+    pub camera: String,
+    /// What is being followed: `duck` or `person`. Absent with nothing in sight or remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Where it is on the floor in the robot's heading frame (+x ahead, +y left), metres — the
+    /// last sighting, carried by odometry while it is remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// The distance to keep from it, metres — `[follow] duck_stop_m` or `person_stop_m`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_m: Option<f64>,
+    /// Its foot is below the picture, so `target_m` is an upper bound and the legs do not close in.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+    /// How long since it was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// How many of each label the newest look found, e.g. `{"duck": 1, "person": 0}`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub seen: std::collections::BTreeMap<String, u32>,
+    /// The twist asked for this tick, `[vx, vy, vyaw]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+    /// The head is following the target this tick.
+    #[serde(default, skip_serializing_if = "not")]
+    pub head: bool,
+    /// The legs are the follower's this tick — false while a client stick is deflected.
+    #[serde(default, skip_serializing_if = "not")]
+    pub walk: bool,
 }
 
 /// The one-shot skills, plus the sit↔stand toggle. See [`method::ROBOT_DO`].
@@ -3824,7 +3962,7 @@ pub struct PolicySlot {
     pub error: Option<String>,
 }
 
-/// Which set to install, for [`Call::PolicyInstall`] and [`Call::DetectorInstall`].
+/// Which set to install, for [`Call::PolicyInstall`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyInstallParams {
@@ -3832,6 +3970,27 @@ pub struct PolicyInstallParams {
     /// [`Call::PolicyCheck`] calls the newest, which is the ordinary case and saves a client
     /// having to make two calls to do the obvious thing.
     pub version: Option<String>,
+}
+
+/// Which detector, for [`Call::DetectorCheck`]. (v70)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectorSelect {
+    /// A name from `robotd_params::DETECTORS` — `duck`, `person`. Absent is `duck`, which is
+    /// what the call meant before there was more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
+}
+
+/// Which detector set to install, for [`Call::DetectorInstall`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectorInstallParams {
+    /// A revision in the detector's repo — a tag like `v2`. Absent means the newest version tag.
+    pub version: Option<String>,
+    /// Which detector, as [`DetectorSelect::detector`]. Absent is `duck`. (v70)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
 }
 
 /// Answer to [`Call::PolicyCheck`].
@@ -3861,8 +4020,12 @@ pub struct PolicyCheckResult {
 pub struct PolicyInstallResult {
     /// What is now live.
     pub installed: String,
-    /// What was live before, when it was something else. Absent on a first install.
+    /// What was live before, when it was something else. Absent when nothing changed — and on a
+    /// first install, which `first` says.
     pub previous: Option<String>,
+    /// Nothing was installed before this: a detector fetched for the first time. (v70)
+    #[serde(default, skip_serializing_if = "not")]
+    pub first: bool,
     /// Whether `robotd` picked the new set up. False means the files are in place and the robot
     /// is still running the old ones — a restart away from correct, and worth saying so rather
     /// than reporting a success the robot has not acted on.
@@ -5348,6 +5511,10 @@ pub struct RobotState {
     /// What soccer mode is doing, while it is on. Absent otherwise — see [`SoccerState`]. (v58)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soccer: Option<SoccerState>,
+    /// What the follower sees and does, while `[follow]` is on. Absent otherwise — see
+    /// [`FollowState`]. (v70)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FollowState>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
@@ -8411,6 +8578,29 @@ mod tests {
 
     /// Soccer mode is absent from `robot.mode` and `robot.state` while it is off, so an older
     /// client reads the frames it always did, and `{"active": true}` is manual soccer.
+    /// A v69 client's `detector.*` — no params at all, or only a version — still decodes, and
+    /// means the duck: naming a detector is the only new thing on the wire.
+    #[test]
+    fn detector_calls_without_a_name_are_the_duck() {
+        let check: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"detector.check"}"#).unwrap();
+        assert_eq!(
+            check.as_call().unwrap(),
+            Call::DetectorCheck(DetectorSelect::default())
+        );
+        let install: Request = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"detector.install","params":{"version":"v3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install.as_call().unwrap(),
+            Call::DetectorInstall(DetectorInstallParams {
+                version: Some("v3".into()),
+                detector: None,
+            })
+        );
+    }
+
     #[test]
     fn soccer_is_absent_until_switched_on() {
         let off = serde_json::to_string(&ModeResult {
@@ -8651,6 +8841,7 @@ mod tests {
             theremin: None,
             laser: None,
             soccer: None,
+            follow: None,
             autonomous: false,
             chorale: None,
             t_ns: 0,

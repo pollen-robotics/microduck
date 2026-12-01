@@ -217,7 +217,7 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]` and `[duck_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
 `[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
@@ -299,22 +299,27 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### A newer duck detector
+#### The detectors (ducks, people)
 
-The model `mediad` finds other ducks with lives on the Hub the same way
-(`pollen-robotics/microduck-duck-detector`) and versions on its own line:
-
-```
-robotctl duck-detector check
-```
+The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
+(`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
+version on their own lines:
 
 ```
-sudo robotctl duck-detector update
+robotctl detector check [duck|person]
 ```
 
-Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing. `update`
-restarts `mediad`, which drops the console's video for a moment; whether the detector then runs at
-all is `[duck_detector] enabled` in `robotctl configure`.
+```
+sudo robotctl detector update [duck|person]
+```
+
+Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
+is the duck. **The duck's is installed with the daemon; the person detector is not** — run
+`sudo robotctl detector update person` once, before following people. `update` restarts `mediad`,
+which drops the console's video for a moment. Whether a detector then runs all the time, for the
+console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
+[following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
+`robotctl duck-detector` still works, as the old name of `robotctl detector`.
 
 #### Trying your own file
 
@@ -1083,6 +1088,35 @@ It uses the camera geometry `mediad` already publishes — the family calibratio
 sensor (IMX219 on the Zero 3W, GC2093 on `beta` and `face-board-v1`), or this robot's own
 `[media.intrinsics]` — and the board's mount (a quarter turn on the Zero 3W, upright on the
 others). If neither is known, the readout says so instead of guessing.
+
+### Follow a duck or a person
+
+```
+sudo robotctl detector update person     # once, to follow people
+sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
+robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
+```
+
+The head stays on the duck or person, and while the robot walks it walks after them, stopping
+20 cm from a duck and 30 cm from a person (`duck_stop_m`, `person_stop_m`). Not walking — standing,
+seated — it is the head alone. **It locks on**: with several people in view it keeps the one it has,
+and takes another only after that one has been out of sight for `memory_ms` (1.5 s). Ducks following
+ducks each take the nearest one ahead, so several in a room form a line. It shares the robot like
+the laser: a pushed stick wins, and the laser or soccer, when on, come first.
+
+`[follow]` applies live, `enabled` included — no restart. While it is on, `mediad` runs the
+detectors the target needs at `search_hz` (2), and at `track_hz` (8) while something is in sight;
+a person target runs the duck detector too, because the person model calls a distant duck a person
+and the duck's boxes are how those are dropped (`duck_veto`). Two models at 8 Hz is about half the
+NPU and ~20% of one core.
+
+The `follow` block of `robotctl monitor --json` is the readout: `camera` says what is running — and which
+detector is not, e.g. a person model never installed — `target` and `target_m` what it is locked on
+and where (+x ahead, +y left), `seen` how many of each the last look found. The web console draws the
+boxes it is acting on, dashed — ducks green, people amber. `clipped` means the target's feet are
+below the picture: its distance is then only an upper bound, so the robot turns to it but does not
+walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
+`k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
 
 ### Play soccer
 
