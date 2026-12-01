@@ -14,7 +14,7 @@
 //! `id`, after the same authentication every command does.
 //!
 //! **Left out on purpose**, as the app does: the Hugging Face username (only whether the robot is
-//! signed in), the wifi MAC and the IPv6 address.
+//! signed in), the wifi MAC and the IPv6 address, and each gamepad's MAC.
 
 use std::time::Duration;
 
@@ -279,6 +279,8 @@ fn log_plan(services: Option<&Value>) -> Vec<(String, u32)> {
         else {
             continue;
         };
+        // The robot says `robotd.service`; `robotd` above is the same unit, read once.
+        let unit = unit.strip_suffix(".service").unwrap_or(unit);
         if state == "absent" || plan.iter().any(|(u, _)| u == unit) {
             continue;
         }
@@ -297,6 +299,17 @@ fn redact(robot: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Object(net)) = robot.get_mut("net_status") {
         net.remove("mac");
         net.remove("ip6");
+    }
+    // A gamepad's address identifies it as well as the wifi one does; its name and state are what
+    // a pad problem needs.
+    if let Some(pads) = robot
+        .get_mut("pads")
+        .and_then(|p| p.get_mut("pads"))
+        .and_then(Value::as_array_mut)
+    {
+        for pad in pads.iter_mut().filter_map(Value::as_object_mut) {
+            pad.remove("mac");
+        }
     }
     if let Some(account) = robot.remove("account") {
         robot.insert(
@@ -374,6 +387,7 @@ mod tests {
             { "unit": "tofd", "state": "failed" },
             { "unit": "padd", "state": "absent" },
             { "unit": "configd", "state": "active" },
+            { "unit": "robotd.service", "state": "active" },
         ]);
         let plan = |s| {
             log_plan(s)
@@ -399,10 +413,16 @@ mod tests {
             "net_status".into(),
             json!({ "ssid": "home", "mac": "aa:bb", "ip6": "fe80::1", "ip4": "10.0.0.2" }),
         );
+        robot.insert(
+            "pads".into(),
+            json!({ "driver": "active", "pads": [{ "name": "Pro Controller", "mac": "cc:dd" }] }),
+        );
         redact(&mut robot);
         let text = serde_json::to_string(&robot).unwrap();
         assert!(!text.contains("someone"), "{text}");
         assert!(!text.contains("aa:bb") && !text.contains("fe80"), "{text}");
+        assert!(!text.contains("cc:dd"), "{text}");
+        assert_eq!(robot["pads"]["pads"][0]["name"], json!("Pro Controller"));
         assert_eq!(robot["account"]["signed_in"], json!(true));
         assert_eq!(robot["net_status"]["ip4"], json!("10.0.0.2"));
     }
