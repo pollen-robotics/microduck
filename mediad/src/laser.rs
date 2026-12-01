@@ -50,10 +50,9 @@ const HALO: usize = 3;
 /// `HALO + 2`, so a halo fading out is in neither.
 const BEYOND: usize = 8;
 
-/// The most candidate cores whose halo is measured in one look — a backstop, not a budget. The
-/// frames this was tuned on held up to 145 small saturated specks (42 typically), each a few
-/// hundred samples to measure; a frame of thousands is pathological, and past this many the look
-/// reports what it has.
+/// The most candidate cores whose halo is measured in one look — a backstop, not a budget. Only
+/// cores with red near them are measured ([`red_near`]): about one a frame in the frames this was
+/// tuned on, of up to 145 small saturated specks. Past this many the look reports what it has.
 const MAX_CANDIDATES: usize = 1024;
 
 /// How long after the last sighting the detector stays at its tracking rate. Long enough to ride
@@ -251,12 +250,15 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &LaserDetectParams) -> 
 
     // 0 not saturated, 1 saturated and not yet walked, 2 walked.
     let mut mark = vec![0u8; n];
-    for gy in 0..grid.h {
+    for (gy, marks) in mark.chunks_exact_mut(grid.w).enumerate() {
         let row = gy * STEP * stride;
-        let row = &data[row..row + stride];
-        for gx in 0..grid.w {
-            if sample(row, gx).0 >= p.core_y {
-                mark[gy * grid.w + gx] = 1;
+        // U Y0 V Y1 per macropixel: a dot's core clips either luma.
+        for (m, px) in marks
+            .iter_mut()
+            .zip(data[row..row + stride].chunks_exact(4))
+        {
+            if px[1].max(px[3]) >= p.core_y {
+                *m = 1;
             }
         }
     }
@@ -270,7 +272,7 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &LaserDetectParams) -> 
             continue;
         }
         let core = walk(&mut mark, &grid, start, p.core_max as usize, &mut stack);
-        if core.count < p.core_min || core.count > p.core_max {
+        if core.count < p.core_min || core.count > p.core_max || !red_near(&grid, &mark, &core, p) {
             continue;
         }
         if measured == MAX_CANDIDATES {
@@ -355,6 +357,32 @@ fn walk(mark: &mut [u8], grid: &Grid, start: usize, keep: usize, stack: &mut Vec
         }
     }
     core
+}
+
+/// Whether any red sample lies within [`HALO`] of the core's bounding box — a superset of its
+/// halo, so a core with none would only be rejected as "not red enough" at a red share of 0.
+///
+/// This is what keeps a look cheap. A lit room holds dozens of small saturated specks — 48 in a
+/// typical frame of the ones this was tuned on — and about one of them has any red near it.
+/// Measuring every speck's halo was half of a look; this test costs a few samples each.
+fn red_near(grid: &Grid, mark: &[u8], core: &Core, p: &LaserDetectParams) -> bool {
+    let (x0, x1) = (
+        core.x0.saturating_sub(HALO),
+        (core.x1 + HALO).min(grid.w - 1),
+    );
+    let (y0, y1) = (
+        core.y0.saturating_sub(HALO),
+        (core.y1 + HALO).min(grid.h - 1),
+    );
+    (y0..=y1).any(|gy| {
+        (x0..=x1).any(|gx| {
+            if mark[gy * grid.w + gx] != 0 {
+                return false;
+            }
+            let (_, u, v) = grid.at(gx, gy);
+            v >= p.v_min && u <= p.u_max
+        })
+    })
 }
 
 /// The halo and the ring beyond it, for one small core.
@@ -741,12 +769,25 @@ mod tests {
         assert_eq!(found.candidate, None, "nothing saturated, nothing to judge");
     }
 
-    /// A white glint with no red around it is rejected — and still reported, with what its halo
-    /// measured, because that is the tuning readout.
+    /// A white glint with no red near it is not a candidate at all: there is nothing to report,
+    /// and a lit room has dozens of them.
     #[test]
-    fn a_white_glint_is_not_a_dot_and_says_why() {
+    fn a_white_glint_is_not_a_candidate() {
         let (w, h) = (320, 240);
         let mut frame = floor(w, h);
+        paint(&mut frame, w, 100, 100, 8, CORE);
+        let found = find(&frame, w, h, &LaserDetectParams::default());
+        assert_eq!(found.at, None);
+        assert_eq!(found.candidate, None);
+    }
+
+    /// A core with a little red near it that is not a dot is rejected — and still reported, with
+    /// what its halo measured, because that is the tuning readout.
+    #[test]
+    fn a_near_miss_says_why() {
+        let (w, h) = (320, 240);
+        let mut frame = floor(w, h);
+        paint(&mut frame, w, 104, 100, 4, HALO_RED);
         paint(&mut frame, w, 100, 100, 8, CORE);
         let found = find(&frame, w, h, &LaserDetectParams::default());
         assert_eq!(found.at, None);
