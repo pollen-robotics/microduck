@@ -456,6 +456,44 @@ ssh microduck@$(duckctl --name <robot-name> ip)
 journalctl -u robotd -f
 ```
 
+## Sending a report
+
+When a duck is not doing what it should and you want Pollen Robotics to look:
+
+```bash
+duckctl --name <robot-name> report -m "falls to the left when it walks"
+```
+
+```
+· reading its health
+· …
+· reading the robotd log
+· sending
+Sent. Quote this ID when you ask for help:
+MD-7K3Q9X
+```
+
+It reads the robot's health, services, software and wifi status, whether its Hugging Face account
+is signed in (never which account), its vet book, and the `robotd` log plus that of any service
+not simply running, and sends them with your note to the microduck reports drop box
+([`pollen-robotics/microduck-reports`](https://huggingface.co/spaces/pollen-robotics/microduck-reports)),
+which keeps them private to the team. It is the same report the app's **Get help** sends, so the
+README there describes both. A part the robot cannot answer goes into the report as an error
+rather than stopping it.
+
+The ID is the only thing on stdout. To look before sending, or to keep a copy:
+
+```bash
+duckctl --name <robot-name> report --no-send > report.json
+```
+
+```bash
+duckctl --name <robot-name> report -m "…" --out report.json
+```
+
+The report holds the robot's name, serial, wifi network and IPv4 address. The wifi MAC, the IPv6
+address and the account name are left out.
+
 ## Updates
 
 Same words as `robotctl update`, so a command learned on the robot works here. Every one of them

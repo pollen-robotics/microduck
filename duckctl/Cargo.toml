@@ -85,6 +85,10 @@ futures = "0.3"
 # developer sits at, and the interesting part of `open` is finding the robot, not spawning a process.
 webbrowser = "1.2.4"
 serde_json.workspace = true
+# `report` POSTs to the microduck reports drop box. The line `updater` and `mediad` use, so the TLS
+# stack and its version are the ones already resolved for this workspace — rustls, nothing to link
+# on the manylinux or Windows builds.
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json", "http2", "charset"] }
 socket2.workspace = true
 # `net`, `io-util` and `signal` for `open`'s local console bridge (`src/console.rs`).
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "signal"] }

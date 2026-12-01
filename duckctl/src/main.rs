@@ -43,6 +43,7 @@
 mod agent;
 mod console;
 mod qr_scan;
+mod report;
 mod setup_code;
 mod udp_pad;
 
@@ -1301,6 +1302,23 @@ enum Command {
     },
     /// Is the control loop healthy?
     Health,
+    /// Send Pollen Robotics a report of this robot, and print the ID to quote.
+    ///
+    /// Reads its health, services, software, wifi, account (signed in or not, never who), vet book
+    /// and the `robotd` log plus that of any service not simply running, and sends it with your
+    /// note to the microduck reports drop box — the same report the app's Get help sends. The ID
+    /// goes to stdout, everything else to stderr.
+    Report {
+        /// What is wrong, in your words: "falls to the left when it walks".
+        #[arg(long, short = 'm', default_value = "")]
+        note: String,
+        /// Also write the report to this file.
+        #[arg(long, value_name = "FILE")]
+        out: Option<std::path::PathBuf>,
+        /// Read it but do not send it: with `--out`, only the file; without, the JSON on stdout.
+        #[arg(long)]
+        no_send: bool,
+    },
     /// Wifi.
     #[command(subcommand)]
     Wifi(Wifi),
@@ -2171,6 +2189,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Command::Report { note, out, no_send } = &cli.command {
+        let mut link = report::Link {
+            peripheral: &peripheral,
+            request: &request,
+            notifications: &mut notifications,
+            secure: &mut secure,
+            verbose: cli.verbose,
+            next_id: 0,
+        };
+        let report = report::collect(&mut link, note).await;
+        let _ = peripheral.disconnect().await;
+        let text = serde_json::to_string_pretty(&report)?;
+        if let Some(path) = out {
+            std::fs::write(path, &text)
+                .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            eprintln!("· written to {}", path.display());
+        }
+        if *no_send {
+            if out.is_none() {
+                println!("{text}");
+            }
+            return Ok(());
+        }
+        eprintln!("· sending");
+        let id = report::send(&report).await?;
+        eprintln!("Sent. Quote this ID when you ask for help:");
+        println!("{id}");
+        return Ok(());
+    }
+
     let (line, timeout) = request_line(&cli.command)?;
     if cli.verbose {
         eprintln!("→ {line}");
@@ -2904,6 +2952,9 @@ fn request_line(command: &Command) -> Result<(String, Duration), Box<dyn std::er
         // request: there is no method to send, and connecting is the thing it exists not to do.
         Command::Scan => unreachable!("scan returns before anything connects"),
         Command::SetupCode(_) => unreachable!("setup-code returns before anything connects"),
+        Command::Report { .. } => {
+            unreachable!("report makes its own calls and returns before this")
+        }
         Command::Status => ("update.status", serde_json::json!({}), REPLY_TIMEOUT),
         // The fallback, reached only when no advertisement carried an address. `net.status` is what
         // the advertisement is made of — `btd` re-reads it every five seconds — so this asks the
