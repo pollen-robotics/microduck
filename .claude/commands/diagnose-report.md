@@ -36,6 +36,12 @@ nothing matches, say so and stop: do not guess at a report.
 - `logs_previous_boot.robotd` is what `robotd` said before the last restart. If the person
   mentions the robot stopping, rebooting or going limp, the cause is more likely there than in
   `logs`, which starts after it.
+- `phone` (app reports only) is what the phone saw. When `robot` is empty, the phone could not
+  reach the duck and this is the whole report: `seen` null means the sweep never heard it
+  (off, flat, out of range, or not booting); `seen` with a `connect_error` means it was there and
+  refused, and the error's detail is the radio's own words. `cause` is the app's reading, and it
+  has already shown the person that cause's fix (`microduck-app/src/robot/reach.ts`), so say
+  whether you agree and what comes after those steps rather than repeating them.
 - `errors` lists calls that failed. A failure is a finding too (a daemon down, a robot too old
   for a method).
 - Check versions (`greeting`, `services[].identity`, `os_status`) against what the docs and the
