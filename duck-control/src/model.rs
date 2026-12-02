@@ -23,9 +23,9 @@ pub use duck_ipc_proto::JOINT_NAMES;
 const _: () = assert!(JOINT_NAMES.len() == NUM_JOINTS);
 const _: () = assert!(JOINT_IDS.len() == NUM_JOINTS);
 
-/// The mouth is absent from every alpha policy — they are all 61-D observation, 14-action,
-/// and the action vector skips this index. Named so that omission is deliberate rather
-/// than an off-by-one someone has to rediscover.
+/// The mouth. Policies of the original family (61-D observation, 14 actions) skip this index on
+/// both sides; the mouth family (65-D, 15 actions) does not skip it. Named so that the skip is
+/// deliberate rather than an off-by-one someone has to rediscover — see [`crate::obs::Family`].
 pub const MOUTH_INDEX: usize = 9;
 
 /// Home pose. The trunk sits ~5 mm further forward than the v1.5 pose so the CoM is over
@@ -80,8 +80,9 @@ pub const REST_POSITION: [f64; NUM_JOINTS] = [
 /// Mouth travel, radians: closed and fully open. The alpha reuses the v1.6 range,
 /// −5°..+30°, from `microduck_runtime`'s `variant.rs`.
 ///
-/// The mouth is not part of any policy — every alpha network is 14 actions with this joint
-/// skipped — so these two numbers and [`mouth_target`] are the whole of mouth control.
+/// Under a policy of the original family, which skips the mouth, these two numbers and
+/// [`mouth_target`] are the whole of mouth control. Under the mouth family they are also the
+/// range of the mouth command the policy observes ([`mouth_command`]).
 pub const MOUTH_CLOSED: f64 = -5.0 * std::f64::consts::PI / 180.0;
 pub const MOUTH_OPEN: f64 = 30.0 * std::f64::consts::PI / 180.0;
 
@@ -94,6 +95,20 @@ pub fn mouth_target(open: f64) -> f64 {
         0.0
     };
     MOUTH_CLOSED + open * (MOUTH_OPEN - MOUTH_CLOSED)
+}
+
+/// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target as a
+/// delta from the home pose, in radians, clamped to the mouth's travel.
+///
+/// `None` is nobody asking for the mouth, and that is **home** (0.0), not closed: home is the
+/// command the training holds when nothing commands the mouth, so it is the one a policy idles on.
+/// A NaN reads as nobody asking too, rather than reaching the network.
+pub fn mouth_command(target: Option<f64>) -> f64 {
+    let home = DEFAULT_POSITION[MOUTH_INDEX];
+    match target {
+        Some(target) if target.is_finite() => (target - home).clamp(MOUTH_CLOSED, MOUTH_OPEN),
+        _ => 0.0,
+    }
 }
 
 /// The `imu_to_dxl` v2 board's Dynamixel ID. It rides the motor bus and is read in the
@@ -506,6 +521,24 @@ mod tests {
         assert_eq!(mouth_target(-3.0), mouth_target(0.0));
         assert_eq!(mouth_target(7.0), mouth_target(1.0));
         assert_eq!(mouth_target(f64::NAN), mouth_target(0.0));
+    }
+
+    /// The mouth command: home when nobody asks (not closed — home is what the mouth family idles
+    /// on), the target itself when somebody does, and never past the travel a policy was trained
+    /// on. The home pose's mouth is 0, so the delta and the angle are the same number.
+    #[test]
+    fn the_mouth_command_is_home_by_default_and_clamped_to_travel() {
+        assert_eq!(DEFAULT_POSITION[MOUTH_INDEX], 0.0);
+        assert_eq!(mouth_command(None), 0.0, "nobody asking is home");
+        assert_eq!(mouth_command(Some(f64::NAN)), 0.0);
+        assert_eq!(mouth_command(Some(mouth_target(0.0))), MOUTH_CLOSED);
+        assert_eq!(mouth_command(Some(mouth_target(1.0))), MOUTH_OPEN);
+        assert_eq!(mouth_command(Some(0.2)), 0.2);
+        assert_eq!(mouth_command(Some(-1.0)), MOUTH_CLOSED);
+        assert_eq!(mouth_command(Some(2.0)), MOUTH_OPEN);
+        // The training side's range: −0.0873 closed, +0.5236 (π/6) fully open.
+        assert!((MOUTH_CLOSED + 0.0873).abs() < 1e-4);
+        assert!((MOUTH_OPEN - std::f64::consts::FRAC_PI_6).abs() < 1e-12);
     }
 
     /// The legs are mirrored: the roll/pitch/ankle pairs are equal and opposite. A sign

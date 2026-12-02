@@ -1555,8 +1555,8 @@ enum Policy {
     /// Put a policy in a slot, live.
     ///
     /// The robot returns to its home pose with torque on, loads it, and drives again. A file that
-    /// is not `obs[1,61] -> actions[1,14]` is refused before anything changes, and a load that
-    /// fails anyway keeps the policy that was running.
+    /// is neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` is refused before
+    /// anything changes, and a load that fails anyway keeps the policy that was running.
     Load {
         /// `walk`, `stand`, `sitstand`, `ground_pick`, `kick_left`, `kick_right` or `roulade`.
         slot: String,

@@ -951,7 +951,38 @@ mod tests {
     fn a_policy_the_manifest_says_is_the_wrong_shape_is_refused() {
         let m = manifest(serde_json::json!({ "obs_len": 51, "action_len": 14 }));
         let why = m.incompatibility(here()).expect("refused");
-        assert!(why.contains("51") && why.contains("61"), "{why}");
+        assert!(why.contains("51") && why.contains("61 or 65"), "{why}");
+        let m = manifest(serde_json::json!({ "obs_len": 61, "action_len": 16 }));
+        let why = m.incompatibility(here()).expect("refused");
+        assert!(why.contains("16") && why.contains("14 or 15"), "{why}");
+    }
+
+    /// **Both families pass, and only as pairs.** The mouth family's manifests (65 / 15, with a
+    /// `command.mouth` line for a person) are fetched like the original's; a mix of the two —
+    /// each width fine on its own — is no policy this robot runs, and is refused before the
+    /// download rather than at load.
+    #[test]
+    fn both_families_pass_the_manifest_check_and_a_mix_does_not() {
+        for (obs, actions) in [(61, 14), (65, 15)] {
+            let m = manifest(serde_json::json!({
+                "obs_len": obs, "action_len": actions,
+                "command": { "mouth": "mouth target, rad from home" },
+            }));
+            assert_eq!(m.incompatibility(here()), None, "{obs} / {actions}");
+        }
+        for (obs, actions) in [(65, 14), (61, 15)] {
+            let m = manifest(serde_json::json!({ "obs_len": obs, "action_len": actions }));
+            let why = m.incompatibility(here()).expect("a mix is refused");
+            assert!(
+                why.contains("61 with 14") && why.contains("65 with 15"),
+                "{obs} / {actions}: {why}"
+            );
+        }
+        // One width alone is judged on its own: absence is still not evidence.
+        assert_eq!(
+            manifest(serde_json::json!({ "obs_len": 65 })).incompatibility(here()),
+            None
+        );
     }
 
     /// The model-API rule from `updater-design.md` §5.5, finally doing something: a policy needing
@@ -1268,8 +1299,9 @@ pub struct ManifestRobot {
 /// publishes a policy — `duck_control` asserts at compile time that its own constants agree.
 #[derive(Debug, Clone, Copy)]
 pub struct Expectations {
-    pub obs_len: usize,
-    pub action_len: usize,
+    /// Every `(obs_len, action_len)` this robot runs. A pair, because the two widths only mean
+    /// something together: 65 is fine and 14 is fine, and 65 with 14 is no policy this robot has.
+    pub shapes: &'static [(usize, usize)],
     pub model_api: u32,
     pub robot_model: &'static str,
 }
@@ -1282,8 +1314,7 @@ impl Expectations {
     /// thing to be doing, and the load will check it properly when the loop comes back.
     pub fn here(model_api: Option<u32>) -> Self {
         Self {
-            obs_len: crate::proto::POLICY_OBS_LEN,
-            action_len: crate::proto::POLICY_ACTION_LEN,
+            shapes: &crate::proto::POLICY_SHAPES,
             model_api: model_api.unwrap_or(1),
             robot_model: crate::proto::ROBOT_MODEL,
         }
@@ -1297,20 +1328,42 @@ impl PolicyManifest {
     /// evidence of anything, and refusing on absence would reject every repo that does not follow
     /// a convention nobody has published.
     pub fn incompatibility(&self, expected: Expectations) -> Option<String> {
+        let widths = |pick: fn(&(usize, usize)) -> usize| {
+            expected
+                .shapes
+                .iter()
+                .map(|shape| pick(shape).to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
         if let Some(obs) = self.obs_len
-            && obs != expected.obs_len
+            && !expected.shapes.iter().any(|&(o, _)| o == obs)
         {
             return Some(format!(
                 "its manifest says observation width {obs}, and this robot builds {}",
-                expected.obs_len
+                widths(|s| s.0)
             ));
         }
         if let Some(actions) = self.action_len
-            && actions != expected.action_len
+            && !expected.shapes.iter().any(|&(_, a)| a == actions)
         {
             return Some(format!(
                 "its manifest says {actions} actions, and this robot has {}",
-                expected.action_len
+                widths(|s| s.1)
+            ));
+        }
+        if let (Some(obs), Some(actions)) = (self.obs_len, self.action_len)
+            && !expected.shapes.contains(&(obs, actions))
+        {
+            let pairs: Vec<String> = expected
+                .shapes
+                .iter()
+                .map(|(o, a)| format!("{o} with {a}"))
+                .collect();
+            return Some(format!(
+                "its manifest says observation width {obs} with {actions} actions, and this robot \
+                 runs {}",
+                pairs.join(" or ")
             ));
         }
         if let Some(api) = self.model_api

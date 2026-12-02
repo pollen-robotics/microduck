@@ -514,7 +514,8 @@ points elsewhere.
 
 - **Resetting something already reset does nothing, and says so.** No homing, no reload, and no
   `sudo` needed when there is also nothing to write.
-- **A policy that is not `obs[1,61] -> actions[1,14]` is refused before anything changes.** The
+- **A policy that is neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` (the
+  mouth family) is refused before anything changes.** The
   file is opened and checked while the robot is still running the old one.
 - **A load that fails anyway keeps the policy that was running.** Trying a gait cannot cost you
   the one you had.
@@ -1020,8 +1021,9 @@ runs regardless, so the depth grid below works on a duck that has never played a
 
 An explicit mode with nothing clever inside it: while it is up, the nearest return inside the
 playable band is the hand. Point the duck at open space and it is silent; point it at a wall
-40 cm away and it plays a steady note. It plays sitting, standing or walking — the mouth is
-not part of any policy.
+40 cm away and it plays a steady note. It plays sitting, standing or walking — under a policy
+that drives the mouth, the note is that policy's mouth command
+([`robotd-design.md`](../design/robotd-design.md) §2.2).
 
 The readout's last column is **what the sensor said about that frame**, and it is the answer
 to every "why did it stop playing":

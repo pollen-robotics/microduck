@@ -168,12 +168,12 @@ Where the data goes, once per period:
    joints, IMU       │
                      ▼
               Observation::build  ◄──── Command ◄── gate(deadman) ◄── intent snapshot
-                     │              (twist, head, body = nominal)
-                     │  [f32; 61]
+                     │              (twist, head, body = nominal, mouth)
+                     │  [f32; 61], or 65 for a mouth-family network
                      ▼
               Policy::infer ──── roulade > kick > ground pick > sit/rise >
                      │           stand (by |twist|, or forced) > walk
-                     │  [f32; 14]   — mouth excluded
+                     │  [f32; 14]   — mouth excluded; 15 with it for the mouth family
                      ▼
               home pose + scale × action ──► low-pass on head and legs
                      │
@@ -446,10 +446,10 @@ points that open a real port are gated, so a Mac build still refuses to pretend 
 robot: `robotd --fake` is the laptop path, and it must be asked for explicitly rather than
 fallen back to.
 
-### 2.2 One observation builder
+### 2.2 One observation builder, two families
 
-Every alpha policy is `obs[1,61] → actions[1,14]` — verified across walking, standing, ground
-pick, ball kick and sit. So there is exactly one layout:
+Every policy on robots before 2026-12 is `obs[1,61] → actions[1,14]` — verified across walking,
+standing, ground pick, ball kick and sit. That is the **legacy** family:
 
 ```
 [ gyro(3) | projected_gravity(3) | joint_pos(14) | joint_vel(14) | last_action(14) | command(13) ]
@@ -457,7 +457,43 @@ pick, ball kick and sit. So there is exactly one layout:
 ```
 
 Joints exclude the mouth throughout; actions map back into 15 motor slots with index 9 left at
-zero. The 51/54D legacy, 49D wheeled and 85D tracking layouts go away with the variants.
+home, and the loop drives the mouth servo itself. The 51/54D legacy, 49D wheeled and 85D tracking
+layouts go away with the variants.
+
+The **mouth** family (2026-12, `microduck_rl`'s `layout.py`) is `obs[1,65] → actions[1,15]`: no
+joint skipped, joint order = `JOINT_NAMES` (mouth at 9), and one slot after the command.
+
+```
+index   width
+0..3      3   gyro                                   — as legacy
+3..6      3   projected gravity                      — as legacy
+6..21    15   joint_pos − home, all 15 (mouth at 15)
+21..36   15   joint_vel, all 15 (mouth at 30)
+36..51   15   last_action, all 15 (mouth at 45)
+51..64   13   command — the legacy 48..61 block, moved
+64        1   mouth command: target, rad from home (home = 0), clamped to −5°..+30°
+```
+
+Its action 9 drives the mouth like any other joint: home + scale × action.
+
+**The family is read off the network's own shape** at load — `(61, 14)` or `(65, 15)`, anything
+else refused, a mix like `(65, 14)` included — and kept per network, so a legacy walk and a
+mouth-family skill can be loaded side by side and every tick builds the layout of the network
+about to run (`duck_control::obs::Family`). No config says which is which.
+
+**The mouth has one source either way.** Whatever moves the mouth — a chorale that is up, a
+theremin that is up, `robot.mouth` (the pad's triggers, `autod`'s quack, an emotion's keyframes), the
+idle yawn, in that precedence — makes one target each tick. Under a legacy network the loop writes
+it to the servo, exactly as before. Under a mouth-family network it is the next tick's mouth
+command instead (20 ms stale, like the chorale's head sway) and the servo target is the network's
+own action 9; the loop does not touch the mouth. A swap between families changes who applies the
+target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
+triggers let go — is command 0, **home**, the value the training idles on; under a legacy network
+the same state is the servo closed, as it always was. The theremin and the chorale own the mouth
+even shut, so their silence is closed under either. One-shot skills and the ground pick zero the
+mouth command as they zero head and body, so a mouth-family trick holds its mouth at home. When the
+policy is not driving (held, homing, picked up), the loop drives the mouth directly whatever the
+family.
 
 The command block, which was the only part in doubt, is settled — read out of the prototype's
 `control_step` rather than guessed:
@@ -568,10 +604,10 @@ the commands that change it and what happens when a load fails. This section own
 is and how it is validated and run, and stops there.
 
 Everything is validated at **load**, not at inference: observation width, action count, and
-whether ONNX Runtime is present at all. Every net must be 61-input, 14-output, checked at load
-rather than discovered mid-stride. The runtime also ships a 51-D family using the legacy
-3-value command; those load only under its `--new-cmd-obs=false` path, and `robotd` refuses
-them with `observation width is 51, expected 61`. A warm-up inference runs before the loop
+whether ONNX Runtime is present at all. Every net must be 61-input, 14-output or 65-input,
+15-output (§2.2), checked at load rather than discovered mid-stride. The runtime also ships a 51-D
+family using the legacy 3-value command; those load only under its `--new-cmd-obs=false` path,
+and `robotd` refuses them naming the widths it accepts. A warm-up inference runs before the loop
 starts, which both pays the first-call cost off the hot path — where it would look identical to
 a missed deadline — and proves the dylib resolved.
 
@@ -603,7 +639,7 @@ whose stamp is below the floor is refused with a message naming the OS update, s
 neither replace the image's package nor download on an image without `curl`.
 
 Not done, and deliberately: pre-binding the ONNX input/output tensors. The current path
-allocates a 61-float vector per inference, ~244 bytes at 50 Hz. Worth measuring on the board
+allocates a 61- or 65-float vector per inference, ~244 bytes at 50 Hz. Worth measuring on the board
 before optimising.
 
 **Carried over from the runtime because it works** — head and leg low-pass filters, action
