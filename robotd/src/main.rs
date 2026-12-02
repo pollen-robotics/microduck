@@ -688,22 +688,16 @@ fn drop_unloadable_overrides(policy_params: &mut params::PolicyParams, errors: &
     drop_unloadable_overrides_with(policy_params, errors, duck_control::policy::validate)
 }
 
-/// Where something wants the mouth, as a servo angle, or `None` when nothing does — the one
-/// answer a mouth-family policy's command is made from (`duck_control::model::mouth_command`).
+/// Where the mouth is wanted, as a servo angle — the one answer a mouth-family policy's command
+/// is made from (`duck_control::model::mouth_command`), and the angle a legacy policy's mouth
+/// servo is sent.
 ///
 /// The same precedence the loop drives a legacy policy's mouth by — the chorale writes the servo
 /// after the theremin does — so a chorale that is up owns it, a theremin that is up next, then a
-/// client's opening or the idle yawn, whichever is wider.
-/// Each is an opening, 0 closed to 1 open. The first two own the mouth even closed — a silent
-/// note and the breath between two are a beak shut on purpose. An opening of 0 from a client or
-/// the yawn is nobody asking, which a mouth-family policy holds at home rather than closed: every
-/// pad sends 0 whenever its triggers are let go.
-fn mouth_wanted(theremin: Option<f64>, chorale: Option<f64>, open: f64) -> Option<f64> {
-    match chorale.or(theremin) {
-        Some(owned) => Some(duck_control::model::mouth_target(owned)),
-        None if open > 0.0 => Some(duck_control::model::mouth_target(open)),
-        None => None,
-    }
+/// client's opening or the idle yawn, whichever is wider. Each is an opening, 0 closed to 1 open,
+/// and 0 is closed for both families: −5°, past shut, so the beak grips what it holds.
+fn mouth_wanted(theremin: Option<f64>, chorale: Option<f64>, open: f64) -> f64 {
+    duck_control::model::mouth_target(chorale.or(theremin).unwrap_or(open))
 }
 
 /// [`drop_unloadable_overrides`] with the check injected, so its two rules can be tested on a
@@ -2760,7 +2754,7 @@ async fn control_loop<T: RobotIo>(
     // made at the end of a tick and read by the next (20 ms stale, like the chorale's head sway).
     // A legacy policy is driven around it, the old way; only who applies it changes with the
     // family, so a swap between the two does not move what the mouth was asked for.
-    let mut mouth_command = 0.0f64;
+    let mut mouth_command = PolicyCommand::default().mouth;
     // The emotion being played, if any — see `emotion`.
     let mut playing: Option<emotion::Playing> = None;
     // The robot looking around while nothing is happening — see `idle_head`. Seeded from the
@@ -8263,16 +8257,21 @@ mod tests {
     }
 
     /// **The mouth command a mouth-family policy sees.** Nobody asking — every pad with its
-    /// triggers let go — is home, not closed. A client's opening or the yawn is its servo angle;
-    /// a chorale and a theremin that are up own the mouth over both, even shut. And the answer
+    /// triggers let go — is closed, −5°, as a legacy mouth is: the squeeze is by design. A
+    /// client's opening or the yawn is its servo angle; a chorale and a theremin that are up own
+    /// the mouth over both, even shut. And the answer
     /// takes no family: it is the one source both families' mouths come from, so a swap between
     /// them changes who applies it and nothing else.
     #[test]
     fn the_mouth_command_comes_from_the_same_sources_as_the_legacy_mouth() {
         use duck_control::model::{MOUTH_CLOSED, MOUTH_OPEN, mouth_command, mouth_target};
-        assert_eq!(mouth_wanted(None, None, 0.0), None);
-        assert_eq!(mouth_command(mouth_wanted(None, None, 0.0)), 0.0, "home");
-        assert_eq!(mouth_wanted(None, None, 0.5), Some(mouth_target(0.5)));
+        assert_eq!(mouth_wanted(None, None, 0.0), mouth_target(0.0));
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 0.0)),
+            MOUTH_CLOSED,
+            "closed, not home"
+        );
+        assert_eq!(mouth_wanted(None, None, 0.5), mouth_target(0.5));
         assert_eq!(mouth_command(mouth_wanted(None, None, 1.0)), MOUTH_OPEN);
         assert_eq!(
             mouth_command(mouth_wanted(None, None, 9.0)),
@@ -8281,11 +8280,8 @@ mod tests {
         );
         // The chorale, then the theremin, then the client — the chorale's write to a legacy
         // policy's mouth lands last — and owning it closed is still owning it.
-        assert_eq!(
-            mouth_wanted(Some(0.2), Some(0.9), 1.0),
-            Some(mouth_target(0.9))
-        );
-        assert_eq!(mouth_wanted(Some(0.2), None, 1.0), Some(mouth_target(0.2)));
+        assert_eq!(mouth_wanted(Some(0.2), Some(0.9), 1.0), mouth_target(0.9));
+        assert_eq!(mouth_wanted(Some(0.2), None, 1.0), mouth_target(0.2));
         assert_eq!(
             mouth_command(mouth_wanted(Some(0.0), None, 1.0)),
             MOUTH_CLOSED

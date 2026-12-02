@@ -82,7 +82,8 @@ a policy only on a claim that is present and wrong.
 
 **Two families, told apart by shape.** `61`/`14` is every policy published before 2026-12: the
 mouth is not in it, and the robot drives the mouth itself. `65`/`15` is the mouth family: the
-mouth is a policy joint and its target is the last observation slot. `robotd` reads the family off
+mouth is a policy joint and its target is the last observation slot — closed (−5°) when nobody
+asks, and live in every slot, skills and the ground pick included. `robotd` reads the family off
 the network's own input and output widths, so the manifest's pair is a claim it checks, not a
 switch it reads; a mixed pair (`65`/`14`, `61`/`15`) is refused at fetch and at load. The layouts
 are [`robotd-design.md`](design/robotd-design.md) §2.2's.

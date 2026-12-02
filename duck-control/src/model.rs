@@ -97,17 +97,18 @@ pub fn mouth_target(open: f64) -> f64 {
     MOUTH_CLOSED + open * (MOUTH_OPEN - MOUTH_CLOSED)
 }
 
-/// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target as a
-/// delta from the home pose, in radians, clamped to the mouth's travel.
+/// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target — the
+/// same [`mouth_target`] a legacy policy's mouth servo is sent — as a delta from the home pose, in
+/// radians, clamped to the mouth's travel.
 ///
-/// `None` is nobody asking for the mouth, and that is **home** (0.0), not closed: home is the
-/// command the training holds when nothing commands the mouth, so it is the one a policy idles on.
-/// A NaN reads as nobody asking too, rather than reaching the network.
-pub fn mouth_command(target: Option<f64>) -> f64 {
-    let home = DEFAULT_POSITION[MOUTH_INDEX];
-    match target {
-        Some(target) if target.is_finite() => (target - home).clamp(MOUTH_CLOSED, MOUTH_OPEN),
-        _ => 0.0,
+/// Nobody asking is an opening of 0, which is **closed**, −5°, under either family: the beak
+/// squeezes past shut on purpose, so it grips what it holds. A NaN reads as closed too, rather
+/// than reaching the network.
+pub fn mouth_command(target: f64) -> f64 {
+    if target.is_finite() {
+        (target - DEFAULT_POSITION[MOUTH_INDEX]).clamp(MOUTH_CLOSED, MOUTH_OPEN)
+    } else {
+        MOUTH_CLOSED - DEFAULT_POSITION[MOUTH_INDEX]
     }
 }
 
@@ -523,19 +524,23 @@ mod tests {
         assert_eq!(mouth_target(f64::NAN), mouth_target(0.0));
     }
 
-    /// The mouth command: home when nobody asks (not closed — home is what the mouth family idles
-    /// on), the target itself when somebody does, and never past the travel a policy was trained
-    /// on. The home pose's mouth is 0, so the delta and the angle are the same number.
+    /// The mouth command is the legacy mouth target: closed (−5°, a squeeze) when nobody asks —
+    /// the same as a legacy mouth, not home — and never past the travel a policy was trained on.
+    /// The home pose's mouth is 0, so the delta and the angle are the same number.
     #[test]
-    fn the_mouth_command_is_home_by_default_and_clamped_to_travel() {
+    fn the_mouth_command_is_the_mouth_target_closed_by_default_and_clamped() {
         assert_eq!(DEFAULT_POSITION[MOUTH_INDEX], 0.0);
-        assert_eq!(mouth_command(None), 0.0, "nobody asking is home");
-        assert_eq!(mouth_command(Some(f64::NAN)), 0.0);
-        assert_eq!(mouth_command(Some(mouth_target(0.0))), MOUTH_CLOSED);
-        assert_eq!(mouth_command(Some(mouth_target(1.0))), MOUTH_OPEN);
-        assert_eq!(mouth_command(Some(0.2)), 0.2);
-        assert_eq!(mouth_command(Some(-1.0)), MOUTH_CLOSED);
-        assert_eq!(mouth_command(Some(2.0)), MOUTH_OPEN);
+        assert_eq!(
+            mouth_command(mouth_target(0.0)),
+            MOUTH_CLOSED,
+            "nobody asking is closed"
+        );
+        assert_eq!(mouth_command(f64::NAN), MOUTH_CLOSED);
+        assert_eq!(mouth_command(mouth_target(1.0)), MOUTH_OPEN);
+        assert_eq!(mouth_command(mouth_target(0.5)), mouth_target(0.5));
+        assert_eq!(mouth_command(0.2), 0.2);
+        assert_eq!(mouth_command(-1.0), MOUTH_CLOSED);
+        assert_eq!(mouth_command(2.0), MOUTH_OPEN);
         // The training side's range: −0.0873 closed, +0.5236 (π/6) fully open.
         assert!((MOUTH_CLOSED + 0.0873).abs() < 1e-4);
         assert!((MOUTH_OPEN - std::f64::consts::FRAC_PI_6).abs() < 1e-12);

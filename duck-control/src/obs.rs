@@ -167,7 +167,7 @@ impl std::fmt::Display for Family {
 ///
 /// Held as physical units in the trunk frame — the conversion to the flat command block
 /// happens in [`Observation::build`] and nowhere else.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Command {
     /// Forward, left, yaw-rate.
     pub twist: [f64; 3],
@@ -176,9 +176,22 @@ pub struct Command {
     /// Standing body pose: z, roll, pitch. Zero is the nominal stance.
     pub body: BodyPose,
     /// Mouth target, radians from the home pose — [`crate::model::mouth_command`] makes one.
-    /// Zero, the default, is home: nobody asking. Only the mouth family observes it; a legacy
-    /// network never sees the mouth, and the runtime drives the servo itself.
+    /// The default is closed, −5°: nobody asking, as for a legacy mouth. Only the mouth family
+    /// observes it; a legacy network never sees the mouth, and the runtime drives the servo
+    /// itself.
     pub mouth: f64,
+}
+
+/// Standing still, looking ahead, nominal stance, mouth closed — the idle command.
+impl Default for Command {
+    fn default() -> Self {
+        Self {
+            twist: [0.0; 3],
+            head: [0.0; 4],
+            body: BodyPose::default(),
+            mouth: crate::model::mouth_command(crate::model::mouth_target(0.0)),
+        }
+    }
 }
 
 impl Command {
@@ -366,9 +379,9 @@ impl Observation {
                 command,
                 // Clamped again here, so a caller that set the field by hand still cannot hand
                 // the network a mouth outside the travel it was trained on.
-                [crate::model::mouth_command(Some(
+                [crate::model::mouth_command(
                     command.mouth + crate::model::DEFAULT_POSITION[MOUTH_INDEX],
-                ))],
+                )],
             ),
         }
         Self { data, family }
@@ -652,9 +665,9 @@ mod tests {
     }
 
     /// The mouth command is clamped to the travel the policy was trained on, and the default
-    /// command is home — the idle a mouth policy holds when nobody asks for the mouth.
+    /// command is closed (−5°), as a legacy mouth is when nobody asks for it.
     #[test]
-    fn the_mouth_command_slot_is_clamped_and_home_by_default() {
+    fn the_mouth_command_slot_is_clamped_and_closed_by_default() {
         let build = |mouth: f64| {
             Observation::build(
                 Family::Mouth,
@@ -681,14 +694,18 @@ mod tests {
                 &Command::default(),
             )
             .as_slice()[64],
-            0.0,
-            "nobody asking is home"
+            MOUTH_CLOSED as f32,
+            "nobody asking is closed"
         );
         assert_eq!(build(3.0), MOUTH_OPEN as f32);
         assert_eq!(build(-3.0), MOUTH_CLOSED as f32);
         assert_eq!(build(mouth_target(1.0)), MOUTH_OPEN as f32);
         assert_eq!(build(mouth_target(0.0)), MOUTH_CLOSED as f32);
-        assert_eq!(build(f64::NAN), 0.0, "a NaN never reaches the network");
+        assert_eq!(
+            build(f64::NAN),
+            MOUTH_CLOSED as f32,
+            "a NaN never reaches the network"
+        );
     }
 
     /// The legacy layout is unchanged by the mouth family's arrival: the mouth command, the

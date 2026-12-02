@@ -702,9 +702,9 @@ impl Controller {
             // Head and body are zeroed whatever the phase — every one-shot published so far
             // declares them unused, and a policy trained with `zero_command_padding` expects
             // exactly that. Only the twist differs, and for most skills it is zero too, which is
-            // what made the kick and roulade arms the same arm. The mouth command goes the same
-            // way, to home: nothing says a trick was trained with a live mouth, and a mouth-family
-            // skill then holds its mouth at home for the length of the move.
+            // what made the kick and roulade arms the same arm. The mouth command stays live:
+            // every mouth-family env, tricks included, trains on a random mouth command, so a
+            // skill follows `robot.mouth` like the gait does.
             let def = self.skills.skills.get(active.index);
             let twist = def.map_or([0.0; 3], |d| match active.phase {
                 SkillPhase::Holding => d.command,
@@ -718,15 +718,18 @@ impl Controller {
             });
             let c = Command {
                 twist,
+                mouth: command.mouth,
                 ..Command::default()
             };
             (Net::Skill(active.index), c, label)
         } else if let Some(phase) = self.ground_pick {
-            // The twist slots carry the phase encoding; head, body and mouth are zero-padded,
-            // mirroring the training env's `zero_command_padding`.
+            // The twist slots carry the phase encoding; head and body are zero-padded,
+            // mirroring the training env's `zero_command_padding`. The mouth stays live, so a
+            // client can close the beak on what the pick is reaching for.
             let angle = std::f64::consts::TAU * phase;
             let c = Command {
                 twist: [angle.cos(), angle.sin(), 0.0],
+                mouth: command.mouth,
                 ..Command::default()
             };
             (Net::GroundPick, c, "ground_pick".into())
@@ -1338,6 +1341,72 @@ mod tests {
 
         let step = c.step(&sensors, &walking, false, 0.02, 1.0).unwrap();
         assert!(!step.drives_mouth, "and back: the loop has the mouth again");
+    }
+
+    /// **Skills and the ground pick follow the live mouth command.** Every mouth-family env,
+    /// tricks and the pick included, trains on a random mouth command — and a pick has to be able
+    /// to close the beak on what it reaches for. Head and body stay zero-padded; only the mouth
+    /// passes through. The fixture's action 9 is `obs[64]`, so the mouth target moves with the
+    /// command, in proportion, at whatever scale the move runs at.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn skills_and_the_ground_pick_follow_the_live_mouth_command() {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/feedforward_mouth.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                ground_pick: Some(net.clone()),
+                skills: vec![net],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            head_lowpass: None,
+            legs_lowpass: None,
+            ..Tuning::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            tuning,
+            SkillTuning {
+                skills: vec![robotd_params::SkillDef {
+                    name: "trick".into(),
+                    duration: 1.0,
+                    ..Default::default()
+                }],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let with_mouth = |mouth: f64| Command {
+            head: [0.3; 4],
+            mouth,
+            ..Command::default()
+        };
+        let check = |c: &mut Controller, label: &str| {
+            let open = c
+                .step(&sensors, &with_mouth(0.3), false, 0.02, 1.0)
+                .unwrap();
+            let shut = c
+                .step(&sensors, &with_mouth(-0.05), false, 0.02, 1.0)
+                .unwrap();
+            assert!(open.label.starts_with(label) && shut.label.starts_with(label));
+            assert!(open.drives_mouth && shut.drives_mouth);
+            let (a, b) = (open.targets[MOUTH_INDEX], shut.targets[MOUTH_INDEX]);
+            assert!(
+                a > 0.0 && b < 0.0,
+                "{label}: the mouth follows the command: {a}, {b}"
+            );
+            assert!((a / 0.3 - b / -0.05).abs() < 1e-6, "{label}: in proportion");
+        };
+        c.start_ground_pick().unwrap();
+        check(&mut c, "ground_pick");
+        c.forget();
+        assert_eq!(c.start_skill(0), Ok(true));
+        check(&mut c, "trick");
     }
 
     /// Seeding from a pose makes the previous action the offset that pose is from home.

@@ -471,7 +471,7 @@ index   width
 21..36   15   joint_vel, all 15 (mouth at 30)
 36..51   15   last_action, all 15 (mouth at 45)
 51..64   13   command — the legacy 48..61 block, moved
-64        1   mouth command: target, rad from home (home = 0), clamped to −5°..+30°
+64        1   mouth command: target, rad from home (home = 0), clamped to −5°..+30°; closed by default
 ```
 
 Its action 9 drives the mouth like any other joint: home + scale × action.
@@ -488,12 +488,11 @@ it to the servo, exactly as before. Under a mouth-family network it is the next 
 command instead (20 ms stale, like the chorale's head sway) and the servo target is the network's
 own action 9; the loop does not touch the mouth. A swap between families changes who applies the
 target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
-triggers let go — is command 0, **home**, the value the training idles on; under a legacy network
-the same state is the servo closed, as it always was. The theremin and the chorale own the mouth
-even shut, so their silence is closed under either. One-shot skills and the ground pick zero the
-mouth command as they zero head and body, so a mouth-family trick holds its mouth at home. When the
-policy is not driving (held, homing, picked up), the loop drives the mouth directly whatever the
-family.
+triggers let go — is **closed**, −5°, under both families: past shut on purpose, so the beak
+squeezes what it holds. One-shot skills and the ground pick get the live mouth command too —
+every mouth-family env trains on a random one, and a pick has to close on what it reaches for —
+while their head and body stay zero-padded. When the policy is not driving (held, homing, picked
+up), the loop drives the mouth directly whatever the family.
 
 The command block, which was the only part in doubt, is settled — read out of the prototype's
 `control_step` rather than guessed:
