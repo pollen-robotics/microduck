@@ -4196,7 +4196,9 @@ pub enum SpeakerCodec {
     /// a step with 127 at 0 dB, and `Line Playback Switch` on the output stage.
     Aic3104,
     /// The RK809 on the beta and face boards (card `rockchiprk809`): `DAC Playback Volume`,
-    /// 0–255 over −95 to −1.1 dB, about 0.37 dB a step.
+    /// about 0.37 dB a step. It advertises 0–255 (−95 to −1.1 dB), but the 6.1 Rockchip kernel
+    /// refuses anything above 252 with `Invalid argument` — and one refused write leaves the
+    /// board's own level in place, so full volume has to be 252.
     Rk809,
 }
 
@@ -4221,7 +4223,8 @@ impl SpeakerCodec {
         // (register at full, register steps in 45 dB)
         let (top, span) = match self {
             Self::Aic3104 => (127, 90),
-            Self::Rk809 => (255, 122),
+            // 252, not the advertised 255: see `Rk809`.
+            Self::Rk809 => (252, 122),
         };
         let register = if percent == 0 {
             0
@@ -5700,9 +5703,10 @@ mod tests {
         assert_eq!(w(Aic3104, 0)[1].1, "off,off", "0 % mutes the output stage");
         assert_eq!(
             w(Rk809, 100),
-            vec![("DAC Playback Volume", "255,255".to_owned())]
+            vec![("DAC Playback Volume", "252,252".to_owned())],
+            "the highest the driver accepts, though it advertises 255"
         );
-        assert_eq!(w(Rk809, 1)[0].1, "134,134", "about −45 dB");
+        assert_eq!(w(Rk809, 1)[0].1, "131,131", "about −45 dB");
         assert_eq!(w(Rk809, 0)[0].1, "0,0", "the DAC's floor");
     }
 
