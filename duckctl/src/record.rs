@@ -277,15 +277,28 @@ pub async fn run(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        // Its narration is matched below, so it is asked for untranslated: with no `LANG`, macOS
+        // hands gettext the system language and PLAYING is announced in French.
+        .env("LC_ALL", "C")
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("could not run {GST_LAUNCH}: {e}"))?;
 
     // `gst-launch` narrates its state changes on stdout. The one that matters is PLAYING: it is
     // running time zero, which the audio is lined up against. The rest is drained and dropped.
+    // The tunnel is served meanwhile: `webrtcsrc` reaches PLAYING only once it has signalled
+    // through it.
+    tokio::pin!(tunnel);
     let mut lines = BufReader::new(gst.stdout.take().expect("piped")).lines();
     let playing = loop {
-        match lines.next_line().await? {
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            result = &mut tunnel => {
+                result?;
+                return Err("the tunnel to the robot closed before the video started".into());
+            }
+        };
+        match line {
             Some(line) if line.starts_with("Setting pipeline to PLAYING") => break Instant::now(),
             Some(_) => continue,
             None => return Err(failed(&mut gst, &part).await.into()),
@@ -314,7 +327,6 @@ pub async fn run(
             None => std::future::pending().await,
         }
     };
-    tokio::pin!(tunnel);
     let ended_itself = tokio::select! {
         status = gst.wait() => Some(status?),
         _ = tokio::signal::ctrl_c() => None,
