@@ -1,5 +1,8 @@
 # Stage 4 — Reinforcement learning
 
+> **New to RL?** Read [How reinforcement learning works — a beginner's explanation](04a-rl-explained.md)
+> first. It covers the same ideas in plain words, tied line by line to exercise 5.
+
 Nobody wrote the duck's walking by hand. It was **learned by trial and error in simulation**. This
 stage explains how, from first principles to the exact algorithm used.
 

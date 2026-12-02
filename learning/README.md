@@ -46,6 +46,7 @@ honoured* (this repo).
 | 1 | [Foundations](01-foundations.md) | read the maths, Python, Rust and Linux this project uses | 3–6 weeks |
 | 2 | [Meet the robot](02-the-robot.md) | name every joint, sensor and board, and say what each does | 2–3 days |
 | 3 | [Control basics](03-control.md) | explain a 50 Hz loop, a PD servo, a low-pass filter | 1 week |
+| 4a | [How RL works — beginner's explanation](04a-rl-explained.md) | explain the RL loop, policy, critic, advantage and PPO in plain words | 2–3 days |
 | 4 | [Reinforcement learning](04-reinforcement-learning.md) | explain MDPs, rewards, PPO, sim2real; train PPO yourself | 3–4 weeks |
 | 5 | [Train a duck policy](05-training.md) | train, export and check a walking policy in `microduck_rl` | 1–2 weeks |
 | 6 | [Tour of the brain](06-codebase-tour.md) | follow one tick through `robotd` and `duck-control` | 1–2 weeks |

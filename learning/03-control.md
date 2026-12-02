@@ -80,4 +80,4 @@ safety design.
 - [ ] From `ex02`: what does lowering alpha trade away, and what does it buy?
 - [ ] Why must the filter on the robot match the one in training?
 
-Next: [Stage 4 — Reinforcement learning](04-reinforcement-learning.md)
+Next: [How reinforcement learning works](04a-rl-explained.md), then [Stage 4 — Reinforcement learning](04-reinforcement-learning.md)
