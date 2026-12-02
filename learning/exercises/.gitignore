@@ -2,3 +2,4 @@
 *.png
 .venv/
 __pycache__/
+my_emotions/

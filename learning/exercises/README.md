@@ -15,8 +15,9 @@ pip install -r requirements.txt
 | `ex03_observation.py` | 6 | the 61-float observation; 14 → 15 action scatter | `duck-control/src/obs.rs` | instant |
 | `ex04_onnx_policy.py` | 5, 6 | PyTorch → ONNX, validate like robotd, time it | `duck-control/src/policy.rs` | seconds |
 | `ex05_ppo_from_scratch.py` | 4 | PPO + GAE + domain randomisation, from scratch | what `rsl_rl` + mjlab do | ~1 min on CPU |
+| `ex06_make_emotion.py` | 10 | create a new emotion (keyframes + sound) — a new action with no training | `robotd/src/emotion.rs` | instant |
 
 Expected results: ex05 reaches 100% survival in roughly 30–50 iterations. ex04's ONNX matches
 PyTorch to about 1e-7.
 
-Generated files (`*.onnx`, `*.png`) are git-ignored.
+Generated files (`*.onnx`, `*.png`, `my_emotions/`) are git-ignored.

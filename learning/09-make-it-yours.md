@@ -13,7 +13,7 @@ Before anything bigger than a bug fix, read [`docs/project/roadmap.md`](../docs/
 |---|---|---|
 | Add a missing unit test to `duck-control` (e.g. the mouth-scatter bug from ex03) | 6 | `duck-control/src/obs.rs` tests |
 | Write a Python client that talks JSON-RPC to `robotd` on the sim duck and walks a square | 6, 7 | `duck-ipc-proto/src/lib.rs`, `docs/faq.md` |
-| A new emotion: a head-motion JSON plus a sound | 2 | `robotd/emotions/`, `robotd/src/emotion.rs` |
+| A new emotion: a head-motion JSON plus a sound | 2 | [Stage 10, path A](10-adding-new-actions.md), `ex06` |
 | Plot a `robotctl monitor` recording: joint targets vs measured, sim vs real | 3, 7 | `robotctl/` |
 | Improve a doc page that confused you while following this course | any | `docs/` |
 
@@ -51,3 +51,5 @@ and [`AGENTS.md`](../AGENTS.md). Keep changes small, include tests, and update t
 For every experiment: what you changed, why, the command, the result, and what you will try next.
 In RL most experiments fail, and the notebook is how a failed experiment still teaches you
 something.
+
+Next: [Stage 10 — Adding new actions](10-adding-new-actions.md)

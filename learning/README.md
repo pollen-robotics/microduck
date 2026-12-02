@@ -53,6 +53,7 @@ honoured* (this repo).
 | 7 | [The simulated duck](07-simulation.md) | run the real daemons against MuJoCo and drive it | 2–3 days |
 | 8 | [A real robot](08-real-robot.md) | install a dev build on a board and drive it safely | 1 week |
 | 9 | [Make it yours](09-make-it-yours.md) | pick and ship your own improvements, beginner to advanced | ongoing |
+| 10 | [Adding new actions](10-adding-new-actions.md) | add emotions, train new skills, bind them to buttons, call them from code | 1–2 weeks |
 
 The times assume a few hours a day. Skip what you already know, but **do the checkpoint at the
 end of every stage**: if you can answer it, move on; if not, that stage is where your time goes.
@@ -93,3 +94,4 @@ git merge upstream/main
 - [ ] 7 — `scripts/duck-sim` runs and `scripts/duck-sim drive` walks the duck on my policy
 - [ ] 8 — I pushed a branch build to a board with `scripts/dev-push.sh` and drove it
 - [ ] 9 — I shipped one improvement from the "make it yours" list
+- [ ] 10 — I added my own emotion and my own trained skill, and bound one to a button
