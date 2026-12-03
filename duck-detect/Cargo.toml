@@ -17,7 +17,7 @@ libloading = "0.9"
 tracing.workspace = true
 clap = { workspace = true, features = ["derive"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # The CPU fallback. `load-dynamic` for the same reason `duck-detect` dlopens the NPU runtime: the
 # library belongs to the board, not to the build — and `setup-board.sh` already puts it there for
 # robotd's policies, so a board that can walk can also see.
@@ -26,3 +26,7 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dy
 [[bin]]
 name = "duck-bench"
 path = "src/bin/duck-bench.rs"
+
+[[bin]]
+name = "floor-bench"
+path = "src/bin/floor-bench.rs"

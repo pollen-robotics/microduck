@@ -89,4 +89,5 @@ thinking is not lost and does not get mistaken for a decision.
 |---|---|
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Building, testing, repo layout, conventions, releasing. |
 | [`project/npu-bringup.md`](project/npu-bringup.md) | The duck detector on the RK3566's NPU: what runs, how to benchmark it, and the frame path that is still missing. |
+| [`project/floor-seg-npu.md`](project/floor-seg-npu.md) | Navette's floor segmentation model on the NPU: the conversion, INT8 against fp16, and `floor-bench`. |
 | [`../deploy/README.md`](../deploy/README.md) | What a robot image is configured with, and what provisioning actually does. |

@@ -3,7 +3,8 @@
 //! The model is trained in [`duck_detector`](https://github.com/pollen-robotics/duck_detector) and
 //! arrives here as an INT8 `.rknn`: one class, 320×320 in, 2100 candidate boxes out. This crate is
 //! the three things between a camera frame and a bounding box — the letterbox, the runtime, and the
-//! decode — plus `duck-bench`, which measures them on a real board.
+//! decode — plus `duck-bench`, which measures them on a real board, and `floor-bench`, which
+//! measures Navette's floor segmentation model on the same runtime.
 //!
 //! The sampler that turns a `UYVY` frame the right way up and shrinks it is not here: it is in
 //! [`uyvy`], because `mediad` and `robotctl monitor` need the same arithmetic and must not link a
@@ -20,6 +21,7 @@
 //! Get one of those wrong and the detector does not fail — it just gets quietly worse, which is the
 //! failure mode this crate is most exposed to.
 
+pub mod bench;
 pub mod onnx;
 pub mod rknn;
 
