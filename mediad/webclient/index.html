@@ -234,10 +234,12 @@
                     background: color-mix(in srgb, Canvas 70%, transparent); }
   #nav-cursor { right: .4rem; bottom: .4rem; }
   #nav-scale { left: .4rem; bottom: .4rem; }
+  /* Over the map's top edge, not in the flow: a reason that comes and goes between two statuses
+     must not move the map under the cursor of someone about to click a goal. */
   #nav-why[hidden] { display: none; }
-  #nav-why { margin-top: .5rem; padding: .35rem .6rem; border-radius: 4px; font-weight: 600;
-             border: 1px solid var(--warn); color: var(--warn); overflow-wrap: anywhere;
-             background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  #nav-why { left: .4rem; right: .4rem; top: .4rem; font-weight: 600; overflow-wrap: anywhere;
+             border: 1px solid var(--warn); color: var(--warn);
+             background: color-mix(in srgb, Canvas 80%, var(--warn) 20%); }
 </style>
 
 </head>
@@ -348,9 +350,9 @@
         <button id="nav-fit" title="the whole map">fit</button>
         <button id="nav-clear" data-needs-channel>clear goal</button>
       </div>
-      <div id="nav-why" hidden></div>
       <div id="navbox">
         <canvas id="navmap" aria-label="navigation map: click to set a goal"></canvas>
+        <span id="nav-why" class="corner" hidden></span>
         <span id="nav-scale" class="corner dim"></span>
         <span id="nav-cursor" class="corner" hidden></span>
       </div>
@@ -2149,6 +2151,7 @@ const NAV_PROBE_EVERY = 5;          // polls between asks while navd is not ther
 const NAV_STATE_STALE_MS = 2500;
 const NAV_MODES = ["off", "watch", "explore", "goto"];
 let navUp = false, navState = null, navStateAt = 0, navGrid = null, navTick = 0;
+let navWhySince = -Infinity;
 let navVisible = true, navPolling = false;
 // The view: the world point at the canvas's centre, pixels per metre, and whether it follows the
 // robot. Map x is up the screen and map y to the left — standing behind where navd started.
@@ -2247,8 +2250,16 @@ function onNavState(s) {
   $("nav-pose").textContent = p
     ? `${fmt(p.x)} ${fmt(p.y)} m ${fmt(p.yaw * 180 / Math.PI, 0)}°` : "–";
 
-  $("nav-why").hidden = !s.why;
-  $("nav-why").textContent = s.why ? `not navigating: ${s.why}` : "";
+  // Held for a moment after it clears: navd's reason can come and go between statuses (a head
+  // that wanders across the yaw limit), and a banner blinking at 4 Hz is noise, not news.
+  const whyNow = performance.now();
+  if (s.why) {
+    navWhySince = whyNow;
+    $("nav-why").textContent = `not navigating: ${s.why}`;
+    $("nav-why").hidden = false;
+  } else if (whyNow - navWhySince > 2000) {
+    $("nav-why").hidden = true;
+  }
   scheduleNavDraw();
 }
 
