@@ -4186,6 +4186,7 @@ dependencies = [
  "ort",
  "rustfft",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
