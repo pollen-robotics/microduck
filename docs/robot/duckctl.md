@@ -195,8 +195,9 @@ serial, so `duck-c51b`. Either half of a robot reported under two names at once 
 
 That first name is the one on the robot's label, and it keeps working as `--name` after a rename:
 `scan` lists the robot as `First! … first name duck-7bf7`, and `--name duck-7bf7` reaches it. The
-robot needs a daemon newer than 0.23.1 for this. If `scan` shows no `first name` on a renamed robot,
-use the name it advertises.
+robot needs a daemon newer than 0.23.1 for this. A Mac can take up to 10 seconds to hear it, so if
+`scan` shows no `first name` on a renamed robot, scan again; if it still shows none, use the name it
+advertises.
 
 A robot that scanned as `duck-c51b` and then, after one connection, only as `radxa-zero3` is on a
 release that gave its name to the advertisement but not to the adapter, and the client cached the

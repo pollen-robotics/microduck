@@ -75,6 +75,16 @@ const SCAN_TIME: Duration = Duration::from_secs(8);
 /// pin down: `advwatch` has only ever measured the name arriving with the first packet. So the scan
 /// waits for the name rather than reporting the half it has, and costs nothing when the name came.
 const NAME_GRACE: Duration = Duration::from_secs(4);
+/// How much longer a scan for a name listens while a robot in range has not yet said its first name.
+///
+/// Only the extended twin carries the first name (`duck_ble::adv`), and macOS starts hearing it well
+/// after the legacy advertisement: measured on a Mac beside a robot (2026-12-03), the twin first
+/// arrived 3, 5.5, 6.4 and 10.5 s into five scans, and then every few hundred milliseconds. Within
+/// [`SCAN_TIME`] alone, `--name <first name>` failed one run in five. So a name nothing answers to
+/// keeps the scan open until every robot heard has said its first name, up to this much past the
+/// deadline. A name that answers stops the scan as before, and a robot on a release from before the
+/// first name was advertised costs only a failing lookup this long.
+const FIRST_NAME_GRACE: Duration = Duration::from_secs(7);
 /// How often the scan results are re-read while waiting.
 ///
 /// A single snapshot after a fixed sleep is what this used to do, and it failed intermittently:
@@ -282,6 +292,22 @@ fn answers_to(reported: &str, wanted: &str) -> bool {
         Some((gap, advertised)) => gap == wanted || advertised == wanted,
         None => false,
     }
+}
+
+/// Whether some robot heard in this scan has not yet said its first name, which only its extended
+/// twin carries.
+///
+/// By name, not by device: on Linux the twin is a peripheral of its own, so the legacy one never
+/// carries the first name even once the twin has been heard. `born` is as in [`renamed_from`].
+fn first_name_pending<'a>(
+    robots: impl IntoIterator<Item = &'a str>,
+    born: &[(String, String)],
+) -> bool {
+    robots.into_iter().any(|name| {
+        !born
+            .iter()
+            .any(|(_, reported)| advertised_half(reported) == advertised_half(name))
+    })
 }
 
 /// The advertised half of a name [`answers_to`] would split, or the whole name when there is one.
@@ -2013,10 +2039,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let settled = twin_seen
             || advertised.is_empty()
             || first_worth.is_some_and(|first| first.elapsed() >= TWIN_GRACE);
-        // Past the deadline only while a robot is still nameless, and then for [`NAME_GRACE`].
+        // Past the deadline only while a robot is still nameless, and then for [`NAME_GRACE`]; or,
+        // when nothing answers to the name asked for, while a robot has not said its first name, and
+        // then for [`FIRST_NAME_GRACE`].
         let nameless = seen.iter().any(|d| d.duck && d.local_name.is_none());
+        let unlabelled = !list_only
+            && !worth
+            && target.wanted().is_some()
+            && first_name_pending(
+                seen.iter()
+                    .filter(|d| d.duck)
+                    .filter_map(|d| d.local_name.as_deref()),
+                &born,
+            );
         let now = Instant::now();
-        if (worth && settled) || (now >= deadline && (!nameless || now >= deadline + NAME_GRACE)) {
+        let waiting = (nameless && now < deadline + NAME_GRACE)
+            || (unlabelled && now < deadline + FIRST_NAME_GRACE);
+        if (worth && settled) || (now >= deadline && !waiting) {
             break;
         }
         tokio::time::sleep(SCAN_POLL).await;
@@ -3584,6 +3623,20 @@ mod tests {
         // Two robots claiming one first name: nothing to prefer.
         let two = pairs(&[("duck-7bf7", "First!"), ("duck-7bf7", "Second")]);
         assert_eq!(renamed_from(&two, "duck-7bf7"), None);
+    }
+
+    /// A scan for a name nothing answers to waits for each robot's twin, which carries its first name.
+    #[test]
+    fn a_scan_waits_for_first_names_by_robot_not_by_device() {
+        let born = vec![("duck-7bf7".to_owned(), "First!".to_owned())];
+        assert!(!first_name_pending(["First!"], &born));
+        // Linux: the legacy advertisement is a device of its own and never carries it.
+        assert!(!first_name_pending(["First!", "First!"], &born));
+        // macOS: the composite name is the same robot.
+        assert!(!first_name_pending(["radxa-zero3 [First!]"], &born));
+        assert!(first_name_pending(["First!", "arena-04"], &born));
+        assert!(first_name_pending(["arena-04"], &[]));
+        assert!(!first_name_pending([], &[]));
     }
 
     /// Nothing answered to a name in a setup code held here: say it is the label's, and what to do.
