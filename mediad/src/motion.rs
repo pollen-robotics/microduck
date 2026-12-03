@@ -377,8 +377,11 @@ mod tests {
         assert!(f.regions.is_empty());
     }
 
-    /// Cheap: a 720p look is a few thousand bytes read, well under a millisecond on a laptop.
+    /// What a 720p look costs. A measurement, not a check — instrumented and debug builds are
+    /// many times slower — so run by hand, in release, on the machine in question:
+    /// `cargo test --release -p mediad --lib a_look_is_cheap -- --ignored --nocapture`.
     #[test]
+    #[ignore = "a measurement: run in release, by hand"]
     fn a_look_is_cheap() {
         let mut m = Motion::default();
         let (a, b) = (room(0, 0, 0, None), room(0, 0, 0, Some((600, 300, 100))));
@@ -389,6 +392,5 @@ mod tests {
         }
         let per = started.elapsed().as_secs_f64() * 1e3 / 100.0;
         eprintln!("{per:.3} ms a look");
-        assert!(per < 5.0, "{per} ms a look");
     }
 }
