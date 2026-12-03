@@ -719,7 +719,15 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// half-installed update: an older `mediad` refuses the new keys by name, and `robotctl
 /// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
 /// `mediad`, and `peak_yuv` is now the halo's colour.
-pub const API_VERSION: u32 = 72;
+///
+/// # v73 — what moved in the picture
+///
+/// [`method::MEDIA_MOTION`]: a local subscription like [`method::MEDIA_DETECT`], for change rather
+/// than things — one [`MotionSeen`] per look, each region carrying the camera ray of its centre.
+/// Its client is `autod`'s attention, which turns the head to whatever moved. An older `mediad`
+/// refuses the method, and `autod` says once that the duck will not notice motion until the
+/// robot is updated; everything else it does is unchanged.
+pub const API_VERSION: u32 = 73;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -937,6 +945,15 @@ pub mod method {
     /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
     /// anything was found.
     pub const MEDIA_DETECTED: &str = "media.detected";
+
+    /// Look for what moved between one look and the next, on `mediad`'s local socket: answered
+    /// with `null`, then one [`MEDIA_MOVED`] per look until the connection closes. Local-only and
+    /// not a `Call`; its client is `autod`'s attention. Params are [`super::MotionDetectParams`].
+    /// (v73)
+    pub const MEDIA_MOTION: &str = "media.motion";
+    /// `mediad` → subscriber: one look's answer, [`super::MotionSeen`], sent whether or not
+    /// anything moved.
+    pub const MEDIA_MOVED: &str = "media.moved";
 
     pub const CHECK: &str = "update.check";
     pub const APPLY: &str = "update.apply";
@@ -3725,6 +3742,75 @@ pub struct ObjectsSeen {
     /// The rate this look was taken at, looks per second.
     pub hz: f64,
     /// Inference for this look, every detector together, milliseconds.
+    pub took_ms: f64,
+}
+
+/// [`method::MEDIA_MOTION`]'s params. (v73)
+///
+/// The picture is judged on a coarse grid, about 80 cells across whatever the resolution, one
+/// brightness sample per cell compared with the same place one look earlier — after sliding the
+/// earlier look by the whole picture's own shift and taking out the whole picture's change of
+/// brightness, so a head drifting or the exposure settling is not motion. A few thousand bytes a
+/// look: cheap enough to run beside everything else on the board's CPU.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MotionDetectParams {
+    /// Looks per second with nothing moving.
+    pub search_hz: f64,
+    /// Looks per second while something moves, and for a second after.
+    pub track_hz: f64,
+    /// A cell has changed when its brightness moved by this much, 0–255, beyond the picture's.
+    pub min_change: u8,
+    /// A region is this many changed cells at least.
+    pub min_cells: u32,
+    /// More of the picture than this changed, as a fraction: the camera moved, or the light did,
+    /// and nothing is reported.
+    pub max_changed: f64,
+}
+
+impl Default for MotionDetectParams {
+    fn default() -> Self {
+        Self {
+            search_hz: 5.0,
+            track_hz: 5.0,
+            min_change: 24,
+            min_cells: 6,
+            max_changed: 0.3,
+        }
+    }
+}
+
+/// One region that changed, in [`MotionSeen`]. (v73)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Moved {
+    /// The region's centre as a cv2 ray `[x, y, 1]` of the camera upright, as [`SeenObject::ray`].
+    pub ray: [f64; 2],
+    /// Its box in the upright picture, pixels: `[x0, y0, x1, y1]`.
+    pub box_px: [f64; 4],
+    /// How many grid cells changed in it.
+    pub cells: u32,
+}
+
+/// One look's answer, the params of [`method::MEDIA_MOVED`]. (v73)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionSeen {
+    /// Something moved: `moved` is not empty.
+    pub seen: bool,
+    /// The regions that changed, biggest first, at most three.
+    pub moved: Vec<Moved>,
+    /// How far the whole picture slid since the last look, pixels of the delivered frame — the
+    /// camera's own motion, already taken out. Large means the look was taken on the move.
+    pub shift_px: [f64; 2],
+    /// The fraction of the picture that changed, after the shift. Above `max_changed` nothing is
+    /// reported, and this says why.
+    pub changed: f64,
+    /// The upright picture's size, `[width, height]`.
+    pub frame: [u32; 2],
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Scan time for this look, milliseconds.
     pub took_ms: f64,
 }
 

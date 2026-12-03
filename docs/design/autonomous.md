@@ -11,14 +11,14 @@ page is what exists.
 ## 1. Shape
 
 `autod` is an unprivileged socket client, like `padd`. It reads `robot.state` from `robotd`,
-`tof.frame` from `tofd` and what the camera sees from `mediad` (`media.detect`, §4 "Attention"), and
-it sends ordinary intents back. It has no access the pad or the app
-does not have, and it is safe to kill: the deadman stops the robot within `[safety] deadman_ms`.
+`tof.frame` from `tofd` and what the camera sees from `mediad` (`media.detect` and `media.motion`,
+§4 "Attention"), and it sends ordinary intents back. It has no access the pad or the app does not
+have, and it is safe to kill: the deadman stops the robot within `[safety] deadman_ms`.
 
 ```text
-  mediad ── media.detected (2–4 Hz) ──┐
-  tofd ── tof.frame (15 Hz) ──┐       │
-                              ▼  ◀────┘
+  mediad ── media.detected · media.moved ──┐
+  tofd ── tof.frame (15 Hz) ──┐            │
+                              ▼  ◀─────────┘
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
      ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
@@ -186,6 +186,17 @@ picks one focus each tick:
   It does not stare.
 - **One at a time.** A focus is held at least 2.5 s, and another target has to beat it by 1.4×.
   Two people get looked at in turn.
+- **Something moved.** A person or duck that has moved 0.25 m in a second is worth more again. And
+  what no detector knows — a cat, a hand, a rolling toy — comes from `media.motion`: `mediad`
+  compares a coarse brightness grid (about 80 cells across) with the previous look, after sliding
+  out the whole picture's own shift and its change of brightness, and reports the regions that
+  still changed, as rays. It is a few thousand bytes a look at 5 Hz, a fraction of a millisecond
+  on the board. `autod` keeps a look only if the robot was still across the two frames compared:
+  head joints within 0.03 rad, body within 1 cm and 0.02 rad. That is why the duck notices motion
+  while it stands about and not while it walks or glances, which is when an animal does too.
+  Motion in the direction of a person or duck seen in the last 2 s is that one moving. Anything
+  else is a motion track, worth 0.8, forgotten after 1.5 s. The head snaps to it (a faster head
+  rate than a calm look), and it is never held: a person found there takes the gaze at once.
 
 The focus pulls the head through `HeadFk::look_at`. It takes all of the head while the duck stands
 about (Chill, LookAround), 60 % on a walk but only for something ahead (the walk needs its eyes on
