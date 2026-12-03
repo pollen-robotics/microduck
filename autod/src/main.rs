@@ -17,9 +17,12 @@
 //! - **state** from `robotd`, a `robot.subscribe` stream read by a thread of its own;
 //! - **depth** from `tofd`, a `tof.stream` read by another, retried while `tofd` is down.
 //!   A duck with no depth never advances: the brain only walks a path it has seen.
+//! - **looks** from `mediad`, a `media.detect` for people and ducks, read by a third — what the
+//!   duck looks at (`attention.rs`). Hung up while `robotd` has the camera for a dot or the ball.
 //!
 //! A broken connection to `robotd` ends the process and systemd starts it again, as with `padd`.
 
+mod attention;
 mod brain;
 mod getup;
 mod map;
@@ -107,6 +110,13 @@ const GRID_RES_M: f64 = 0.1;
 /// How often the novelty grid is written to the state directory, while it is in the map's frame.
 const VISITS_EVERY: Duration = Duration::from_secs(60);
 
+/// What the duck looks for, and how often: a person or another duck is worth turning the head
+/// for, and twice a second is enough to notice one walk in. Faster while something is in view, so
+/// the gaze keeps up with it.
+const LOOK_FOR: [&str; 2] = ["person", "duck"];
+const LOOK_SEARCH_HZ: f64 = 2.0;
+const LOOK_TRACK_HZ: f64 = 4.0;
+
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
     tracing_subscriber::fmt()
@@ -149,6 +159,10 @@ struct Shared {
     map: Option<(brain::MapFix, Instant)>,
     /// The newest grid, and a counter bumped with each, so the loop hands each one over once.
     grid: Option<(Arc<map::Grid>, u64)>,
+    /// People and ducks seen since the loop last looked, placed in the odometry frame.
+    sightings: Vec<attention::Sighting>,
+    /// The brain wants the camera's looks: not while `robotd` has it for a dot or the ball.
+    looking: bool,
 }
 
 /// The fields of a `robot.state` frame the tick loop reads.
@@ -214,6 +228,7 @@ fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
         tracing::warn!(?abilities, "autonomous — the duck is on its own");
         spawn_depth(args.tof_socket.clone(), Arc::clone(&shared));
         spawn_map(args.map_socket.clone(), Arc::clone(&shared));
+        spawn_looks(params.follow.socket.clone(), Arc::clone(&shared));
         let result = drive(
             args,
             params,
@@ -435,6 +450,135 @@ fn depth(socket: &Path, shared: &Mutex<Shared>) -> std::io::Result<()> {
         if let Some(at) = shared.history.nearest(frame.t_ns) {
             shared.model.observe(&frame, &at);
         }
+    }
+}
+
+/// Read `media.detect` into sightings, while the brain wants them — reconnecting while `mediad`
+/// is away, and hanging up while `robotd` has the camera.
+fn spawn_looks(socket: PathBuf, shared: Arc<Mutex<Shared>>) {
+    std::thread::spawn(move || {
+        let fk = kinematics::head::HeadFk::alpha();
+        let mut said = String::new();
+        while !ended(&shared) {
+            let looking = shared.lock().map(|s| s.looking).unwrap_or(false);
+            if !looking {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let why = match looks(&socket, &shared, &fk) {
+                Ok(()) => continue,
+                Err(e) => e.to_string(),
+            };
+            // Once per reason, not every retry: a robot with no person model says so once.
+            if why != said {
+                tracing::warn!(socket = %socket.display(), "no looks from the camera: {why}");
+                said = why;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+/// One `media.detect` subscription, until the session ends or the brain stops looking.
+fn looks(
+    socket: &Path,
+    shared: &Mutex<Shared>,
+    fk: &kinematics::head::HeadFk,
+) -> std::io::Result<()> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": proto::method::MEDIA_DETECT,
+        "params": proto::DetectParams {
+            detectors: LOOK_FOR.iter().map(|d| (*d).to_owned()).collect(),
+            search_hz: LOOK_SEARCH_HZ,
+            track_hz: LOOK_TRACK_HZ,
+        },
+    });
+    stream.write_all(format!("{request}\n").as_bytes())?;
+    let mut reader = BufReader::new(stream);
+    let mut raw = String::new();
+    let mut answered = false;
+    let mut missing_said = false;
+    loop {
+        {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            if s.ended || !s.looking {
+                return Ok(());
+            }
+        }
+        raw.clear();
+        match reader.read_line(&mut raw) {
+            Ok(0) => return Err(std::io::Error::other("mediad closed the subscription")),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        if !answered {
+            answered = true;
+            if let Ok(response) = serde_json::from_str::<proto::Response>(&raw)
+                && let Some(error) = response.error
+            {
+                return Err(std::io::Error::other(
+                    if error.code == proto::code::METHOD_NOT_FOUND {
+                        "this mediad has no media.detect — update the robot".to_owned()
+                    } else {
+                        format!("mediad refused: {}", error.message)
+                    },
+                ));
+            }
+            tracing::info!("looking for people and ducks");
+            continue;
+        }
+        let Some(seen) = serde_json::from_str::<proto::Request>(&raw)
+            .ok()
+            .filter(|n| n.method == proto::method::MEDIA_DETECTED)
+            .and_then(|n| n.params)
+            .and_then(|p| serde_json::from_value::<proto::ObjectsSeen>(p).ok())
+        else {
+            continue;
+        };
+        if !seen.missing.is_empty() && !missing_said {
+            tracing::warn!(
+                "the camera is not looking for everything: {}",
+                seen.missing.join("; ")
+            );
+            missing_said = true;
+        }
+        if seen.objects.is_empty() {
+            continue;
+        }
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        // A look carries no capture time: it was taken before its inference, and the frame
+        // before that. Paired with the robot as it was then, so a head mid-glance places it right.
+        let Some(newest) = s.latest.as_ref().map(|l| l.sample.t_ns) else {
+            continue;
+        };
+        let back_ns = ((seen.took_ms / 1e3 + attention::CAPTURE_LATENCY_S) * 1e9) as u64;
+        let Some(at) = s.history.nearest(newest.saturating_sub(back_ns)) else {
+            continue;
+        };
+        let placed = attention::place(
+            fk,
+            &seen,
+            &attention::At {
+                head: at.head,
+                pose: at.pose,
+                trunk_height_m: at
+                    .trunk_height_m
+                    .unwrap_or_else(|| kinematics::Model::alpha().trunk_height_m()),
+            },
+        );
+        s.sightings.extend(placed);
     }
 }
 
@@ -1059,6 +1203,10 @@ fn drive(
                 save_visits(&visits_path, visits);
             }
         }
+        let seen = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).sightings);
+        if !seen.is_empty() {
+            brain.see(&seen);
+        }
         let world = brain::World {
             busy,
             petting: state.hearing.is_some_and(|h| h.petting),
@@ -1073,6 +1221,7 @@ fn drive(
             map: fix,
         };
         let step = brain.step(dt, &world);
+        shared.lock().unwrap_or_else(|p| p.into_inner()).looking = !step.hands_off;
 
         if busy {
             // Something else owns the robot. A head target now would yank it mid-skill.

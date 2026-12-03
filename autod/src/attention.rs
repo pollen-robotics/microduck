@@ -1,0 +1,449 @@
+//! Attention: what the duck looks at, when something is worth looking at.
+//! `docs/design/autonomous.md` §4 "Attention" is the reasoning; this is the mechanism.
+//!
+//! The brain's states move the head on a schedule — drifts, glances, the survey sweep — never
+//! *toward* anything. Gaze is most of what reads as alive: turning to look at you, holding it,
+//! losing interest, looking back. So under the states there is one target, chosen every tick:
+//!
+//! - **Sightings** come from `mediad`'s detectors (`media.detect`), a person or another duck.
+//!   Each look is paired with the head pose it was taken from and turned into a place in the
+//!   odometry frame, so the duck keeps looking at where you are as it turns, and between looks.
+//! - **Tracks.** A sighting continues the track of its label nearest to it; a track not seen for
+//!   [`FORGET_S`] is forgotten.
+//! - **Salience** is what it is (a person over a duck), how new it is, and whether it just moved.
+//! - **Habituation.** Interest in a track drains while the duck looks at it and comes back while
+//!   it does not, so the duck looks, holds, looks away, and looks back — rather than staring.
+//!
+//! Pure, like the brain: sightings in, a focus out, no sockets.
+
+use duck_ipc_proto as proto;
+use kinematics::head::HeadFk;
+
+/// A track not seen for this long is forgotten: out of the picture and out of mind.
+pub const FORGET_S: f64 = 8.0;
+/// A sighting continues a track whose place is within this, metres, growing with how long the
+/// track has been unseen (people walk).
+const GATE_M: f64 = 0.5;
+const GATE_PER_S: f64 = 0.4;
+/// Interest drains with this time constant while looked at, and refills with the other while
+/// not: a few seconds of looking, half a minute to be interesting again.
+const BORED_TAU_S: f64 = 5.0;
+const REFILL_TAU_S: f64 = 30.0;
+/// Below this interest a thing stops being looked at, however salient; and it is not looked at
+/// again until its interest is back above the other. Between the two the duck looks elsewhere.
+const MIN_INTEREST: f64 = 0.25;
+const START_INTEREST: f64 = 0.5;
+/// A track this young is new, and new is interesting.
+const NEW_S: f64 = 3.0;
+/// A track that moved this far within a second is moving, which is interesting again.
+const MOVED_M: f64 = 0.25;
+/// Another target has to beat the current one by this factor, and the current one has been held
+/// at least this long: two people get looked at in turn, not flicked between.
+const SWITCH_FACTOR: f64 = 1.4;
+pub const MIN_HOLD_S: f64 = 2.5;
+/// Where a look's foot ray does not reach the floor, the thing is taken this far away.
+const DEFAULT_DIST_M: f64 = 1.5;
+/// Nothing is placed farther than this: a box that far is a guess.
+const MAX_DIST_M: f64 = 4.0;
+/// Frame capture to the answer, before inference: the camera and the pipeline.
+pub const CAPTURE_LATENCY_S: f64 = 0.04;
+
+/// One thing seen, placed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sighting {
+    pub label: String,
+    /// Where it is, odometry frame `[x, y]`, and how high its box centre is, trunk frame.
+    pub xy: [f64; 2],
+    pub z: f64,
+}
+
+/// What the brain should look at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Focus {
+    pub label: String,
+    /// Odometry `[x, y]` and trunk-frame height of the place to look at.
+    pub xy: [f64; 2],
+    pub z: f64,
+    /// Its bearing off the nose, radians, +left.
+    pub bearing: f64,
+    pub dist_m: f64,
+    /// How interested, 0..1.
+    pub interest: f64,
+    /// The track was born this tick: worth a perk.
+    pub new: bool,
+    pub id: u32,
+}
+
+/// Where the robot was when a look was taken, as [`crate::obstacle::Sample`] has it.
+pub struct At {
+    pub head: [f64; 4],
+    pub pose: [f64; 3],
+    pub trunk_height_m: f64,
+}
+
+/// One look's boxes, placed in the odometry frame from where the head was.
+pub fn place(fk: &HeadFk, seen: &proto::ObjectsSeen, at: &At) -> Vec<Sighting> {
+    let cam = fk.camera_in_trunk_cv2(at.head);
+    let dir = |ray: [f64; 2]| {
+        let v = cam.quat.rotate([ray[0], ray[1], 1.0]);
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    let (s, c) = at.pose[2].sin_cos();
+    seen.objects
+        .iter()
+        .filter(|o| o.ray.iter().chain(&o.foot_ray).all(|v| v.is_finite()))
+        .map(|o| {
+            // How far: where the foot meets the floor, when it does, ahead of the camera.
+            let foot = dir(o.foot_ray);
+            let floor_z = -at.trunk_height_m;
+            let dist = if foot[2] < -0.02 {
+                let t = (floor_z - cam.pos[2]) / foot[2];
+                (t * foot[0]).hypot(t * foot[1])
+            } else {
+                DEFAULT_DIST_M
+            }
+            .clamp(0.15, MAX_DIST_M);
+            // The centre ray, out to that horizontal distance.
+            let d = dir(o.ray);
+            let planar = d[0].hypot(d[1]).max(1e-3);
+            let k = dist / planar;
+            let p = [
+                cam.pos[0] + k * d[0],
+                cam.pos[1] + k * d[1],
+                cam.pos[2] + k * d[2],
+            ];
+            Sighting {
+                label: o.label.clone(),
+                xy: [
+                    at.pose[0] + c * p[0] - s * p[1],
+                    at.pose[1] + s * p[0] + c * p[1],
+                ],
+                z: p[2],
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct Track {
+    id: u32,
+    label: String,
+    xy: [f64; 2],
+    z: f64,
+    born_s: f64,
+    seen_s: f64,
+    /// Where it was a second or so ago, for "it moved".
+    then: ([f64; 2], f64),
+    moved_s: f64,
+    interest: f64,
+    announced: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Attention {
+    tracks: Vec<Track>,
+    focus: Option<u32>,
+    focus_since: f64,
+    next_id: u32,
+}
+
+fn salience(label: &str) -> f64 {
+    match label {
+        "person" => 1.0,
+        "duck" => 0.7,
+        _ => 0.4,
+    }
+}
+
+impl Attention {
+    /// Fold in a look's sightings, at behaviour time `now`.
+    pub fn observe(&mut self, sightings: &[Sighting], now: f64) {
+        let mut taken: Vec<u32> = Vec::new();
+        for s in sightings {
+            let best = self
+                .tracks
+                .iter_mut()
+                .filter(|t| t.label == s.label && !taken.contains(&t.id))
+                .map(|t| {
+                    let d = (t.xy[0] - s.xy[0]).hypot(t.xy[1] - s.xy[1]);
+                    let gate = GATE_M + GATE_PER_S * (now - t.seen_s).max(0.0);
+                    (d, gate, t)
+                })
+                .filter(|(d, gate, _)| d <= gate)
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match best {
+                Some((_, _, t)) => {
+                    if now - t.then.1 >= 1.0 {
+                        if (t.then.0[0] - s.xy[0]).hypot(t.then.0[1] - s.xy[1]) >= MOVED_M {
+                            t.moved_s = now;
+                        }
+                        t.then = (s.xy, now);
+                    }
+                    t.xy = s.xy;
+                    t.z = s.z;
+                    t.seen_s = now;
+                    taken.push(t.id);
+                }
+                None => {
+                    self.next_id += 1;
+                    self.tracks.push(Track {
+                        id: self.next_id,
+                        label: s.label.clone(),
+                        xy: s.xy,
+                        z: s.z,
+                        born_s: now,
+                        seen_s: now,
+                        then: (s.xy, now),
+                        moved_s: f64::NEG_INFINITY,
+                        interest: 1.0,
+                        announced: false,
+                    });
+                    taken.push(self.next_id);
+                }
+            }
+        }
+    }
+
+    /// Forget everything: a new session, or the duck was carried.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Advance by `dt` at behaviour time `now`, from `pose`; what to look at, if anything.
+    pub fn step(&mut self, dt: f64, now: f64, pose: [f64; 3]) -> Option<Focus> {
+        self.tracks.retain(|t| now - t.seen_s <= FORGET_S);
+        for t in &mut self.tracks {
+            if Some(t.id) == self.focus {
+                t.interest *= (-dt / BORED_TAU_S).exp();
+            } else {
+                t.interest = 1.0 - (1.0 - t.interest) * (-dt / REFILL_TAU_S).exp();
+            }
+        }
+        let score = |t: &Track| {
+            let new = if now - t.born_s < NEW_S { 1.5 } else { 1.0 };
+            let moving = if now - t.moved_s < 2.0 { 1.3 } else { 1.0 };
+            // A track not seen for a while is a fading memory, not a thing in view.
+            let fresh = (1.0 - (now - t.seen_s) / FORGET_S).clamp(0.0, 1.0);
+            salience(&t.label) * new * moving * fresh * t.interest
+        };
+        let current = self
+            .focus
+            .and_then(|id| self.tracks.iter().find(|t| t.id == id))
+            .filter(|t| t.interest >= MIN_INTEREST)
+            .map(|t| (t.id, score(t)));
+        let best = self
+            .tracks
+            .iter()
+            .filter(|t| t.interest >= START_INTEREST || Some(t.id) == self.focus)
+            .filter(|t| t.interest >= MIN_INTEREST)
+            .map(|t| (t.id, score(t)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let held = now - self.focus_since >= MIN_HOLD_S;
+        let next = match (current, best) {
+            (Some(cur), Some(b)) if held && b.0 != cur.0 && b.1 > SWITCH_FACTOR * cur.1 => {
+                Some(b.0)
+            }
+            (Some(cur), _) => Some(cur.0),
+            (None, b) => b.map(|b| b.0),
+        };
+        if next != self.focus {
+            self.focus_since = now;
+        }
+        self.focus = next;
+        let t = self.tracks.iter_mut().find(|t| Some(t.id) == self.focus)?;
+        let new = !t.announced;
+        t.announced = true;
+        let (dx, dy) = (t.xy[0] - pose[0], t.xy[1] - pose[1]);
+        Some(Focus {
+            label: t.label.clone(),
+            xy: t.xy,
+            z: t.z,
+            bearing: crate::brain::wrap_angle(dy.atan2(dx) - pose[2]),
+            dist_m: dx.hypot(dy),
+            interest: t.interest,
+            new,
+            id: t.id,
+        })
+    }
+}
+
+/// `xy` (odometry) and `z` (trunk) as a trunk-frame point from `pose`.
+pub fn in_trunk(xy: [f64; 2], z: f64, pose: [f64; 3]) -> [f64; 3] {
+    let (s, c) = pose[2].sin_cos();
+    let (dx, dy) = (xy[0] - pose[0], xy[1] - pose[1]);
+    [c * dx + s * dy, -s * dx + c * dy, z]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(x: f64, y: f64) -> Sighting {
+        Sighting {
+            label: "person".into(),
+            xy: [x, y],
+            z: 0.3,
+        }
+    }
+
+    /// Run `secs` of 50 Hz ticks, a look every half second at `sightings(t)`.
+    fn run(
+        a: &mut Attention,
+        from: f64,
+        secs: f64,
+        sightings: impl Fn(f64) -> Vec<Sighting>,
+    ) -> Vec<Option<Focus>> {
+        let mut out = Vec::new();
+        let ticks = (secs * 50.0) as usize;
+        for k in 0..ticks {
+            let now = from + k as f64 * 0.02;
+            if k % 25 == 0 {
+                a.observe(&sightings(now), now);
+            }
+            out.push(a.step(0.02, now, [0.0; 3]));
+        }
+        out
+    }
+
+    /// A box placed from the camera comes back where the thing is: ray in, place out.
+    #[test]
+    fn a_look_is_placed_where_the_thing_is() {
+        let fk = HeadFk::alpha();
+        let head = [0.0, 0.0, 0.3, 0.0];
+        let cam = fk.camera_in_trunk_cv2(head);
+        let trunk_h = 0.12;
+        // A person 1.2 m ahead, 0.4 m left; foot on the floor, centre 0.5 m above the trunk.
+        let (foot, centre) = ([1.2, 0.4, -trunk_h], [1.2, 0.4, 0.5]);
+        let ray = |p: [f64; 3]| {
+            let v = cam.quat.conjugate().rotate([
+                p[0] - cam.pos[0],
+                p[1] - cam.pos[1],
+                p[2] - cam.pos[2],
+            ]);
+            [v[0] / v[2], v[1] / v[2]]
+        };
+        let seen = proto::ObjectsSeen {
+            objects: vec![proto::SeenObject {
+                label: "person".into(),
+                ray: ray(centre),
+                foot_ray: ray(foot),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pose = [1.0, 2.0, 0.5];
+        let s = &place(
+            &fk,
+            &seen,
+            &At {
+                head,
+                pose,
+                trunk_height_m: trunk_h,
+            },
+        )[0];
+        let back = in_trunk(s.xy, s.z, pose);
+        for (got, want) in back.iter().zip(centre) {
+            assert!((got - want).abs() < 0.02, "{back:?} vs {centre:?}");
+        }
+    }
+
+    /// Looked at, interest drains and the duck looks away; unlooked, it comes back and the duck
+    /// looks again.
+    #[test]
+    fn it_looks_holds_looks_away_and_looks_back() {
+        let mut a = Attention::default();
+        let out = run(&mut a, 0.0, 60.0, |_| vec![person(1.5, 0.5)]);
+        let looking: Vec<bool> = out.iter().map(Option::is_some).collect();
+        assert!(looking[10], "it looks at once");
+        let first_away = looking.iter().position(|l| !l).expect("it looks away");
+        assert!(
+            (2.0 * 50.0..15.0 * 50.0).contains(&(first_away as f64)),
+            "after a few seconds of holding, not at once and not forever: {first_away} ticks"
+        );
+        assert!(
+            looking[first_away..].iter().any(|l| *l),
+            "and looks back later"
+        );
+    }
+
+    /// Two people are looked at in turn — each held a while, the walking one keeping its id as
+    /// it walks — not flicked between.
+    #[test]
+    fn two_people_are_looked_at_in_turn() {
+        let mut a = Attention::default();
+        let out = run(&mut a, 0.0, 20.0, |t| {
+            vec![person(1.5 + 0.05 * t, 0.5), person(1.5, -0.8)]
+        });
+        let ids: Vec<u32> = out.iter().map(|f| f.as_ref().map_or(0, |f| f.id)).collect();
+        let mut runs: Vec<(u32, usize)> = Vec::new();
+        for id in ids {
+            match runs.last_mut() {
+                Some((last, n)) if *last == id => *n += 1,
+                _ => runs.push((id, 1)),
+            }
+        }
+        let looked: Vec<_> = runs.iter().filter(|(id, _)| *id != 0).collect();
+        assert!(
+            looked.iter().any(|(id, _)| *id == 1) && looked.iter().any(|(id, _)| *id == 2),
+            "both get a look: {runs:?}"
+        );
+        // The last run may be cut short by the end of the test.
+        for (_, n) in &looked[..looked.len() - 1] {
+            assert!(
+                *n as f64 * 0.02 >= MIN_HOLD_S - 0.02,
+                "held long enough: {runs:?}"
+            );
+        }
+    }
+
+    /// A person is worth more than a duck.
+    #[test]
+    fn a_person_over_a_duck() {
+        let mut a = Attention::default();
+        a.observe(
+            &[
+                Sighting {
+                    label: "duck".into(),
+                    xy: [0.8, 0.0],
+                    z: 0.0,
+                },
+                person(2.0, 1.0),
+            ],
+            0.0,
+        );
+        assert_eq!(a.step(0.02, 0.0, [0.0; 3]).unwrap().label, "person");
+    }
+
+    /// Out of sight long enough, out of mind.
+    #[test]
+    fn a_thing_not_seen_is_forgotten() {
+        let mut a = Attention::default();
+        a.observe(&[person(1.5, 0.0)], 0.0);
+        assert!(a.step(0.02, 0.0, [0.0; 3]).is_some());
+        assert!(a.step(0.02, FORGET_S + 0.1, [0.0; 3]).is_none());
+    }
+
+    /// New is announced once, not every tick.
+    #[test]
+    fn a_new_track_is_new_once() {
+        let mut a = Attention::default();
+        a.observe(&[person(1.5, 0.0)], 0.0);
+        assert!(a.step(0.02, 0.0, [0.0; 3]).unwrap().new);
+        assert!(!a.step(0.02, 0.02, [0.0; 3]).unwrap().new);
+    }
+
+    /// The bearing follows the duck's own turning: the place stays put in the world.
+    #[test]
+    fn the_bearing_is_from_where_the_duck_faces() {
+        let mut a = Attention::default();
+        a.observe(&[person(0.0, 2.0)], 0.0);
+        let left = a.step(0.02, 0.0, [0.0; 3]).unwrap().bearing;
+        let ahead = a
+            .step(0.02, 0.02, [0.0, 0.0, std::f64::consts::FRAC_PI_2])
+            .unwrap()
+            .bearing;
+        assert!((left - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(ahead.abs() < 1e-6);
+    }
+}

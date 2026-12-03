@@ -14,8 +14,10 @@
 //! **Head pitch is "positive = look up"** here, the runtime's v1.5 convention. The alpha's
 //! `+head_pitch` looks down, and `main.rs` flips it on the way out.
 
+use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Obstacle, REACT_M, STALE_S, STOP_M};
+use kinematics::head::HeadFk;
 
 /// What the microphone heard this tick, already cleared of the duck's own voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +333,19 @@ const BRACE_S: f64 = 1.0;
 /// The walking policy drifts backwards when it turns in place. With a wall this close behind, a
 /// turn creeps forward instead of pivoting, when the way ahead is clear.
 const CREEP_REAR_M: f64 = 0.45;
+/// Attention (`attention.rs`): someone this far off the nose, while the duck stands about, gets
+/// the body turned to them, at this rate, until they are within `FACE_DONE_RAD`.
+const FACE_RAD: f64 = 0.9;
+const FACE_DONE_RAD: f64 = 0.25;
+const FACE_RATE: f64 = 0.7;
+/// Gives up on turning toward somebody after this long: they moved, or the odometry slipped.
+const FACE_S: f64 = 4.0;
+/// A voice turns the duck toward a person last seen within this long, wherever they are now.
+const PERSON_MEMORY_S: f64 = 60.0;
+/// Somebody new in view is worth a chirp, at most this often.
+const HELLO_COOL_S: f64 = 20.0;
+/// Standing about is held this long at most while somebody holds the duck's attention.
+const ENGAGED_MAX_S: f64 = 30.0;
 
 /// Wrap an angle to (-π, π].
 pub fn wrap_angle(a: f64) -> f64 {
@@ -534,6 +549,17 @@ pub struct Brain {
     backing_logged: bool,
     /// Last tick's body pose was active — for the log line that says why the duck backed up.
     was_posing: bool,
+    /// What the duck is looking at (`attention.rs`), and the head's geometry to look at it with.
+    attention: Attention,
+    fk: HeadFk,
+    focus: Option<Focus>,
+    /// Turning the body toward somebody: the heading to reach (odometry) and until when.
+    face: Option<(f64, f64)>,
+    /// Where a person was last seen (odometry) and when, for turning to a voice.
+    last_person: Option<([f64; 2], f64)>,
+    /// When the last hello chirp went out, and how long standing about has been held for somebody.
+    hello_at: f64,
+    engaged_s: f64,
 }
 
 impl Brain {
@@ -610,7 +636,19 @@ impl Brain {
             back_v: 0.0,
             backing_logged: false,
             was_posing: false,
+            attention: Attention::default(),
+            fk: HeadFk::alpha(),
+            focus: None,
+            face: None,
+            last_person: None,
+            hello_at: f64::NEG_INFINITY,
+            engaged_s: 0.0,
         }
+    }
+
+    /// A look's sightings, placed by `main.rs` (`attention::place`).
+    pub fn see(&mut self, sightings: &[Sighting]) {
+        self.attention.observe(sightings, self.clock);
     }
 
     /// A turn's forward speed: zero, except with a wall close behind and clear floor ahead, where
@@ -813,6 +851,10 @@ impl Brain {
         self.droop = 0.0;
         self.reply_in = -1.0;
         self.perk_until = -1.0;
+        self.attention.reset();
+        self.focus = None;
+        self.face = None;
+        self.engaged_s = 0.0;
         self.back_prev = None;
         self.back_v = 0.0;
     }
@@ -1003,6 +1045,7 @@ impl Brain {
                 self.reply_in = self.rng.range(0.35, 0.8);
                 self.reply_cool = 4.0;
                 self.perk_until = self.clock + 1.4;
+                self.turn_to_voice();
             }
             _ => {}
         }
@@ -1078,6 +1121,8 @@ impl Brain {
         {
             self.stop_at_edge(&world.obstacle);
         }
+
+        self.attend(dt, &mut sound);
 
         match self.state {
             State::Chill => {
@@ -1704,6 +1749,28 @@ impl Brain {
             head_alpha = 0.3;
         }
 
+        // Turning to somebody: on the spot, only while standing about.
+        if let Some((yaw, until)) = self.face {
+            let off = wrap_angle(yaw - world.pose[2]);
+            if !matches!(self.state, State::Chill | State::LookAround)
+                || world.sitting
+                || off.abs() < FACE_DONE_RAD
+                || self.clock > until
+            {
+                self.face = None;
+            } else {
+                self.cmd = [0.0, 0.0, off.signum() * FACE_RATE.min(self.max_turn)];
+            }
+        }
+
+        // Somebody holds the duck's attention: standing about goes on, so it keeps looking.
+        let engaged = self.focus.as_ref().is_some_and(|f| f.label == "person")
+            && matches!(self.state, State::Chill | State::LookAround);
+        self.engaged_s = if engaged { self.engaged_s + dt } else { 0.0 };
+        if engaged && self.engaged_s < ENGAGED_MAX_S && self.t_state >= self.state_dur - dt {
+            self.state_dur = self.t_state + 1.0;
+        }
+
         // The current state's time is up (GroundPick and Nap manage their own exits).
         if self.t_state >= self.state_dur
             && !matches!(
@@ -1735,9 +1802,10 @@ impl Brain {
         }
 
         self.was_posing = body_active;
+        let head = self.gaze(self.head, &mut head_alpha);
         Step {
             cmd: self.cmd,
-            head: self.head_out(),
+            head: self.head_out(head),
             head_alpha,
             body,
             body_active,
@@ -1776,10 +1844,100 @@ impl Brain {
             && self.edges_near().is_empty()
     }
 
+    /// What to look at this tick, and what seeing it does: a hello for somebody new, the body
+    /// turned toward a person far off the nose.
+    fn attend(&mut self, dt: f64, sound: &mut Option<Sound>) {
+        self.focus = self.attention.step(dt, self.clock, self.last_pose);
+        let Some(f) = self.focus.clone() else {
+            return;
+        };
+        if f.label == "person" {
+            self.last_person = Some((f.xy, self.clock));
+        }
+        if f.new {
+            tracing::info!(
+                what = %f.label,
+                dist_m = format_args!("{:.1}", f.dist_m),
+                bearing = format_args!("{:.2}", f.bearing),
+                "attention: looking at something new"
+            );
+            let free = matches!(
+                self.state,
+                State::Chill | State::LookAround | State::Wander | State::TurnInPlace
+            );
+            if f.label == "person" && free && self.clock - self.hello_at >= HELLO_COOL_S {
+                self.hello_at = self.clock;
+                self.start_quack_burst();
+                *sound = Some(Sound::Chirp);
+            }
+        }
+        if f.label == "person"
+            && f.bearing.abs() > FACE_RAD
+            && self.face.is_none()
+            && matches!(self.state, State::Chill | State::LookAround)
+        {
+            self.face = Some((self.last_pose[2] + f.bearing, self.clock + FACE_S));
+        }
+    }
+
+    /// A voice: turn toward the person last seen, if one was seen lately and is not already in
+    /// front. A walk stops for it — being talked to beats wandering.
+    fn turn_to_voice(&mut self) {
+        let Some((xy, at)) = self.last_person else {
+            return;
+        };
+        if self.clock - at > PERSON_MEMORY_S {
+            return;
+        }
+        let [x, y, yaw] = self.last_pose;
+        let bearing = wrap_angle((xy[1] - y).atan2(xy[0] - x) - yaw);
+        if bearing.abs() < FACE_DONE_RAD {
+            return;
+        }
+        if self.state == State::Wander {
+            self.enter(State::LookAround);
+        }
+        if matches!(self.state, State::Chill | State::LookAround) {
+            tracing::info!(
+                bearing = format_args!("{bearing:.2}"),
+                "a voice — turning to whoever spoke"
+            );
+            self.face = Some((yaw + bearing, self.clock + FACE_S));
+        }
+    }
+
+    /// The head, pulled toward the focus as much as the state allows: all of it while standing
+    /// about, some of it on a walk (only ahead — the walk needs its eyes), a little in a dance,
+    /// none where the head is a gesture or `robotd`'s.
+    fn gaze(&self, head: [f64; 4], alpha: &mut f64) -> [f64; 4] {
+        let Some(f) = &self.focus else {
+            return head;
+        };
+        let w = match self.state {
+            State::Chill | State::LookAround => 1.0,
+            State::Wander if f.bearing.abs() < 0.8 => 0.6,
+            State::TurnInPlace => 0.5,
+            State::Dance => 0.4,
+            _ => 0.0,
+        } * (f.interest / 0.5).min(1.0);
+        if w <= 0.0 {
+            return head;
+        }
+        // The brain's pitch is "positive = up", the joints' is down.
+        let neck = head[0];
+        let g = self
+            .fk
+            .look_at(attention::in_trunk(f.xy, f.z, self.last_pose), neck)
+            .joints;
+        let look = [neck, -g[1], g[2], 0.0];
+        *alpha = alpha.max(0.2);
+        std::array::from_fn(|i| head[i] + w * (look[i] - head[i]))
+    }
+
     /// The head target with its animation overlays: each quack throws the head up with the open
     /// mouth, and walking gets a duck-like rhythmic bob.
-    fn head_out(&self) -> [f64; 4] {
-        let mut h = self.head;
+    fn head_out(&self, head: [f64; 4]) -> [f64; 4] {
+        let mut h = head;
         h[1] += 0.35 * self.mouth_now();
         if matches!(self.state, State::Wander | State::Zoomies) && self.cmd[0] > 0.02 {
             h[1] += 0.12 * (std::f64::consts::TAU * 2.2 * self.t_state).sin();
@@ -2229,6 +2387,94 @@ mod tests {
             away: 1.0,
             age_s: 0.0,
         })
+    }
+
+    fn person_at(x: f64, y: f64) -> Vec<Sighting> {
+        vec![Sighting {
+            label: "person".into(),
+            xy: [x, y],
+            z: 0.3,
+        }]
+    }
+
+    /// A second of standing about with somebody at `(x, y)`, seen twice a second: the steps.
+    fn watched(b: &mut Brain, x: f64, y: f64, secs: f64) -> Vec<Step> {
+        let w = world([0.0; 3]);
+        (0..(secs * 50.0) as usize)
+            .map(|k| {
+                if k % 25 == 0 {
+                    b.see(&person_at(x, y));
+                }
+                b.step(0.02, &w)
+            })
+            .collect()
+    }
+
+    /// The head turns to somebody: left for left, right for right, and back to its own drifting
+    /// with nobody there.
+    #[test]
+    fn the_head_turns_to_a_person() {
+        let mut left = Brain::new(MAX_SPEED, MAX_TURN, 3);
+        let yaw = watched(&mut left, 1.5, 0.6, 1.0).last().unwrap().head[2];
+        assert!(yaw > 0.3, "a person on the left: head yaw {yaw}");
+        let mut right = Brain::new(MAX_SPEED, MAX_TURN, 3);
+        let yaw = watched(&mut right, 1.5, -0.6, 1.0).last().unwrap().head[2];
+        assert!(yaw < -0.3, "a person on the right: head yaw {yaw}");
+    }
+
+    /// Somebody behind the duck's shoulder gets the whole duck turned toward them, on the spot.
+    #[test]
+    fn somebody_far_to_the_side_turns_the_body() {
+        let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);
+        let steps = watched(&mut b, -0.5, 1.5, 0.5);
+        assert!(
+            steps.iter().any(|s| s.cmd[2] > 0.3 && s.cmd[0] == 0.0),
+            "it turns left on the spot"
+        );
+    }
+
+    /// Somebody new gets a chirp; the same person again, or a second one soon after, does not.
+    #[test]
+    fn somebody_new_gets_one_hello() {
+        let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);
+        let chirps = |steps: &[Step]| {
+            steps
+                .iter()
+                .filter(|s| s.sound == Some(Sound::Chirp))
+                .count()
+        };
+        assert_eq!(chirps(&watched(&mut b, 1.5, 0.0, 1.0)), 1);
+        assert_eq!(
+            chirps(&watched(&mut b, 1.5, 0.0, 1.0)),
+            0,
+            "the same person"
+        );
+        assert_eq!(
+            chirps(&watched(&mut b, 1.0, -1.5, 1.0)),
+            0,
+            "another, too soon"
+        );
+    }
+
+    /// Talked to by somebody who walked out of view a while ago, the duck turns to where they
+    /// were.
+    #[test]
+    fn a_voice_turns_the_duck_to_who_was_seen() {
+        let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);
+        watched(&mut b, 0.0, 1.5, 0.1);
+        let w = world([0.0; 3]);
+        for _ in 0..(10.0 * 50.0) as usize {
+            b.step(0.02, &w);
+        }
+        b.enter(State::Chill);
+        let mut voice = w;
+        voice.heard = Some(Heard::Voice);
+        let mut steps = vec![b.step(0.02, &voice)];
+        steps.extend((0..25).map(|_| b.step(0.02, &w)));
+        assert!(
+            steps.iter().any(|s| s.cmd[2] > 0.3),
+            "it turns left to the voice"
+        );
     }
 
     fn world(pose: [f64; 3]) -> World {
