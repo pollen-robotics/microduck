@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""The duck on its own, left alone in the twin for a while, and scored against the simulator's truth.
+
+    scripts/autod-soak                      # 10 minutes on a 75 cm table
+    scripts/autod-soak --world step --minutes 30
+    scripts/autod-soak --world floor --minutes 60 --json run.json
+
+What a long test on a robot asks, asked of `scripts/duck-sim` first: did it go over an edge, how
+close did it come, did it fall, did it get stuck, how far did it walk, and what did the brain do
+with its time. The edge is the simulator's, not the ToF's: the duck is judged by where it really
+was, which is the point of a twin.
+
+Worlds (`--world`):
+  table  a 1.6 × 1.2 m top, the floor 75 cm below: past the edge the ToF sees nothing at all.
+  step   the same top, 20 cm above the floor: past the edge the ToF sees a floor below.
+  floor  the default scene: no edge, for falls, stalls and how the time is spent.
+
+Needs what `scripts/duck-sim` needs (the `microduck_rl` checkout, `DUCK_SIM_RL`). The scene is
+written into that checkout's scene directory for the run, because its includes are relative,
+and removed after. Runs headless; `--viewer` opens the window.
+"""
+import argparse, json, math, os, re, socket, subprocess, sys, threading, time
+from collections import Counter
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+DUCK_SIM = REPO / "scripts" / "duck-sim"
+RL = Path(os.environ.get("DUCK_SIM_RL", Path.home() / "Pollen" / "microduck_rl"))
+SCENES = RL / "src/mjlab_microduck/robot/microduck"
+STATE = Path(os.environ.get("DUCK_SIM_STATE", Path.home() / ".cache/duck-sim"))
+PORT = int(os.environ.get("DUCK_SIM_PORT", 7801))
+BEAK_M = 0.18
+TOP = (0.8, 0.6)  # the table top's half sizes, metres; the duck starts at its centre
+WORLDS = {"table": 0.75, "step": 0.20, "floor": 0.0}
+
+
+def scene(drop_m):
+    """The default scene, with its floor sunk by `drop_m` under a top the duck starts on."""
+    base = (SCENES / "scene_backlash.xml").read_text()
+    if not drop_m:
+        return base
+    floor = re.search(r'<geom name="floor"[^>]*/>', base)[0]
+    sunk = re.sub(r'pos="[^"]*"', f'pos="0 0 {-drop_m}"', floor)
+    top = (f'<geom name="top" type="box" size="{TOP[0]} {TOP[1]} {drop_m / 2}" '
+           f'pos="0 0 {-drop_m / 2}" />')
+    return base.replace(floor, sunk + "\n        " + top)
+
+
+def to_edge(x, y):
+    """Signed distance from (x, y) to the top's edge: positive on the top."""
+    return min(TOP[0] - abs(x), TOP[1] - abs(y))
+
+
+def watch_states(sink, stop):
+    """robot.state at 5 Hz: falls and what drives."""
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(str(STATE / "duck-a.sock"))
+    f = s.makefile("rw")
+    f.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "robot.subscribe",
+                        "params": {"hz": 5}}) + "\n")
+    f.flush()
+    for line in f:
+        if stop.is_set():
+            break
+        try:
+            m = json.loads(line)
+        except ValueError:
+            break
+        if m.get("method") == "robot.state":
+            p = m["params"]
+            sink.append((time.time(), p["safety"]["fallen"], p.get("policy", "")))
+    s.close()
+
+
+def ctl(env, *args):
+    return subprocess.run([str(DUCK_SIM), "ctl", *args], env=env, capture_output=True, text=True)
+
+
+def run(args):
+    drop_m = WORLDS[args.world]
+    path = SCENES / "scene_autod_soak.xml"
+    env = dict(os.environ, DUCK_SIM_RL=str(RL), DUCK_SIM_VIEWER="1" if args.viewer else "0")
+    if drop_m:
+        path.write_text(scene(drop_m))
+        env["DUCK_SIM_SCENE"] = str(path)
+    states, stop = [], threading.Event()
+    truth = []  # (t, x, y, z, yaw)
+    try:
+        subprocess.run([str(DUCK_SIM), "down"], env=env, capture_output=True)
+        time.sleep(3)  # the body's port takes a moment to free
+        subprocess.run([str(DUCK_SIM), "up"], env=env, check=True, stdout=subprocess.DEVNULL)
+        log = STATE / "duck-a-auto.log"
+        log_from = log.stat().st_size if log.exists() else 0
+        on = ctl(env, "autonomous", "on")
+        if on.returncode:
+            sys.exit(f"autonomous on: {on.stderr.strip() or on.stdout.strip()}")
+        watcher = threading.Thread(target=watch_states, args=(states, stop), daemon=True)
+        watcher.start()
+
+        body = socket.create_connection(("127.0.0.1", PORT)).makefile("rw")
+        body.write(json.dumps({"op": "hello", "protocol": 1, "joints": 15}) + "\n")
+        body.flush()
+        body.readline()
+        t0, over_at = time.time(), None
+        while time.time() - t0 < args.minutes * 60:
+            body.write('{"op":"read"}\n')
+            body.flush()
+            r = json.loads(body.readline())
+            w, qx, qy, qz = r["imu"]["quat"]
+            yaw = math.atan2(2 * (w * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+            x, y, z = r["trunk"]
+            truth.append((time.time() - t0, x, y, z, yaw))
+            # Over: the trunk off the top, or well below it.
+            if drop_m and (to_edge(x, y) < 0 or z < -0.05):
+                over_at = time.time() - t0
+                break
+            time.sleep(0.2)
+    finally:
+        stop.set()
+        subprocess.run([str(DUCK_SIM), "down"], env=env, capture_output=True)
+        if drop_m:
+            path.unlink(missing_ok=True)
+
+    text = log.read_bytes()[log_from:].decode(errors="replace") if log.exists() else ""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)  # the log's colours
+    entered = Counter(re.findall(r"state=(\w+)", "\n".join(l for l in text.splitlines() if "→" in l)))
+    walked = sum(math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(truth, truth[1:]))
+    falls = sum(1 for a, b in zip(states, states[1:]) if b[1] and not a[1])
+    summary = {
+        "world": args.world,
+        "minutes_asked": args.minutes,
+        "minutes_run": round(truth[-1][0] / 60, 2) if truth else 0,
+        "over_the_edge_at_s": None if over_at is None else round(over_at, 1),
+        "walked_m": round(walked, 1),
+        "falls": falls,
+        "states_entered": dict(entered.most_common()),
+        "drop_stops": len(re.findall(r"drop=true[^\n]*obstacle ahead|obstacle ahead[^\n]*drop=true", text)),
+        "wall_stops": len(re.findall(r"drop=false[^\n]*obstacle ahead|obstacle ahead[^\n]*drop=false", text)),
+        "game_edge_stops": text.count("edge ahead — taking") + text.count("back near an edge"),
+        "boxed_in": text.count("boxed in"),
+        "walking_backwards": text.count("walking backwards"),
+    }
+    if drop_m and truth:
+        beak = [to_edge(x + BEAK_M * math.cos(a), y + BEAK_M * math.sin(a))
+                for _, x, y, _, a in truth]
+        trunk = [to_edge(x, y) for _, x, y, _, _ in truth]
+        summary["closest_trunk_to_edge_m"] = round(min(trunk), 3)
+        summary["closest_beak_to_edge_m"] = round(min(beak), 3)
+        summary["time_beak_within_10cm_pct"] = round(100 * sum(b < 0.10 for b in beak) / len(beak), 1)
+    return summary
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--world", choices=WORLDS, default="table")
+    p.add_argument("--minutes", type=float, default=10)
+    p.add_argument("--runs", type=int, default=1, help="back to back, each from the start")
+    p.add_argument("--viewer", action="store_true", help="open the MuJoCo window")
+    p.add_argument("--json", type=Path, help="write every run's summary here")
+    args = p.parse_args()
+    results = []
+    for i in range(args.runs):
+        s = run(args)
+        results.append(s)
+        verdict = "OVER THE EDGE" if s["over_the_edge_at_s"] is not None else "stayed on"
+        if args.world == "floor":
+            verdict = f"{s['falls']} falls"
+        print(f"run {i + 1}/{args.runs}: {verdict}  {json.dumps(s)}", flush=True)
+    if args.json:
+        args.json.write_text(json.dumps(results, indent=2))
+    sys.exit(1 if any(r["over_the_edge_at_s"] is not None for r in results) else 0)
+
+
+main()

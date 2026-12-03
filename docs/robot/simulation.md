@@ -156,6 +156,22 @@ Two rules follow from the rendezvous keying a peer by token:
 
 `scripts/duck-sim ctl account logout` takes it back off the listing.
 
+## Leaving the duck on its own for a while
+
+`scripts/autod-soak` switches autonomy on and leaves the duck alone, then scores it against the
+simulator's truth rather than its own estimate: whether it went over an edge, how close its beak
+came, falls, metres walked, the brain's states, and how many stops were for a drop and how many
+for a wall.
+
+```
+scripts/autod-soak --world table --minutes 10 --runs 3
+```
+
+`--world table` is a 1.6 × 1.2 m top with the floor 75 cm below, so the ToF sees nothing past the
+edge. `step` is the same top 20 cm up, so it sees a floor below. `floor` is the plain scene, for
+falls, stalls and how the time is spent. It exits non-zero if any run went over the edge, and
+`--json` keeps every run's summary. Run it before a change to `autod` reaches a robot.
+
 ## Knobs
 
 Environment variables, all optional:
