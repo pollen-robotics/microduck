@@ -331,6 +331,16 @@ a `robotd` restart takes the write too. New settings are written with torque off
 next torque on, without a reboot: on V3, each restart's hold current and taper showed in the very
 next walk on lavandiere (2026-11-05); on V4, the gear bench's first shot after the write ran them.
 
+**Goal PWM can follow the battery.** With `bus.battery_voltage_based_pwm_limit` on (off by
+default), every 10 s the loop writes Goal PWM (100, RAM) on every servo at `6 V / battery EMA`
+out of 885, the factory PWM Limit: 648 (73 %) on a full 8.2 V pack, 856 at 6.2 V, 885 below
+6 V. The motor then sees ~6 V whatever the charge (`duck_control::model::goal_pwm_for`). It is
+Goal PWM and not PWM Limit (36, EEPROM) because PWM Limit reaches Goal PWM only at boot. It is
+rewritten even when unchanged, and the first apply after a servo reboot writes it again. Off
+writes 885 once at startup: Goal PWM survives a `robotd` restart, so without that a cap from an
+earlier run would stay in place. While on, `robot.health` carries the last value as `goal_pwm`, and `robotctl
+monitor` shows it beside the battery.
+
 Voltage is averaged across the servos: all fifteen sit on one pack, so a single reading is the
 same measurement with more noise, and a device answering zero is filtered out rather than
 averaged in as if the pack were half flat. Temperature is *not* averaged — the caller gets
@@ -497,10 +507,33 @@ until the next walk; here scale and gain are recomputed from the active state ev
 
 **One move at a time, and none from the seat.** A ground pick, a skill, a sit or a rise is
 refused while any other is in flight — including the glide down into the seat — and only
-standing up is accepted from a seated robot. The one request a running skill takes is one for
+standing up — and a seated skill, below — is accepted from a seated robot. The one request a running skill takes is one for
 itself when it chains, which is the button being held. This is a second divergence: the
 prototype let a pick preempt a kick's tail and a roulade roll out of a kick or the seat, each a
 network handed a pose it was not trained from.
+
+**Each skill starts only from the pose it was trained from: its `entry_pose`.** Standing — the
+default, and every skill before there was a choice — is refused from the seat, which is the rule
+above. Seated is the mirror: a policy trained *from* the seat, like the MicroDock's scoot that
+shuffles on its seat from the pose `alpha_sitstand` sits in, is refused standing, rising and on
+the glide down, and starts only from a settled seat. Nothing about the seat changes while it runs
+— the skill outranks the sitstand network, and when its window ends the seat is still the seat, so
+the sitstand network holds it again and standing up is still the sit toggle's. It runs at the
+seat's tuning — scale 1.0 and full gain, what the sitstand network holds the seat at — unless it
+sets its own: the standing-tuning heuristic (`|twist| ≤ 0.05` means standing gain) is about a
+robot on its feet, and in the seat it made the scoot's stiffness depend on the speed typed and
+jump at both hand-overs. The pose comes from
+the manifest ([`policy-manifest.md`](../policy-manifest.md) owns the field), or `robotctl policy
+add --entry-pose`, and is written to the skill's `[[policy.skill]]` entry. A value this build does
+not know reads as standing rather than refusing the file.
+
+`robot.do` refuses a move in the wrong pose at the door, with the loop's reason, rather than
+answering "queued" for a loop that drops it into the debug log. **Both ask one rule**,
+`control::pose_blocks`, of one state: the loop publishes where it is in the sit↔stand cycle —
+standing, gliding down, seated, rising — as a byte each tick, and the door reads it. The glide
+down and the rise were exactly where a bool used to say "queued" for a request the loop then
+dropped. What is left is one queue hop: a `sit_toggle` and a move sent back to back, before the
+loop has ticked in between — 20 ms, not two seconds.
 
 The seat survives a deliberate stop and nothing else. Disabling the policy ends the move in
 flight and, on a seated robot, holds the seat where it is rather than sending the standing home
@@ -560,6 +593,14 @@ ONNX Runtime is a **board prerequisite**, installed by `scripts/install.sh`, not
 release. It changes far less often than the daemon, and ~20 MB in every artifact would enlarge
 every update for nothing. The trade is that a board missing it installs and starts fine and
 then cannot walk — which is why health reports the searched path.
+
+`robotd` and `mediad` load it as `libonnxruntime.so.1` (`ORT_DYLIB_PATH` in their units), not as
+`ort`'s default bare `libonnxruntime.so`, which is a development symlink an OS image does not
+ship. On an OS image the runtime is a package, and `/usr/lib/libonnxruntime.version` names its
+version, as `librknnrt.version` does for the NPU runtime; `hooks/preinstall` reads that first and
+falls back to resolving `/usr/local/lib/libonnxruntime.so` on a board set up by script. An image
+whose stamp is below the floor is refused with a message naming the OS update, since the hook can
+neither replace the image's package nor download on an image without `curl`.
 
 Not done, and deliberately: pre-binding the ONNX input/output tensors. The current path
 allocates a 61-float vector per inference, ~244 bytes at 50 Hz. Worth measuring on the board
@@ -1086,7 +1127,8 @@ intents the loop already arbitrates.
 | `theremin.rs` | depth from `tofd` at 15 Hz → a note, a mouth opening, and a line of state, sampled by the 50 Hz loop and never waited on | the module header |
 | `laser.rs` | a laser dot from `mediad`'s `media.laser` (a ray, not a pixel) → a place on the floor through head FK, IMU and odometry → a head pose and a twist, each taken only while no client wants that half | the module header; the detector is `mediad/src/laser.rs` |
 | `soccer.rs` | soccer mode's two switches (`robot.soccer`, read back in `robot.mode` for the pads); autonomous play: the purple ball from `media.ball`, projected as the laser's dot but a radius above the floor → walk to it, line a foot up, queue the kick | the module header; the detector is `mediad/src/ball.rs`, the pad's half `pad-map/src/mapper.rs` |
-| `chorale.rs` | several ducks singing one piece: the lowest id conducts, the conductor owns the seating, `btd` carries the beacons and does no thinking | the module header |
+| `follow.rs` | following a duck or a person: boxes from `mediad`'s `media.detect` with the rays of their centre and foot → the foot projected onto the floor as the laser's dot → locked on one target (nearest to where it was, until it is gone) → a head pose on its centre and a twist to `stop_m` from it | the module header; the detectors are `mediad/src/detect.rs`, which ones exist `robotd_params::DETECTORS` |
+| `chorale.rs` | several ducks singing one piece: every singer advertises its performance, the lowest conductor id wins, the conductor owns the seating, `btd` carries the beacons and does no thinking; `chorale/sim.rs` is a room on a bad radio | the module header |
 | `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends | the module header |
 | `pet-detect/` | a ~20 KB CNN over a 40-band log-mel window from the onboard mic, in its own worker | the crate header |
 | `vetbook.rs` | the robot's lifetime record: a tally the tick adds to without a lock, handed to the shared book once a second with `try_lock`, saved atomically once a minute; plus a 1-byte read of each servo's latched alerts every 10 s | the module header, and `duck_ipc_proto::vetbook` for the record |
@@ -1099,13 +1141,14 @@ one when a second reader would otherwise have to derive its contract from the co
 (`../README.md`). These have exactly one implementation and one consumer each, and their decisions
 are local enough to live in the module header next to what they constrain. What they need instead
 is to be *operable*, and that is the cheat sheet's job: [the voice], [the chorale], [the theremin],
-[laser tracking], [soccer].
+[laser tracking], [soccer], [following].
 
 [the voice]: ../robot/cheatsheet.md#the-voice
 [the chorale]: ../robot/cheatsheet.md#the-duck-chorale
 [the theremin]: ../robot/cheatsheet.md#play-the-duck-the-tof-theremin
 [laser tracking]: ../robot/cheatsheet.md#follow-a-laser-dot
 [soccer]: ../robot/cheatsheet.md#play-soccer
+[following]: ../robot/cheatsheet.md#follow-a-duck-or-a-person
 
 ## 5. Why it exists, and where it came from
 

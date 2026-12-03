@@ -21,6 +21,7 @@
 mod chorale;
 mod control;
 mod emotion;
+mod follow;
 mod head_imu;
 mod idle_head;
 mod intents;
@@ -140,6 +141,11 @@ const HOME_RAMP: Duration = Duration::from_secs(2);
 /// reading swings while the pack is doing nothing unusual. Borrowed, with the figure, from
 /// `microduck_runtime`.
 const BATTERY_EMA_ALPHA: f64 = 0.1;
+
+/// How often Goal PWM follows the battery ([`duck_control::goal_pwm_for`]). The EMA it reads
+/// already moves over ~10 s, and a pack drains over an hour: anything faster rewrites fifteen
+/// servos to learn nothing, anything much slower leaves a fresh pack's first minutes uncapped.
+const GOAL_PWM_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long the policy holds the shutdown sit before the rest ramp, when no controller is there
 /// to say. The sitstand descent is a deliberate ~2 s glide and the robot then sits still for a
@@ -505,6 +511,9 @@ struct PolicyNames {
     /// The configurable one-shots this robot has, in priority order — the names a client may
     /// ask for, and the answer to "what can this robot do".
     skills: Vec<String>,
+    /// The ones of those that start seated — the only skills a seated robot will start, and the
+    /// ones a standing robot will not. See [`params::EntryPose`].
+    seated: Vec<String>,
 }
 
 impl PolicyNames {
@@ -520,6 +529,12 @@ impl PolicyNames {
             sitstand: name(&policy.sitstand),
             ground_pick: name(&policy.ground_pick),
             skills: policy.skills.iter().map(|s| s.name.clone()).collect(),
+            seated: policy
+                .skills
+                .iter()
+                .filter(|s| s.entry_pose == params::EntryPose::Seated)
+                .map(|s| s.name.clone())
+                .collect(),
         }
     }
 }
@@ -788,6 +803,10 @@ struct RobotState {
     motor_mean_c: AtomicU64,
     /// Index into [`duck_control::JOINT_NAMES`] of the hottest joint.
     motor_hottest: AtomicU32,
+    /// The Goal PWM last written while `bus.battery_voltage_based_pwm_limit` is on, for
+    /// `robot.health`. Zero means *not written* — off, or before the first write — since a
+    /// written Goal PWM is never 0.
+    goal_pwm: AtomicU32,
     /// Hottest board thermal zone, as `f64::to_bits`. Zero means no reading — off Linux, or a
     /// kernel with no thermal sysfs ([`soc`]).
     cpu_temp_c: AtomicU64,
@@ -808,6 +827,8 @@ struct RobotState {
     shutdown: AtomicBool,
     /// What `robot.flashlight` last asked for, as [`leds::Flashlight`] stores it.
     flashlight: AtomicU8,
+    /// How bright, in thousandths of full: [`leds::flashlight_level`] of the last call that lit it.
+    flashlight_level: std::sync::atomic::AtomicU16,
     /// Whether this board has a flashlight, so `robot.flashlight` refuses on one that does not
     /// rather than accepting into the dark. Read once: an LED does not appear on a running board.
     has_flashlight: bool,
@@ -893,6 +914,11 @@ struct RobotState {
     /// drops off the I²C bus — and an accepted theremin on a duck with no depth is a
     /// feature that silently does nothing.
     theremin_ready: AtomicBool,
+    /// Whether laser tracking is switched on, and whether a theremin is up — the loop's own
+    /// knowledge, republished every tick for `robot.mode`, which is what a phone on Bluetooth
+    /// reads to know which game the duck is playing (it has no `robot.state` stream).
+    laser_on: AtomicBool,
+    theremin_on: AtomicBool,
     /// Whether `[theremin] enabled` allows an instrument at all, and there is a voice to play
     /// it in. Read once at startup, like the policies — and kept separate from
     /// [`State::theremin_ready`] so that the refusal can name the switch. Off is the default,
@@ -919,9 +945,10 @@ struct RobotState {
     /// distinguishes them.
     homed: AtomicBool,
 
-    /// The duck is parked in its seat, latched there by `sit_toggle`.
+    /// Where the duck is in the sit↔stand cycle, as a [`control::Seat`] byte.
     ///
-    /// **Published because "stand up" means two different calls.** A duck on its feet stands with
+    /// **Published because "stand up" means two different calls**, and because what a robot may
+    /// start depends on it. On the wire it is `sitting` — the seat or the way into it. A duck on its feet stands with
     /// `robot.init`; a duck in the seat is *held* there by a latch this daemon drives, and `init`
     /// argues with it rather than winning. What ends a sit is `robot.do sit_toggle`, and a client
     /// cannot know which of the two to send without this — the playground sent `init` at a seated
@@ -929,7 +956,11 @@ struct RobotState {
     ///
     /// Not `busy`: a seated duck is parked, not travelling, which is the distinction
     /// [`control::Controller::busy`] already draws.
-    sitting: AtomicBool,
+    ///
+    /// A byte rather than the bool it was, so `robot.do` can refuse what the loop would drop:
+    /// the glide down and the rise each refuse moves the bool could not tell apart from the
+    /// states either side of them. [`control::pose_blocks`] is the rule both ask.
+    seat: AtomicU8,
 
     /// The vet book: the robot's lifetime record. The loop hands it what it counted once a second
     /// and never waits for it — see [`vetbook`].
@@ -964,6 +995,7 @@ impl RobotState {
             motor_max_c: AtomicU64::new(0),
             motor_mean_c: AtomicU64::new(0),
             motor_hottest: AtomicU32::new(0),
+            goal_pwm: AtomicU32::new(0),
             cpu_temp_c: AtomicU64::new(0),
             cpu_throttle: ArcSwapOption::empty(),
             imu_stale_blocks: AtomicU64::new(0),
@@ -971,6 +1003,7 @@ impl RobotState {
             imu_ready: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             flashlight: AtomicU8::new(0),
+            flashlight_level: std::sync::atomic::AtomicU16::new(leds::FULL),
             has_flashlight: leds::flashlight_fitted(),
             leds_changed: tokio::sync::Notify::new(),
             state_tx: tokio::sync::broadcast::Sender::new(STATE_BUFFER),
@@ -992,13 +1025,15 @@ impl RobotState {
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
             emotions: emotion::Library::load_release(&params.emotions.dir),
             theremin_ready: AtomicBool::new(false),
+            laser_on: AtomicBool::new(false),
+            theremin_on: AtomicBool::new(false),
             theremin_allowed: params.theremin.enabled && params.audio.enabled,
             chorale_accepted: params.chorale.accept,
             mode: AtomicU8::new(mode_code(params.policy.mode)),
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
-            sitting: AtomicBool::new(false),
+            seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
             period_us: params.period().as_micros() as u64,
@@ -1024,6 +1059,10 @@ impl RobotState {
                 degraded,
                 reason,
                 battery: self.battery(),
+                goal_pwm: match self.goal_pwm.load(Ordering::Relaxed) {
+                    0 => None,
+                    pwm => Some(pwm as u16),
+                },
                 motors: self.motor_thermal(),
                 cpu_temp_c: {
                     // Zero is "never read", the same sentinel the battery uses: a board at
@@ -2507,6 +2546,10 @@ async fn control_loop<T: RobotIo>(
         Err(e) => tracing::debug!(error = %e, "vet book: servo identity read failed"),
     }
     let mut last_alert_read = Instant::now();
+    // `None` until the first voltage reading, so the cap goes on with the first sample rather
+    // than ten seconds after it.
+    let mut last_goal_pwm: Option<Instant> = None;
+    let pwm_follows_battery = params.bus.battery_voltage_based_pwm_limit;
 
     tracing::warn!(
         joints = NUM_JOINTS,
@@ -2628,9 +2671,25 @@ async fn control_loop<T: RobotIo>(
     // spawned when configured, with its own retry loop when arecord flaps.
     //
     // A configured card this board lacks means ALSA's `default` instead (resolve_devices).
-    let audio = params.audio.resolve_devices(&robotd_params::alsa_card_ids(
+    let cards = robotd_params::alsa_card_ids(
         &std::fs::read_to_string("/proc/asound/cards").unwrap_or_default(),
-    ));
+    );
+    let audio = params.audio.resolve_devices(&cards);
+    // The speaker level, over whatever the board left (`aic3104-init.service` runs before this unit
+    // and sets the HAT codec's full level). On the configured card, or the board's own codec where
+    // it fell back to `default` — the face board's RK809 (`SpeakerCodec`).
+    if params.audio.enabled
+        && let Some(mixer) = params.audio.speaker_mixer(&cards)
+    {
+        match robotd_params::set_speaker_volume(&mixer, params.audio.volume) {
+            Ok(()) => tracing::info!(
+                volume = params.audio.volume,
+                card = %mixer.card,
+                "speaker level set"
+            ),
+            Err(e) => tracing::warn!(error = %e, "could not set the speaker level"),
+        }
+    }
     if params.audio.enabled
         && let Some(card) = &audio.missing_card
     {
@@ -2699,6 +2758,9 @@ async fn control_loop<T: RobotIo>(
     // Autonomous soccer, the laser's sibling: likewise one sleeping thread until it is switched
     // on, and `[soccer]` re-read live while it is.
     let mut soccer = soccer::Soccer::spawn(params.soccer.clone(), params_path.clone());
+    // Following a duck or a person, the laser's sibling again: one sleeping thread until `[follow]`
+    // is on, and `[follow]` re-read live while it is — `enabled` included.
+    let mut follow = follow::Follow::spawn(params.follow.clone(), params_path.clone());
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -2955,6 +3017,45 @@ async fn control_loop<T: RobotIo>(
                     soccer_kick = Some(kick);
                 }
                 soccer_state = Some(block);
+            }
+        }
+
+        // Following, after the laser and soccer and sharing the robot the same way: each half only
+        // when nobody else is asking for it. The two before it count as somebody — they leave a
+        // fresh, non-zero command — so the follower never drives against them. While the robot is
+        // not walking, the twist goes nowhere and following is the head alone.
+        let mut follow_state = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            if let Some(drive) = follow.tick(&pose, snapshot.command.head[0], tick_start) {
+                let mut block = drive.state;
+                let client_twist = snapshot.twist_age
+                    < Duration::from_millis(params.safety.deadman_ms)
+                    && snapshot.command.twist.iter().any(|v| *v != 0.0);
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.head = true;
+                }
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    // Live for the deadman: the target is as fresh as `[follow] memory_ms`
+                    // allows, and the reader drops it the moment `mediad` goes quiet.
+                    snapshot.twist_age = Duration::ZERO;
+                    block.walk = true;
+                }
+                follow_state = Some(block);
             }
         }
 
@@ -4107,8 +4208,11 @@ async fn control_loop<T: RobotIo>(
             .store(bringup == Bringup::Ready, Ordering::Relaxed);
         // Beside `homed` and for the same reason: a client deciding what to press needs the
         // robot's answer, not its own guess. No controller means no seat to be in.
-        state.sitting.store(
-            controller.as_ref().is_some_and(|c| c.is_sitting()),
+        state.seat.store(
+            controller
+                .as_ref()
+                .map_or(control::Seat::Up, |c| c.seat())
+                .as_u8(),
             Ordering::Relaxed,
         );
 
@@ -4591,6 +4695,11 @@ async fn control_loop<T: RobotIo>(
             Err(e) => tracing::warn!(error = %e, "bus write failed"),
         }
 
+        state.laser_on.store(laser.active(), Ordering::Relaxed);
+        state
+            .theremin_on
+            .store(theremin_state.is_some(), Ordering::Relaxed);
+
         vettally.tick(&vetbook::Facts {
             dt,
             torqued: bringup != Bringup::Limp && !powered_off,
@@ -4678,6 +4787,7 @@ async fn control_loop<T: RobotIo>(
                 theremin: theremin_state.clone(),
                 laser: laser_state.clone(),
                 soccer: soccer_state.clone(),
+                follow: follow_state.clone(),
                 autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
@@ -4735,6 +4845,39 @@ async fn control_loop<T: RobotIo>(
             }
             vettally.handoff(&state.vetbook, volts, false);
 
+            // `bus.battery_voltage_based_pwm_limit`: Goal PWM follows the pack, so the motors see
+            // ~6 V whether it is full or nearly flat, rewritten every interval even when
+            // unchanged — see `Safety::set_goal_pwm`. Off writes full duty once: Goal PWM is
+            // servo RAM, so a cap from an earlier run outlives a robotd restart otherwise.
+            let want = if pwm_follows_battery {
+                duck_control::goal_pwm_for(volts)
+            } else {
+                last_goal_pwm
+                    .is_none()
+                    .then_some(duck_control::model::GOAL_PWM_MAX)
+            };
+            if last_goal_pwm.is_none_or(|t| t.elapsed() >= GOAL_PWM_INTERVAL)
+                && let Some(pwm) = want
+            {
+                last_goal_pwm = Some(Instant::now());
+                let previous = safety.goal_pwm();
+                let result = safety.set_goal_pwm(pwm);
+                if pwm_follows_battery && result.is_ok() {
+                    state.goal_pwm.store(u32::from(pwm), Ordering::Relaxed);
+                }
+                match result {
+                    Ok(()) if previous.is_none() => tracing::info!(
+                        goal_pwm = pwm,
+                        battery_v = format!("{volts:.2}"),
+                        follows_battery = pwm_follows_battery,
+                        "goal PWM set"
+                    ),
+                    Ok(()) => tracing::debug!(goal_pwm = pwm, battery_v = volts, "goal PWM"),
+                    // Retried by the next apply, and again in ten seconds.
+                    Err(e) => tracing::debug!(error = %e, goal_pwm = pwm, "goal PWM write failed"),
+                }
+            }
+
             if last_summary.elapsed() >= LOOP_SUMMARY_INTERVAL {
                 tracing::info!(
                     total = ticks,
@@ -4749,6 +4892,7 @@ async fn control_loop<T: RobotIo>(
                         "{:.2}",
                         f64::from_bits(state.battery_v.load(Ordering::Relaxed))
                     ),
+                    goal_pwm = safety.goal_pwm(),
                     motor_max_c = format!(
                         "{:.0}",
                         f64::from_bits(state.motor_max_c.load(Ordering::Relaxed))
@@ -5447,6 +5591,8 @@ fn skills_report(state: &RobotState) -> proto::SkillsResult {
                 chain: Some(skill.chain),
                 action_scale: skill.params.action_scale,
                 gain_ratio: skill.params.gain_ratio,
+                entry_pose: (!skill.entry_pose.is_standing())
+                    .then(|| skill.entry_pose.as_str().to_owned()),
                 overridden: overridden.contains(&skill.name),
             })
             .collect(),
@@ -5565,6 +5711,18 @@ fn set_skill_request(
             .chain
             .or(existing.as_ref().map(|s| s.chain))
             .unwrap_or(false),
+        entry_pose: match p.entry_pose.as_deref() {
+            Some(pose) => match params::EntryPose::from_manifest(pose) {
+                Some(pose) => pose,
+                None => {
+                    return proto::IntentResult::refused(format!(
+                        "entry_pose {pose:?} is not a pose a skill can start from: \
+                         \"standing\" or \"seated\""
+                    ));
+                }
+            },
+            None => existing.as_ref().map(|s| s.entry_pose).unwrap_or_default(),
+        },
         params: params::SkillOverrides {
             action_scale: p
                 .action_scale
@@ -5698,6 +5856,53 @@ fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::P
 /// The name is checked against the skills this robot has, which is the reason this call is served
 /// here rather than beside the rest of `pad.*` in `configd`. A refusal naming the real skills is
 /// worth much more than a button that turns out to do nothing.
+/// The speaker level in the config, and whether this board has the mixer it is written to.
+fn volume_now(config: &std::path::Path) -> Result<proto::VolumeResult, String> {
+    let params = params::Params::load(config, false).map_err(|e| e.to_string())?;
+    Ok(proto::VolumeResult {
+        volume: params.audio.volume,
+        applies: speaker_mixer(&params.audio).is_some(),
+    })
+}
+
+/// This board's speaker mixer, when it has one this build can drive and audio is on.
+fn speaker_mixer(audio: &params::AudioParams) -> Option<params::SpeakerMixer> {
+    if !audio.enabled {
+        return None;
+    }
+    audio.speaker_mixer(&robotd_params::alsa_card_ids(
+        &std::fs::read_to_string("/proc/asound/cards").unwrap_or_default(),
+    ))
+}
+
+/// `robot.setVolume`: written to `[audio] volume` — through the same editor and validation
+/// `robotctl configure` uses — then to the mixer, so it is heard at once and kept.
+///
+/// The file first: a level that could not be kept is refused rather than heard until the next
+/// restart quietly undoes it. A mixer that will not take it is logged, not refused — the level is
+/// stored, and `applies` already tells a client whether this board can hear it.
+fn set_volume_request(
+    p: &proto::VolumeParams,
+    config: &std::path::Path,
+) -> Result<proto::VolumeResult, String> {
+    if p.volume > 100 {
+        return Err(format!("volume {} is over 100 %", p.volume));
+    }
+    params::edit::set_key(config, "audio.volume", &p.volume.to_string())?;
+    let loaded = params::Params::load(config, false).map_err(|e| e.to_string())?;
+    let mixer = speaker_mixer(&loaded.audio);
+    if let Some(speaker) = &mixer
+        && let Err(e) = robotd_params::set_speaker_volume(speaker, loaded.audio.volume)
+    {
+        tracing::warn!(error = %e, "speaker level stored but not applied");
+    }
+    let now = proto::VolumeResult {
+        volume: loaded.audio.volume,
+        applies: mixer.is_some(),
+    };
+    Ok(now)
+}
+
 fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::IntentResult {
     let defaults = params::PadParams::default();
     if defaults.skill(&p.button).is_none() {
@@ -5893,6 +6098,34 @@ fn do_names(policies: &PolicyNames, emotions: &emotion::Library) -> Vec<String> 
     names
 }
 
+/// Where the loop last said the robot is in the sit↔stand cycle.
+fn seat_of(state: &RobotState) -> control::Seat {
+    control::Seat::from_u8(state.seat.load(Ordering::Relaxed))
+}
+
+/// Why the robot's pose rules out `skill`, or `None` when it does not.
+///
+/// The loop starts each move only from the pose it was trained from, and says so only in the
+/// journal at debug level — it cannot do more, because a held pad button lands there fifty times
+/// a second. A request is the one place a caller is waiting for an answer, so it is refused here,
+/// by the same rule ([`control::pose_blocks`]) on the seat the loop published, in the loop's own
+/// words. The glide down and the rise included: those were where "queued" used to mean dropped.
+///
+/// What is left is one queue hop — a `sit_toggle` and a move sent back to back, before the loop
+/// has ticked in between — which is 20 ms rather than two seconds. Emotions and `sit_toggle` are
+/// not moves this rule is about: the loop already sits for the emotions that sit.
+fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
+    let policies = state.policies.load();
+    let entry = if policies.seated.iter().any(|s| s == skill) {
+        params::EntryPose::Seated
+    } else if skill == "ground_pick" || policies.skills.iter().any(|s| s == skill) {
+        params::EntryPose::Standing
+    } else {
+        return None;
+    };
+    control::pose_blocks(seat_of(state), entry)
+}
+
 fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
     let policies = state.policies.load();
     match skill {
@@ -5982,6 +6215,8 @@ fn dispatch(
                 proto::IntentResult::refused(
                     "the robot is still going to its home pose; try again in a moment",
                 )
+            } else if let Some(reason) = pose_refusal(state, &p.skill) {
+                proto::IntentResult::refused(reason)
             } else if queue_skill(state, intents, &p.skill) {
                 proto::IntentResult::accepted()
             } else {
@@ -6111,9 +6346,13 @@ fn dispatch(
         proto::Call::RobotFlashlight(p) => {
             let result = if state.has_flashlight {
                 let current = state.flashlight.load(Ordering::Relaxed);
-                state
-                    .flashlight
-                    .store(leds::flashlight_after(current, p), Ordering::Relaxed);
+                let after = leds::flashlight_after(current, p);
+                if after != 0 {
+                    state
+                        .flashlight_level
+                        .store(leds::flashlight_level(p), Ordering::Relaxed);
+                }
+                state.flashlight.store(after, Ordering::Relaxed);
                 state.leds_changed.notify_one();
                 proto::IntentResult::accepted()
             } else {
@@ -6171,6 +6410,18 @@ fn dispatch(
             state.vetbook.tally(p);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
+        proto::Call::RobotVolume => match volume_now(&state.config_path) {
+            Ok(result) => proto::Response::ok(Some(id), &result),
+            Err(e) => {
+                proto::Response::err(Some(id), proto::Error::new(proto::code::INTERNAL_ERROR, e))
+            }
+        },
+        proto::Call::RobotSetVolume(p) => match set_volume_request(p, &state.config_path) {
+            Ok(result) => proto::Response::ok(Some(id), &result),
+            Err(e) => {
+                proto::Response::err(Some(id), proto::Error::new(proto::code::INVALID_PARAMS, e))
+            }
+        },
         proto::Call::RobotVetbookNote(p) => {
             let result = match state.vetbook.note(&p.text) {
                 Ok(()) => proto::IntentResult::accepted(),
@@ -6191,7 +6442,7 @@ fn dispatch(
                 // The same flag `robot.do` refuses on, so a client can wait for it rather than
                 // be told no and guess whether asking again would help.
                 homed: Some(state.homed.load(Ordering::Relaxed)),
-                sitting: Some(state.sitting.load(Ordering::Relaxed)),
+                sitting: Some(seat_of(state).is_sitting()),
                 change_error: state
                     .policy_change_error
                     .load_full()
@@ -6256,6 +6507,9 @@ fn dispatch(
                     .to_owned(),
                 soccer: Some(intents.soccer()).filter(|s| s.active),
                 autonomous: intents.autonomous(),
+                laser: state.laser_on.load(Ordering::Relaxed),
+                theremin: state.theremin_on.load(Ordering::Relaxed),
+                flashlight: state.flashlight.load(Ordering::Relaxed) != 0,
             },
         ),
 
@@ -7978,6 +8232,76 @@ mod tests {
         assert!(intents.take_skills().sit_toggle);
     }
 
+    /// **A move in the wrong pose is refused at the door**, with the loop's reason, rather than
+    /// answering "queued" and having the loop drop it into the debug log — at every seat the loop
+    /// publishes, the glide down and the rise included. Standing up is always accepted, and what
+    /// is accepted is queued while what is refused is not.
+    #[test]
+    fn robot_do_refuses_a_move_in_the_wrong_pose() {
+        use control::Seat;
+        let mut params = Params::default();
+        params.policy.skills.push(params::SkillDef {
+            name: "scoot".into(),
+            duration: 2.5,
+            entry_pose: params::EntryPose::Seated,
+            ..Default::default()
+        });
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let ask = |skill: &str| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: skill.into(),
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+
+        // (seat, the standing moves' answer, the seated skill's answer); `None` is accepted.
+        let rising = Some("the robot is standing up");
+        let cases = [
+            (Seat::Up, None, Some(control::STANDING)),
+            (
+                Seat::SittingDown,
+                Some(control::SITTING),
+                Some("still sitting down"),
+            ),
+            (Seat::Seated, Some(control::SITTING), None),
+            (Seat::Rising, rising, rising),
+        ];
+        for (seat, standing, seated) in cases {
+            s.seat.store(seat.as_u8(), Ordering::Relaxed);
+            intents.take_skills();
+            for skill in ["kick_left", "roulade", "ground_pick"] {
+                let answer = ask(skill);
+                assert_eq!(answer.accepted, standing.is_none(), "{skill} at {seat:?}");
+                assert_eq!(answer.reason.as_deref(), standing, "{skill} at {seat:?}");
+            }
+            let answer = ask("scoot");
+            assert_eq!(answer.accepted, seated.is_none(), "scoot at {seat:?}");
+            assert_eq!(answer.reason.as_deref(), seated, "scoot at {seat:?}");
+
+            let queued = intents.take_skills();
+            let expected = if standing.is_none() { 2 } else { 0 } + u32::from(seated.is_none());
+            assert_eq!(queued.skills.count_ones(), expected, "queued at {seat:?}");
+            assert_eq!(queued.ground_pick, standing.is_none(), "pick at {seat:?}");
+
+            assert!(ask("sit_toggle").accepted, "sit_toggle at {seat:?}");
+            assert!(intents.take_skills().sit_toggle);
+        }
+    }
+
     /// An emotion is a skill as far as a client can tell: `robot.do` queues it, and it is in the
     /// names a button is bound against — on this side and in the subscribe answer `robotctl pad
     /// bind` checks. Missing either is a button refused for an emotion the robot plays fine.
@@ -8222,6 +8546,75 @@ mod tests {
         );
     }
 
+    /// Run the loop on a `FakeIo` until the first battery sample lands, and a few ticks more;
+    /// return every Goal PWM it wrote. The slow-sensor window is a `std` second, so this takes
+    /// one real second whatever tokio's clock does.
+    async fn goal_pwms_after_first_battery_sample(params: Params) -> Vec<u16> {
+        let s = Arc::new(RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loop_state = Arc::clone(&s);
+        let handle = tokio::spawn(async move {
+            let mut io = FakeIo::at(DEFAULT_POSITION);
+            control_loop(
+                Borrowed(&mut io),
+                loop_state,
+                Arc::new(Intents::new()),
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(2),
+                Arc::new(|| {}),
+            )
+            .await;
+            tx.send(io.goal_pwms).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.battery_v.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_ne!(
+            s.battery_v.load(Ordering::Relaxed),
+            0,
+            "a battery sample landed"
+        );
+        let ticks = s.ticks.load(Ordering::Relaxed);
+        while s.ticks.load(Ordering::Relaxed) < ticks + 10 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        rx.recv().unwrap()
+    }
+
+    /// On, the cap goes on with the first voltage sample — `FakeIo`'s 7.4 V pack is 718 of 885 —
+    /// and is not rewritten every tick.
+    #[tokio::test(start_paused = true)]
+    async fn goal_pwm_follows_the_battery_when_asked() {
+        let mut params = Params::default();
+        params.bus.battery_voltage_based_pwm_limit = true;
+        let written = goal_pwms_after_first_battery_sample(params).await;
+        assert_eq!(written, vec![duck_control::goal_pwm_for(7.4).unwrap()]);
+        assert_eq!(written, vec![718]);
+    }
+
+    /// Off, the default, writes full duty once: Goal PWM is servo RAM, and a cap from an earlier
+    /// run with the setting on would otherwise outlive the restart that turned it off.
+    #[tokio::test(start_paused = true)]
+    async fn goal_pwm_is_reset_to_full_duty_when_off() {
+        let params = Params::default();
+        assert!(
+            !params.bus.battery_voltage_based_pwm_limit,
+            "off by default"
+        );
+        let written = goal_pwms_after_first_battery_sample(params).await;
+        assert_eq!(written, vec![duck_control::model::GOAL_PWM_MAX]);
+    }
+
     /// `FakeIo` by reference, so a test can read what the loop did to it after the loop ends.
     struct Borrowed<'a, T>(&'a mut T);
     impl<T: RobotIo> RobotIo for Borrowed<'_, T> {
@@ -8233,6 +8626,9 @@ mod tests {
         }
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
             self.0.set_gain(kp)
+        }
+        fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+            self.0.set_goal_pwm(pwm)
         }
         fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.0.set_torque(on)
@@ -10431,12 +10827,15 @@ mod tests {
         // `robot.init` and `robot.do sit_toggle` has no other way to know which one stands a duck
         // up, and guessing sits a standing one down every other press.
         assert_eq!(read(&s).sitting, Some(false), "a duck on its feet says so");
-        s.sitting.store(true, Ordering::Relaxed);
-        assert_eq!(
-            read(&s).sitting,
-            Some(true),
-            "and a duck in its seat says so"
-        );
+        for (seat, sitting) in [
+            (control::Seat::SittingDown, true),
+            (control::Seat::Seated, true),
+            (control::Seat::Rising, false),
+            (control::Seat::Up, false),
+        ] {
+            s.seat.store(seat.as_u8(), Ordering::Relaxed);
+            assert_eq!(read(&s).sitting, Some(sitting), "{seat:?}");
+        }
     }
 
     /// `robot.policies` answers for every slot, including the empty ones, and says where each
@@ -10786,6 +11185,9 @@ mod tests {
             }
             fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
                 self.0.set_gain(kp)
+            }
+            fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+                self.0.set_goal_pwm(pwm)
             }
             fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
                 self.0.set_torque(on)
@@ -11185,6 +11587,9 @@ mod tests {
         }
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
             self.inner.set_gain(kp)
+        }
+        fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+            self.inner.set_goal_pwm(pwm)
         }
         fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.inner.set_torque(on)

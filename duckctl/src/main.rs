@@ -42,6 +42,8 @@
 #[cfg(target_os = "linux")]
 mod agent;
 mod console;
+mod qr_scan;
+mod record;
 mod setup_code;
 mod udp_pad;
 
@@ -507,16 +509,7 @@ async fn deliver(
             become_program("scp", &scp_argv(&user, address, paths))
         }
         Command::Open { print } => {
-            let robot: std::net::IpAddr = address
-                .parse()
-                .map_err(|_| format!("{address} is not an IP address"))?;
-            let code = setup_code::lookup(&setup_code::read(), name).ok_or_else(|| {
-                format!(
-                    "no setup code for {name} on this machine. The console goes through the \
-                     robot's authenticated gateway, which needs it: `duckctl setup-code add` with \
-                     the code from the robot's QR (or `sudo robotctl system setup-code` on it)."
-                )
-            })?;
+            let (robot, code) = gateway_target(address, name)?;
             let print = *print;
             console::serve(robot, code, |url| {
                 eprintln!("console for {name} at {url} — Ctrl-C to close it");
@@ -526,6 +519,44 @@ async fn deliver(
                     eprintln!("could not open a browser ({e}); open {url} yourself");
                 }
             })
+            .await
+        }
+        Command::Record {
+            path,
+            no_audio,
+            user,
+            audio_device,
+            duration,
+            av_offset,
+        } => {
+            let (robot, code) = gateway_target(address, name)?;
+            let audio = if *no_audio {
+                None
+            } else {
+                ssh_refusal(address).map_err(|e| {
+                    format!(
+                        "{e}\nThe microphone is read over ssh; `--no-audio` records video alone."
+                    )
+                })?;
+                let user = ssh_user(user.as_deref(), std::env::var("DUCK_BOARD_USER").ok());
+                Some(record::Audio {
+                    login: format!("{user}@{address}"),
+                    device: audio_device.clone(),
+                })
+            };
+            let (signalling, tunnel) = console::program_tunnel(robot, code).await?;
+            eprintln!("{name} at {address}");
+            record::run(
+                record::Recording {
+                    out: path.clone(),
+                    container: record::Container::of(path)?,
+                    audio,
+                    duration: duration.map(Duration::from_secs),
+                    av_offset_ms: *av_offset,
+                },
+                signalling,
+                tunnel,
+            )
             .await
         }
         Command::UdpPad {
@@ -544,9 +575,27 @@ async fn deliver(
             udp_pad::sound(*mute, *voice),
             *robot_sound_on,
         ),
-        // `run` only calls this for the five above; every other command's answer is its JSON.
+        // `run` only calls this for the six above; every other command's answer is its JSON.
         _ => Err("this command does not resolve an address".into()),
     }
+}
+
+/// The robot's address and the setup code its gateway wants, for `open` and `record`.
+fn gateway_target(
+    address: &str,
+    name: &str,
+) -> Result<(std::net::IpAddr, setup_code::SetupCode), String> {
+    let robot = address
+        .parse()
+        .map_err(|_| format!("{address} is not an IP address"))?;
+    let code = setup_code::lookup(&setup_code::read(), name).ok_or_else(|| {
+        format!(
+            "no setup code for {name} on this machine. The camera goes through the robot's \
+             authenticated gateway, which needs it: `duckctl setup-code add` with the code from \
+             the robot's QR (or `sudo robotctl system setup-code` on it)."
+        )
+    })?;
+    Ok((robot, code))
 }
 
 /// Which account `ssh` and `scp` log into: the flag, else a non-empty `DUCK_BOARD_USER`, else
@@ -742,12 +791,21 @@ fn remember(name: &str, address: &str) {
 /// Nothing answering is the case this exists to fall through: the robot moved, is off, or this
 /// laptop is on another network. The scan then runs exactly as it would have, and records the new
 /// address.
+///
+/// **A refusal is somebody there saying no**, not an empty address: on a shipping image it is
+/// usually the robot itself, which answers ssh on its USB-C link only, so it is not reported as a
+/// robot that moved. It still falls through to the scan — a refusal cannot tell the robot from
+/// another machine that took its lease — and the scan says which.
 fn recall_reachable(target: &Target) -> Option<(Ipv4Addr, String)> {
     let contents = std::fs::read_to_string(remembered_path()?).ok()?;
     let (address, name) = recall(&contents, target.wanted())?;
     let socket = std::net::SocketAddr::from((address, 22));
     match std::net::TcpStream::connect_timeout(&socket, REMEMBERED_PROBE) {
         Ok(_) => Some((address, name)),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            eprintln!("{address} refused ssh; scanning to check it is still {name}");
+            None
+        }
         Err(_) => {
             eprintln!("{name} is no longer at {address}; scanning instead");
             None
@@ -1106,7 +1164,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum SetupCodeCmd {
-    /// Store a robot's setup code, read on stdin: paste `md1:<robot id>:<key>`, or the QR's text.
+    /// Store a robot's setup code: scan the QR on the robot's label with this computer's camera,
+    /// or paste `md1:<robot id>:<key>` (or the QR's text). It asks which; scanning is the default.
+    ///
+    /// Piped, it reads the code on stdin and asks nothing.
     ///
     /// `duckctl ssh -- sudo robotctl system setup-code` prints it. On stdin so the key is in no
     /// command line or shell history. Filed under the robot id in the code, and under `--name` (or
@@ -1199,6 +1260,49 @@ enum Command {
         /// it does.
         #[arg(long)]
         print: bool,
+    },
+    /// Record the robot's camera and microphone into a file on this machine.
+    ///
+    /// `duckctl record clip.mp4`, then Ctrl-C to stop. The video is the robot's WebRTC stream,
+    /// through the same authenticated gateway `open` uses, and is written as it arrives, never
+    /// re-encoded; the audio is `arecord` on the robot over ssh. Nothing on the robot changes.
+    ///
+    /// Needs GStreamer with gst-plugins-rs on this machine — on macOS, `brew install gstreamer`.
+    /// `.mp4` plays anywhere; `.mkv` is the same with Opus audio. Until it stops, the recording is
+    /// in `<path>.part.mkv`, which is playable as it stands if anything goes wrong.
+    ///
+    /// The ssh user resolves the way `ssh`'s does: `--user`, else `DUCK_BOARD_USER`, else
+    /// `microduck`.
+    Record {
+        /// The file to write: `.mp4` or `.mkv`.
+        path: std::path::PathBuf,
+        /// Video only: no ssh, no microphone.
+        #[arg(long)]
+        no_audio: bool,
+        /// The account on the robot that runs `arecord`.
+        #[arg(long, value_name = "USER", conflicts_with = "no_audio")]
+        user: Option<String>,
+        /// The ALSA capture device on the robot. `default` is the face microphone on a beta board.
+        #[arg(
+            long,
+            default_value = "default",
+            value_name = "DEVICE",
+            conflicts_with = "no_audio"
+        )]
+        audio_device: String,
+        /// Stop after this many seconds instead of at Ctrl-C.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        duration: Option<u64>,
+        /// Move the audio this many milliseconds later (negative: earlier), when the two tracks
+        /// come out of step. They are lined up to within roughly a tenth of a second.
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_name = "MS",
+            allow_negative_numbers = true,
+            conflicts_with = "no_audio"
+        )]
+        av_offset: i64,
     },
     /// The tail of one daemon's journal.
     ///
@@ -1745,6 +1849,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Command::Scp { paths, .. } = &cli.command {
         scp_refusal(paths)?;
     }
+    // The same for `record`: an output it cannot write, or a laptop without the GStreamer plugins
+    // it runs, is known before any radio is involved.
+    if let Command::Record { path, no_audio, .. } = &cli.command {
+        record::check_tools(record::Container::of(path)?, !no_audio)?;
+    }
 
     // The last address this robot was found at, before the eight seconds: a laptop reaches the
     // same robot at the same address nearly every time. `recall_reachable` says why only these two.
@@ -1760,7 +1869,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // what makes it the safe command to reach for when a robot cannot be reached, and it is also why
     // it can only report what an advertisement carries.
     let list_only = matches!(cli.command, Command::Scan);
-    // `ip`, `open`, `ssh`, `scp` and an address-less `udp-pad` want one field out of an
+    // `ip`, `open`, `record`, `ssh`, `scp` and an address-less `udp-pad` want one field out of an
     // advertisement, so they read it the way `scan` does — and unlike `scan` they connect after all
     // when no advertisement carried one.
     // Cheap read first, call second: without the fallback these commands would fail on exactly the
@@ -1770,6 +1879,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cli.command,
         Command::Ip
             | Command::Open { .. }
+            | Command::Record { .. }
             | Command::Ssh { .. }
             | Command::Scp { .. }
             | Command::UdpPad { host: None, .. }
@@ -2666,6 +2776,43 @@ fn open_line(
     Ok(String::from_utf8(plain)?)
 }
 
+/// `setup-code add` with a person at the keyboard: scan the label's QR, or paste the code.
+///
+/// Scanning is the default, since the label is what a new robot comes with. A scan that cannot
+/// happen — no camera, access refused, Esc — falls through to the paste prompt rather than ending
+/// the command, so the other way in is one step away. A code pasted at the first question is taken
+/// as it is, for whoever has it on the clipboard already.
+fn ask_setup_code() -> Result<setup_code::SetupCode, Box<dyn std::error::Error>> {
+    eprint!(
+        "Scan the QR on the robot's label with this computer's camera [S], or paste the code [p]? "
+    );
+    let answer = read_answer()?;
+    if answer.contains("md1:") {
+        return Ok(setup_code::SetupCode::parse(&answer)?);
+    }
+    if !answer.eq_ignore_ascii_case("p") {
+        // `block_in_place` because the camera blocks between frames, and this is on the runtime.
+        match tokio::task::block_in_place(qr_scan::scan) {
+            Ok(code) => {
+                eprintln!("read the setup code for {} from its QR", code.id);
+                return Ok(code);
+            }
+            Err(why) => eprintln!("{why}"),
+        }
+    }
+    eprintln!("Paste the setup code (md1:<robot id>:<key>, or the QR's text) and press Enter:");
+    Ok(setup_code::SetupCode::parse(&read_answer()?)?)
+}
+
+/// One line from the person, trimmed. End of input is an answer nobody gave, so it ends the command.
+fn read_answer() -> Result<String, Box<dyn std::error::Error>> {
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        return Err("no answer — nothing stored".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
 /// `duckctl setup-code …`: the file of codes, and nothing on the radio.
 fn setup_code_command(
     action: &SetupCodeCmd,
@@ -2674,14 +2821,13 @@ fn setup_code_command(
     match action {
         SetupCodeCmd::Add => {
             use std::io::IsTerminal as _;
-            if std::io::stdin().is_terminal() {
-                eprintln!(
-                    "Paste the setup code (md1:<robot id>:<key>, or the QR's text) and press Enter:"
-                );
-            }
-            let mut text = String::new();
-            std::io::stdin().read_line(&mut text)?;
-            let code = setup_code::SetupCode::parse(&text)?;
+            let code = if std::io::stdin().is_terminal() {
+                ask_setup_code()?
+            } else {
+                let mut text = String::new();
+                std::io::stdin().read_line(&mut text)?;
+                setup_code::SetupCode::parse(&text)?
+            };
             let mut names = vec![code.id.as_str()];
             if let Some(wanted) = target.wanted().filter(|wanted| *wanted != code.id) {
                 names.push(wanted);
@@ -2861,6 +3007,7 @@ fn request_line(command: &Command) -> Result<(String, Duration), Box<dyn std::er
         // same question over a connection that costs a bond and a PIN.
         Command::Ip
         | Command::Open { .. }
+        | Command::Record { .. }
         | Command::Ssh { .. }
         | Command::Scp { .. }
         | Command::UdpPad { .. } => ("net.status", serde_json::json!({}), REPLY_TIMEOUT),
@@ -3894,6 +4041,42 @@ mod tests {
         let cli = Cli::try_parse_from(["duckctl", "open"]).expect("open parses on its own");
         assert!(matches!(cli.command, Command::Open { print: false }));
         assert!(Cli::try_parse_from(["duckctl", "open", "--port", "9000"]).is_err());
+    }
+
+    /// `record` takes the file, and the audio flags are refused alongside `--no-audio`, which has
+    /// no microphone for them to configure. A negative `--av-offset` is a value, not a flag.
+    #[test]
+    fn record_parses_its_file_and_audio_flags() {
+        let cli = Cli::try_parse_from(["duckctl", "record", "clip.mp4", "--av-offset", "-120"])
+            .expect("record parses");
+        let Command::Record {
+            path,
+            no_audio,
+            audio_device,
+            av_offset,
+            duration,
+            ..
+        } = &cli.command
+        else {
+            panic!("not a record command");
+        };
+        assert_eq!(path, std::path::Path::new("clip.mp4"));
+        assert!(!no_audio);
+        assert_eq!(audio_device, "default");
+        assert_eq!(*av_offset, -120);
+        assert_eq!(*duration, None);
+        assert!(
+            Cli::try_parse_from([
+                "duckctl",
+                "record",
+                "c.mkv",
+                "--no-audio",
+                "--user",
+                "pierre"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["duckctl", "record", "c.mkv", "--duration", "0"]).is_err());
     }
 
     /// `ssh` takes a user and a trailing command, and the user falls back the documented way: the

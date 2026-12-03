@@ -50,15 +50,89 @@ pub const RELEASE_DIR: &str = "/opt/robot/daemon/current";
 /// atomically. See `docs/design/policy-channel-design.md` §9.
 pub const POLICY_DIR: &str = "/opt/robot/policies/current";
 
-/// Where the duck detector lives — outside the release, the way [`POLICY_DIR`] is, and for the
-/// same reason: the model is trained and published elsewhere (`pollen-robotics/duck_detector`,
-/// on the Hub as `pollen-robotics/microduck-duck-detector`), a retrain is a tag rather than a
-/// daemon release, and a daemon fix should not re-ship fourteen megabytes of unchanged weights.
+/// Where the detectors live — outside the release, the way [`POLICY_DIR`] is, and for the same
+/// reason: a model is trained and published elsewhere (`pollen-robotics/duck_detector`), a
+/// retrain is a tag on the Hub rather than a daemon release, and a daemon fix should not re-ship
+/// megabytes of unchanged weights.
 ///
-/// Seeded by the release's own `scripts/seed-detector.sh`, moved past with
-/// `robotctl duck-detector update`; `current` is a symlink beside a `releases/` directory, the layout
-/// the policies use and the updater swaps atomically.
-pub const DETECTOR_DIR: &str = "/opt/robot/detector/current";
+/// One directory per detector, `<root>/<name>/`, each holding `current` as a symlink beside a
+/// `releases/` directory — the layout the policies use and the updater swaps atomically. See
+/// [`DetectorKind`].
+pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
+
+/// One neural detector a robot can run: what it finds, and where it is published.
+///
+/// **The table, [`DETECTORS`], is the whole of "which detectors exist".** Everything else derives
+/// from a row: the install directory, the file names, the Hub repo `robotctl detector update`
+/// fetches from, the `[<name>_detector]` section `mediad` reads, the label on what it finds. A new
+/// detector is a row here, a field on [`Params`] for its section, and that section's registry
+/// entries — the completeness tests name whichever of the last two is missing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectorKind {
+    /// What it finds, and the label on every box: `duck`, `person`.
+    pub name: &'static str,
+    /// The Hub model repo its sets come from. It holds `<name>_detect.rknn` and `.onnx` under
+    /// version tags (`v1`, …); `pollen-robotics/duck_detector`'s `model push` writes them.
+    pub repo: &'static str,
+    /// The confidence a detection needs when its section leaves `threshold` unset — a property
+    /// of the model, so it lives with the model.
+    pub threshold: f32,
+}
+
+impl DetectorKind {
+    /// `<DETECTOR_ROOT>/<name>` — what holds `current` and `releases/`.
+    pub fn root(&self) -> PathBuf {
+        PathBuf::from(DETECTOR_ROOT).join(self.name)
+    }
+
+    /// The installed set `mediad` loads from.
+    pub fn dir(&self) -> PathBuf {
+        self.root().join("current")
+    }
+
+    /// The two files a set holds, NPU first. The `.rknn` is why the detector is cheap; the `.onnx`
+    /// is the CPU fallback for a board whose NPU is switched off in its device tree, which is how
+    /// Armbian ships the Radxa Zero 3. A revision missing either is not ready for robots.
+    pub fn files(&self) -> [String; 2] {
+        [
+            format!("{}_detect.rknn", self.name),
+            format!("{}_detect.onnx", self.name),
+        ]
+    }
+}
+
+/// Every detector this build knows. The first is the one an unnamed `detector.*` call means.
+///
+/// **Only the duck is seeded at install** (`scripts/seed-detector.sh`, pinned by
+/// `[workspace.metadata.detector]`): the postinstall hook runs under a timeout the policies
+/// already spend most of, and a second download there would be paid on every update by every
+/// robot for a detector most never switch on. The others are fetched from their repo by
+/// `robotctl detector update <name>` the first time somebody wants one.
+pub const DETECTORS: &[DetectorKind] = &[
+    DetectorKind {
+        name: "duck",
+        repo: "pollen-robotics/microduck-duck-detector",
+        // From v3 the .rknn carries its boxes as fractions of the input and its scores keep
+        // their 0..1 range (`docs/project/npu-bringup.md`).
+        threshold: 0.35,
+    },
+    DetectorKind {
+        name: "person",
+        repo: "pollen-robotics/microduck-person-detector",
+        // Higher than the duck's: COCO's person class calls a distant Microduck a person at up
+        // to ~0.66, and real people from a duck's height score 0.6–0.9.
+        threshold: 0.45,
+    },
+];
+
+/// The detector a name means, or `None` for one this build does not know. `None` names the duck,
+/// the meaning of every `detector.*` call made before there was a second one.
+pub fn detector_kind(name: Option<&str>) -> Option<&'static DetectorKind> {
+    match name {
+        None => DETECTORS.first(),
+        Some(name) => DETECTORS.iter().find(|kind| kind.name == name),
+    }
+}
 
 /// Where policies fetched from the Hub one at a time live — `robotctl policy load <slot> <repo>`.
 ///
@@ -205,6 +279,9 @@ pub struct Params {
     /// Soccer mode's autonomous half: finding the purple ball, walking to it, kicking it. Re-read
     /// live while autonomous soccer is on — see [`SoccerParams`].
     pub soccer: SoccerParams,
+    /// Following another duck or a person: the head on it, and walking after it to a distance.
+    /// Re-read live while it is on — see [`FollowParams`].
+    pub follow: FollowParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -220,7 +297,9 @@ pub struct Params {
     /// from `chorale.accept`. Named for what it detects. The alias keeps a file written under the
     /// old name loading; the editor renames the section the next time it saves that file.
     #[serde(alias = "detect")]
-    pub duck_detector: DuckDetectorParams,
+    pub duck_detector: DetectorParams,
+    /// `[person_detector]` — the same switches, for people. See [`DETECTORS`].
+    pub person_detector: DetectorParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -938,48 +1017,6 @@ impl Default for MediaParams {
     }
 }
 
-/// `[duck_detector]` — finding other ducks in the camera.
-///
-/// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
-/// `mediad`'s tee and perception belongs next to the sensor. It lives here anyway, because this is
-/// the file `robotctl configure` edits and a robot has one place where its switches are — a second
-/// config file for the second daemon that wants one is how a fleet ends up with settings nobody can
-/// find.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct DuckDetectorParams {
-    /// Off by default. The detector costs ~50 ms of CPU per frame and some heat; a robot that
-    /// nothing asks to look for ducks should not be paying for it.
-    pub enabled: bool,
-    /// Where to look, and therefore *what runs it*: a `.rknn` goes to the NPU, an `.onnx` runs on
-    /// the CPU. Absent means the installed set under [`DETECTOR_DIR`], NPU first — see
-    /// [`DuckDetectorParams::models`].
-    pub model: Option<PathBuf>,
-    /// Frames per second to run the detector at.
-    ///
-    /// **2 Hz is a thermal number, not a taste.** Flat out on a Radxa Zero 3 this reaches 95 °C and
-    /// the CPU throttles to 408 MHz, which is a robot that walks badly to see well. Two looks a
-    /// second is plenty for "is there a duck over there", and costs about a tenth of one core.
-    pub hz: f64,
-    /// Confidence a detection needs, against **this** model.
-    ///
-    /// A quantised model's output tensor carries its own scale, so the number that means 0.9 on the
-    /// float model does not mean 0.9 here — the INT8 scores of the shipped model saturate around
-    /// 1.4. Tuned on the board, not inherited from training.
-    pub threshold: f32,
-}
-
-impl Default for DuckDetectorParams {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            model: None,
-            hz: 2.0,
-            threshold: 0.35,
-        }
-    }
-}
-
 impl MediaParams {
     /// The bitrate the daemon will actually start at.
     pub fn bitrate_resolved(&self) -> u32 {
@@ -1004,8 +1041,44 @@ impl MediaParams {
     }
 }
 
-impl DuckDetectorParams {
-    /// The models to try, best first. Empty when the detector is off.
+/// `[duck_detector]`, `[person_detector]` — one neural detector each, running on the camera all
+/// the time so the console can draw what it finds.
+///
+/// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
+/// `mediad`'s tee and perception belongs next to the sensor. It lives here anyway, because this is
+/// the file `robotctl configure` edits and a robot has one place where its switches are — a second
+/// config file for the second daemon that wants one is how a fleet ends up with settings nobody can
+/// find.
+///
+/// `enabled` is the always-on overlay only. A consumer that needs boxes — `robotd`'s follower —
+/// subscribes to `media.detect` and the detectors run for as long as it is subscribed, enabled
+/// here or not, at its own rate. `threshold` and `model` apply to both.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DetectorParams {
+    /// Off by default. A detector costs ~25 ms of NPU and ~10 ms of CPU per look and some heat;
+    /// a robot nothing asks to look should not be paying for it.
+    pub enabled: bool,
+    /// Where to look, and therefore *what runs it*: a `.rknn` goes to the NPU, an `.onnx` runs on
+    /// the CPU. Absent means the installed set, NPU first — see [`DetectorParams::models`].
+    pub model: Option<PathBuf>,
+    /// Looks per second for the always-on overlay. Absent is 2.
+    ///
+    /// **2 Hz is a thermal number, not a taste.** Flat out on a Radxa Zero 3 a detector reaches
+    /// 95 °C and the CPU throttles to 408 MHz, which is a robot that walks badly to see well.
+    pub hz: Option<f64>,
+    /// Confidence a detection needs, against **this** model. Absent is the model's own
+    /// ([`DetectorKind::threshold`]). Tuned on the board, not inherited from training: a quantised
+    /// model's scores are on their own scale.
+    pub threshold: Option<f32>,
+}
+
+/// The overlay's rate when `hz` is unset.
+pub const DETECTOR_HZ: f64 = 2.0;
+
+impl DetectorParams {
+    /// The models to try, best first, ignoring `enabled` — a subscriber asks for a detector
+    /// whether or not the overlay is on.
     ///
     /// **A list, not a choice**, because whether the NPU works is not something this file can know.
     /// The `.rknn` is preferred — it is why the detector is cheap — but a board whose NPU is
@@ -1013,31 +1086,50 @@ impl DuckDetectorParams {
     /// `setup-npu.sh` has no runtime to load it with. Falling through to the `.onnx` means such a
     /// board still sees, on the CPU, instead of logging one warning and doing nothing for ever.
     ///
-    /// An explicit `model` is the operator being specific, so it is tried alone.
+    /// An explicit `model` is the operator being specific, so it is tried alone; the `"none"`
+    /// sentinel is no model at all.
     ///
-    /// **Not filtered on existence.** A board whose set was never seeded — first install with no
-    /// network — has neither file, and an empty list here would read as "detector off" in
-    /// `mediad`'s journal when the truth is "detector on, model missing". Letting the loader fail
-    /// on the path names the directory and what fills it.
-    pub fn models(&self) -> Vec<PathBuf> {
-        if !self.enabled {
-            return Vec::new();
-        }
+    /// **Not filtered on existence.** A board whose set was never installed has neither file, and
+    /// letting the loader fail on the path names the directory and what fills it.
+    pub fn models_for(&self, kind: &DetectorKind) -> Vec<PathBuf> {
         if let Some(path) = &self.model {
             if is_none_sentinel(path) {
                 return Vec::new();
             }
             return vec![path.clone()];
         }
-        let set = PathBuf::from(DETECTOR_DIR);
-        DETECTOR_FILES.iter().map(|name| set.join(name)).collect()
+        let set = kind.dir();
+        kind.files().iter().map(|name| set.join(name)).collect()
+    }
+
+    /// The overlay's models: [`DetectorParams::models_for`], or none while `enabled` is off.
+    pub fn models(&self, kind: &DetectorKind) -> Vec<PathBuf> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.models_for(kind)
+    }
+
+    pub fn hz(&self) -> f64 {
+        self.hz.unwrap_or(DETECTOR_HZ)
+    }
+
+    pub fn threshold(&self, kind: &DetectorKind) -> f32 {
+        self.threshold.unwrap_or(kind.threshold)
     }
 }
 
-/// The two files a detector set holds, NPU first. `scripts/seed-detector.sh` and
-/// `updater::policy::DETECTOR_FILES` download exactly this list, and a test in each place holds
-/// them together.
-pub const DETECTOR_FILES: [&str; 2] = ["duck_detect.rknn", "duck_detect.onnx"];
+impl Params {
+    /// A detector's section, by its name in [`DETECTORS`]. `None` for a name with no section —
+    /// a row added to the table without its field, which a test refuses.
+    pub fn detector(&self, name: &str) -> Option<&DetectorParams> {
+        match name {
+            "duck" => Some(&self.duck_detector),
+            "person" => Some(&self.person_detector),
+            _ => None,
+        }
+    }
+}
 
 /// `[stress]` — whether this robot starts `robotctl stress` by itself at boot.
 ///
@@ -1369,18 +1461,20 @@ pub struct LaserParams {
     pub enabled: bool,
     /// `mediad`'s local socket, where `media.laser` is served.
     pub socket: PathBuf,
-    /// Luma a dot pixel must reach, 0–255.
-    pub y_min: u8,
-    /// Red chroma (V / Cr) a dot pixel must reach, 0–255; 128 is grey.
+    /// Luma a dot's core must reach, 0–255: saturated, or nearly.
+    pub core_y: u8,
+    /// Fewest sampled pixels in a dot's core — fewer is a glint.
+    pub core_min: u32,
+    /// Most sampled pixels in a dot's core — more is a lamp or a window.
+    pub core_max: u32,
+    /// Red chroma (V / Cr) a halo pixel must reach to count as red, 0–255; 128 is grey.
     pub v_min: u8,
-    /// Blue chroma (U / Cb) a dot pixel must stay below, 0–255; 128 is grey.
+    /// Blue chroma (U / Cb) a halo pixel must stay at or under to count as red, 0–255.
     pub u_max: u8,
-    /// Fewest sampled pixels that make a dot.
-    pub min_pixels: u32,
-    /// Most sampled pixels that are still a dot rather than something red and lit.
-    pub max_pixels: u32,
-    /// How far from the brightest hit still belongs to the dot, pixels of the full frame.
-    pub radius_px: u32,
+    /// Share of the halo around the core that must be red, 0–1.
+    pub min_red: f64,
+    /// How much redder (median V) the halo must be than the ring beyond it.
+    pub min_contrast: u8,
     /// Looks per second while nothing is in sight.
     pub search_hz: f64,
     /// Looks per second while following a dot.
@@ -1416,12 +1510,13 @@ impl Default for LaserParams {
         Self {
             enabled: false,
             socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
-            y_min: detect.y_min,
+            core_y: detect.core_y,
+            core_min: detect.core_min,
+            core_max: detect.core_max,
             v_min: detect.v_min,
             u_max: detect.u_max,
-            min_pixels: detect.min_pixels,
-            max_pixels: detect.max_pixels,
-            radius_px: detect.radius_px,
+            min_red: detect.min_red,
+            min_contrast: detect.min_contrast,
             search_hz: detect.search_hz,
             track_hz: detect.track_hz,
             head: true,
@@ -1442,12 +1537,13 @@ impl LaserParams {
     /// The half of this section `mediad` needs, as the wire carries it.
     pub fn detect(&self) -> duck_ipc_proto::LaserDetectParams {
         duck_ipc_proto::LaserDetectParams {
-            y_min: self.y_min,
+            core_y: self.core_y,
+            core_min: self.core_min,
+            core_max: self.core_max,
             v_min: self.v_min,
             u_max: self.u_max,
-            min_pixels: self.min_pixels,
-            max_pixels: self.max_pixels,
-            radius_px: self.radius_px,
+            min_red: self.min_red,
+            min_contrast: self.min_contrast,
             search_hz: self.search_hz,
             track_hz: self.track_hz,
         }
@@ -1461,14 +1557,14 @@ impl LaserParams {
         if !positive(self.track_hz) || self.track_hz > 30.0 {
             return Some(("track_hz", "must be above 0 and at most 30"));
         }
-        if self.min_pixels == 0 || self.max_pixels < self.min_pixels {
+        if self.core_min == 0 || self.core_max < self.core_min {
             return Some((
-                "max_pixels",
-                "must be at least min_pixels, and min_pixels at least 1",
+                "core_max",
+                "must be at least core_min, and core_min at least 1",
             ));
         }
-        if self.radius_px == 0 {
-            return Some(("radius_px", "must be at least 1"));
+        if !(0.0..=1.0).contains(&self.min_red) {
+            return Some(("min_red", "must be between 0 and 1"));
         }
         for (key, v) in [
             ("stop_m", self.stop_m),
@@ -1484,6 +1580,167 @@ impl LaserParams {
         }
         if !self.floor_offset_m.is_finite() || self.floor_offset_m.abs() > 0.2 {
             return Some(("floor_offset_m", "must be within ±0.2 m"));
+        }
+        None
+    }
+}
+
+/// What the follower follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowTarget {
+    /// Whichever it finds first, duck or person — and then that one, until it is gone.
+    #[default]
+    Any,
+    /// Other ducks only: with several ducks doing it, a line of them.
+    Duck,
+    /// People only.
+    Person,
+}
+
+/// Every target, in the order an editor cycles them — and the strings the file uses.
+pub const FOLLOW_TARGET_LABELS: &[&str] = &["any", "duck", "person"];
+
+impl FollowTarget {
+    /// The detectors this target needs `mediad` to run. **A person target runs the duck's too**:
+    /// COCO's person class calls a distant duck a person, and the duck detector is what says
+    /// which "people" are ducks (`[follow] duck_veto`).
+    pub fn detectors(self) -> Vec<String> {
+        match self {
+            Self::Duck => vec!["duck".to_owned()],
+            Self::Any | Self::Person => vec!["duck".to_owned(), "person".to_owned()],
+        }
+    }
+
+    /// Whether a box with this label may be followed.
+    pub fn accepts(self, label: &str) -> bool {
+        match self {
+            Self::Any => label == "duck" || label == "person",
+            Self::Duck => label == "duck",
+            Self::Person => label == "person",
+        }
+    }
+}
+
+/// `[follow]` — following another duck or a person (`robotd/src/follow.rs`).
+///
+/// Off by default, like every camera consumer: while it is on, `mediad` runs the detectors it
+/// needs (`media.detect`) at `search_hz`, and at `track_hz` while something is in sight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FollowParams {
+    /// Following is on from boot, and editing it switches following live.
+    pub enabled: bool,
+    /// `mediad`'s local socket, where `media.detect` is served.
+    pub socket: PathBuf,
+    /// What to follow: `any`, `duck` or `person`.
+    pub target: FollowTarget,
+    /// Point the head at it — the whole of following while the robot is not walking.
+    pub head: bool,
+    /// Walk after it.
+    pub walk: bool,
+    /// Looks per second while nothing is in sight.
+    pub search_hz: f64,
+    /// Looks per second while following.
+    pub track_hz: f64,
+    /// How long a target out of sight is still followed — and how long the follower stays locked
+    /// on it rather than taking another — milliseconds.
+    pub memory_ms: u64,
+    /// How far a target may have moved between two looks and still be the same one, metres.
+    /// Another duck or person farther than this from where the target was is somebody else.
+    pub gate_m: f64,
+    /// Distance kept from a duck, metres, trunk to its foot.
+    pub duck_stop_m: f64,
+    /// Distance kept from a person, metres, trunk to their feet.
+    pub person_stop_m: f64,
+    /// Ignore anything whose foot projects farther than this, metres.
+    pub max_range_m: f64,
+    /// A person box this much covered by a duck box is the duck, 0–1.
+    pub duck_veto: f64,
+    /// Forward speed per metre of distance left, 1/s.
+    pub k_dist: f64,
+    /// Turn rate per radian of bearing, 1/s.
+    pub k_yaw: f64,
+    /// Fastest forward speed, m/s.
+    pub vx_max: f64,
+    /// Fastest turn, rad/s.
+    pub vyaw_max: f64,
+    /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
+    pub floor_offset_m: f64,
+}
+
+impl Default for FollowParams {
+    fn default() -> Self {
+        let detect = duck_ipc_proto::DetectParams::default();
+        Self {
+            enabled: false,
+            socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
+            target: FollowTarget::Any,
+            head: true,
+            walk: true,
+            search_hz: detect.search_hz,
+            track_hz: detect.track_hz,
+            memory_ms: 1500,
+            gate_m: 0.5,
+            duck_stop_m: 0.20,
+            person_stop_m: 0.30,
+            max_range_m: 3.0,
+            duck_veto: 0.5,
+            k_dist: 1.0,
+            k_yaw: 1.5,
+            vx_max: 0.2,
+            vyaw_max: 0.8,
+            floor_offset_m: 0.0,
+        }
+    }
+}
+
+impl FollowParams {
+    /// The half of this section `mediad` needs, as the wire carries it.
+    pub fn detect(&self) -> duck_ipc_proto::DetectParams {
+        duck_ipc_proto::DetectParams {
+            detectors: self.target.detectors(),
+            search_hz: self.search_hz,
+            track_hz: self.track_hz,
+        }
+    }
+
+    /// The distance to keep from a target with this label.
+    pub fn stop_for(&self, label: &str) -> f64 {
+        if label == "person" {
+            self.person_stop_m
+        } else {
+            self.duck_stop_m
+        }
+    }
+
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if !positive(self.search_hz) || self.search_hz > 15.0 {
+            return Some(("search_hz", "must be above 0 and at most 15"));
+        }
+        if !positive(self.track_hz) || self.track_hz > 15.0 {
+            return Some(("track_hz", "must be above 0 and at most 15"));
+        }
+        for (key, v) in [
+            ("gate_m", self.gate_m),
+            ("duck_stop_m", self.duck_stop_m),
+            ("person_stop_m", self.person_stop_m),
+            ("max_range_m", self.max_range_m),
+            ("k_dist", self.k_dist),
+            ("k_yaw", self.k_yaw),
+            ("vx_max", self.vx_max),
+            ("vyaw_max", self.vyaw_max),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.duck_veto) {
+            return Some(("duck_veto", "must be between 0 and 1"));
+        }
+        if !self.floor_offset_m.is_finite() {
+            return Some(("floor_offset_m", "must be a number"));
         }
         None
     }
@@ -1890,6 +2147,10 @@ pub struct AudioParams {
     /// Probability above which petting starts, and below which it ends (hysteresis).
     pub pet_enter_threshold: f32,
     pub pet_exit_threshold: f32,
+    /// Speaker level, percent: 100 is the codec's full digital level, 0 mutes the speaker.
+    /// `robotd` writes it to the mixer at startup, and `robotctl configure` writes it as its
+    /// slider moves ([`set_speaker_volume`]), on the AIC3104 or the RK809 ([`SpeakerCodec`]).
+    pub volume: u8,
 }
 
 impl Default for AudioParams {
@@ -1903,6 +2164,7 @@ impl Default for AudioParams {
             pet_model: None,
             pet_enter_threshold: 0.95,
             pet_exit_threshold: 0.85,
+            volume: 100,
         }
     }
 }
@@ -1955,6 +2217,23 @@ impl AudioParams {
                 capture: self.capture_device(),
                 missing_card: None,
             },
+        }
+    }
+
+    /// Where [`Self::volume`] is written on a board whose ALSA cards are `cards`: the card the
+    /// configured device names when the board has it, and otherwise — the same fallback
+    /// [`Self::resolve_devices`] takes to ALSA's `default` — the board's own codec, the first
+    /// card that is one [`SpeakerCodec`] knows. `None` for a codec it does not know.
+    pub fn speaker_mixer(&self, cards: &[String]) -> Option<SpeakerMixer> {
+        let mixer = |card: &str| {
+            SpeakerCodec::of_card(card).map(|codec| SpeakerMixer {
+                card: card.to_owned(),
+                codec,
+            })
+        };
+        match named_card(&self.device) {
+            Some(card) if cards.iter().any(|c| c == card) => mixer(card),
+            _ => cards.iter().find_map(|card| mixer(card)),
         }
     }
 
@@ -2163,9 +2442,80 @@ pub struct SkillDef {
     #[serde(default)]
     pub chain: bool,
 
+    /// The pose it starts from, and so the only pose it may be started in. **Standing unless
+    /// said otherwise** — every skill before this field existed was one, and is still.
+    ///
+    /// See [`EntryPose`]. Written only when seated, so a table of standing skills reads as it
+    /// always did.
+    #[serde(default, skip_serializing_if = "EntryPose::is_standing")]
+    pub entry_pose: EntryPose,
+
     /// What this skill changes about the robot while it runs, and only while it runs.
     #[serde(default)]
     pub params: SkillOverrides,
+}
+
+/// The pose a skill starts from — what its network was trained from — and so the only pose the
+/// robot will start it in.
+///
+/// **A network handed a pose it was never trained from is the failure this guards against**, in
+/// both directions. A kick or a roll from the seat throws the robot over, and a pad button pressed
+/// by accident while the duck sits is how that used to happen. A policy trained *from* the seat —
+/// the MicroDock's scoot, which shuffles on its seat from the pose `alpha_sitstand` sits in — has
+/// the mirror problem: on a standing robot it is the one with no idea where it is.
+///
+/// A seated skill hands back to the seat: when its window ends the sitstand network holds the
+/// seat again, and standing up is still the sit toggle's. A standing one hands back to the gait,
+/// as every skill always has.
+///
+/// The manifest's `entry_pose` says which ([`EntryPose::from_manifest`]); absent is standing, so
+/// nothing published before the field existed changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryPose {
+    #[default]
+    Standing,
+    Seated,
+}
+
+impl EntryPose {
+    pub fn is_standing(&self) -> bool {
+        *self == EntryPose::Standing
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntryPose::Standing => "standing",
+            EntryPose::Seated => "seated",
+        }
+    }
+
+    /// A manifest's `entry_pose`, or `None` when it is not one of the two words.
+    ///
+    /// `"sitting"` is taken for seated because it is what people write. Anything else — prose
+    /// such as "standing, feet together" included — is not a claim this can act on, and the
+    /// caller treats it as absent and says so; a sentence is for a person, and the guard it
+    /// would switch off is not something to infer from one.
+    pub fn from_manifest(value: &str) -> Option<EntryPose> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standing" => Some(EntryPose::Standing),
+            "seated" | "sitting" => Some(EntryPose::Seated),
+            _ => None,
+        }
+    }
+}
+
+/// Lenient, because this is read from `robotd.toml` and an official set's manifest: a value this
+/// build does not know is standing — the default, and the pose every skill had before the field —
+/// never a file refused over it.
+impl<'de> Deserialize<'de> for EntryPose {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(d)?;
+        Ok(EntryPose::from_manifest(&value).unwrap_or_else(|| {
+            tracing::warn!(entry_pose = %value, "unknown entry_pose; taken as standing");
+            EntryPose::Standing
+        }))
+    }
 }
 
 /// Parameters a skill changes for its duration, restored when it ends.
@@ -2279,6 +2629,9 @@ pub struct SetPolicy {
     pub mode: Option<Mode>,
     /// The command block: how the daemon is meant to drive this network.
     pub command: Option<SetCommand>,
+    /// The pose it starts from. Absent, and any value but the two [`EntryPose`] words, is
+    /// standing — what every set entry has been.
+    pub entry_pose: Option<String>,
 }
 
 /// The machine-readable half of a manifest's command block.
@@ -2486,6 +2839,11 @@ fn builtin_skills(manifest: Option<&SetManifest>) -> Vec<SkillDef> {
                     path: Some(PathBuf::from(POLICY_DIR).join(&p.file)),
                     duration: p.duration_s?,
                     chain: p.chain,
+                    entry_pose: p
+                        .entry_pose
+                        .as_deref()
+                        .and_then(EntryPose::from_manifest)
+                        .unwrap_or_default(),
                     unwind: p.command.as_ref().and_then(|c| c.idle).unwrap_or_default(),
                     unwind_s: p.unwind_s.unwrap_or(0.0),
                     params: SkillOverrides {
@@ -2515,6 +2873,7 @@ fn fallback_skills() -> Vec<SkillDef> {
         path: Some(PathBuf::from(POLICY_DIR).join(file)),
         duration: 0.5,
         chain: false,
+        entry_pose: EntryPose::Standing,
         command: [0.0; 3],
         unwind: [0.0; 3],
         unwind_s: 0.0,
@@ -2529,6 +2888,7 @@ fn fallback_skills() -> Vec<SkillDef> {
             // Holding the button chains rolls, which is how the prototype maps a held trigger
             // onto a one-shot.
             chain: true,
+            entry_pose: EntryPose::Standing,
             command: [0.0; 3],
             unwind: [0.0; 3],
             unwind_s: 0.0,
@@ -2679,13 +3039,18 @@ impl PolicyParams {
     ///
     /// For `updaterd`, before every fetch, the way it reads the board
     /// ([`board::Board::declared`]): so `robotctl configure` applies without a restart, and a file
-    /// that is invalid somewhere else still answers. Missing, unreadable or not a bool is `false`
-    /// — the default, and the answer that downloads nothing.
+    /// that is invalid somewhere else still answers. Both layers, the user's winning — that is
+    /// where `robotctl configure` writes it. Missing, unreadable or not a bool is `false` — the
+    /// default, and the answer that downloads nothing.
     pub fn community_allowed(path: &Path) -> bool {
-        let Some(text) = std::fs::read_to_string(path).ok() else {
+        let Ok(text) = layered_text(path) else {
             return false;
         };
-        let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        Self::community_allowed_in(&text)
+    }
+
+    fn community_allowed_in(text: &str) -> bool {
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
             return false;
         };
         table
@@ -3077,6 +3442,12 @@ pub struct Bus {
     /// values, the gear-breakage bench's, made a walking robot fall. Changing them is how a robot
     /// test looks for a guard that keeps the gears whole and still lets the policy walk.
     pub impact_guard: bool,
+    /// Cap Goal PWM at `6 V / battery` so the motors see at most ~6 V whatever the charge: 73 %
+    /// on a full 8.2 V pack, nearly 100 % on a flat one. Follows the battery EMA every ten
+    /// seconds; written to Goal PWM (RAM) rather than PWM Limit (EEPROM), which would need a
+    /// reboot per servo. **Off by default**, and off writes Goal PWM back to 100 % once at
+    /// startup, so a cap left by an earlier run does not outlive the setting.
+    pub battery_voltage_based_pwm_limit: bool,
     /// V Min, rad/s: an impact counts only while the servo moves toward its goal faster.
     pub impact_guard_v_min: u8,
     /// Brake Time, ms: how long the H-bridge is shorted after an impact.
@@ -3208,6 +3579,7 @@ impl Default for Bus {
             port: "/dev/ttyS2".into(),
             fast_sync_read: true,
             impact_guard: false,
+            battery_voltage_based_pwm_limit: false,
             impact_guard_v_min: 6,
             impact_guard_brake_ms: 20,
             impact_guard_decel: 400,
@@ -3305,6 +3677,8 @@ pub enum ParamsError {
     Netpad { path: String, reason: String },
     #[error("{path}: [stress] trip_ms is {got}; a trip is 1 to {max} ms")]
     TripMs { path: String, got: u32, max: u32 },
+    #[error("{path}: {reason}")]
+    Audio { path: String, reason: String },
     #[error(
         "{path}: pad_drive.{axis}_min must be zero or negative and pad_drive.{axis}_max zero or \
          positive, got {min} and {max} — the bounds are signed, so full stick back at 0.2 m/s is \
@@ -3336,6 +3710,12 @@ pub enum ParamsError {
     },
     #[error("{path}: soccer.{key} {reason}")]
     Soccer {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
+    #[error("{path}: follow.{key} {reason}")]
+    Follow {
         path: String,
         key: &'static str,
         reason: &'static str,
@@ -3535,6 +3915,13 @@ impl Params {
                 reason,
             });
         }
+        if let Some((key, reason)) = self.follow.check() {
+            return Err(ParamsError::Follow {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
         // Checked here rather than in `mediad`, so `robotctl configure` refuses to write it:
         // the daemon that would choke on this one is not the daemon whose gate the editor runs.
         if let Some(bitrate) = self.media.bitrate
@@ -3601,6 +3988,12 @@ impl Params {
         // Refused rather than clamped, like `control.hz`: the editor should say which value it
         // was not going to guess at. The floor is 10 because netpadd's 100 ms fallback tick must
         // not be faster than the cap, and below a few Hz a held stick would outrun robotd's deadman.
+        if self.audio.volume > 100 {
+            return Err(ParamsError::Audio {
+                path: path.display().to_string(),
+                reason: format!("audio.volume ({}) must be 0–100", self.audio.volume),
+            });
+        }
         if !(10..=100).contains(&self.netpad.max_hz) {
             return Err(ParamsError::Netpad {
                 path: path.display().to_string(),
@@ -3715,6 +4108,10 @@ impl Params {
 fn prune_fields(prefix: &str, fields: &mut toml::Table, ignored: &mut Vec<String>) {
     fields.retain(|key, value| {
         let path = format!("{prefix}.{key}");
+        if path == "policy.skill" {
+            prune_skills(value, ignored);
+            return true;
+        }
         if registry::entry_for(&path).is_some() {
             return true;
         }
@@ -3730,6 +4127,62 @@ fn prune_fields(prefix: &str, fields: &mut toml::Table, ignored: &mut Vec<String
         ignored.push(path);
         false
     });
+}
+
+/// Every key a `[[policy.skill]]` entry may carry, and its `params` table's — [`SkillDef`] and
+/// [`SkillOverrides`] as serde names them. Pinned to the structs by
+/// `skill_keys_are_every_skill_field`.
+const SKILL_KEYS: &[&str] = &[
+    "name",
+    "path",
+    "duration",
+    "command",
+    "unwind",
+    "unwind_s",
+    "chain",
+    "entry_pose",
+    "params",
+];
+const SKILL_PARAMS_KEYS: &[&str] = &["action_scale", "gain_ratio"];
+
+/// [`prune_fields`] for the skill table, which the registry knows only as one entry.
+///
+/// **A skill entry is where a newer build's key is likeliest to land**, because `robotctl policy
+/// add` writes it there: `entry_pose`, written by a build that has it, used to make an older build
+/// refuse the whole file — and a `robotd` that will not start, over a skill nobody pressed.
+/// Dropped and named instead, the skill still loads with what this build understands of it.
+fn prune_skills(value: &mut toml::Value, ignored: &mut Vec<String>) {
+    let Some(entries) = value.as_array_mut() else {
+        return;
+    };
+    for entry in entries {
+        let Some(fields) = entry.as_table_mut() else {
+            continue;
+        };
+        let name = fields
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("?")
+            .to_owned();
+        fields.retain(|key, value| {
+            if key == "params"
+                && let Some(params) = value.as_table_mut()
+            {
+                params.retain(|k, _| {
+                    let known = SKILL_PARAMS_KEYS.contains(&k);
+                    if !known {
+                        ignored.push(format!("policy.skill[{name}].params.{k}"));
+                    }
+                    known
+                });
+            }
+            let known = SKILL_KEYS.contains(&key);
+            if !known {
+                ignored.push(format!("policy.skill[{name}].{key}"));
+            }
+            known
+        });
+    }
 }
 
 /// Re-parse a file that `deny_unknown_fields` rejected, dropping the keys this build has no
@@ -3798,6 +4251,88 @@ pub struct ResolvedAudio {
     pub capture: String,
     /// The card the configured device named and this board lacks, when the fallback was taken.
     pub missing_card: Option<String>,
+}
+
+/// A speaker codec this crate knows how to set the level of, and the controls it does it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerCodec {
+    /// The Zero 3W HAT's TLV320AIC3104 (card `aic3104`): `PCM Playback Volume`, 0–127, 0.5 dB
+    /// a step with 127 at 0 dB, and `Line Playback Switch` on the output stage.
+    Aic3104,
+    /// The RK809 on the beta and face boards (card `rockchiprk809`): `DAC Playback Volume`,
+    /// about 0.37 dB a step. It advertises 0–255 (−95 to −1.1 dB), but the 6.1 Rockchip kernel
+    /// refuses anything above 252 with `Invalid argument` — and one refused write leaves the
+    /// board's own level in place, so full volume has to be 252.
+    Rk809,
+}
+
+impl SpeakerCodec {
+    /// The codec behind an ALSA card id, if it is one of these.
+    pub fn of_card(card: &str) -> Option<Self> {
+        match card {
+            "aic3104" => Some(Self::Aic3104),
+            "rockchiprk809" => Some(Self::Rk809),
+            _ => None,
+        }
+    }
+
+    /// The `amixer cset` writes that put the speaker at `percent`.
+    ///
+    /// Both scales span the codec's top 45 dB rather than its whole range: a linear walk over
+    /// all of it puts half the slider below anything audible across a room, and 1 % at −45 dB
+    /// is quiet and still there. 0 % is a real mute — the output stage off on the AIC3104, the
+    /// DAC at its floor (−95 dB) on the RK809, which has no mute of its own on this path.
+    pub fn writes(self, percent: u8) -> Vec<(&'static str, String)> {
+        let percent = u32::from(percent.min(100));
+        // (register at full, register steps in 45 dB)
+        let (top, span) = match self {
+            Self::Aic3104 => (127, 90),
+            // 252, not the advertised 255: see `Rk809`.
+            Self::Rk809 => (252, 122),
+        };
+        let register = if percent == 0 {
+            0
+        } else {
+            top - ((100 - percent) * span + 50) / 100
+        };
+        let pair = format!("{register},{register}");
+        match self {
+            Self::Aic3104 => vec![
+                ("PCM Playback Volume", pair),
+                (
+                    "Line Playback Switch",
+                    if percent == 0 { "off,off" } else { "on,on" }.to_owned(),
+                ),
+            ],
+            Self::Rk809 => vec![("DAC Playback Volume", pair)],
+        }
+    }
+}
+
+/// Where the speaker level is written: a card, and which codec it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakerMixer {
+    pub card: String,
+    pub codec: SpeakerCodec,
+}
+
+/// Write `percent` to the speaker's mixer, through `amixer` as `aic3104-init.sh` does.
+/// Effective immediately, on whatever is playing.
+pub fn set_speaker_volume(mixer: &SpeakerMixer, percent: u8) -> Result<(), String> {
+    let card = &mixer.card;
+    for (control, value) in mixer.codec.writes(percent) {
+        let output = std::process::Command::new("amixer")
+            .args(["-q", "-c", card, "cset", &format!("name={control}"), &value])
+            .output()
+            .map_err(|e| format!("cannot run amixer: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "amixer -c {card} {control}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The card id an ALSA device string names, when it names one by id: `plughw:aic3104`,
@@ -3934,6 +4469,34 @@ mod tests {
                 ("new_trick.onnx", 2.0)
             ],
             "gaits and perpetual one-shots are not skills on their own"
+        );
+    }
+
+    /// An official set entry says its pose the way a single-policy repo does, and the skill
+    /// carries it; an entry that says nothing, or prose, is standing.
+    #[test]
+    fn a_set_entry_says_whether_it_starts_seated() {
+        let manifest: super::SetManifest = serde_json::from_value(serde_json::json!({
+            "policies": [
+                { "file": "scoot.onnx", "kind": "episodic", "duration_s": 2.0,
+                  "entry_pose": "seated" },
+                { "file": "roulade.onnx", "kind": "episodic", "duration_s": 1.0 },
+                { "file": "bow.onnx", "kind": "episodic", "duration_s": 4.0,
+                  "entry_pose": "standing, feet together" }
+            ]
+        }))
+        .unwrap();
+        let poses: Vec<(String, EntryPose)> = builtin_skills(Some(&manifest))
+            .into_iter()
+            .map(|s| (s.name, s.entry_pose))
+            .collect();
+        assert_eq!(
+            poses,
+            vec![
+                ("scoot".to_owned(), EntryPose::Seated),
+                ("roulade".to_owned(), EntryPose::Standing),
+                ("bow".to_owned(), EntryPose::Standing),
+            ]
         );
     }
 
@@ -4191,6 +4754,88 @@ mod tests {
         assert_eq!(pad.y, "excited");
         assert_eq!(pad.lb, "yes");
         assert_eq!(pad.rb, "no");
+    }
+
+    /// **A key a newer build wrote into a skill entry is dropped, not fatal** — the skill loads
+    /// with what this build knows of it, and the rest of the file with it.
+    #[test]
+    fn an_unknown_key_in_a_skill_entry_drops_the_key_not_the_file() {
+        let text = "[control]\nhz = 50\n\n[[policy.skill]]\nname = \"scoot\"\nduration = 2.5\n\
+                    entry_pose = \"seated\"\nsomething_newer = 3\n[policy.skill.params]\ngain_ratio = 0.5\n\
+                    later = 1\n";
+        let (params, ignored) = Params::parse(text).expect("parses");
+        assert_eq!(
+            ignored,
+            vec![
+                "policy.skill[scoot].params.later".to_owned(),
+                "policy.skill[scoot].something_newer".to_owned(),
+            ]
+        );
+        let scoot = &params.policy.skills[0];
+        assert!(scoot.entry_pose == EntryPose::Seated && scoot.duration == 2.5);
+        assert_eq!(scoot.params.gain_ratio, Some(0.5));
+    }
+
+    /// A pose this build does not know is standing — the default — not a file refused. A
+    /// future build adding a third pose must not stop an older `robotd` from starting.
+    #[test]
+    fn an_unknown_entry_pose_is_standing_not_fatal() {
+        let text = "[[policy.skill]]\nname = \"x\"\nduration = 1.0\nentry_pose = \"lying\"\n";
+        let (params, ignored) = Params::parse(text).expect("parses");
+        assert!(ignored.is_empty());
+        assert_eq!(params.policy.skills[0].entry_pose, EntryPose::Standing);
+    }
+
+    /// The manifest's two words, and what people write for the second. Prose is not a claim.
+    #[test]
+    fn entry_pose_reads_the_two_words_and_nothing_else() {
+        assert_eq!(EntryPose::from_manifest("seated"), Some(EntryPose::Seated));
+        assert_eq!(
+            EntryPose::from_manifest(" Sitting "),
+            Some(EntryPose::Seated)
+        );
+        assert_eq!(
+            EntryPose::from_manifest("standing"),
+            Some(EntryPose::Standing)
+        );
+        assert_eq!(
+            EntryPose::from_manifest(
+                "sitting, after the official alpha_sitstand policy sits the duck down"
+            ),
+            None
+        );
+    }
+
+    /// The pruner's list of skill keys is every field serde knows, and nothing else — or a key a
+    /// build *does* understand would be pruned, or one it does not would still be fatal.
+    #[test]
+    fn skill_keys_are_every_skill_field() {
+        let full = SkillDef {
+            name: "x".into(),
+            path: Some(PathBuf::from("/x.onnx")),
+            duration: 1.0,
+            command: [1.0; 3],
+            unwind: [1.0; 3],
+            unwind_s: 1.0,
+            chain: true,
+            entry_pose: EntryPose::Seated,
+            params: SkillOverrides {
+                action_scale: Some(1.0),
+                gain_ratio: Some(1.0),
+            },
+        };
+        let table = toml::Table::try_from(&full).expect("serialises");
+        let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        let mut expected = SKILL_KEYS.to_vec();
+        keys.sort();
+        expected.sort();
+        assert_eq!(keys, expected);
+        let params = table["params"].as_table().expect("params");
+        let mut keys: Vec<&str> = params.keys().map(String::as_str).collect();
+        let mut expected = SKILL_PARAMS_KEYS.to_vec();
+        keys.sort();
+        expected.sort();
+        assert_eq!(keys, expected);
     }
 
     /// **The D-pad stopped being bindable, and a robot still carrying the old key boots.** It is
@@ -4603,6 +5248,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// **Every row of `DETECTORS` has its section**, and nothing else does: a row without one is a
+    /// detector `mediad` can never be told the threshold of, and `Params::detector` the only map.
+    #[test]
+    fn every_detector_has_a_section() {
+        let params = Params::default();
+        for kind in DETECTORS {
+            assert!(
+                params.detector(kind.name).is_some(),
+                "[{}_detector] is missing from Params",
+                kind.name
+            );
+            assert!(
+                crate::registry::has_section(&format!("{}_detector", kind.name)),
+                "[{}_detector] is missing from the registry",
+                kind.name
+            );
+            assert_eq!(kind.files()[0], format!("{}_detect.rknn", kind.name));
+        }
+        assert_eq!(params.detector("cat"), None);
+        // The overlay is off and the follower's subscription is not: a section off still names
+        // its models.
+        let duck = detector_kind(Some("duck")).unwrap();
+        assert!(params.duck_detector.models(duck).is_empty());
+        assert_eq!(
+            params.duck_detector.models_for(duck)[0],
+            PathBuf::from("/opt/robot/detector/duck/current/duck_detect.rknn")
+        );
+        assert_eq!(
+            params
+                .person_detector
+                .threshold(detector_kind(Some("person")).unwrap()),
+            0.45
+        );
+    }
 
     fn write(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
         let path = dir.join("robotd.toml");
@@ -5080,6 +5760,65 @@ mod tests {
         }
     }
 
+    /// The volume is a percentage: over 100 is refused, and the register mapping spans the
+    /// audible part of the codec's range with 0 a real mute rather than the bottom of it.
+    #[test]
+    fn the_volume_is_a_percentage_and_zero_mutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "[audio]\nvolume = 101\n");
+        let error = Params::load(&path, true).expect_err("refused").to_string();
+        assert!(error.contains("audio.volume"), "{error}");
+        let path = write(dir.path(), "[audio]\nvolume = 40\n");
+        assert_eq!(Params::load(&path, true).expect("valid").audio.volume, 40);
+
+        use SpeakerCodec::{Aic3104, Rk809};
+        let w = |codec: SpeakerCodec, p| codec.writes(p);
+        let pair = |v: &str| {
+            vec![
+                ("PCM Playback Volume", format!("{v},{v}")),
+                ("Line Playback Switch", "on,on".to_owned()),
+            ]
+        };
+        assert_eq!(w(Aic3104, 100), pair("127"), "full is the codec's 0 dB");
+        assert_eq!(w(Aic3104, 1), pair("38"), "1 % is −44.5 dB, still on");
+        assert_eq!(w(Aic3104, 250), pair("127"));
+        assert_eq!(w(Aic3104, 0)[1].1, "off,off", "0 % mutes the output stage");
+        assert_eq!(
+            w(Rk809, 100),
+            vec![("DAC Playback Volume", "252,252".to_owned())],
+            "the highest the driver accepts, though it advertises 255"
+        );
+        assert_eq!(w(Rk809, 1)[0].1, "131,131", "about −45 dB");
+        assert_eq!(w(Rk809, 0)[0].1, "0,0", "the DAC's floor");
+    }
+
+    /// The speaker's mixer is the configured card where the board has it, and the board's own
+    /// codec where it does not — the face board names no card and plays on `default`, and its
+    /// RK809 is where its level goes.
+    #[test]
+    fn the_speaker_mixer_follows_the_card_the_board_has() {
+        let cards = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let audio = AudioParams::default();
+        let zero3 = audio.speaker_mixer(&cards(&["aic3104"])).unwrap();
+        assert_eq!(
+            (zero3.card.as_str(), zero3.codec),
+            ("aic3104", SpeakerCodec::Aic3104)
+        );
+        let face = audio
+            .speaker_mixer(&cards(&["rockchiprk809", "facemic"]))
+            .unwrap();
+        assert_eq!(
+            (face.card.as_str(), face.codec),
+            ("rockchiprk809", SpeakerCodec::Rk809)
+        );
+        assert_eq!(
+            audio.speaker_mixer(&cards(&["facemic"])),
+            None,
+            "a mic is not a speaker"
+        );
+        assert_eq!(audio.speaker_mixer(&[]), None);
+    }
+
     /// A stale limit at or past the deadman would keep re-sending a stalled client's last stick
     /// until robotd stops the robot anyway — it would protect nothing. The client counts as gone
     /// no sooner than it is stopped. Only checked when netpad is on: robotd loads this file too,
@@ -5348,6 +6087,10 @@ mod tests {
         assert_eq!(from_file.bus.port, built_in.bus.port);
         assert_eq!(from_file.bus.fast_sync_read, built_in.bus.fast_sync_read);
         assert_eq!(from_file.bus.impact_guard, built_in.bus.impact_guard);
+        assert_eq!(
+            from_file.bus.battery_voltage_based_pwm_limit,
+            built_in.bus.battery_voltage_based_pwm_limit
+        );
         let guard = |b: &Bus| {
             (
                 b.impact_guard_v_min,
@@ -5683,6 +6426,28 @@ mod tests {
         assert!(!read("not toml ["));
         std::fs::remove_file(&path).expect("remove");
         assert!(!PolicyParams::community_allowed(&path));
+    }
+
+    /// `robotctl configure` writes the user layer, so that is where the answer has to come from:
+    /// reading the base alone kept refusing community fetches after the user had turned them on.
+    #[test]
+    fn community_allowed_lets_the_user_layer_win() {
+        let layered = |base: &str, user: &str| {
+            let merged = merge_layers(base.parse().unwrap(), user.parse().unwrap()).to_string();
+            PolicyParams::community_allowed_in(&merged)
+        };
+        assert!(layered(
+            "[policy]\nwalk = \"x\"\n",
+            "[policy]\nallow_community = true\n"
+        ));
+        assert!(layered(
+            "[policy]\nallow_community = false\n",
+            "[policy]\nallow_community = true\n"
+        ));
+        assert!(!layered(
+            "[policy]\nallow_community = true\n",
+            "[policy]\nallow_community = false\n"
+        ));
     }
 
     /// `updaterd` asks this before every revert, so it must answer from a file `robotd` would

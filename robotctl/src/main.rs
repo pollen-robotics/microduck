@@ -251,6 +251,9 @@ enum Namespace {
         /// white, red, green, blue, yellow, cyan or magenta.
         #[arg(long, default_value = "white")]
         color: String,
+        /// How bright, 0 to 1 of full (`--brightness 0.1`). Full when not given.
+        #[arg(long)]
+        brightness: Option<f64>,
     },
 
     /// Sing with other ducks: two in a room start a piece between themselves, and more join.
@@ -297,9 +300,10 @@ enum Namespace {
     /// the dot whenever a stick is pushed. With no argument, or after `on`, this watches what the
     /// camera sees until Ctrl-C (which leaves tracking as it is).
     ///
-    /// The readout is how `[laser]` is tuned (`robotctl configure`, applies live): `peak` is the
-    /// colour of the reddest bright thing in the picture whether it passed or not — point the
-    /// laser, read it, and set y_min / v_min a little below and u_max a little above.
+    /// The readout is how `[laser]` is tuned (`robotctl configure`, applies live): for the dot, or
+    /// the best near miss and why it missed, the colour of the halo around its white core, the
+    /// share of that halo that is red (`red=`, against min_red) and how much redder it is than
+    /// beyond it (`+N`, against min_contrast).
     LaserTrack {
         /// `on` or `off`. Absent: just watch.
         #[arg(value_parser = ["on", "off"])]
@@ -435,17 +439,22 @@ enum Namespace {
         file: PathBuf,
     },
 
-    /// The duck detector — which model `mediad` looks for other ducks with.
+    /// The detectors — which models `mediad` looks for ducks and people with.
     ///
-    /// The model is trained in `pollen-robotics/duck_detector` and published on the Hub as
-    /// `pollen-robotics/microduck-duck-detector`; a robot installs it from there the way it
-    /// installs the official policy set, into `/opt/robot/detector/current`, so a retrain is a
-    /// tag rather than a daemon release. `[duck_detector]` in the config says whether the detector runs
-    /// at all (`robotctl configure`); this is about which model it runs.
-    #[command(subcommand_required = true, arg_required_else_help = true)]
-    DuckDetector {
+    /// Each is trained or exported in `pollen-robotics/duck_detector` and published on the Hub in
+    /// its own repo; a robot installs it from there the way it installs the official policy set,
+    /// into `/opt/robot/detector/<name>/current`, so a retrain is a tag rather than a daemon
+    /// release. The duck's is installed with the daemon; the others the first time `update` is run
+    /// for them. `[<name>_detector]` in the config says whether one runs for the overlay, and
+    /// `[follow]` runs the ones it needs (`robotctl configure`); this is about which model runs.
+    #[command(
+        subcommand_required = true,
+        arg_required_else_help = true,
+        alias = "duck-detector"
+    )]
+    Detector {
         #[command(subcommand)]
-        command: DuckDetectorCommand,
+        command: DetectorCommand,
     },
 
     /// Watch what the robot is doing, live.
@@ -888,7 +897,12 @@ fn run_nfc_read(socket: &Path, timeout: u32, json: bool) -> Result<(), Failure> 
 }
 
 /// `robotctl flashlight` — ask `robotd` to switch the flashlight.
-fn run_flashlight(socket: &Path, state: &str, color: &str) -> Result<(), Failure> {
+fn run_flashlight(
+    socket: &Path,
+    state: &str,
+    color: &str,
+    brightness: Option<f64>,
+) -> Result<(), Failure> {
     let color: proto::FlashlightColor =
         serde_json::from_value(serde_json::Value::String(color.to_owned())).map_err(|_| {
             Failure::new(
@@ -903,6 +917,7 @@ fn run_flashlight(socket: &Path, state: &str, color: &str) -> Result<(), Failure
             on: state == "on",
             toggle: state == "toggle",
             color,
+            brightness,
         },
     ))?)?;
     let outcome: proto::IntentResult = decode(&result)?;
@@ -1114,11 +1129,15 @@ fn laser_line(laser: &proto::LaserTrackState) -> String {
                 (_, _, Some(why)) => format!("{why} (n={})", dot.pixels),
                 _ => "no dot".to_owned(),
             };
-            let peak = dot
-                .peak_yuv
-                .map(|[y, u, v]| format!("peak Y{y:3} U{u:3} V{v:3}"))
-                .unwrap_or_default();
-            format!("{seen:<24} {peak}  {:2.0}Hz", dot.hz)
+            let halo = match (dot.peak_yuv, dot.red, dot.contrast) {
+                (Some([y, u, v]), Some(red), Some(contrast)) => {
+                    format!("halo Y{y:3} U{u:3} V{v:3} red={red:.2} {contrast:+3}")
+                }
+                // An older mediad: the colour alone, of its reddest bright pixel.
+                (Some([y, u, v]), ..) => format!("peak Y{y:3} U{u:3} V{v:3}"),
+                _ => String::new(),
+            };
+            format!("{seen:<24} {halo:<34} {:2.0}Hz", dot.hz)
         }
     };
     let target = match laser.target_m {
@@ -1557,31 +1576,48 @@ enum AccountCommand {
     },
 }
 
-/// `robotctl duck-detector …`
+/// `robotctl detector …`
 #[derive(Subcommand, Debug)]
-enum DuckDetectorCommand {
-    /// Is there a newer duck detector than the one installed?
+enum DetectorCommand {
+    /// Is there a newer detector than the one installed?
     ///
     /// Asks the Hub what revisions the detector's own repo offers, against the one on the
     /// board. Changes nothing, and an unreachable Hub is reported rather than treated as a
     /// failure.
     Check {
+        /// Which detector: duck, person. Omit for the duck.
+        #[arg(value_parser = detector_name)]
+        name: Option<&'static robotd_params::DetectorKind>,
         #[arg(long)]
         json: bool,
     },
 
-    /// Install a duck detector from the Hub and run it.
+    /// Install a detector from the Hub and run it.
     ///
     /// The newest revision unless `--version` names one, which is also how to go back. `mediad`
     /// is restarted onto it — the model is loaded once, at its start — which drops the console's
-    /// video for a moment; `[duck_detector] enabled` decides whether the detector then runs at all.
+    /// video for a moment.
     Update {
+        /// Which detector: duck, person. Omit for the duck.
+        #[arg(value_parser = detector_name)]
+        name: Option<&'static robotd_params::DetectorKind>,
         /// A revision in the detector repo — a tag like `v2`. Omit for the newest.
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
         json: bool,
     },
+}
+
+/// A detector named on the command line, refused here when this build has no such row.
+fn detector_name(name: &str) -> Result<&'static robotd_params::DetectorKind, String> {
+    robotd_params::detector_kind(Some(name)).ok_or_else(|| {
+        let known: Vec<&str> = robotd_params::DETECTORS.iter().map(|k| k.name).collect();
+        format!(
+            "no detector called {name:?} — this build has {}",
+            known.join(", ")
+        )
+    })
 }
 
 /// `robotctl policy …`
@@ -1638,11 +1674,16 @@ enum PolicyCommand {
         unwind: Option<f64>,
         /// The twist fed while it runs, as three comma-separated numbers. Zeros unless given,
         /// which is what every one-shot published so far expects.
-        #[arg(long, value_name = "X,Y,Z")]
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
         command: Option<String>,
         /// The twist fed while it unwinds. Zeros unless given.
-        #[arg(long, value_name = "X,Y,Z")]
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
         unwind_command: Option<String>,
+        /// The pose it starts from, and the only one the robot will start it in. Read from the
+        /// manifest's `entry_pose` when it says; standing when nothing says. A seated skill is
+        /// refused standing and ends seated; a standing one is refused from the seat.
+        #[arg(long, value_enum)]
+        entry_pose: Option<PoseArg>,
         #[arg(long)]
         json: bool,
     },
@@ -4707,6 +4748,7 @@ fn run_policy_skill(
         unwind,
         command: command_spec,
         unwind_command,
+        entry_pose,
         json,
     } = command
     else {
@@ -4743,6 +4785,11 @@ fn run_policy_skill(
     {
         return Err(Failure::new(exit::USAGE, why));
     }
+    let pose = Pose::of(
+        entry_pose.map(PoseArg::pose),
+        from_manifest.as_ref().map(|m| m.entry_pose.as_deref()),
+    );
+
     // The manifest supplies the length for a policy that ends itself. One that does not —
     // `kind: perpetual` — has no length to supply, and handing back mid-pose is exactly what a
     // hold and an unwind are for, so it is a refusal rather than a guess.
@@ -4779,6 +4826,7 @@ fn run_policy_skill(
         // Whether a held button chains another run is the policy's to say — the roulade does,
         // a kick does not — and the manifest is where it says it.
         chain: from_manifest.as_ref().is_some_and(|m| m.chain),
+        entry_pose: pose.resolved(),
         command: command_spec
             .as_deref()
             .map(twist_of)
@@ -4811,6 +4859,9 @@ fn run_policy_skill(
         return Ok(());
     }
     println!("{name} added, {duration}s");
+    if let Some(note) = pose.note() {
+        println!("  {note}");
+    }
     if skill.unwind_s > 0.0 {
         println!(
             "  then {}s coming back before the gait takes over",
@@ -4824,6 +4875,92 @@ fn run_policy_skill(
     report_reload(robot_socket);
     println!("  `robotctl robot do {name}` runs it, once the policy is driving");
     Ok(())
+}
+
+/// `--entry-pose`, as clap spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PoseArg {
+    Standing,
+    Seated,
+}
+
+impl PoseArg {
+    fn pose(self) -> robotd_params::EntryPose {
+        match self {
+            PoseArg::Standing => robotd_params::EntryPose::Standing,
+            PoseArg::Seated => robotd_params::EntryPose::Seated,
+        }
+    }
+}
+
+/// Where a skill's starting pose came from, which decides what `policy add` says about it.
+///
+/// **Standing whenever nothing says otherwise**, because that is the pose every skill had before
+/// there was a choice, and a seated policy installed as standing is refused from the seat —
+/// visibly — rather than run from a pose it was not trained from. But silence is worth a line:
+/// a publisher who adds the word makes the next install automatic, so the note asks for it.
+#[derive(Debug, Clone, PartialEq)]
+enum Pose {
+    /// `--entry-pose`: the person at the robot said.
+    Given(robotd_params::EntryPose),
+    /// The manifest said, in the vocabulary.
+    Declared(robotd_params::EntryPose),
+    /// A manifest that says something this does not understand — prose, usually.
+    Unreadable(String),
+    /// A manifest with no `entry_pose`.
+    Unsaid,
+    /// A local file: no manifest to say anything.
+    NoManifest,
+}
+
+impl Pose {
+    /// `manifest` is `None` for a local file and `Some(None)` for a manifest without the field.
+    fn of(given: Option<robotd_params::EntryPose>, manifest: Option<Option<&str>>) -> Pose {
+        if let Some(pose) = given {
+            return Pose::Given(pose);
+        }
+        match manifest {
+            None => Pose::NoManifest,
+            Some(None) => Pose::Unsaid,
+            Some(Some(said)) => match robotd_params::EntryPose::from_manifest(said) {
+                Some(pose) => Pose::Declared(pose),
+                None => Pose::Unreadable(said.to_owned()),
+            },
+        }
+    }
+
+    fn resolved(&self) -> robotd_params::EntryPose {
+        match self {
+            Pose::Given(pose) | Pose::Declared(pose) => *pose,
+            Pose::Unreadable(_) | Pose::Unsaid | Pose::NoManifest => {
+                robotd_params::EntryPose::Standing
+            }
+        }
+    }
+
+    /// What `policy add` prints about it, or nothing for a standing skill that said so.
+    fn note(&self) -> Option<String> {
+        const ASK: &str = "\"entry_pose\": \"standing\" or \"seated\" in its manifest.json \
+                           makes this automatic — worth asking its publisher";
+        Some(match self {
+            Pose::Given(robotd_params::EntryPose::Seated)
+            | Pose::Declared(robotd_params::EntryPose::Seated) => {
+                "starts seated: sit the robot down first, and it ends seated".to_owned()
+            }
+            Pose::Given(_) | Pose::Declared(_) => return None,
+            Pose::Unreadable(said) => format!(
+                "starts standing: its manifest's entry_pose is {said:?}, which is not a pose — \
+                 `--entry-pose seated` if it starts from the seat. {ASK}"
+            ),
+            Pose::Unsaid => format!(
+                "starts standing: its manifest does not say — `--entry-pose seated` if it starts \
+                 from the seat. {ASK}"
+            ),
+            Pose::NoManifest => {
+                "starts standing — `--entry-pose seated` if it starts from the seat".to_owned()
+            }
+        })
+    }
 }
 
 /// Why a policy with this `command.encoding` cannot be a one-shot skill, or `None` when it can.
@@ -4965,45 +5102,48 @@ fn run_policy_search(updater_socket: &Path, query: &str, json: bool) -> Result<(
 }
 
 /// `robotctl policy check` — what is installed against what the repo offers.
-/// The two Hub-installed sets `updaterd` manages the same way: the official policy set and the
-/// duck detector. Same layout on disk, same provenance record, same two questions — what differs
+/// The Hub-installed sets `updaterd` manages the same way: the official policy set and each
+/// detector. Same layout on disk, same provenance record, same two questions — what differs
 /// is which daemon runs the result and what to tell a person when it did not pick it up.
 #[derive(Clone, Copy)]
 enum Set {
     Policies,
-    Detector,
+    Detector(&'static robotd_params::DetectorKind),
 }
 
 impl Set {
     fn check_call(self) -> proto::Call {
         match self {
             Set::Policies => proto::Call::PolicyCheck,
-            Set::Detector => proto::Call::DetectorCheck,
+            Set::Detector(kind) => proto::Call::DetectorCheck(proto::DetectorSelect {
+                detector: Some(kind.name.to_owned()),
+            }),
         }
     }
 
     fn install_call(self, version: Option<&str>) -> proto::Call {
-        let params = proto::PolicyInstallParams {
-            version: version.map(str::to_owned),
-        };
+        let version = version.map(str::to_owned);
         match self {
-            Set::Policies => proto::Call::PolicyInstall(params),
-            Set::Detector => proto::Call::DetectorInstall(params),
+            Set::Policies => proto::Call::PolicyInstall(proto::PolicyInstallParams { version }),
+            Set::Detector(kind) => proto::Call::DetectorInstall(proto::DetectorInstallParams {
+                version,
+                detector: Some(kind.name.to_owned()),
+            }),
         }
     }
 
-    /// The `robotctl` namespace, for the hint that names the install command.
-    fn namespace(self) -> &'static str {
+    /// The command that installs the newest, for the hint.
+    fn update_command(self) -> String {
         match self {
-            Set::Policies => "policy",
-            Set::Detector => "duck-detector",
+            Set::Policies => "sudo robotctl policy update".to_owned(),
+            Set::Detector(kind) => format!("sudo robotctl detector update {}", kind.name),
         }
     }
 
-    fn what(self) -> &'static str {
+    fn what(self) -> String {
         match self {
-            Set::Policies => "the official set",
-            Set::Detector => "the duck detector",
+            Set::Policies => "the official set".to_owned(),
+            Set::Detector(kind) => format!("the {} detector", kind.name),
         }
     }
 
@@ -5011,12 +5151,12 @@ impl Set {
     fn where_it_shows(self) -> &'static str {
         match self {
             Set::Policies => "`robotctl health` says if a slot could not be loaded.",
-            Set::Detector => "`journalctl -u mediad` says if it could not be loaded.",
+            Set::Detector(_) => "`journalctl -u mediad` says if it could not be loaded.",
         }
     }
 }
 
-/// `robotctl policy check` and `robotctl duck-detector check` — what is installed, against the Hub.
+/// `robotctl policy check` and `robotctl detector check` — what is installed, against the Hub.
 fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Failure> {
     let mut client = Client::connect_to("updaterd", updater_socket)?;
     client.hello()?;
@@ -5027,6 +5167,20 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
     }
     let check: proto::PolicyCheckResult = decode(&result)?;
 
+    // A detector not installed yet, which only the duck's is at install: `updaterd` names the
+    // repo it would come from and what it offers, and the answer is the command that fetches it.
+    if let (Some(repo), None) = (&check.repo, &check.installed) {
+        println!("installed  nothing yet  ({repo})");
+        if let Some(why) = &check.unreachable {
+            println!("the Hub    could not be reached — {why}");
+        } else if let Some(available) = &check.available {
+            println!("newest     {available}");
+            println!("\n`{}` installs it.", set.update_command());
+        } else {
+            println!("newest     the repo has no tagged revisions");
+        }
+        return Ok(());
+    }
     let (Some(repo), Some(installed)) = (&check.repo, &check.installed) else {
         // No set, or one too old to carry a provenance record. Either way there is no repo to
         // ask about, and the fix is the same — the daemon's post-install hook installs the set,
@@ -5051,7 +5205,7 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
         }
         (Some(available), _) => {
             println!("newest     {available}");
-            println!("\n`sudo robotctl {} update` installs it.", set.namespace());
+            println!("\n`{}` installs it.", set.update_command());
         }
         (None, _) => println!("newest     the repo has no tagged revisions"),
     }
@@ -5061,7 +5215,7 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
     Ok(())
 }
 
-/// `robotctl policy update` and `robotctl duck-detector update` — fetch a set and run it.
+/// `robotctl policy update` and `robotctl detector update` — fetch a set and run it.
 fn run_set_update(
     updater_socket: &Path,
     set: Set,
@@ -5077,10 +5231,13 @@ fn run_set_update(
     }
     let installed: proto::PolicyInstallResult = decode(&result)?;
 
-    match &installed.previous {
-        None => println!("{} was already installed", installed.installed),
-        Some(previous) => {
-            println!("installed {} (was {previous})", installed.installed);
+    match (&installed.previous, installed.first) {
+        (None, false) => println!("{} was already installed", installed.installed),
+        (previous, _) => {
+            match previous {
+                Some(previous) => println!("installed {} (was {previous})", installed.installed),
+                None => println!("installed {} (nothing was before)", installed.installed),
+            }
             // Worth its own line rather than silence: the files are right and the robot is not
             // running them, which looks from the outside exactly like an update that did nothing.
             match (set, installed.reloaded) {
@@ -5089,10 +5246,12 @@ fn run_set_update(
                     "the robot did not pick it up — it is still running the old set. \n\
                      `sudo systemctl restart robotd`, or check `robotctl health`."
                 ),
-                (Set::Detector, true) => println!(
-                    "mediad restarted onto it — if [duck_detector] enabled is on, it is looking with it now"
+                (Set::Detector(kind), true) => println!(
+                    "mediad restarted onto it — it looks with it whenever [{}_detector] enabled or \
+                     [follow] asks",
+                    kind.name
                 ),
-                (Set::Detector, false) => println!(
+                (Set::Detector(_), false) => println!(
                     "mediad did not restart — it is still running the old model. \n\
                      `sudo systemctl restart mediad`, or check `journalctl -u mediad`."
                 ),
@@ -5233,7 +5392,17 @@ fn render_skills(skills: &proto::SkillsResult) -> String {
             .as_deref()
             .map(shorten_policy_path)
             .unwrap_or_else(|| format!("{}.onnx (this robot\'s own)", skill.name));
-        let _ = writeln!(out, " {mark} {:width$}  {runs:>8}  {what}", skill.name);
+        // Said only for a seated one: standing is what every skill has always been.
+        let seated = if skill.entry_pose.as_deref() == Some("seated") {
+            "  (seated)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            " {mark} {:width$}  {runs:>8}  {what}{seated}",
+            skill.name
+        );
     }
     for name in &skills.built_in {
         let _ = writeln!(
@@ -5545,7 +5714,25 @@ fn render_pad_status(result: &serde_json::Value, udp: bool) -> Result<String, Fa
             (false, true) => "paired, not connected — switch the pad on".to_owned(),
             (false, false) => "paired but NOT trusted — re-run:  sudo robotctl pad pair".to_owned(),
         };
-        let _ = writeln!(out, "pad     {} {}  {}", pad.name, pad.mac, state);
+        // The battery when `padd` could read it (a Nintendo pad), after the state: absent is
+        // "unknown", and is not printed as anything.
+        let battery = pad.battery.map_or(String::new(), |b| {
+            format!(
+                " · battery {}{}{}",
+                b.level.word(),
+                if b.charging { ", charging" } else { "" },
+                if b.level.is_low() {
+                    " — charge it soon"
+                } else {
+                    ""
+                }
+            )
+        });
+        let _ = writeln!(
+            out,
+            "pad     {} {}  {}{}",
+            pad.name, pad.mac, state, battery
+        );
     }
 
     let driver = match status.driver {
@@ -5949,14 +6136,22 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::Policy { command, file } => {
             return run_policy(&cli.robot_socket, &cli.socket, &file, command);
         }
-        Namespace::DuckDetector { command } => {
+        Namespace::Detector { command } => {
+            let duck = || robotd_params::detector_kind(None).expect("DETECTORS has the duck");
             return match command {
-                DuckDetectorCommand::Check { json } => {
-                    run_set_check(&cli.socket, Set::Detector, json)
+                DetectorCommand::Check { name, json } => {
+                    run_set_check(&cli.socket, Set::Detector(name.unwrap_or_else(duck)), json)
                 }
-                DuckDetectorCommand::Update { version, json } => {
-                    run_set_update(&cli.socket, Set::Detector, version.as_deref(), json)
-                }
+                DetectorCommand::Update {
+                    name,
+                    version,
+                    json,
+                } => run_set_update(
+                    &cli.socket,
+                    Set::Detector(name.unwrap_or_else(duck)),
+                    version.as_deref(),
+                    json,
+                ),
             };
         }
         Namespace::Robot { command } => {
@@ -5977,8 +6172,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::NfcRead { timeout, json } => {
             return run_nfc_read(&cli.nfc_socket, timeout, json);
         }
-        Namespace::Flashlight { state, color } => {
-            return run_flashlight(&cli.robot_socket, &state, &color);
+        Namespace::Flashlight {
+            state,
+            color,
+            brightness,
+        } => {
+            return run_flashlight(&cli.robot_socket, &state, &color, brightness);
         }
         Namespace::HeadImu => {
             return run_head_imu(&cli.robot_socket);
@@ -6340,6 +6539,86 @@ mod tests {
         );
     }
 
+    // ── robotctl policy add ──────────────────────────────────────────────
+
+    /// A backward twist starts with a minus, which clap reads as a flag unless told otherwise —
+    /// and backing up is exactly what the scoot is for.
+    #[test]
+    fn a_negative_twist_parses_without_an_equals_sign() {
+        let cli = Cli::try_parse_from([
+            "robotctl",
+            "policy",
+            "add",
+            "scoot",
+            "scoot_dock.onnx",
+            "--hold",
+            "2.5",
+            "--command",
+            "-0.05,0,0",
+            "--unwind-command",
+            "-1,0,0",
+            "--entry-pose",
+            "seated",
+        ])
+        .expect("a negative --command must parse");
+        let Namespace::Policy {
+            command:
+                PolicyCommand::Add {
+                    command,
+                    unwind_command,
+                    entry_pose,
+                    ..
+                },
+            ..
+        } = cli.namespace
+        else {
+            panic!("expected policy add, got {:?}", cli.namespace);
+        };
+        assert_eq!(command.as_deref(), Some("-0.05,0,0"));
+        assert_eq!(unwind_command.as_deref(), Some("-1,0,0"));
+        assert_eq!(entry_pose, Some(PoseArg::Seated));
+    }
+
+    /// **Standing unless something says otherwise, and a sentence is not something.** The flag
+    /// beats the manifest; the manifest's word is taken; prose and silence are standing, with a
+    /// note asking for the word.
+    #[test]
+    fn a_skills_pose_comes_from_the_flag_then_the_manifest_then_standing() {
+        use robotd_params::EntryPose::{Seated, Standing};
+        let prose = "sitting, after the official alpha_sitstand policy sits the duck down";
+
+        assert_eq!(
+            Pose::of(Some(Standing), Some(Some("seated"))).resolved(),
+            Standing
+        );
+        assert_eq!(Pose::of(None, Some(Some("seated"))).resolved(), Seated);
+        assert_eq!(Pose::of(None, Some(Some(prose))).resolved(), Standing);
+        assert_eq!(Pose::of(None, Some(None)).resolved(), Standing);
+        assert_eq!(Pose::of(None, None).resolved(), Standing);
+
+        assert_eq!(
+            Pose::of(None, Some(Some("standing"))).note(),
+            None,
+            "said, so quiet"
+        );
+        for asks in [
+            Pose::of(None, Some(Some(prose))),
+            Pose::of(None, Some(None)),
+        ] {
+            let note = asks.note().unwrap();
+            assert!(
+                note.contains("\"entry_pose\": \"standing\" or \"seated\""),
+                "{note}"
+            );
+        }
+        assert!(
+            Pose::of(None, Some(Some("seated")))
+                .note()
+                .unwrap()
+                .contains("seated")
+        );
+    }
+
     fn tail(lines: &[&str], truncated: bool) -> proto::LogsResult {
         proto::LogsResult {
             unit: "robotd.service".to_owned(),
@@ -6396,6 +6675,46 @@ mod tests {
             "{udp}"
         );
         assert!(udp.contains("udp-pad.md"), "{udp}");
+    }
+
+    /// The pad line carries the battery when `padd` read one, says to charge it when it is low,
+    /// and says nothing about a pad whose battery is unknown.
+    #[test]
+    fn pad_status_says_the_battery_when_there_is_one() {
+        let pad = |battery| proto::Pad {
+            mac: "98:B6:E9:5E:BB:DB".into(),
+            name: "Pro Controller".into(),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery,
+        };
+        let render = |pads| {
+            let status = serde_json::to_value(proto::PadStatusResult {
+                pads,
+                driver: proto::UnitState::Active,
+            })
+            .unwrap();
+            render_pad_status(&status, false).unwrap_or_else(|e| panic!("{}", e.message))
+        };
+
+        let full = render(vec![pad(Some(proto::PadBattery {
+            level: proto::PadBatteryLevel::Full,
+            charging: false,
+        }))]);
+        assert!(full.contains("connected · battery full\n"), "{full}");
+
+        let low = render(vec![pad(Some(proto::PadBattery {
+            level: proto::PadBatteryLevel::Critical,
+            charging: true,
+        }))]);
+        assert!(
+            low.contains("battery critical, charging — charge it soon"),
+            "{low}"
+        );
+
+        let unknown = render(vec![pad(None)]);
+        assert!(!unknown.contains("battery"), "{unknown}");
     }
 
     // ── robotctl policy ──────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the duck detector, downloading it from the Hugging Face Hub.
 #
-# `mediad` reads the detector from /opt/robot/detector/current, deliberately outside the release,
+# `mediad` reads each detector from /opt/robot/detector/<name>/current, deliberately outside the release,
 # for the reason `robotd` reads its policies from /opt/robot/policies/current: a retrain should not
 # need a daemon release, and a daemon fix should not re-ship fourteen megabytes of unchanged
 # weights. The model is trained and published by pollen-robotics/duck_detector; this is what puts
@@ -23,26 +23,47 @@
 # model: `huggingface.co/<repo>/resolve/<rev>/<file>` is the model's URL, and the dataset's carries
 # a `datasets/` prefix this script never writes. Nothing here can fetch a frame by accident.
 #
+# **Only the duck's.** The other detectors in `robotd_params::DETECTORS` (the person detector) are
+# not seeded: this hook runs under a timeout the policies already spend most of, and every robot
+# would pay for a download most never use. `robotctl detector update <name>` fetches one when wanted.
+#
 # Usage: seed-detector.sh [DETECTOR_ROOT]
 # Defaults to what a robot uses; the argument exists so this can be tested off a board.
 set -eu
 
-DETECTOR_ROOT="${1:-/opt/robot/detector}"
+TOP="${1:-/opt/robot/detector}"
+DETECTOR_ROOT="${TOP}/duck"
+
+# **The layout moved once, from <top>/{current,releases} to <top>/duck/{current,releases}**, when a
+# second detector arrived. A board installed before that has its duck set at the top; it is moved
+# under `duck/` whole — symlink and releases together, so the relative `current -> releases/…`
+# still resolves — rather than downloaded again. Only when `duck/` does not exist yet, so this
+# runs once, and a board half-way through (a failed move) is left for a person rather than guessed at.
+if [ ! -e "$DETECTOR_ROOT" ] && { [ -L "${TOP}/current" ] || [ -d "${TOP}/releases" ]; }; then
+    if mkdir -p "$DETECTOR_ROOT" \
+        && { [ ! -e "${TOP}/releases" ] || mv "${TOP}/releases" "${DETECTOR_ROOT}/releases"; } \
+        && { [ ! -L "${TOP}/current" ] || mv "${TOP}/current" "${DETECTOR_ROOT}/current"; }; then
+        echo "seed-detector: moved the duck detector to ${DETECTOR_ROOT}" >&2
+    else
+        echo "seed-detector: could not move the duck detector under ${DETECTOR_ROOT}" >&2
+        exit 0
+    fi
+fi
 
 # The pin. An xtask test asserts these literals match `[workspace.metadata.detector]` in
 # Cargo.toml — this script runs from inside a release and cannot read the manifest.
 #
 # A floor, not a ceiling: what a board installs when it has *nothing*. A board moves past it with
-# `robotctl duck-detector update`, which needs no daemon release; bump this when fresh boards should get
+# `robotctl detector update`, which needs no daemon release; bump this when fresh boards should get
 # a newer model, not to push one to boards that already have one.
 DETECTOR_REPO="${DETECTOR_REPO:-pollen-robotics/microduck-duck-detector}"
-DETECTOR_VERSION="${DETECTOR_VERSION:-duck-v1}"
+DETECTOR_VERSION="${DETECTOR_VERSION:-v3}"
 DETECTOR_BASE_URL="${DETECTOR_BASE_URL:-https://huggingface.co/${DETECTOR_REPO}/resolve/${DETECTOR_VERSION}}"
 
 # Both, always. The `.rknn` is what the detector is for; the `.onnx` is the CPU fallback for a
 # board whose NPU is switched off in its device tree, which is how Armbian ships the Radxa Zero 3
 # (`robotd_params::DuckDetectorParams::models`). A revision missing either is one not ready for robots,
-# and `updater::policy::DETECTOR_FILES` is the same list for `robotctl duck-detector update`.
+# and `robotd_params::DetectorKind::files` is the same list for `robotctl detector update`.
 DETECTOR_FILES="duck_detect.rknn duck_detect.onnx"
 
 # Per-file, and generous: the ONNX is ten megabytes, and `hooks/postinstall` runs inside an
@@ -52,7 +73,7 @@ DETECTOR_FILES="duck_detect.rknn duck_detect.onnx"
 # again.
 CURL_OPTS="--fail --location --silent --show-error --connect-timeout 5 --max-time 20"
 
-# Where a set came from, written beside it — the record `robotctl duck-detector check` reads to know which
+# Where a set came from, written beside it — the record `robotctl detector check` reads to know which
 # repo to ask, in the format `seed-policies.sh` writes and `updater::policy::Source` parses.
 write_source() {
     [ ! -f "$1/.source" ] || return 0

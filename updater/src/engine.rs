@@ -633,7 +633,8 @@ impl Engine {
         })
     }
 
-    /// Versions whose most recent recorded outcome was a rollback.
+    /// Versions whose most recent recorded outcome was a rollback, or `Stuck` on a release the
+    /// robot has since been moved back off ([`crate::journal::Journal::known_bad`]).
     ///
     /// Derived from the journal rather than stored, so it self-heals: a version that
     /// failed once and later succeeded drops off the list. Used to keep `rollback` off a
@@ -1146,7 +1147,9 @@ impl Engine {
                 // Pruning is best-effort — the update has already succeeded — but a
                 // failure must be visible, or a robot slowly filling its eMMC looks
                 // perfectly healthy.
-                match store.prune(cfg.keep_previous, cfg.golden.as_ref()) {
+                // Unreadable journal: prune by count alone, as before known-bad was considered.
+                let known_bad = self.journal.known_bad(component).unwrap_or_default();
+                match store.prune(cfg.keep_previous, cfg.golden.as_ref(), &known_bad) {
                     Ok(removed) if !removed.is_empty() => {
                         tracing::info!(?removed, "pruned old releases");
                         rec.say(format!(
@@ -1241,8 +1244,8 @@ impl Engine {
     /// A failure here is [`Error::RollbackFailed`] — the most serious outcome, kept
     /// distinct so support sees it immediately rather than reading it as an
     /// ordinary failure.
-    /// Highest installed release strictly *older* than `current`, skipping any whose
-    /// most recent recorded outcome was a rollback.
+    /// Highest installed release strictly *older* than `current`, skipping any the journal
+    /// calls known bad ([`Self::known_bad`]).
     ///
     /// Two constraints, both learned the hard way:
     ///
@@ -1251,8 +1254,8 @@ impl Engine {
     ///    disk (the failure path deliberately doesn't prune). That would make
     ///    `rollback` — the one command a support engineer reaches for after a bad
     ///    update — reinstall the bad update.
-    ///  - **Not known-bad.** A release the journal recorded as rolled back is not a
-    ///    safe landing spot, even if it is the newest older one.
+    ///  - **Not known-bad.** A release the journal recorded as rolled back, or as `Stuck`
+    ///    and then reverted, is not a safe landing spot, even if it is the newest older one.
     fn rollback_target(
         &self,
         component: &str,
@@ -1287,9 +1290,9 @@ impl Engine {
     ///
     /// The trial is cleared, as [`Self::rollback_to`] clears it when there is nothing to revert
     /// to: left armed, the boot counter would ask the same question on every start and decide
-    /// the same way. `Stuck` rather than `RolledBack`, because nothing moved — and because
-    /// `known_bad` reads only `RolledBack`, so a release kept this way is still a target for a
-    /// later `select`. The reason names the command that does what the robot did not.
+    /// the same way. `Stuck` rather than `RolledBack`, because nothing moved, and `known_bad`
+    /// leaves a `Stuck` release out until the robot is moved back off it. The reason names the
+    /// command that does what the robot did not.
     fn keep_failed(
         &self,
         component: &str,
@@ -1417,16 +1420,15 @@ impl Engine {
         version: Option<&str>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
         let root = std::path::Path::new(crate::policy::POLICY_ROOT);
-        let (installed, previous) = crate::policy::install(root, version).await?;
-        let reloaded = match &previous {
-            // Nothing moved, so there is nothing for the robot to re-read and asking would only
-            // make it go home and rebuild for no reason.
-            None => true,
-            Some(_) => self.robot.reload_policies(ROBOT_QUERY_TIMEOUT).await,
-        };
+        let installed = crate::policy::install(root, version).await?;
+        // Nothing moved, so there is nothing for the robot to re-read and asking would only
+        // make it go home and rebuild for no reason.
+        let reloaded =
+            !installed.changed() || self.robot.reload_policies(ROBOT_QUERY_TIMEOUT).await;
         Ok(crate::proto::PolicyInstallResult {
-            installed,
-            previous,
+            installed: installed.version,
+            previous: installed.previous,
+            first: installed.first,
             reloaded,
         })
     }
@@ -1461,7 +1463,7 @@ impl Engine {
         }
     }
 
-    /// Install a duck detector from the Hub, and restart `mediad` onto it.
+    /// Install a detector from the Hub, and restart `mediad` onto it.
     ///
     /// `mediad` loads the model once, at startup, so a swapped set is invisible to it until it
     /// restarts — and unlike `robotd`'s policies there is no live reload to ask for, because the
@@ -1469,30 +1471,39 @@ impl Engine {
     /// again. The restart drops every video session, which is why `detector.install` is gated
     /// like `policy.install`. `reloaded` is whether the restart took; a `mediad` this board does
     /// not have (a bench) counts as taken, since there is nothing running the old one.
+    ///
+    /// A detector never installed before — every one but the duck's, which the release seeds — is
+    /// fetched from its row's repo in `robotd_params::DETECTORS`.
     pub async fn install_detector(
         &self,
+        kind: &robotd_params::DetectorKind,
         version: Option<&str>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
-        let root = std::path::Path::new(crate::policy::DETECTOR_ROOT);
-        let (installed, previous) = crate::policy::install_set(
-            root,
+        let files = kind.files();
+        let installed = crate::policy::install_set(
+            &kind.root(),
             version,
-            crate::policy::Contents::Fixed(&crate::policy::DETECTOR_FILES),
+            crate::policy::Contents::Fixed {
+                files: &files,
+                repo: kind.repo,
+            },
         )
         .await?;
-        let reloaded = match &previous {
-            None => true,
-            Some(_) => match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
+        let reloaded = if installed.changed() {
+            match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!(error = %e, "mediad did not restart onto the new detector");
                     false
                 }
-            },
+            }
+        } else {
+            true
         };
         Ok(crate::proto::PolicyInstallResult {
-            installed,
-            previous,
+            installed: installed.version,
+            previous: installed.previous,
+            first: installed.first,
             reloaded,
         })
     }
@@ -2692,7 +2703,7 @@ const SYSTEMCTL: &str = "systemctl";
 /// Where `hooks/postinstall` installs unit files, and so where the orphan check reads them.
 const UNIT_DIR: &str = "/etc/systemd/system";
 
-/// The daemon that loads the duck detector, restarted by [`Engine::install_detector`].
+/// The daemon that loads the detectors, restarted by [`Engine::install_detector`].
 const MEDIAD_UNIT: &str = "mediad";
 
 /// This process's own unit, which the reconciliation must recognise and never restart.
