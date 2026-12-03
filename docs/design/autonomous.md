@@ -289,10 +289,12 @@ without it nothing knows what is behind, and backing up is only logged:
   forward at the slowest speed the gait walks at instead of pivoting on the spot.
 - **No leaning by a wall.** Stretch and Dance are not picked with a wall within 40 cm behind.
 - **Backing up is stopped.** Odometry's forward speed, smoothed over 0.4 s, below −4 cm/s is
-  walking backwards: logged once per stretch with what was moving the robot (`walking backwards`,
-  with the brain's state, its command, the body pose and the ball). With a wall within 35 cm
-  behind, the duck braces: whatever it was doing ends (a chase or a ball game with it), the body
-  pose is let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands.
+  walking backwards. It is not measured while seated or while a skill runs, and starts again from
+  zero after either: sitting down and standing up shift the trunk, which is not walking. Walking
+  backwards is logged once per stretch with what was moving the robot (`walking backwards`, with
+  the brain's state, its command, the body pose and the ball). With a wall within 35 cm behind,
+  the duck braces: whatever it was doing ends (a chase or a ball game with it), the body pose is
+  let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands.
 
 ## 6. The map
 
