@@ -745,8 +745,10 @@ impl Brain {
         self.quack_t += dt;
 
         if world.busy {
-            // A skill moving the robot is not walking backwards; the speed restarts after it.
+            // A skill moving the robot is not walking backwards; the speed restarts after it,
+            // from zero rather than from whatever the skill's last ticks left in it.
             self.back_prev = None;
+            self.back_v = 0.0;
             // Somebody else is driving — our own ground pick included. Freeze, neutral.
             if self.pick_pending {
                 self.pick_seen_busy = true;
@@ -815,19 +817,28 @@ impl Brain {
                 (world.pose[0] - self.last_pose[0]).hypot(world.pose[1] - self.last_pose[1]);
             self.bout.asked_m += self.cmd[0] * dt;
         }
-        if let Some(prev) = self.back_prev {
-            let (dx, dy) = (world.pose[0] - prev[0], world.pose[1] - prev[1]);
-            let forward = (dx * world.pose[2].cos() + dy * world.pose[2].sin()) / dt.max(1e-3);
-            self.back_v += (dt / BACK_TAU).min(1.0) * (forward - self.back_v);
+        // Seated is not walking: sitting down and standing up shift the trunk back and forth, and
+        // that drift, carried into the first standing ticks, read as backing into a wall — a brace
+        // in place of the wake-up stretch. So the speed is not measured while seated, and restarts
+        // from zero on standing, as after a skill.
+        if world.sitting {
+            self.back_prev = None;
+            self.back_v = 0.0;
+        } else {
+            if let Some(prev) = self.back_prev {
+                let (dx, dy) = (world.pose[0] - prev[0], world.pose[1] - prev[1]);
+                let forward = (dx * world.pose[2].cos() + dy * world.pose[2].sin()) / dt.max(1e-3);
+                self.back_v += (dt / BACK_TAU).min(1.0) * (forward - self.back_v);
+            }
+            self.back_prev = Some(world.pose);
         }
-        self.back_prev = Some(world.pose);
         self.last_pose = world.pose;
         self.take_fix(world.map);
         // Backing up: said once per stretch, with what was moving the robot, and stopped at once
         // with a wall behind.
-        // Sitting shifts the trunk back, so the odometry drift looks like backing up. A seated
-        // duck is not walking anywhere; without this the nap and brace checks fight every tick.
-        let backing = !world.sitting && self.back_v < BACK_V;
+        // Never while seated (the speed is held at zero above): without that, the nap and brace
+        // checks traded the state every tick (#601).
+        let backing = self.back_v < BACK_V;
         if backing && !self.backing_logged {
             self.backing_logged = true;
             tracing::warn!(
@@ -2729,7 +2740,25 @@ mod tests {
             brain.step(0.02, &w);
             assert_eq!(brain.state(), State::Nap);
         }
-        assert!(brain.back_v < BACK_V, "the bench does drift back");
+        assert!(w.pose[0] < 0.25, "the bench does drift back, 20 cm in 2 s");
+    }
+
+    /// The trunk drifting back while seated must not carry into standing up: the first standing
+    /// ticks would otherwise brace a duck that is standing still.
+    #[test]
+    fn standing_up_does_not_brace_on_the_seated_drift() {
+        let (mut brain, mut w) = by_the_wall(0.4);
+        brain.enter(State::Nap);
+        w.sitting = true;
+        for i in 0..100 {
+            w.pose[0] = 0.4 - 0.1 * 0.02 * f64::from(i);
+            brain.step(0.02, &w);
+        }
+        w.sitting = false;
+        for _ in 0..10 {
+            brain.step(0.02, &w);
+            assert_ne!(brain.state(), State::Brace);
+        }
     }
 
     /// Without a map nothing knows what is behind, so backing up is only logged.
