@@ -1914,7 +1914,13 @@ impl Brain {
                 }
                 let mut away = o.away;
                 if o.ahead_m < STOP_M {
-                    tracing::info!(ahead_m = o.ahead_m, "obstacle ahead — turning away");
+                    // `drop`: the nearest thing ahead is an edge, not a wall — what a long run
+                    // counts (`scripts/autod-soak`).
+                    tracing::info!(
+                        ahead_m = o.ahead_m,
+                        drop = o.drop_m <= o.ahead_m,
+                        "obstacle ahead — turning away"
+                    );
                     let side: f64 = self.edges_near().iter().map(|b| b.sin()).sum();
                     if side.abs() > 0.2 {
                         away = -side.signum();
