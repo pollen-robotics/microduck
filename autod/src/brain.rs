@@ -2673,6 +2673,20 @@ mod tests {
             bench.brain.survey_next,
             "and the check is owed for after the chase"
         );
+        // The dot goes: the chase ends, and the check the dot cut short comes after it.
+        let mut ticks = 0;
+        while bench.brain.state() != State::Survey {
+            bench.tick(|w| {
+                w.map = MapFix::Unsure;
+                w.laser = Laser {
+                    on: true,
+                    dot: false,
+                }
+            });
+            ticks += 1;
+            assert!(ticks < 50 * 60, "the owed check never came after the chase");
+        }
+        assert!(!bench.brain.survey_next, "and it is owed no longer");
     }
 
     /// A brace ends a chase. Left on, the laser kept the chase going through it, since a chase and
