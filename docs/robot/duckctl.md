@@ -706,8 +706,8 @@ duckctl policy reload
 ```
 
 The robot goes to its home pose with torque on, loads, and drives again — a few seconds, and the
-timeout allows for it. A file that is not `obs[1,61] -> actions[1,14]` is refused before anything
-changes, and a load that fails anyway keeps the policy that was running.
+timeout allows for it. A file that is neither `obs[1,61] -> actions[1,14]` nor
+`obs[1,65] -> actions[1,15]` is refused before anything changes, and a load that fails anyway keeps the policy that was running.
 
 ### From the Hub
 

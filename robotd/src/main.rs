@@ -64,8 +64,9 @@ type PowerOff = Arc<dyn Fn() + Send + Sync>;
 
 /// Model API version this build implements (`updater-design.md` §5.5). Bump when the
 /// sensor-input / actuator-output contract a model sees changes.
-// API 2 adds explicit recurrent state; API 1 feed-forward models remain supported.
-const MODEL_API: u32 = 2;
+// API 2 adds explicit recurrent state; API 3 the mouth family (obs[1,65] -> actions[1,15], the
+// mouth a policy joint). API 1 and 2 models remain supported.
+const MODEL_API: u32 = 3;
 
 /// Socket mode. Same reasoning as `updaterd`'s: the group decides who may ask.
 const SOCKET_MODE: u32 = 0o660;
@@ -686,6 +687,18 @@ fn slot_report(
 /// configuration because a dylib was not installed. `docs/design/policy-channel-design.md` §5.
 fn drop_unloadable_overrides(policy_params: &mut params::PolicyParams, errors: &mut SlotErrors) {
     drop_unloadable_overrides_with(policy_params, errors, duck_control::policy::validate)
+}
+
+/// Where the mouth is wanted, as a servo angle — the one answer a mouth-family policy's command
+/// is made from (`duck_control::model::mouth_command`), and the angle a legacy policy's mouth
+/// servo is sent.
+///
+/// The same precedence the loop drives a legacy policy's mouth by — the chorale writes the servo
+/// after the theremin does — so a chorale that is up owns it, a theremin that is up next, then a
+/// client's opening or the idle yawn, whichever is wider. Each is an opening, 0 closed to 1 open,
+/// and 0 is closed for both families: −5°, past shut, so the beak grips what it holds.
+fn mouth_wanted(theremin: Option<f64>, chorale: Option<f64>, open: f64) -> f64 {
+    duck_control::model::mouth_target(chorale.or(theremin).unwrap_or(open))
 }
 
 /// [`drop_unloadable_overrides`] with the check injected, so its two rules can be tested on a
@@ -2737,6 +2750,12 @@ async fn control_loop<T: RobotIo>(
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
     let mut chorale_head = [0.0f64; 4];
+    // The mouth command a mouth-family policy observes, radians from home: the one source of the
+    // mouth's target, whichever of the theremin, the chorale, a client or the idle yawn set it,
+    // made at the end of a tick and read by the next (20 ms stale, like the chorale's head sway).
+    // A legacy policy is driven around it, the old way; only who applies it changes with the
+    // family, so a swap between the two does not move what the mouth was asked for.
+    let mut mouth_command = PolicyCommand::default().mouth;
     // The emotion being played, if any — see `emotion`.
     let mut playing: Option<emotion::Playing> = None;
     // The robot looking around while nothing is happening — see `idle_head`. Seeded from the
@@ -3977,6 +3996,7 @@ async fn control_loop<T: RobotIo>(
                 roll: body_ema[1],
                 pitch: body_ema[2],
             },
+            mouth: mouth_command,
         };
 
         // Bring the robot up when someone asks it to drive and it has no torque yet.
@@ -4347,6 +4367,10 @@ async fn control_loop<T: RobotIo>(
             1.0
         };
 
+        // Whether this tick's mouth target is the policy's own output — a mouth-family network
+        // drove. Then nothing below writes the mouth servo: what wanted the mouth goes into the
+        // next tick's mouth command instead.
+        let mut policy_mouth = false;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -4404,13 +4428,16 @@ async fn control_loop<T: RobotIo>(
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
-                    Ok(step) => (
-                        step.targets,
-                        step.gain,
-                        // A scripted move is motion whatever the twist says; so is walking.
-                        step.busy || command.twist_magnitude() > 0.0,
-                        step.label,
-                    ),
+                    Ok(step) => {
+                        policy_mouth = step.drives_mouth;
+                        (
+                            step.targets,
+                            step.gain,
+                            // A scripted move is motion whatever the twist says; so is walking.
+                            step.busy || command.twist_magnitude() > 0.0,
+                            step.label,
+                        )
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "inference failed; holding");
                         (hold, policy_cfg.gain, false, "held".into())
@@ -4435,6 +4462,7 @@ async fn control_loop<T: RobotIo>(
         // mouth opening. Before the mouth is written, because while an instrument is up it
         // *is* what the mouth is doing — the intent from a client is not competing with it.
         let mut theremin_state = None;
+        let mut theremin_mouth = None;
         if let Some(instrument) = theremin.as_mut() {
             // Whether an instrument could be picked up right now, for the IPC side to
             // refuse on. Republished every tick because the sensor can go away under a
@@ -4476,12 +4504,13 @@ async fn control_loop<T: RobotIo>(
                             voice.theremin_set(theremin_hz, level, note.mouth);
                         }
                     }
-                    // Whatever the policy is doing, unlike the mouth *intent* below. The
-                    // mouth is not part of any policy, and a duck playing a theremin while
-                    // sitting — which is how anyone will first try this — has to be able to
-                    // open its beak: gating on `driving` made the visible half of the whole
-                    // gesture silently absent on a sitting robot.
-                    if snapshot.enabled && bringup == Bringup::Ready {
+                    // Whatever the policy is doing, unlike the mouth *intent* below. A legacy
+                    // policy has no mouth, and a duck playing a theremin while sitting — which
+                    // is how anyone will first try this — has to be able to open its beak:
+                    // gating on `driving` made the visible half of the whole gesture silently
+                    // absent on a sitting robot. A mouth-family policy opens it from the command.
+                    theremin_mouth = Some(note.mouth);
+                    if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                         targets[duck_control::model::MOUTH_INDEX] =
                             duck_control::model::mouth_target(note.mouth);
                     }
@@ -4581,7 +4610,7 @@ async fn control_loop<T: RobotIo>(
                 for (offset, target) in chorale_head.iter_mut().zip(head_target) {
                     *offset += (target - *offset) * alpha;
                 }
-                if snapshot.enabled && bringup == Bringup::Ready {
+                if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                     targets[duck_control::model::MOUTH_INDEX] =
                         duck_control::model::mouth_target(chorale_mouth);
                 }
@@ -4604,15 +4633,20 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        // The mouth is not part of any policy; the intent, and the idle yawn, are what move it.
-        // Only while driving — a held or homing robot keeps whatever its hold pose says, so
-        // a restart cannot snap a mouth.
-        // An idle yawn opens it further than a client asked, never less: the yawn only runs
-        // while nothing asks the robot to move, and a client holding the beak open keeps it so.
-        if driving && theremin_state.is_none() && chorale_state.is_none() {
-            targets[duck_control::model::MOUTH_INDEX] =
-                duck_control::model::mouth_target(snapshot.mouth.max(idle.mouth));
+        // Under a legacy policy the intent, and the idle yawn, are what move the mouth. Only
+        // while driving — a held or homing robot keeps whatever its hold pose says, so a restart
+        // cannot snap a mouth. An idle yawn opens it further than a client asked, never less: the
+        // yawn only runs while nothing asks the robot to move, and a client holding the beak open
+        // keeps it so. Under a mouth-family policy the same opening is the next mouth command.
+        let open = snapshot.mouth.max(idle.mouth);
+        if driving && theremin_state.is_none() && chorale_state.is_none() && !policy_mouth {
+            targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(open);
         }
+        mouth_command = duck_control::model::mouth_command(mouth_wanted(
+            theremin_mouth,
+            chorale_state.is_some().then_some(chorale_mouth),
+            open,
+        ));
 
         // The next feature row pairs its reading with this command.
         if let Some(watch) = pickup_watch.as_mut() {
@@ -8221,6 +8255,42 @@ mod tests {
         .result_as()
         .unwrap();
         assert!(ack.skills.contains(&"yes".to_owned()), "{:?}", ack.skills);
+    }
+
+    /// **The mouth command a mouth-family policy sees.** Nobody asking — every pad with its
+    /// triggers let go — is closed, −5°, as a legacy mouth is: the squeeze is by design. A
+    /// client's opening or the yawn is its servo angle; a chorale and a theremin that are up own
+    /// the mouth over both, even shut. And the answer
+    /// takes no family: it is the one source both families' mouths come from, so a swap between
+    /// them changes who applies it and nothing else.
+    #[test]
+    fn the_mouth_command_comes_from_the_same_sources_as_the_legacy_mouth() {
+        use duck_control::model::{MOUTH_CLOSED, MOUTH_OPEN, mouth_command, mouth_target};
+        assert_eq!(mouth_wanted(None, None, 0.0), mouth_target(0.0));
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 0.0)),
+            MOUTH_CLOSED,
+            "closed, not home"
+        );
+        assert_eq!(mouth_wanted(None, None, 0.5), mouth_target(0.5));
+        assert_eq!(mouth_command(mouth_wanted(None, None, 1.0)), MOUTH_OPEN);
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 9.0)),
+            MOUTH_OPEN,
+            "clamped"
+        );
+        // The chorale, then the theremin, then the client — the chorale's write to a legacy
+        // policy's mouth lands last — and owning it closed is still owning it.
+        assert_eq!(mouth_wanted(Some(0.2), Some(0.9), 1.0), mouth_target(0.9));
+        assert_eq!(mouth_wanted(Some(0.2), None, 1.0), mouth_target(0.2));
+        assert_eq!(
+            mouth_command(mouth_wanted(Some(0.0), None, 1.0)),
+            MOUTH_CLOSED
+        );
+        assert_eq!(
+            mouth_command(mouth_wanted(None, Some(0.0), 0.0)),
+            MOUTH_CLOSED
+        );
     }
 
     /// The pose and mouth intents land in their slots like move and head do — including via

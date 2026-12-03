@@ -1,0 +1,107 @@
+//! The two policy families, told apart by the network's own shape. Needs ONNX Runtime >= 1.23:
+//! cargo test -p duck-control --test policy_family -- --ignored
+use duck_control::obs::{Family, Observation};
+use duck_control::policy::{Net, Policy, PolicyPaths, validate};
+use std::path::PathBuf;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{name}.onnx"))
+}
+
+/// Both families load, and each network reports its own family — a legacy walk beside a
+/// mouth-family stand is a robot this daemon must run, with each tick built for the network
+/// about to read it.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn both_families_load_side_by_side_and_are_told_apart_by_shape() {
+    validate(&fixture("feedforward")).unwrap();
+    validate(&fixture("feedforward_mouth")).unwrap();
+    let mut p = Policy::load(
+        &PolicyPaths {
+            walk: fixture("feedforward"),
+            stand: Some(fixture("feedforward_mouth")),
+            ..Default::default()
+        },
+        0.05,
+    )
+    .unwrap();
+    assert_eq!(p.family(Net::Walk), Family::Legacy);
+    assert_eq!(p.family(Net::Stand), Family::Mouth);
+    // A missing slot falls back to walking, and so does its family.
+    assert_eq!(p.family(Net::Skill(3)), Family::Legacy);
+
+    let legacy = p
+        .infer(&Observation::from([0.2f32; 61]), Net::Walk)
+        .unwrap();
+    assert_eq!(legacy.family(), Family::Legacy);
+    assert_eq!(legacy.as_slice().len(), 14);
+
+    let mut obs = [0.0f32; 65];
+    for (i, v) in obs.iter_mut().enumerate() {
+        *v = i as f32;
+    }
+    let mouth = p.infer(&Observation::from(obs), Net::Stand).unwrap();
+    assert_eq!(mouth.family(), Family::Mouth);
+    assert_eq!(mouth.as_slice().len(), 15);
+    // The fixture's action 9 is obs[64], the mouth command.
+    assert_eq!(mouth.as_slice()[9], 64.0);
+    assert_eq!(mouth.as_slice()[14], 14.0);
+}
+
+/// The mixed shapes — each width belongs to one family, the pair to none — are refused at load,
+/// with both accepted shapes named.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn a_mixed_shape_is_refused_at_load() {
+    for name in ["mixed_65_14", "mixed_61_15", "bad_width"] {
+        let why = validate(&fixture(name))
+            .expect_err(&format!("accepted {name}"))
+            .to_string();
+        assert!(
+            why.contains("61") && why.contains("65"),
+            "{name}: the refusal should name what is accepted: {why}"
+        );
+    }
+}
+
+/// An observation built for the other family is refused as a failed inference, never fed to a
+/// network that would misread every index after the gravity.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn an_observation_of_the_wrong_family_is_refused() {
+    let mut p = Policy::load(
+        &PolicyPaths {
+            walk: fixture("feedforward_mouth"),
+            ..Default::default()
+        },
+        0.05,
+    )
+    .unwrap();
+    assert!(
+        p.infer(&Observation::from([0.2f32; 61]), Net::Walk)
+            .is_err()
+    );
+    assert!(
+        p.infer(&Observation::zeroed(Family::Mouth), Net::Walk)
+            .is_ok()
+    );
+}
+
+/// The observation layout a training export names in the ONNX metadata: the one this daemon knows
+/// for the network's shape loads, any other is refused even at the right width — a same-width
+/// change on the training side must not run silently wrong. No name at all is judged by width.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn a_layout_name_in_the_metadata_must_match_the_family() {
+    validate(&fixture("mouth_v1_tagged")).unwrap();
+    validate(&fixture("feedforward_mouth")).unwrap(); // untagged: width alone
+    let why = validate(&fixture("mouth_unknown_layout"))
+        .expect_err("accepted an unknown layout")
+        .to_string();
+    assert!(
+        why.contains("mouth-v2") && why.contains("mouth-v1"),
+        "the refusal should name both layouts: {why}"
+    );
+}

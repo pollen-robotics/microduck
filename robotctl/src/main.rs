@@ -422,7 +422,7 @@ enum Namespace {
     /// The swap is live, without a restart and without going limp. Only a change to the network
     /// that is driving right now sends the robot to its home pose first; a `walk` reset while it
     /// sits, or a `stand` load while it walks, happens without the robot moving. A file that is
-    /// not `obs[1,61] -> actions[1,14]` is refused
+    /// neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` is refused
     /// before anything changes, and a load that fails anyway leaves the policy that was running
     /// in place — trying a gait must not be able to cost you the one you had.
     ///
@@ -4385,9 +4385,10 @@ fn slots_the_request_changes(
 ///
 /// Two halves, and both have to happen for the command to mean what it says. The daemon is asked
 /// first, because it is the half that can say no: it opens the file and checks
-/// `obs[1,61] -> actions[1,14]` before accepting, so a policy that cannot run is refused here
-/// rather than written into config and discovered at the next boot. Config is written second, so
-/// the choice survives a reboot — which is the whole reason this is not a flag on `robotd`.
+/// `obs[1,61] -> actions[1,14]` or `obs[1,65] -> actions[1,15]` before accepting, so a policy that
+/// cannot run is refused here rather than written into config and discovered at the next boot.
+/// Config is written second, so the choice survives a reboot — which is the whole reason this is
+/// not a flag on `robotd`.
 ///
 /// Then it waits. The swap happens at the home pose seconds later, and a command that returned
 /// the moment the request was accepted would report success for a load that had not happened yet.

@@ -721,18 +721,33 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `mediad`, and `peak_yuv` is now the halo's colour.
 pub const API_VERSION: u32 = 72;
 
-/// The observation width every policy this robot family runs is built against.
+/// The observation width of the original policy family, which leaves the mouth out.
 ///
 /// Here rather than only in `duck_control` because it is a **contract with whoever publishes a
 /// policy**, not an implementation detail: it is what a repo's manifest declares, what
 /// `updaterd` refuses a mismatched policy on before downloading it, and what `robotd` refuses it
 /// on at load. `duck_control::obs` is still where the observation is built, and a test there
-/// asserts the two agree.
+/// asserts the two agree. [`POLICY_SHAPES`] is the full list a robot accepts.
 pub const POLICY_OBS_LEN: usize = 61;
 
 /// The action count, on the same footing as [`POLICY_OBS_LEN`]: fifteen servos, fourteen of them
-/// driven by a policy.
+/// driven by a policy of the original family.
 pub const POLICY_ACTION_LEN: usize = 14;
+
+/// The observation width of the family that drives the mouth (2026-12): the joint blocks are 15
+/// wide, and a mouth command follows the 13-wide command block.
+pub const POLICY_MOUTH_OBS_LEN: usize = 65;
+
+/// The action count of that family: every servo, the mouth included.
+pub const POLICY_MOUTH_ACTION_LEN: usize = 15;
+
+/// Every `(obs_len, action_len)` a robot runs. The two go together: a 65-wide observation with 14
+/// actions is no family, and is refused like any other wrong shape. `robotd` tells the families
+/// apart by the network's own shape, so a robot can run one of each at once.
+pub const POLICY_SHAPES: [(usize, usize); 2] = [
+    (POLICY_OBS_LEN, POLICY_ACTION_LEN),
+    (POLICY_MOUTH_OBS_LEN, POLICY_MOUTH_ACTION_LEN),
+];
 
 /// The robot this daemon drives, as a policy manifest spells it. Refusing a policy published for
 /// something else is cheaper than discovering it in the way the robot moves.
@@ -1028,8 +1043,9 @@ pub mod method {
     /// `active: false` snaps the pose back to nominal — that is the prototype's B-button
     /// exit, which zeroes instantly rather than gliding.
     pub const ROBOT_POSE: &str = "robot.pose";
-    /// Mouth opening, 0 (closed) to 1 (open). Continuous; send as a notification. The mouth
-    /// is not part of any policy — this is the only thing that moves it.
+    /// Mouth opening, 0 (closed) to 1 (open). Continuous; send as a notification. Under a
+    /// policy of the original family the robot moves the mouth to it directly; under one that
+    /// drives the mouth it is that policy's mouth command (`docs/design/robotd-design.md` §2.2).
     pub const ROBOT_MOUTH: &str = "robot.mouth";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,

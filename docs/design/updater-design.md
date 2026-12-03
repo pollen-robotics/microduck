@@ -416,6 +416,9 @@ The API version bumps when the interface changes — e.g. a model starts consumi
 - Old models keep working on newer daemons (backward compatible), so nothing breaks on
   a daemon upgrade.
 
+History: `1` feed-forward 61 → 14; `2` adds recurrent (LSTM) state; `3` the mouth family,
+65 → 15 (the mouth a policy joint, its command the last observation).
+
 An unreachable `robotd` makes this *unknown* rather than incompatible, which is a
 reason to wait for a model but not for the daemon — see §5.4's `Compatibility` note.
 
