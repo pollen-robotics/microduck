@@ -172,11 +172,21 @@ schedule. On its own that never points the head *at* anything, and looking at yo
 reads as alive. So `autod` subscribes to `mediad`'s `media.detect` for `person` and `duck`, at
 2 Hz searching and 4 Hz while something is in view, for as long as `robotd` does not have the
 camera for a dot or the ball. Each box is placed in the odometry frame from the head pose it was
-seen with: its foot ray is met with the floor for the distance, and the centre ray out to that
-distance for the place. The look carries no capture time, so the pose used is from before its
+seen with, levelled by the trunk's tilt (gravity, as the ToF's floor filter does — seated, the
+trunk leans a lot): its foot ray is met with the floor for the distance, and the centre ray out to
+that distance for the place. The look carries no capture time, so the pose used is from before its
 inference by `took_ms` plus 40 ms. A place in the world stays put while the duck turns, and between
-looks. `attention.rs` keeps one track per thing seen, forgotten 8 s after it was last seen, and
-picks one focus each tick:
+looks. `attention.rs` keeps one track per thing seen and picks one focus each tick:
+
+- **Tracks are matched by direction.** A look's distance is its weak part — the foot of anyone
+  close is below the picture — and its direction is good to a few degrees. A sighting continues the
+  track of its label within 0.35 rad of it from the duck (widening by 0.3 rad a second unseen, to
+  0.9), at a distance within 2.5× either way. Each look pulls the track's place 40 % of the way, so
+  it steadies rather than jumping. A track is forgotten 8 s after it was last seen. The first robot
+  run, before this, met the same person anew every few seconds, at 1.1, 3.6, then 0.7 m, and the
+  gaze jumped with every one.
+- **Two looks make a thing.** A track is not looked at until a second look has found it: one look's
+  mistake never takes the gaze.
 
 - **What it is.** A person is worth more than a duck. Anything new (under 3 s old) is worth half
   again as much, and so is anything that just moved.
@@ -201,8 +211,10 @@ picks one focus each tick:
 The focus pulls the head through `HeadFk::look_at`. It takes all of the head while the duck stands
 about (Chill, LookAround), 60 % on a walk but only for something ahead (the walk needs its eyes on
 the path), half in a turn, and a little of a dance. It takes none where the head is a gesture
-(Stretch, Ruffle, Sneeze, Petted, Nap) or is `robotd`'s. Somebody new gets a chirp, at most one
-every 20 s. A person more than 0.9 rad off the nose, while the duck stands about, gets the whole
+(Stretch, Ruffle, Sneeze, Petted, Nap) or is `robotd`'s. The head turns to it calmly, settling in
+about a fifth of a second (`robot.head` alpha 0.1); the place it turns to changes a few times a
+second, and a faster head shows each change as a twitch. A person seen after two minutes with
+nobody is greeted with one chirp — meeting somebody, not finding them again. A person more than 0.9 rad off the nose, while the duck stands about, gets the whole
 duck turned to face them, on the spot. Standing about is held for as long as somebody holds the
 duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-look.
 

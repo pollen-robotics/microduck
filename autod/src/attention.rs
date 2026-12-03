@@ -28,10 +28,21 @@ const MOTION_FORGET_S: f64 = 1.5;
 const MOTION_GATE_RAD: f64 = 0.3;
 /// The label of what moved without being anything a detector knows.
 pub const MOTION: &str = "motion";
-/// A sighting continues a track whose place is within this, metres, growing with how long the
-/// track has been unseen (people walk).
-const GATE_M: f64 = 0.5;
-const GATE_PER_S: f64 = 0.4;
+/// A sighting continues a track in about the same direction from the duck: within this angle,
+/// growing with how long the track has been unseen (people walk), up to a limit. Direction, not
+/// place, because a look's distance is the weak part of it — the foot of anyone close is below the
+/// picture — while its direction is good to a few degrees.
+const GATE_RAD: f64 = 0.35;
+const GATE_PER_S: f64 = 0.3;
+const GATE_MAX_RAD: f64 = 0.9;
+/// And at a distance not more than this factor off the track's, either way: two people in a line
+/// stay two.
+const GATE_RATIO: f64 = 2.5;
+/// A track is looked at once it has been seen this many times: one look's mistake is not a thing.
+const CONFIRM: u32 = 2;
+/// Each look pulls a track's place this far toward it: the place steadies instead of jumping
+/// with each look's distance.
+const SMOOTH: f64 = 0.4;
 /// Interest drains with this time constant while looked at, and refills with the other while
 /// not: a few seconds of looking, half a minute to be interesting again.
 const BORED_TAU_S: f64 = 5.0;
@@ -42,8 +53,10 @@ const MIN_INTEREST: f64 = 0.25;
 const START_INTEREST: f64 = 0.5;
 /// A track this young is new, and new is interesting.
 const NEW_S: f64 = 3.0;
-/// A track that moved this far within a second is moving, which is interesting again.
+/// A track that moved this far within a second, and at least this share of its distance, is
+/// moving, which is interesting again. The share keeps a far one's wobbling distance from counting.
 const MOVED_M: f64 = 0.25;
+const MOVED_SHARE: f64 = 0.25;
 /// Another target has to beat the current one by this factor, and the current one has been held
 /// at least this long: two people get looked at in turn, not flicked between.
 const SWITCH_FACTOR: f64 = 1.4;
@@ -86,6 +99,9 @@ pub struct At {
     pub head: [f64; 4],
     pub pose: [f64; 3],
     pub trunk_height_m: f64,
+    /// Projected gravity in the trunk frame: the trunk's tilt, which carries the camera with it —
+    /// a lot of it while seated.
+    pub gravity: [f64; 3],
 }
 
 /// One look's boxes, placed in the odometry frame from where the head was.
@@ -93,7 +109,19 @@ pub fn place(fk: &HeadFk, seen: &proto::ObjectsSeen, at: &At) -> Vec<Sighting> {
     seen.objects
         .iter()
         .filter(|o| o.ray.iter().chain(&o.foot_ray).all(|v| v.is_finite()))
-        .map(|o| place_ray(fk, &o.label, o.ray, Some(o.foot_ray), at))
+        .map(|o| {
+            let s = place_ray(fk, &o.label, o.ray, Some(o.foot_ray), at);
+            let (dx, dy) = (s.xy[0] - at.pose[0], s.xy[1] - at.pose[1]);
+            tracing::debug!(
+                what = %o.label,
+                score = format_args!("{:.2}", o.score),
+                bearing = format_args!("{:.2}", crate::brain::wrap_angle(dy.atan2(dx) - at.pose[2])),
+                dist_m = format_args!("{:.2}", dx.hypot(dy)),
+                clipped = o.clipped,
+                "seen"
+            );
+            s
+        })
         .collect()
 }
 
@@ -108,7 +136,14 @@ pub fn place_motion(fk: &HeadFk, seen: &proto::MotionSeen, at: &At) -> Vec<Sight
 }
 
 fn place_ray(fk: &HeadFk, label: &str, ray: [f64; 2], foot: Option<[f64; 2]>, at: &At) -> Sighting {
+    // The camera in the gravity-levelled frame: the head chain in the trunk's, then the trunk's
+    // tilt. Same origin, so the floor is still `trunk_height_m` below it.
     let cam = fk.camera_in_trunk_cv2(at.head);
+    let level = kinematics::tof::level_from_gravity(at.gravity);
+    let cam = kinematics::Pose {
+        pos: level.rotate(cam.pos),
+        quat: level * cam.quat,
+    };
     let dir = |ray: [f64; 2]| {
         let v = cam.quat.rotate([ray[0], ray[1], 1.0]);
         let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -157,6 +192,8 @@ struct Track {
     moved_s: f64,
     interest: f64,
     announced: bool,
+    /// How many looks have found it.
+    hits: u32,
 }
 
 #[derive(Debug, Default)]
@@ -214,31 +251,41 @@ impl Attention {
                     t.xy = s.xy;
                     t.z = s.z;
                     t.seen_s = now;
+                    t.hits += 1;
                     continue;
                 }
             }
+            let dist = |xy: [f64; 2]| (xy[0] - pose[0]).hypot(xy[1] - pose[1]).max(0.1);
+            let (sb, sd) = (bearing(s.xy), dist(s.xy));
             let best = self
                 .tracks
                 .iter_mut()
                 .filter(|t| t.label == s.label && t.label != MOTION && !taken.contains(&t.id))
                 .map(|t| {
-                    let d = (t.xy[0] - s.xy[0]).hypot(t.xy[1] - s.xy[1]);
-                    let gate = GATE_M + GATE_PER_S * (now - t.seen_s).max(0.0);
-                    (d, gate, t)
+                    let off = crate::brain::wrap_angle(bearing(t.xy) - sb).abs();
+                    let gate =
+                        (GATE_RAD + GATE_PER_S * (now - t.seen_s).max(0.0)).min(GATE_MAX_RAD);
+                    let ratio = (dist(t.xy) / sd).max(sd / dist(t.xy));
+                    (off, off <= gate && ratio <= GATE_RATIO, t)
                 })
-                .filter(|(d, gate, _)| d <= gate)
+                .filter(|(_, ok, _)| *ok)
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             match best {
                 Some((_, _, t)) => {
+                    t.xy = [
+                        t.xy[0] + SMOOTH * (s.xy[0] - t.xy[0]),
+                        t.xy[1] + SMOOTH * (s.xy[1] - t.xy[1]),
+                    ];
+                    t.z += SMOOTH * (s.z - t.z);
                     if now - t.then.1 >= 1.0 {
-                        if (t.then.0[0] - s.xy[0]).hypot(t.then.0[1] - s.xy[1]) >= MOVED_M {
+                        let moved = (t.then.0[0] - t.xy[0]).hypot(t.then.0[1] - t.xy[1]);
+                        if moved >= MOVED_M.max(MOVED_SHARE * dist(t.xy)) {
                             t.moved_s = now;
                         }
-                        t.then = (s.xy, now);
+                        t.then = (t.xy, now);
                     }
-                    t.xy = s.xy;
-                    t.z = s.z;
                     t.seen_s = now;
+                    t.hits += 1;
                     taken.push(t.id);
                 }
                 None => {
@@ -254,6 +301,9 @@ impl Attention {
                         moved_s: f64::NEG_INFINITY,
                         interest: 1.0,
                         announced: false,
+                        // Motion is a glance at a moment, already judged by `autod`: it needs no
+                        // second look.
+                        hits: if s.label == MOTION { CONFIRM } else { 1 },
                     });
                     taken.push(self.next_id);
                 }
@@ -291,6 +341,7 @@ impl Attention {
         let best = self
             .tracks
             .iter()
+            .filter(|t| t.hits >= CONFIRM)
             .filter(|t| t.interest >= START_INTEREST || Some(t.id) == self.focus)
             .filter(|t| t.interest >= MIN_INTEREST)
             .map(|t| (t.id, score(t)))
@@ -402,12 +453,67 @@ mod tests {
                 head,
                 pose,
                 trunk_height_m: trunk_h,
+                gravity: [0.0, 0.0, -1.0],
             },
         )[0];
         let back = in_trunk(s.xy, s.z, pose);
         for (got, want) in back.iter().zip(centre) {
             assert!((got - want).abs() < 0.02, "{back:?} vs {centre:?}");
         }
+    }
+
+    /// A tilted trunk — seated, or leaning — carries the camera with it: the look is placed
+    /// where the thing is only with the tilt taken out, and well off without it.
+    #[test]
+    fn a_tilted_trunk_is_levelled_out() {
+        let fk = HeadFk::alpha();
+        let head = [0.0, 0.2, -0.3, 0.0];
+        let trunk_h = 0.09;
+        // Nose down by 0.3 rad: gravity leans toward the trunk's front.
+        let gravity = [0.3f64.sin(), 0.0, -(0.3f64.cos())];
+        let level = kinematics::tof::level_from_gravity(gravity);
+        let cam = fk.camera_in_trunk_cv2(head);
+        let cam = kinematics::Pose {
+            pos: level.rotate(cam.pos),
+            quat: level * cam.quat,
+        };
+        // In the levelled frame: a person 1.4 m ahead, 0.5 m right.
+        let (foot, centre) = ([1.4, -0.5, -trunk_h], [1.4, -0.5, 0.4]);
+        let ray = |p: [f64; 3]| {
+            let v = cam.quat.conjugate().rotate([
+                p[0] - cam.pos[0],
+                p[1] - cam.pos[1],
+                p[2] - cam.pos[2],
+            ]);
+            [v[0] / v[2], v[1] / v[2]]
+        };
+        let seen = proto::ObjectsSeen {
+            objects: vec![proto::SeenObject {
+                label: "person".into(),
+                ray: ray(centre),
+                foot_ray: ray(foot),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let at = |gravity| At {
+            head,
+            pose: [0.0; 3],
+            trunk_height_m: trunk_h,
+            gravity,
+        };
+        let s = &place(&fk, &seen, &at(gravity))[0];
+        assert!(
+            (s.xy[0] - 1.4).abs() < 0.03 && (s.xy[1] + 0.5).abs() < 0.03,
+            "levelled: {:?}",
+            s.xy
+        );
+        let s = &place(&fk, &seen, &at([0.0, 0.0, -1.0]))[0];
+        assert!(
+            (s.xy[0] - 1.4).hypot(s.xy[1] + 0.5) > 0.08,
+            "the tilt ignored is well off: {:?}",
+            s.xy
+        );
     }
 
     /// Looked at, interest drains and the duck looks away; unlooked, it comes back and the duck
@@ -417,8 +523,14 @@ mod tests {
         let mut a = Attention::default();
         let out = run(&mut a, 0.0, 60.0, |_| vec![person(1.5, 0.5)]);
         let looking: Vec<bool> = out.iter().map(Option::is_some).collect();
-        assert!(looking[10], "it looks at once");
-        let first_away = looking.iter().position(|l| !l).expect("it looks away");
+        // Confirmed by the second look, half a second in.
+        assert!(!looking[10], "one look is not enough");
+        assert!(looking[30], "it looks once it has seen it twice");
+        let first_away = 30
+            + looking[30..]
+                .iter()
+                .position(|l| !l)
+                .expect("it looks away");
         assert!(
             (2.0 * 50.0..15.0 * 50.0).contains(&(first_away as f64)),
             "after a few seconds of holding, not at once and not forever: {first_away} ticks"
@@ -475,6 +587,18 @@ mod tests {
             0.0,
             [0.0; 3],
         );
+        a.observe(
+            &[
+                Sighting {
+                    label: "duck".into(),
+                    xy: [0.8, 0.0],
+                    z: 0.0,
+                },
+                person(2.0, 1.0),
+            ],
+            0.2,
+            [0.0; 3],
+        );
         assert_eq!(a.step(0.02, 0.0, [0.0; 3]).unwrap().label, "person");
     }
 
@@ -482,6 +606,7 @@ mod tests {
     #[test]
     fn a_thing_not_seen_is_forgotten() {
         let mut a = Attention::default();
+        a.observe(&[person(1.5, 0.0)], 0.0, [0.0; 3]);
         a.observe(&[person(1.5, 0.0)], 0.0, [0.0; 3]);
         assert!(a.step(0.02, 0.0, [0.0; 3]).is_some());
         assert!(a.step(0.02, FORGET_S + 0.1, [0.0; 3]).is_none());
@@ -492,6 +617,7 @@ mod tests {
     fn a_new_track_is_new_once() {
         let mut a = Attention::default();
         a.observe(&[person(1.5, 0.0)], 0.0, [0.0; 3]);
+        a.observe(&[person(1.5, 0.0)], 0.0, [0.0; 3]);
         assert!(a.step(0.02, 0.0, [0.0; 3]).unwrap().new);
         assert!(!a.step(0.02, 0.02, [0.0; 3]).unwrap().new);
     }
@@ -500,6 +626,7 @@ mod tests {
     #[test]
     fn the_bearing_is_from_where_the_duck_faces() {
         let mut a = Attention::default();
+        a.observe(&[person(0.0, 2.0)], 0.0, [0.0; 3]);
         a.observe(&[person(0.0, 2.0)], 0.0, [0.0; 3]);
         let left = a.step(0.02, 0.0, [0.0; 3]).unwrap().bearing;
         let ahead = a
@@ -545,6 +672,34 @@ mod tests {
         a.observe(&[motion(1.5, 1.5)], 0.0, [0.0; 3]);
         assert_eq!(a.step(0.02, 0.0, [0.0; 3]).unwrap().label, MOTION);
         a.observe(&[person(1.0, -2.0)], 0.3, [0.0; 3]);
+        a.observe(&[person(1.0, -2.0)], 0.3, [0.0; 3]);
         assert_eq!(a.step(0.02, 0.3, [0.0; 3]).unwrap().label, "person");
+    }
+
+    /// What the robot did on 2026-12-03: one person, a steady direction, a distance that jumps
+    /// with every look (the foot below the picture). One track, held — not a new person each look.
+    #[test]
+    fn a_jumping_distance_is_still_one_person() {
+        let mut a = Attention::default();
+        let dists = [1.1, 3.6, 0.7, 2.0, 1.3, 3.0, 0.9, 2.4];
+        let out = run(&mut a, 0.0, 4.0, |t| {
+            let d = dists[((t * 2.0) as usize) % dists.len()];
+            let b = 0.3 + 0.05 * (t * 3.0).sin();
+            vec![person(d * b.cos(), d * b.sin())]
+        });
+        let ids: std::collections::BTreeSet<u32> = out.iter().flatten().map(|f| f.id).collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        assert_eq!(out.iter().flatten().filter(|f| f.new).count(), 1);
+    }
+
+    /// A detector's one-look mistake never takes the gaze.
+    #[test]
+    fn one_look_is_not_a_thing() {
+        let mut a = Attention::default();
+        a.observe(&[person(1.5, 0.5)], 0.0, [0.0; 3]);
+        assert!(a.step(0.02, 0.0, [0.0; 3]).is_none());
+        // Somewhere else on the next look: still nothing confirmed.
+        a.observe(&[person(-1.0, -1.5)], 0.5, [0.0; 3]);
+        assert!(a.step(0.02, 0.5, [0.0; 3]).is_none());
     }
 }

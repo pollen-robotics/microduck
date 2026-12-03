@@ -675,6 +675,7 @@ fn look_in(
     let place = attention::At {
         head: at.head,
         pose: at.pose,
+        gravity: at.gravity,
         trunk_height_m: at
             .trunk_height_m
             .unwrap_or_else(|| kinematics::Model::alpha().trunk_height_m()),

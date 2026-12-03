@@ -342,8 +342,9 @@ const FACE_RATE: f64 = 0.7;
 const FACE_S: f64 = 4.0;
 /// A voice turns the duck toward a person last seen within this long, wherever they are now.
 const PERSON_MEMORY_S: f64 = 60.0;
-/// Somebody new in view is worth a chirp, at most this often.
-const HELLO_COOL_S: f64 = 20.0;
+/// A person is greeted with a chirp when one is seen after nobody was for this long: meeting
+/// somebody, not finding them again after a glance away.
+const HELLO_ABSENT_S: f64 = 120.0;
 /// Standing about is held this long at most while somebody holds the duck's attention.
 const ENGAGED_MAX_S: f64 = 30.0;
 
@@ -557,8 +558,10 @@ pub struct Brain {
     face: Option<(f64, f64)>,
     /// Where a person was last seen (odometry) and when, for turning to a voice.
     last_person: Option<([f64; 2], f64)>,
-    /// When the last hello chirp went out, and how long standing about has been held for somebody.
-    hello_at: f64,
+    /// When a person was last in any look, whether the next person looked at gets a hello, and
+    /// how long standing about has been held for somebody.
+    person_seen_at: f64,
+    hello_due: bool,
     engaged_s: f64,
 }
 
@@ -641,13 +644,20 @@ impl Brain {
             focus: None,
             face: None,
             last_person: None,
-            hello_at: f64::NEG_INFINITY,
+            person_seen_at: f64::NEG_INFINITY,
+            hello_due: false,
             engaged_s: 0.0,
         }
     }
 
     /// A look's sightings, placed by `main.rs` (`attention::place`).
     pub fn see(&mut self, sightings: &[Sighting]) {
+        if sightings.iter().any(|s| s.label == "person") {
+            if self.clock - self.person_seen_at >= HELLO_ABSENT_S {
+                self.hello_due = true;
+            }
+            self.person_seen_at = self.clock;
+        }
         self.attention
             .observe(sightings, self.clock, self.last_pose);
     }
@@ -1866,9 +1876,10 @@ impl Brain {
                 self.state,
                 State::Chill | State::LookAround | State::Wander | State::TurnInPlace
             );
-            if f.label == "person" && free && self.clock - self.hello_at >= HELLO_COOL_S {
-                self.hello_at = self.clock;
-                self.start_quack_burst();
+            if f.label == "person" && free && std::mem::take(&mut self.hello_due) {
+                tracing::info!("hello");
+                self.quack_t = 0.0;
+                self.quacks_left = 0;
                 *sound = Some(Sound::Chirp);
             }
         }
@@ -1931,11 +1942,13 @@ impl Brain {
             .look_at(attention::in_trunk(f.xy, f.z, self.last_pose), neck)
             .joints;
         let look = [neck, -g[1], g[2], 0.0];
-        // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn.
+        // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn,
+        // settling in about a fifth of a second — the place it turns to is updated a few times a
+        // second, and a faster head shows every update as a twitch.
         *alpha = alpha.max(if f.label == attention::MOTION {
-            0.45
+            0.35
         } else {
-            0.2
+            0.1
         });
         std::array::from_fn(|i| head[i] + w * (look[i] - head[i]))
     }
@@ -2432,7 +2445,7 @@ mod tests {
     #[test]
     fn somebody_far_to_the_side_turns_the_body() {
         let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);
-        let steps = watched(&mut b, -0.5, 1.5, 0.5);
+        let steps = watched(&mut b, -0.5, 1.5, 1.5);
         assert!(
             steps.iter().any(|s| s.cmd[2] > 0.3 && s.cmd[0] == 0.0),
             "it turns left on the spot"
@@ -2467,7 +2480,7 @@ mod tests {
     #[test]
     fn a_voice_turns_the_duck_to_who_was_seen() {
         let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);
-        watched(&mut b, 0.0, 1.5, 0.1);
+        watched(&mut b, 0.0, 1.5, 0.6);
         let w = world([0.0; 3]);
         for _ in 0..(10.0 * 50.0) as usize {
             b.step(0.02, &w);
