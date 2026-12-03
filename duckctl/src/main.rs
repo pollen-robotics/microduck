@@ -466,16 +466,28 @@ fn resolve_pin(flag: Option<String>, var: Option<String>) -> String {
 ///
 /// Paired on name *and* address rather than name alone: two robots that share a name are the
 /// collision `choose` exists to refuse, and they cannot share a LAN address.
+///
+/// **Two twins under one name and one LAN address are one robot too**, and only the first is kept.
+/// macOS can hold a robot as two devices — its twin alone, and one it merged both advertisements
+/// into, which `duck_ble::adv` reads as a twin as well. Only for an address actually broadcast: two
+/// robots that both say nothing, or both `0.0.0.0`, may well be two.
 fn one_per_robot<T>(found: Vec<(T, String, Address, bool)>) -> Vec<(T, String)> {
     let twins: Vec<(String, Address)> = found
         .iter()
         .filter(|(_, _, _, extended)| *extended)
         .map(|(_, name, address, _)| (name.clone(), *address))
         .collect();
+    let mut kept: Vec<(String, Address)> = Vec::new();
     found
         .into_iter()
         .filter(|(_, name, address, extended)| {
-            *extended || !twins.iter().any(|(n, a)| n == name && a == address)
+            if !*extended {
+                return !twins.iter().any(|(n, a)| n == name && a == address);
+            }
+            let again = matches!(address, Address::At(_))
+                && kept.iter().any(|(n, a)| n == name && a == address);
+            kept.push((name.clone(), *address));
+            !again
         })
         .map(|(candidate, name, _, _)| (candidate, name))
         .collect()
@@ -3736,6 +3748,26 @@ mod tests {
             one_per_robot(found),
             vec![("extended", "duck-c51b".to_owned())]
         );
+    }
+
+    /// macOS can report one robot as its twin alone and as a device it merged both into: one
+    /// candidate, when they broadcast the same address — and only then.
+    #[test]
+    fn a_twin_seen_twice_on_one_address_is_one_candidate() {
+        let here = Address::At(Ipv4Addr::new(192, 168, 10, 137));
+        let found = vec![
+            ("twin", "arena-04".to_owned(), here, true),
+            ("merged", "arena-04".to_owned(), here, true),
+            ("legacy", "arena-04".to_owned(), here, false),
+        ];
+        assert_eq!(one_per_robot(found), vec![("twin", "arena-04".to_owned())]);
+        for nowhere in [Address::Unsaid, Address::Unassigned] {
+            let found = vec![
+                ("a", "radxa-zero3".to_owned(), nowhere, true),
+                ("b", "radxa-zero3".to_owned(), nowhere, true),
+            ];
+            assert_eq!(one_per_robot(found).len(), 2, "{nowhere:?}");
+        }
     }
 
     /// Two robots under one name stay two, so `choose` still refuses them — a shared name is not a
