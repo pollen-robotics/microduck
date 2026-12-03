@@ -6908,6 +6908,11 @@ pub struct FloorOverlay {
     pub walkable: f32,
     /// Inference and decode for this look, milliseconds.
     pub took_ms: f64,
+    /// The RTP timestamp the video track carries for the frame this mask was made from: the
+    /// console draws the mask over *that* frame, whatever the network and the jitter buffer do to
+    /// the video. Absent when the frame had no capture time. [`FloorSeen::rtp_ts`] says how.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_ts: Option<u32>,
 }
 
 /// [`method::MEDIA_FLOOR_SUBSCRIBE`]'s params.
@@ -6950,6 +6955,11 @@ pub struct FloorSeen {
     /// pattern), in which case nothing can be projected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intrinsics: Option<FloorIntrinsics>,
+    /// The video track's RTP timestamp for this frame: its running time at 90 kHz, wrapping at
+    /// 2³² — what the payloader computes, with `mediad` setting every payloader's
+    /// `timestamp-offset` to zero so that a peer can match a mask to the frame it shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_ts: Option<u32>,
 }
 
 /// A pose in navigation's map: metres, metres, radians — the odometry frame from where `navd` was

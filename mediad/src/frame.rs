@@ -451,6 +451,7 @@ mod tests {
                 format: "UYVY",
                 captured_at: UNIX_EPOCH,
                 captured_t_ns: 0,
+                running_ns: None,
                 data: vec![128, 16, 128, 235],
             },
         );
@@ -668,6 +669,7 @@ mod tests {
                 format: "UYVY",
                 captured_at: UNIX_EPOCH + Duration::from_secs(1),
                 captured_t_ns: 0,
+                running_ns: None,
                 data: vec![128, 32, 128, 64],
             },
         );

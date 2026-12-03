@@ -2036,10 +2036,22 @@ setInterval(async () => {
 //
 // **The toggle is shown only while looks arrive**, because a button for an overlay that is not
 // being sent is a button that does nothing. Whether it is on is remembered.
+//
+// **Each mask is drawn over the frame it was made from.** The mask comes on the control channel
+// ~50 ms after capture; the video comes through the encoder, the network and a jitter buffer that
+// holds it a variable while. A mask drawn on arrival sits over some other frame, and slides against
+// the picture whenever the duck or its head moves. So a mask carries its frame's RTP timestamp
+// (`rtp_ts`: mediad zeroes the payloaders' offset), waits in a short queue, and each frame the
+// video shows (`requestVideoFrameCallback`, which names it by `rtpTimestamp`) takes the newest mask
+// made at or before it. A browser without `rtpTimestamp`, or a robot that sends none, gets the old
+// behaviour: drawn as it arrives.
 const FLOOR_KEY = "duck-console-floor";
 const FLOOR_TIMEOUT_MS = 2000;
 let floorOn = localStorage.getItem(FLOOR_KEY) !== "off";
 let floorLast = null, floorStale = null;
+// Masks waiting for their frame, oldest first; how they are being placed ("frame" or "arrival").
+let floorQueue = [], floorSync = "arrival", floorExact = 0;
+const FLOOR_QUEUE = 25;
 const floorCanvas = $("floor");
 
 /// The mask, one byte per pixel (1 walkable), from its runs. A short or long run list is drawn as
@@ -2060,19 +2072,54 @@ function decodeRuns(width, height, runs) {
 
 function onFloor(f) {
   if (!f || !(f.width > 0) || !(f.height > 0) || !Array.isArray(f.runs)) return;
-  floorLast = f;
   clearTimeout(floorStale);
   floorStale = setTimeout(clearFloor, FLOOR_TIMEOUT_MS);
   $("floor-toggle").hidden = false;
   $("floor-stat").hidden = false;
   $("floorinfo").textContent =
-    `${Math.round((f.walkable || 0) * 100)}% walkable (${(f.took_ms || 0).toFixed(0)} ms)`;
+    `${Math.round((f.walkable || 0) * 100)}% walkable (${(f.took_ms || 0).toFixed(0)} ms)`
+    + (floorSync === "frame" ? " · on its frame" : "");
+  if (typeof f.rtp_ts === "number" && floorFrames) {
+    floorQueue.push(f);
+    if (floorQueue.length > FLOOR_QUEUE) floorQueue.shift();
+    if (floorSync === "frame") return;  // the frame callback draws it
+  }
+  floorLast = f;
   drawFloor();
 }
+
+/// Whether `a` (an RTP timestamp) is at or before `b`, across the 2³² wrap: their difference,
+/// read as unsigned, is under half the circle.
+function rtpAtOrBefore(a, b) { return ((b - a) >>> 0) < 0x80000000; }
+
+/// Called for every frame the video presents: the newest mask made at or before it is the one to
+/// show. Frames between masks (30 fps against 5) keep the last one, as the picture would.
+const floorFrames = typeof video.requestVideoFrameCallback === "function";
+function onVideoFrame(_now, meta) {
+  video.requestVideoFrameCallback(onVideoFrame);
+  const at = meta && meta.rtpTimestamp;
+  if (typeof at !== "number") {
+    if (floorSync !== "arrival") { floorSync = "arrival"; floorQueue = []; }
+    return;
+  }
+  if (!floorQueue.length) return;
+  floorSync = "frame";
+  let pick = -1;
+  for (let i = 0; i < floorQueue.length; i++) {
+    if (rtpAtOrBefore(floorQueue[i].rtp_ts, at)) pick = i; else break;
+  }
+  if (pick < 0) return;  // every waiting mask is of a frame still to come
+  const f = floorQueue[pick];
+  floorQueue = floorQueue.slice(pick + 1);
+  if (f.rtp_ts === at) floorExact++;
+  if (f !== floorLast) { floorLast = f; drawFloor(); }
+}
+if (floorFrames) video.requestVideoFrameCallback(onVideoFrame);
 
 function clearFloor() {
   clearTimeout(floorStale);
   floorLast = null;
+  floorQueue = [];
   floorCanvas.hidden = true;
   $("floor-toggle").hidden = true;
   $("floor-stat").hidden = true;

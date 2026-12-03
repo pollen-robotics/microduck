@@ -265,6 +265,9 @@ pub struct Frame {
     /// so a consumer can pair the frame with the head pose and gravity of that instant
     /// (`media.floorSeen`, for `navd`). Wall time cannot do that: an NTP step moves it.
     pub captured_t_ns: u64,
+    /// The buffer's running time (its PTS), nanoseconds: what the video track's RTP timestamp is
+    /// made of ([`rtp_timestamp`]). `None` for a buffer without one.
+    pub running_ns: Option<u64>,
     /// Tightly packed as the caps describe it, in `format`.
     pub data: Vec<u8>,
 }
@@ -1171,6 +1174,13 @@ fn capture_time(sink: &gst_app::AppSink, buffer: &gst::BufferRef) -> (SystemTime
     }
 }
 
+/// The RTP timestamp a payloader gives a buffer of running time `running_ns`, with its
+/// `timestamp-offset` at zero ([`wire_payloader_setup`]): `gst_util_uint64_scale_int(running,
+/// 90000, GST_SECOND)`, truncated, wrapping at 2³². The video's clock rate is H.264's 90 kHz.
+pub fn rtp_timestamp(running_ns: u64) -> u32 {
+    ((u128::from(running_ns) * 90_000 / 1_000_000_000) as u64) as u32
+}
+
 /// Answer a reader's request for a frame out of the raw branch, and drop every other buffer.
 fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u32) {
     appsink.set_callbacks(
@@ -1208,6 +1218,7 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                     format: CAPTURE_FORMAT,
                     captured_at,
                     captured_t_ns,
+                    running_ns: buffer.pts().map(|t| t.nseconds()),
                     data: map.as_slice().to_vec(),
                 });
 
@@ -2094,7 +2105,10 @@ fn meter_capture_rate(
 }
 
 /// Give every consumer's payloader the RFC 6051 `ntp-64` extension, so each frame states its own
-/// capture time from the first packet rather than from the first sender report.
+/// capture time from the first packet rather than from the first sender report — and a
+/// `timestamp-offset` of zero, so a frame's RTP timestamp is its running time at 90 kHz
+/// ([`rtp_timestamp`]), which is how the console matches a floor mask to its frame
+/// (`remote-webrtc.md`, the media half).
 fn wire_payloader_setup(sink: &gst::Element) -> Result<()> {
     if glib::subclass::signal::SignalId::lookup("payloader-setup", sink.type_()).is_none() {
         return Err(anyhow!(
@@ -2111,6 +2125,15 @@ fn wire_payloader_setup(sink: &gst::Element) -> Result<()> {
             );
             return Some(false.to_value());
         };
+
+        // Before the extension, which can bail out: the overlay's match does not depend on it.
+        if payloader.find_property("timestamp-offset").is_some() {
+            payloader.set_property("timestamp-offset", 0u32);
+        } else {
+            tracing::warn!(
+                "the payloader has no timestamp-offset; the floor overlay is drawn on arrival"
+            );
+        }
 
         let Some(extension) = gst_rtp::RTPHeaderExtension::create_from_uri(NTP64_URI) else {
             tracing::warn!("no RTP header extension for {NTP64_URI}; frames carry no capture time");
@@ -2751,6 +2774,17 @@ fn open_control_channel(
 mod tests {
     use super::*;
 
+    /// The payloader's own arithmetic: truncated, not rounded, and wrapping at 2³² (13.25 hours
+    /// of running time) rather than saturating.
+    #[test]
+    fn rtp_timestamps_are_running_time_at_90_khz() {
+        assert_eq!(rtp_timestamp(0), 0);
+        assert_eq!(rtp_timestamp(1_000_000_000), 90_000);
+        assert_eq!(rtp_timestamp(33_333_333), 2_999);
+        let wrap_ns = (1u64 << 32) * 1_000_000_000 / 90_000 + 1;
+        assert_eq!(rtp_timestamp(wrap_ns), 0);
+    }
+
     /// **A reader gets a frame out of the real pipeline.** The rendezvous tests below stand in
     /// for the appsink; this one runs the appsink, on the test pattern, with every branch the
     /// robot has — because the bug this guards was between branches. The valved H.264 sink
@@ -2868,6 +2902,7 @@ mod tests {
             format: CAPTURE_FORMAT,
             captured_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(tag as u64),
             captured_t_ns: tag as u64,
+            running_ns: None,
             data: vec![tag; 16],
         }
     }

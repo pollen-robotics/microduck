@@ -96,6 +96,8 @@ pub fn overlay_notification(seen: &proto::FloorSeen) -> String {
         runs: &'a [u32],
         walkable: f32,
         took_ms: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtp_ts: Option<u32>,
     }
     serde_json::json!({
         "jsonrpc": "2.0",
@@ -106,6 +108,7 @@ pub fn overlay_notification(seen: &proto::FloorSeen) -> String {
             runs: &seen.runs,
             walkable: seen.walkable,
             took_ms: seen.took_ms,
+            rtp_ts: seen.rtp_ts,
         },
     })
     .to_string()
@@ -481,9 +484,9 @@ mod runtime {
                     }
                     let (w, h) = (frame.width as usize, frame.height as usize);
                     stretch_from_uyvy(&frame.data, w, h, mask_w, mask_h, turn, &mut rgb);
-                    Some((frame.captured_t_ns, w, h))
+                    Some((frame.captured_t_ns, frame.running_ns, w, h))
                 });
-                let (t_ns, width, height) = match looked {
+                let (t_ns, running_ns, width, height) = match looked {
                     Some(Some(look)) => look,
                     Some(None) => {
                         tracing::warn!(
@@ -536,6 +539,7 @@ mod runtime {
                             walkable: fraction,
                             took_ms,
                             intrinsics,
+                            rtp_ts: running_ns.map(crate::pipeline::rtp_timestamp),
                         }));
                     }
                     Err(error) => {
@@ -655,6 +659,7 @@ mod tests {
                 cy: 1.0,
                 distortion: Vec::new(),
             }),
+            rtp_ts: None,
         }
     }
 
@@ -675,6 +680,7 @@ mod tests {
                 runs: vec![0, 3, 5],
                 walkable: 0.375,
                 took_ms: 40.0,
+                rtp_ts: None,
             }
         );
         assert!(parsed["params"].get("intrinsics").is_none());

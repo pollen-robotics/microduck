@@ -520,6 +520,7 @@ mod tests {
             format: CAPTURE_FORMAT,
             captured_at: std::time::SystemTime::UNIX_EPOCH,
             captured_t_ns: 0,
+            running_ns: None,
             data,
         }
     }

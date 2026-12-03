@@ -502,6 +502,7 @@ pub mod tests {
             walkable: 0.5,
             took_ms: 10.0,
             intrinsics: Some(intrinsics()),
+            rtp_ts: None,
         }
     }
 

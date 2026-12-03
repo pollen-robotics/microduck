@@ -577,6 +577,15 @@ extension is written into the packets themselves, so every frame carries its own
 the first packet on. `rtpsession` fills it in on the way out from the same buffer timestamp
 `rtcp-sync-send-time=false` puts on the report, so the two agree by construction.
 
+*The RTP timestamp itself* is the third, and the only one a browser exposes: `wire_payloader_setup`
+also sets every payloader's `timestamp-offset` to zero, so a frame's RTP timestamp is its running
+time at 90 kHz, a number the robot can compute for any frame (`pipeline::rtp_timestamp`). That is
+what lets the console draw the floor mask over the frame it was made from: the mask travels on the
+control channel and the video through the encoder and a jitter buffer, so a mask drawn on arrival
+sits over some other frame. `media.floor` carries its frame's `rtp_ts`, and the page draws it when
+`requestVideoFrameCallback` shows the frame of that `rtpTimestamp`. RFC 3550's random offset is a
+defence for unencrypted media; SRTP makes it moot, and the offset was never hidden from the peer.
+
 **Capture time, not send time, because the driver stamps the buffer.** `rkisp` stamps with
 `ktime_get_ns()` at the ISP's frame start and `v4l2src` maps that into the PTS, so what travels is
 when the sensor saw the scene. The error this leaves is the frame-start-versus-exposure-start
