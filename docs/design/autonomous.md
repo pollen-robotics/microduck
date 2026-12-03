@@ -10,13 +10,15 @@ page is what exists.
 
 ## 1. Shape
 
-`autod` is an unprivileged socket client, like `padd`. It reads `robot.state` from `robotd` and
-`tof.frame` from `tofd`, and it sends ordinary intents back. It has no access the pad or the app
+`autod` is an unprivileged socket client, like `padd`. It reads `robot.state` from `robotd`,
+`tof.frame` from `tofd` and what the camera sees from `mediad` (`media.detect`, §4 "Attention"), and
+it sends ordinary intents back. It has no access the pad or the app
 does not have, and it is safe to kill: the deadman stops the robot within `[safety] deadman_ms`.
 
 ```text
-  tofd ── tof.frame (15 Hz) ──┐
-                              ▼
+  mediad ── media.detected (2–4 Hz) ──┐
+  tofd ── tof.frame (15 Hz) ──┐       │
+                              ▼  ◀────┘
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
      ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
@@ -160,9 +162,38 @@ Across all states:
   15 minutes. Wander goals and turn headings lean toward space the duck has not been in.
 - **Quack bursts.** One to four `chirp`s, with the mouth and a head toss.
 - **Head bob while walking.**
-- **Sounds.** A voice gets an attentive perk and a quacked answer after a beat. A sharp noise
+- **Sounds.** A voice gets an attentive perk and a quacked answer after a beat, and turns the duck
+  toward whoever it last saw, if that was within a minute (below). A sharp noise
   stirs a dozing duck without waking it. The duck's own sounds never count: anything heard within
   1.5 s of the brain asking for a sound, or while the wheee plays, is dropped.
+
+**Attention: the duck looks at people and at other ducks.** The states move the head on a
+schedule. On its own that never points the head *at* anything, and looking at you is most of what
+reads as alive. So `autod` subscribes to `mediad`'s `media.detect` for `person` and `duck`, at
+2 Hz searching and 4 Hz while something is in view, for as long as `robotd` does not have the
+camera for a dot or the ball. Each box is placed in the odometry frame from the head pose it was
+seen with: its foot ray is met with the floor for the distance, and the centre ray out to that
+distance for the place. The look carries no capture time, so the pose used is from before its
+inference by `took_ms` plus 40 ms. A place in the world stays put while the duck turns, and between
+looks. `attention.rs` keeps one track per thing seen, forgotten 8 s after it was last seen, and
+picks one focus each tick:
+
+- **What it is.** A person is worth more than a duck. Anything new (under 3 s old) is worth half
+  again as much, and so is anything that just moved.
+- **Habituation.** Interest drains while the duck looks (5 s time constant) and comes back while
+  it does not (30 s). Under 0.25 the duck looks away, and it does not look back until the interest
+  is above 0.5. So it looks, holds, loses interest, looks elsewhere, and comes back to you later.
+  It does not stare.
+- **One at a time.** A focus is held at least 2.5 s, and another target has to beat it by 1.4×.
+  Two people get looked at in turn.
+
+The focus pulls the head through `HeadFk::look_at`. It takes all of the head while the duck stands
+about (Chill, LookAround), 60 % on a walk but only for something ahead (the walk needs its eyes on
+the path), half in a turn, and a little of a dance. It takes none where the head is a gesture
+(Stretch, Ruffle, Sneeze, Petted, Nap) or is `robotd`'s. Somebody new gets a chirp, at most one
+every 20 s. A person more than 0.9 rad off the nose, while the duck stands about, gets the whole
+duck turned to face them, on the spot. Standing about is held for as long as somebody holds the
+duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-look.
 
 **The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
 playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
@@ -400,7 +431,8 @@ at the first fix, when the map's frame is known to be the same one.
 - **A wiped map leaves the saved novelty grid behind**, in a frame that no longer exists. It fades
   like any other memory; nothing yet notices the wipe.
 - **The social and musical ideas.** See the holding pen; they land as inputs and states of this
-  brain, not as modes beside it.
+  brain, not as modes beside it. Attention (§4) is the first of them. It only looks; it does not
+  yet go to anybody, remember faces, or read where a sound came from.
 - **A real arbitration layer in `robotd`.** That would let the app or a remote peer preempt as
   well (`architecture.md` §6). §3 is two cooperating clients, which is all that two local clients
   need.

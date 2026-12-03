@@ -930,7 +930,8 @@ pub mod method {
 
     /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
     /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
-    /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s follower.
+    /// the connection closes. Local-only and not a `Call`; its clients are `robotd`'s follower
+    /// and `autod`'s attention.
     /// Params are [`super::DetectParams`]. (v71)
     pub const MEDIA_DETECT: &str = "media.detect";
     /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
