@@ -186,6 +186,8 @@ pub struct Stepped {
     pub pose: proto::NavPose,
     /// Free range per sector, `-1` unseen ([`proto::NavStatusResult::scan`]).
     pub scan: Vec<f32>,
+    /// The camera's foot point and heading, which the scan is measured from.
+    pub scan_from: proto::NavPose,
     /// The head looks this far off the trunk's heading, degrees, past `[nav] max_head_yaw_deg`:
     /// mapped, but not driven.
     pub head_off_deg: Option<f64>,
@@ -384,6 +386,11 @@ impl Core {
                 .into_iter()
                 .map(|f| if f.is_finite() { f as f32 } else { -1.0 })
                 .collect(),
+            scan_from: proto::NavPose {
+                x: foot.x,
+                y: foot.y,
+                yaw: foot.theta,
+            },
             head_off_deg: (head_deg.abs() > self.params.max_head_yaw_deg).then_some(head_deg),
             cam_h: att.cam_h,
         }))
@@ -598,6 +605,34 @@ pub mod tests {
             s.cam_h > 0.15 && s.cam_h < 0.45,
             "camera height {}",
             s.cam_h
+        );
+    }
+
+    /// The scan is measured from the camera, so turning only the head turns `scan_from` and
+    /// leaves the trunk's pose where it was: what a viewer draws the scan from.
+    #[test]
+    fn the_scan_turns_with_the_head() {
+        let mut core = Core::new(&NavParams::default()).unwrap();
+        let mut at = sample(1_000_000_000, [0.0, 0.0, 0.0]);
+        let straight = core
+            .step(&look(at.t_ns, &at, 5.0), &at, 0.0)
+            .unwrap()
+            .unwrap();
+        at.t_ns += 200_000_000;
+        at.head[2] = 0.4;
+        let turned = core
+            .step(&look(at.t_ns, &at, 5.0), &at, 0.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(straight.pose, turned.pose, "the trunk did not move");
+        let turn = turned.scan_from.yaw - straight.scan_from.yaw;
+        assert!(
+            turn.abs() > 0.3,
+            "the head turned 0.4 rad and the scan {turn}"
+        );
+        assert!(
+            straight.scan_from.x > 0.0,
+            "the camera is ahead of the trunk"
         );
     }
 

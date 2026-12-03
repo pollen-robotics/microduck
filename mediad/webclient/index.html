@@ -2389,15 +2389,17 @@ function navDraw() {
   }
 
   // The scan, from the newest status: a faint ray to each hit and a dot on it. Sector k of n is
-  // centred (k + 0.5)·360/n − 180 degrees from the heading; −1 saw nothing.
+  // centred (k + 0.5)·360/n − 180 degrees from the camera's heading, measured from the camera's
+  // foot point (`scan_from`), not the trunk: the head turns the camera. −1 saw nothing.
   const scan = (navState && navState.scan) || [];
-  if (pose && scan.length) {
-    const [px, py] = at(pose.x, pose.y);
+  const from = (navState && navState.scan_from) || pose;
+  if (from && scan.length) {
+    const [px, py] = at(from.x, from.y);
     const hits = [];
     scan.forEach((r, k) => {
       if (!(r >= 0)) return;
-      const bearing = pose.yaw + (((k + 0.5) * 360) / scan.length - 180) * Math.PI / 180;
-      hits.push(at(pose.x + r * Math.cos(bearing), pose.y + r * Math.sin(bearing)));
+      const bearing = from.yaw + (((k + 0.5) * 360) / scan.length - 180) * Math.PI / 180;
+      hits.push(at(from.x + r * Math.cos(bearing), from.y + r * Math.sin(bearing)));
     });
     ctx.strokeStyle = ink;
     ctx.globalAlpha = 0.14;

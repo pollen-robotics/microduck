@@ -218,13 +218,15 @@ const SCAN: [u8; 3] = [235, 235, 235];
 /// `navd`'s map, oriented and coloured like [`draw_map`]'s: cells, frontier, the plan, the goal as
 /// a cross, the scan's hits around the robot, and the robot.
 ///
-/// `pose` and `scan` are the newest status's — fresher than the grid's own pose, which is a
-/// second old — and the scan is drawn from that pose: sector `k` of `n` is centred on
-/// `(k + 0.5) · 360 / n − 180` degrees from the heading, and `-1` saw nothing.
+/// `pose`, `scan` and `scan_from` are the newest status's — fresher than the grid's own pose,
+/// which is a second old. The scan is drawn from `scan_from`, the camera's foot point and heading
+/// (the trunk's pose for a navd that does not send it): sector `k` of `n` is centred on
+/// `(k + 0.5) · 360 / n − 180` degrees from that heading, and `-1` saw nothing.
 pub fn draw_nav(
     grid: &proto::NavGridResult,
     pose: Option<proto::NavPose>,
     scan: &[f32],
+    scan_from: Option<proto::NavPose>,
     area: Rect,
     buf: &mut Buffer,
 ) {
@@ -255,15 +257,16 @@ pub fn draw_nav(
         px.line((cx - 2, cy + 2), (cx + 2, cy - 2), GOAL);
     }
     if let Some(p) = pose.or(grid.pose) {
+        let from = scan_from.unwrap_or(p);
         let n = scan.len();
         for (k, r) in scan.iter().enumerate() {
             if *r < 0.0 {
                 continue;
             }
-            let bearing = p.yaw + f64::from(crate::nav::sector_bearing_deg(k, n)).to_radians();
+            let bearing = from.yaw + f64::from(crate::nav::sector_bearing_deg(k, n)).to_radians();
             let r = f64::from(*r);
             px.set(
-                view.dot(p.x + r * bearing.cos(), p.y + r * bearing.sin()),
+                view.dot(from.x + r * bearing.cos(), from.y + r * bearing.sin()),
                 SCAN,
             );
         }
@@ -601,7 +604,7 @@ mod tests {
         let scan = [-1.0, 0.5, -1.0];
         let area = Rect::new(0, 0, 20, 10);
         let mut buf = Buffer::empty(area);
-        draw_nav(&grid, Some(pose), &scan, area, &mut buf);
+        draw_nav(&grid, Some(pose), &scan, None, area, &mut buf);
         let rgb = |c: [u8; 3]| Color::Rgb(c[0], c[1], c[2]);
         let anywhere = |c: [u8; 3]| {
             (0..10).any(|y| (0..20).any(|x| buf[(x, y)].fg == rgb(c) || buf[(x, y)].bg == rgb(c)))

@@ -71,6 +71,7 @@ pub struct Step {
     pub finished: bool,
     pub blind_stop: bool,
     pub scan: Vec<f32>,
+    pub scan_from: Option<proto::NavPose>,
     pub pose: Option<proto::NavPose>,
     pub goal_state: String,
     /// Why the last look could not be used, or why its output is not to be driven.
@@ -180,6 +181,7 @@ impl Shared {
             finished: self.step.finished,
             blind_stop: self.step.blind_stop,
             scan: self.step.scan.clone(),
+            scan_from: self.step.scan_from,
             floor_age_ms: self
                 .floor
                 .as_ref()

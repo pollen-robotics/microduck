@@ -133,6 +133,7 @@ pub fn run(hub: Arc<Hub>, core: Arc<Mutex<Option<Core>>>, params: NavParams) {
                     finished: st.out.finished,
                     blind_stop: st.out.blind_stop,
                     scan: st.scan,
+                    scan_from: Some(st.scan_from),
                     pose: Some(st.pose),
                     goal_state: if mode == proto::NavMode::Goto {
                         goal_state

@@ -2175,11 +2175,11 @@ impl View {
         };
         match &self.nav_grid {
             Some(grid) => {
-                let (pose, scan) = self
-                    .nav_status
-                    .as_ref()
-                    .map_or((None, &[][..]), |s| (s.pose, &s.scan[..]));
-                path_map::draw_nav(grid, pose, scan, map, frame.buffer_mut());
+                let (pose, scan, from) =
+                    self.nav_status.as_ref().map_or((None, &[][..], None), |s| {
+                        (s.pose, &s.scan[..], s.scan_from)
+                    });
+                path_map::draw_nav(grid, pose, scan, from, map, frame.buffer_mut());
             }
             None => {
                 let what = match &self.nav_lost {

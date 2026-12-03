@@ -7024,8 +7024,14 @@ pub struct NavStatusResult {
     pub blind_stop: bool,
     /// The newest scan, a range per sector going counter-clockwise from straight behind, metres;
     /// `-1` where the sector saw nothing. Sector `k` is centred on `(k + 0.5) · 360 / n − 180`
-    /// degrees, 0 ahead and positive to the left.
+    /// degrees from [`NavStatusResult::scan_from`]'s heading, positive to the left.
     pub scan: Vec<f32>,
+    /// Where the scan is measured from: the camera's foot point on the floor and the heading it
+    /// looks along, in [`NavPose`]'s frame. Not [`NavStatusResult::pose`], the trunk's: the head
+    /// turns the camera away from the trunk and holds it a few centimetres ahead of it, and a scan
+    /// drawn from the trunk does not turn when only the head does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_from: Option<NavPose>,
     /// Age of the newest floor look when this step ran, milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub floor_age_ms: Option<u64>,
