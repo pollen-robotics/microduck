@@ -257,8 +257,8 @@ pub struct Frame {
     /// The GStreamer format name — [`CAPTURE_FORMAT`], carried rather than assumed so a consumer
     /// reading this cannot silently misinterpret the bytes if the capture format changes again.
     pub format: &'static str,
-    /// When this buffer was taken, for a consumer joining a frame to a separately sampled
-    /// robot state. Observation time, not a scheduling clock: it is never used to pace capture,
+    /// When this buffer's picture was taken — the driver's frame time ([`capture_time`]), not
+    /// its arrival — for a consumer joining a frame to a separately sampled robot state. Observation time, not a scheduling clock: it is never used to pace capture,
     /// so an NTP step cannot reach the pipeline through it.
     pub captured_at: SystemTime,
     /// The same moment on `CLOCK_MONOTONIC`, nanoseconds — the clock `robot.state`'s `t_ns` is on,
@@ -1129,6 +1129,48 @@ fn link_tee_branch(tee: &gst::Element, branch: &gst::Element) -> Result<()> {
     Ok(())
 }
 
+/// When a buffer's picture was taken: wall time and `CLOCK_MONOTONIC` nanoseconds.
+///
+/// **The driver's frame time, not the moment the buffer reached this appsink.** `v4l2src` stamps
+/// each buffer with the V4L2 driver's timestamp, converted to the pipeline clock and less the
+/// pipeline's base time, so `base_time + PTS` is the capture on the pipeline clock. That clock is
+/// GStreamer's system clock, which is `CLOCK_MONOTONIC` — the clock `robot.state`'s `t_ns` is on.
+/// The arrival time this replaced was the capture *plus* the ISP, the conversion and the queues:
+/// ~40 ms late on a DVT, measured by replaying the floor masks against head turns, which is the
+/// head pose of the wrong instant for every consumer that pairs a frame with the robot's state.
+///
+/// Checked rather than assumed: the clock must read what `CLOCK_MONOTONIC` reads (a pipeline
+/// given another clock would be off by its epoch), and the result must lie in the last second.
+/// Otherwise the arrival time, as before, said once in the journal.
+fn capture_time(sink: &gst_app::AppSink, buffer: &gst::BufferRef) -> (SystemTime, u64) {
+    let now = duck_ipc_proto::clock::monotonic_ns();
+    let wall = SystemTime::now();
+    let stamped = (|| {
+        let pts = buffer.pts()?.nseconds();
+        let base = sink.base_time()?.nseconds();
+        let clock = sink.clock()?;
+        // The same clock as CLOCK_MONOTONIC, to within scheduling between the two reads.
+        if clock.time().nseconds().abs_diff(now) > 5_000_000 {
+            return None;
+        }
+        let t = base.checked_add(pts)?;
+        (t <= now && now - t < 1_000_000_000).then_some(t)
+    })();
+    match stamped {
+        Some(t) => (wall - Duration::from_nanos(now - t), t),
+        None => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "raw frames carry no usable capture time (no PTS, or the pipeline clock is \
+                     not CLOCK_MONOTONIC); dating them on arrival, which is later than the picture"
+                );
+            });
+            (wall, now)
+        }
+    }
+}
+
 /// Answer a reader's request for a frame out of the raw branch, and drop every other buffer.
 fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u32) {
     appsink.set_callbacks(
@@ -1159,14 +1201,13 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                     tracing::debug!("a raw frame would not map");
                     return Ok(gst::FlowSuccess::Ok);
                 };
+                let (captured_at, captured_t_ns) = capture_time(sink, buffer);
                 frames.deliver(Frame {
                     width,
                     height,
                     format: CAPTURE_FORMAT,
-                    // Taken here rather than at delivery: this is the moment the buffer existed,
-                    // and it costs one clock read on a frame someone already asked for.
-                    captured_at: SystemTime::now(),
-                    captured_t_ns: duck_ipc_proto::clock::monotonic_ns(),
+                    captured_at,
+                    captured_t_ns,
                     data: map.as_slice().to_vec(),
                 });
 
