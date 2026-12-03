@@ -89,3 +89,12 @@ gather('feedforward_mouth', 65, [*range(9), 64, *range(10, 15)])
 # Neither family: each width belongs to one, the pair to none.
 gather('mixed_65_14', 65, list(range(14)))
 gather('mixed_61_15', 61, list(range(15)))
+
+# The training export names its observation layout in the ONNX metadata (`layout`). The name this
+# daemon knows for the shape loads; any other is refused, whatever the width says.
+def tagged(name, source, layout):
+    m = onnx.load(ROOT / (source + '.onnx'))
+    m.metadata_props.add(key='layout', value=layout)
+    onnx.save(m, ROOT / (name + '.onnx'))
+tagged('mouth_v1_tagged', 'feedforward_mouth', 'mouth-v1')
+tagged('mouth_unknown_layout', 'feedforward_mouth', 'mouth-v2')

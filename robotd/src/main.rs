@@ -64,8 +64,9 @@ type PowerOff = Arc<dyn Fn() + Send + Sync>;
 
 /// Model API version this build implements (`updater-design.md` §5.5). Bump when the
 /// sensor-input / actuator-output contract a model sees changes.
-// API 2 adds explicit recurrent state; API 1 feed-forward models remain supported.
-const MODEL_API: u32 = 2;
+// API 2 adds explicit recurrent state; API 3 the mouth family (obs[1,65] -> actions[1,15], the
+// mouth a policy joint). API 1 and 2 models remain supported.
+const MODEL_API: u32 = 3;
 
 /// Socket mode. Same reasoning as `updaterd`'s: the group decides who may ask.
 const SOCKET_MODE: u32 = 0o660;

@@ -145,6 +145,19 @@ impl Family {
             .find(|f| f.obs_len() == obs_len && f.action_len() == action_len)
     }
 
+    /// The observation layout's name, as a training export writes it into the ONNX metadata
+    /// (`layout`). The width only says how many inputs a network takes; the name says what they
+    /// mean, so a same-width change on the training side (joint order, mouth range or home, a
+    /// zero-padded input put to use) gets a new name and is refused here instead of running
+    /// silently wrong. Legacy exports carry no name — a network without one is judged by its
+    /// width alone.
+    pub const fn layout(self) -> &'static str {
+        match self {
+            Family::Legacy => "legacy",
+            Family::Mouth => "mouth-v1",
+        }
+    }
+
     /// Whether a policy of this family drives the mouth servo — and so whether the runtime must
     /// leave it alone and send its mouth target as the command instead.
     pub const fn drives_mouth(self) -> bool {

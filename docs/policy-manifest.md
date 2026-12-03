@@ -88,7 +88,12 @@ the network's own input and output widths, so the manifest's pair is a claim it 
 switch it reads; a mixed pair (`65`/`14`, `61`/`15`) is refused at fetch and at load. The layouts
 are [`robotd-design.md`](design/robotd-design.md) §2.2's.
 
-Recurrent LSTM exports require `model_api: 2`; existing feed-forward exports remain API 1.
+`model_api` follows the contract: the mouth family (`65`/`15`) declares **`model_api: 3`**, so a
+daemon from before it refuses the policy as "update the daemon first" rather than on a width;
+recurrent LSTM exports require `model_api: 2`; legacy feed-forward exports remain API 1. Since
+2026-12 the training export also names the observation layout in the ONNX metadata
+(`layout = "mouth-v1"`): `robotd` refuses a network whose name is not the one it knows for that
+shape, and judges a network without one by its width.
 See [recurrent policies](recurrent-policies.md) for the tensor contract, memory lifecycle
 and offline rehearsal.
 

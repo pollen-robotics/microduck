@@ -274,6 +274,15 @@ impl Policy {
                 let mut network = open(path)?;
                 network.run(&Observation::zeroed(network.family))?;
                 network.reset();
+                // Which family each network runs as is what the first hardware run of a new
+                // family asks of the journal.
+                tracing::info!(
+                    path = %path.display(),
+                    family = %network.family,
+                    layout = network.family.layout(),
+                    recurrent = network.state.is_some(),
+                    "policy network loaded"
+                );
                 Ok(network)
             }
             fn open_opt(path: &Option<PathBuf>) -> Result<Option<Network>, PolicyError> {
@@ -698,6 +707,19 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     };
     let action_len = check_matrix(path, action, &action_widths)?;
     let family = family_of(path, obs_len, action_len)?;
+    // A name in the metadata must be the one this daemon knows for that shape; none at all is
+    // every export before 2026-12, judged by its width (`ort` answers a missing key with "").
+    if let Some(layout) = session.metadata().ok().and_then(|m| m.custom("layout"))
+        && !layout.is_empty()
+        && layout != family.layout()
+    {
+        return Err(shape_error(
+            path,
+            "observation layout (ONNX metadata `layout`)",
+            &format!("{} for {family}", family.layout()),
+            format!("{layout:?}"),
+        ));
+    }
     let action_name = action.name().to_owned();
     let state = if recurrent {
         let mut shapes = Vec::new();

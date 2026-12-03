@@ -88,3 +88,20 @@ fn an_observation_of_the_wrong_family_is_refused() {
             .is_ok()
     );
 }
+
+/// The observation layout a training export names in the ONNX metadata: the one this daemon knows
+/// for the network's shape loads, any other is refused even at the right width — a same-width
+/// change on the training side must not run silently wrong. No name at all is judged by width.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn a_layout_name_in_the_metadata_must_match_the_family() {
+    validate(&fixture("mouth_v1_tagged")).unwrap();
+    validate(&fixture("feedforward_mouth")).unwrap(); // untagged: width alone
+    let why = validate(&fixture("mouth_unknown_layout"))
+        .expect_err("accepted an unknown layout")
+        .to_string();
+    assert!(
+        why.contains("mouth-v2") && why.contains("mouth-v1"),
+        "the refusal should name both layouts: {why}"
+    );
+}

@@ -997,6 +997,26 @@ mod tests {
         assert_eq!(older.incompatibility(Expectations::here(Some(2))), None);
     }
 
+    /// A policy for a newer contract is refused on the API before its shapes: a future layout's
+    /// widths are unknown here, and the remedy is the daemon, not the export. A mouth-family
+    /// manifest (API 3) loads on this daemon.
+    #[test]
+    fn the_model_api_is_judged_before_the_shapes() {
+        let future =
+            manifest(serde_json::json!({ "model_api": 4, "obs_len": 70, "action_len": 16 }));
+        let why = future
+            .incompatibility(Expectations::here(Some(3)))
+            .expect("refused");
+        assert!(
+            why.contains("update the daemon") && !why.contains("70"),
+            "{why}"
+        );
+
+        let mouth =
+            manifest(serde_json::json!({ "model_api": 3, "obs_len": 65, "action_len": 15 }));
+        assert_eq!(mouth.incompatibility(Expectations::here(Some(3))), None);
+    }
+
     /// A policy published for a different robot is not this robot's to run.
     #[test]
     fn a_policy_for_another_robot_is_refused() {
@@ -1336,6 +1356,16 @@ impl PolicyManifest {
                 .collect::<Vec<_>>()
                 .join(" or ")
         };
+        // The API first: a policy for a newer contract has shapes this daemon may not know,
+        // and "update the daemon" is the answer, not "observation width 65".
+        if let Some(api) = self.model_api
+            && api > expected.model_api
+        {
+            return Some(format!(
+                "it needs model API {api} and this daemon speaks {} — update the daemon first",
+                expected.model_api
+            ));
+        }
         if let Some(obs) = self.obs_len
             && !expected.shapes.iter().any(|&(o, _)| o == obs)
         {
@@ -1364,14 +1394,6 @@ impl PolicyManifest {
                 "its manifest says observation width {obs} with {actions} actions, and this robot \
                  runs {}",
                 pairs.join(" or ")
-            ));
-        }
-        if let Some(api) = self.model_api
-            && api > expected.model_api
-        {
-            return Some(format!(
-                "it needs model API {api} and this daemon speaks {} — update the daemon first",
-                expected.model_api
             ));
         }
         if let Some(model) = self.robot.as_ref().and_then(|r| r.model.as_deref())

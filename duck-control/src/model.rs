@@ -98,18 +98,21 @@ pub fn mouth_target(open: f64) -> f64 {
 }
 
 /// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target — the
-/// same [`mouth_target`] a legacy policy's mouth servo is sent — as a delta from the home pose, in
-/// radians, clamped to the mouth's travel.
+/// same [`mouth_target`] a legacy policy's mouth servo is sent — clamped to the mouth's travel
+/// ([`MOUTH_CLOSED`]..[`MOUTH_OPEN`], absolute joint angles), then expressed as a delta from the
+/// home pose, in radians. Clamping before the subtraction keeps it right whatever the mouth's
+/// home is (0 today).
 ///
 /// Nobody asking is an opening of 0, which is **closed**, −5°, under either family: the beak
 /// squeezes past shut on purpose, so it grips what it holds. A NaN reads as closed too, rather
 /// than reaching the network.
 pub fn mouth_command(target: f64) -> f64 {
-    if target.is_finite() {
-        (target - DEFAULT_POSITION[MOUTH_INDEX]).clamp(MOUTH_CLOSED, MOUTH_OPEN)
+    let absolute = if target.is_finite() {
+        target.clamp(MOUTH_CLOSED, MOUTH_OPEN)
     } else {
-        MOUTH_CLOSED - DEFAULT_POSITION[MOUTH_INDEX]
-    }
+        MOUTH_CLOSED
+    };
+    absolute - DEFAULT_POSITION[MOUTH_INDEX]
 }
 
 /// The `imu_to_dxl` v2 board's Dynamixel ID. It rides the motor bus and is read in the
