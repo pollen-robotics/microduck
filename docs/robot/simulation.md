@@ -19,7 +19,8 @@ runs, unchanged and unable to tell. `tofd --sim` gets its 8×8 depth frames from
 and a Hugging Face account it can be reached through from off this network. Under `up`, `mapd` and
 `autod` run too, idle until autonomy is switched on: `scripts/duck-sim ctl autonomous on` is the
 duck on its own, mapping as it goes, and `~/.cache/duck-sim/duck-a-auto.log` says what its brain
-is doing.
+is doing. autod exits when robotd's or tofd's stream closes, and `up` starts it again 5 s later,
+as systemd does on a robot.
 
 The MuJoCo half lives in [`microduck_rl`](https://github.com/pollen-robotics/microduck_rl) as
 `duck-body`: one process, one window, N duck bodies in one scene, with the BAM actuator models the
@@ -227,9 +228,10 @@ target/debug/mediad --sim-camera 127.0.0.1:7901 --config /tmp/d/mediad.toml \
 Off Linux, `mediad` wants building with its pipeline: `cargo build -p mediad --features gstreamer`.
 Without the feature it starts, says so, and exits.
 
-`mediad` answers laser and ball sightings on its `--frame-socket`, and `robotd` finds it through
-`[laser] socket` and `[soccer] socket` in its params: put `/tmp/d/duck-a-frame.sock` in both, as
-`scripts/duck-sim` does, or laser tracking and soccer look for the board's `/run/mediad/media.sock`.
+`mediad` answers laser, ball and detector sightings on its `--frame-socket`, and `robotd` finds it
+through `[laser] socket`, `[soccer] socket` and `[follow] socket` in its params: put
+`/tmp/d/duck-a-frame.sock` in all three, as `scripts/duck-sim` does, or they look for the board's
+`/run/mediad/media.sock`.
 
 `--token` names the same file on both daemons — `updaterd` writes the credential there and `mediad`
 reads it. Point them at different files and the duck signs in and never registers.
