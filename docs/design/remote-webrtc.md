@@ -1,5 +1,12 @@
 # WebRTC: sessions, signalling, and the control channel
 
+> **Security update (production candidate):** `mediad` now binds its signalling,
+> control and HTTP console/snapshot listeners to `127.0.0.1` by default. The
+> authenticated remote relay still connects to that local signaller. Direct LAN
+> WebRTC and `http://<robot>:8080/` no longer work with the secure default; the
+> local-mode design below describes the previous behavior. Do not bind a LAN
+> address until an authenticated local gateway is implemented and tested.
+
 How a phone, a browser or a server-side program drives and observes the robot over WebRTC.
 [`architecture.md`](architecture.md) §5 states the requirement; this owns the mechanism.
 
@@ -450,16 +457,11 @@ Two things have to change for the mutations, and both are small and specific:
   as a JSON-RPC *notification*, which `duck-ipc-proto` documents precisely so a client that
   reconnects mid-update can resubscribe and keep receiving them. So the work is a client that
   reconnects and re-subscribes, not a change to the wire format.
-- **`RobotRemoteSessionActive` has to get more specific.**
-  `updater/src/preflight.rs::check_no_remote_session` refuses an update while a remote session is
-  up, which is right when the session is a *bystander* — someone is on a telepresence call and
-  should not have the robot restarted under them. It is wrong when the session is the *requester*.
-  Nothing sets that flag true yet, so the distinction can be designed in rather than retrofitted:
-  the check needs to know whether this update was asked for over the session it is about to drop.
-
-Worth writing down now precisely because nothing sets the flag yet. The moment `mediad` reports
-honestly, an update requested over WebRTC would refuse itself, and that would look like a bug in
-the update path rather than a missing distinction here.
+- **The requesting session must not refuse itself.** The preflight refuses an update while a
+  WebRTC peer is connected, which is right when the peer is a *bystander* and wrong when it is the
+  *requester*. `os.apply` and `os.switch` already solve this: `mediad` answers the check for a
+  session that is alone (`updater-design.md` §7.2). `update.apply` needs the same arm in
+  `mediad/src/session.rs::exempt_if_alone`, and nothing else.
 
 ## 9. Authority: the premise this feature breaks, noted and not acted on
 
@@ -538,38 +540,140 @@ case the sensor is in its 3280×2464 boot mode, whose field of view is the whole
 the 1920×1080 crop, and every intrinsic would be off by about 1.7×. `mediad::camera` has the
 arithmetic and the mode table, including the fact that reading 720p off the sensor would *narrow*
 the view to 27° rather than saving anything. It is also a robot whose sensor nobody has measured —
-the beta board's GC2093 has no field of view and no family solve in `mediad::sensor`, so it
-publishes geometry only once that robot carries its own `[media.intrinsics]`.
+which the beta board's GC2093 was until its family solve (`CameraIntrinsics::beta`, unit sky-gtc,
+~85°): each sensor in `mediad::sensor` publishes its own lens's geometry, never the other family's.
 
-## 11. Everything on the wire should carry the time it happened — **wanted**
+## 11. Everything on the wire should carry the time it happened — **built; verified on a robot**
 
-Nothing this transport carries is timestamped at source today. A frame arrives when it arrives, a
-`robot.state` notification arrives when it arrives, and a consumer that wants to know *when* the
-robot saw or felt something has only its own clock to go on — which, over a relay on another
-continent, is off by whatever the path cost that second.
+A sample and a frame each state when the robot saw them, on one clock. Both halves are written and
+were measured on a face-board-v1 beta; the *Measured* subsection below says what the loopback and
+the robot runs cover.
 
-That is fine for driving a robot you are watching, and it is the wrong shape for everything a
-remote consumer is interesting for. **SLAM is the case that makes it concrete**: monocular SLAM on
-a stream with no capture times can be run, and the moment somebody wants visual-inertial — the IMU
-this robot already has, at 50 Hz, on the same control channel — the two series cannot be related
-except by guessing. Timestamps applied at the far end measure the network, not the robot.
+**The control channel (v24).** `robot.state` and `tof.frame` carry `t_ns`, and so does
+`head_imu.frame`: `CLOCK_MONOTONIC` in nanoseconds, one clock every daemon on a board shares, so a
+sample from `robotd` and a frame from `tofd` go on one axis without an argument about two start
+times. `robotd-design.md` §Mapping telemetry owns the fields.
 
-Two halves, and they are not the same problem:
+**The media half.** A frame is dated twice, and the two are for different jobs.
 
-- **Media.** RTP timestamps are relative to a random offset, so they order frames and date none of
-  them. The mechanism for this is the `abs-capture-time` RTP header extension, which carries a
-  wall-clock capture time per packet and is what a receiver needs to line video up against
-  anything else. Whether `webrtcsink` will negotiate it, and what a browser and `aiortc` expose of
-  it, is the thing to check first — a header extension nothing on the receiving side surfaces buys
-  nothing.
-- **The control channel.** This one is ours and cheap: a monotonic reading, plus the boot epoch
-  that makes it comparable across processes, on every notification that describes a moment. The
-  cost is a field per message and an argument about which clock — and the answer has to be the
-  same one the media path ends up dating frames with, or the two series still cannot be joined.
+*RTCP sender reports* carry the NTP time of a moment beside the RTP timestamp of that moment, and
+`configure_sender_reports` puts them on the robot's own clock, at capture time:
 
-Not built, and deliberately not started as part of the remote path: it changes what every
-notification looks like, so it wants its own decision and its own version bump rather than riding
-along with a transport. `remote-access-design.md` §9 carries it as open.
+- `ntp-time-source=clock-time` states that field in pipeline-clock time. The pipeline runs on
+  `GstSystemClock`, which is `CLOCK_MONOTONIC` — the clock `t_ns` is read from — so a peer that
+  reads `sr-ntptime` against `sr-rtptime` gets an answer already on the axis the samples are on.
+  This is what the default could not do: `ntp` is `CLOCK_REALTIME` converted to the NTP epoch,
+  which needs a clock that has been set, and this board has no battery-backed RTC and boots at
+  1970.
+- `rtcp-sync-send-time=false` states the frame's own timestamp rather than the moment the report
+  was sent. Left at its default the report states the send time, which here is the capture
+  timestamp plus the pipeline's *configured* latency — a constant, and not a measurement of what
+  the encoder and the queues actually cost.
+
+*The RFC 6051 `ntp-64` header extension* is the second, and `wire_payloader_setup` adds it to every
+consumer's payloader. It exists because a report arrives once a second at best: a receiver with
+only reports interpolates between them and cannot date the frames before the first one, while the
+extension is written into the packets themselves, so every frame carries its own capture time from
+the first packet on. `rtpsession` fills it in on the way out from the same buffer timestamp
+`rtcp-sync-send-time=false` puts on the report, so the two agree by construction.
+
+**Capture time, not send time, because the driver stamps the buffer.** `rkisp` stamps with
+`ktime_get_ns()` at the ISP's frame start and `v4l2src` maps that into the PTS, so what travels is
+when the sensor saw the scene. The error this leaves is the frame-start-versus-exposure-start
+difference inside the sensor, and not the encoder, the queue or the network.
+
+**The `abs-capture-time` extension is a dead end, and that is worth keeping written down.** This
+section named it as the mechanism and set finding a receiver as the first job. Nothing fills it:
+
+- `webrtcsink` configures TWCC, and the color-space extension on newer releases. Neither puts a
+  capture time on the wire.
+- `aiortc` does not read one: its extension map carries the stream id, `abs-send-time`, the offset,
+  the audio level and the sequence number.
+- No browser API carries a capture time. `webrtc-pc`'s `RTCRtpSynchronizationSource` is an empty
+  extension point and `webrtc-stats` has no such member. The editor's draft that would add one —
+  `webrtc-extensions`' `captureTimestamp` and `senderCaptureTimeOffset` on
+  `RTCRtpContributingSource` — is not implemented anywhere this was checked: Chromium 131 exposes
+  neither on `getSynchronizationSources()`, and its offer carries no `abs-capture-time` extmap.
+
+`ntp-64` is what replaced it, and the two are not alternatives: `ntp-64` is an RTP header extension
+with a receiver already in `rtpjitterbuffer`, where `abs-capture-time` had none.
+
+**What each kind of receiver gets.**
+
+| Receiver | capture time | how |
+|---|---|---|
+| GStreamer (`rtpbin`) | per frame, `GstReferenceTimestampMeta` on the buffer | `add-reference-timestamp-meta=true` on `rtpbin`; the id comes from the SDP's `extmap` |
+| a browser | the sender report's NTP time, and `rtpTimestamp` per frame | `getSynchronizationSources()`; `estimatedPlayoutTimestamp` reads directly in robot `t_ns` |
+| `aiortc` | nothing usable | it rebases RTP timestamps to the first packet, so a frame's RTP time no longer relates to the report |
+
+An `aiortc` peer would need a patch; a browser has both numbers and has to pair them itself. The
+GStreamer row is the one that needs no work from the receiver beyond a property, which is why
+`scripts/check-frame-dating.py` is written as a `webrtcsrc` pipeline.
+
+**Two images, both with the jitterbuffer bug.** The Yocto image the robot runs builds
+`gst-plugins-rs` from `08eeb63ff` (0.15.1+) against GStreamer **1.28.2**
+(`gstreamer1.0-plugins-rs_1.28.2.bb` in `microduck_os`). The Debian path — `setup-gstreamer.sh`
+and `microduck-gst-plugins` — is **0.15.3** against **1.26.2**. The loopback measurement below was
+taken on the Debian pair; the `extmap:1`/`extmap:4` ids were read there too. The bug is in both.
+
+**FEC is the one thing that breaks it, and it is two GStreamer bugs rather than a design fault.**
+`webrtcsink` sends FEC to a consumer that asks for it, and `webrtcsrc` asks:
+`fec-type=ULP_RED` on every transceiver it creates. With ULPFEC in the stream, H.264 and ULPFEC
+packets alternate on one SSRC, and `rtpjitterbuffer` drops its RTP-to-NTP mapping on every payload
+type change — `gstrtpjitterbuffer.c` clears `last_known_ext_rtptime`/`last_known_ntpnstime` in the
+`priv->last_pt != pt` branch. The extension handling was fixed on `main` (`rtpredenc`/`rtpreddec`,
+MR !12185, so 1.30); the jitterbuffer half was still there in 1.28.6, so it is in both images.
+
+A consumer therefore answers without FEC, which is negotiation and not a sender-side change, and
+the robot needs no change for it: FEC is negotiated per consumer, so a browser keeps it.
+
+### Measured
+
+First on an x86 loopback pair (`webrtcsink`/`webrtcsrc`, FEC on and off, one run each way, 30 s per
+run), then on a face-board-v1 beta: daemon 0.23.1 with only `mediad` replaced by this change,
+GStreamer 1.28.5 on the board.
+
+| Run | FEC | frames with a capture time | clock |
+|---|---|---|---|
+| loopback | on | 2 of 302 | — |
+| loopback | off | 300 of 303, from the first frame | — |
+| face-board beta, 0.23.1 `mediad` | off | 431 of 439 | wall clock, NTP epoch (~4.0e18 ns) |
+| face-board beta, this change | off | 584 of 584 | `CLOCK_MONOTONIC`, same axis as `robot.state` `t_ns` |
+| face-board beta, this change | on | 39 of 587 | monotonic, but the jitterbuffer drops the mapping |
+
+On the board the frame times are exactly 33.33 ms apart, so they are capture times and not send
+times. Frame time minus the newest `robot.state` sample is −105 to +148 ms (median −18 ms); that
+spread matches the sample spacing (~120 ms) plus network delay, and there is no offset between the
+two clocks. Chrome on Android and the phone app both play this `mediad` at 30 fps without loss: the
+offer carries `ntp-64` at id 4 next to TWCC at id 1, both answers keep TWCC and drop `ntp-64`, and
+RED/ULPFEC/RTX are still negotiated.
+
+The loopback numbers only say the extension survives the jitterbuffer; the robot run adds the
+capture-to-encode path, the timestamps themselves and one real network. FEC still loses the
+extension on the board — 252 payload-type switches on that SSRC in 10 s — which is the jitterbuffer
+bug above, not something to change here.
+
+### Running the check
+
+From a laptop, against the robot's signalling server — the Yocto image has no Python and no apt,
+so the script does not run on the board, and the tunnel also exercises the real network path:
+
+```bash
+ssh -NL /tmp/robotd.sock:/run/robotd.sock root@<robot> &
+scripts/check-frame-dating.py --signaller ws://<robot>:8443 --robot-socket /tmp/robotd.sock
+```
+
+`robot.subscribe` is asked for 10 Hz, so 100 ms is the floor on how far the sample can trail the
+frame. A difference around 1.8e18 ns means the frame is being dated on the wall clock; no lines at
+all means the frames carry nothing to read.
+
+**What is left.** Nothing in this repository: the control half shipped in v24, the media half is
+the two functions this section names, and the robot numbers are in the table above. What the next
+board run adds is a network other than the one used here.
+
+All of it is additive, so no `API_VERSION` bump was needed — the fields v24 added are ignored by an
+older client, and the media half changed nothing on the wire but which clock the existing fields
+state.
 
 ## 12. Deferred, with reasons
 

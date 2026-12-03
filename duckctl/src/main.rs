@@ -31,12 +31,22 @@
 //! cargo run -p duckctl -- wifi scan
 //! cargo run -p duckctl -- wifi connect "Pollen" --psk secret
 //! cargo run -p duckctl -- name "Ducky"
+//! cargo run -p duckctl -- --name duck-d041 quack
 //! cargo run -p duckctl -- call robot.health
 //! cargo run -p duckctl -- logs robotd -n 100
 //! ```
 //!
 //! `DUCK_ROBOT` and `DUCK_PIN` in the environment are the defaults for `--name` and `--pin`, for
 //! the machine that talks to the same robot every day. See [`Target`].
+
+#[cfg(target_os = "linux")]
+mod agent;
+mod console;
+mod qr_scan;
+mod record;
+mod report;
+mod setup_code;
+mod udp_pad;
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -47,6 +57,7 @@ use btleplug::api::{
 };
 use btleplug::platform::{Manager, Peripheral};
 use clap::{Parser, Subcommand};
+use duck_auth::wire::{Frame, MAX_CLIENT_LINE, MAX_ROBOT_LINE};
 use duck_ble::adv;
 use duck_ble::framing::{self, Reassembler};
 use duck_ble::gatt::{RPC_UUID, SERVICE_UUID};
@@ -66,6 +77,16 @@ const SCAN_TIME: Duration = Duration::from_secs(8);
 /// pin down: `advwatch` has only ever measured the name arriving with the first packet. So the scan
 /// waits for the name rather than reporting the half it has, and costs nothing when the name came.
 const NAME_GRACE: Duration = Duration::from_secs(4);
+/// How much longer a scan for a name listens while a robot in range has not yet said its first name.
+///
+/// Only the extended twin carries the first name (`duck_ble::adv`), and macOS starts hearing it well
+/// after the legacy advertisement: measured on a Mac beside a robot (2026-12-03), the twin first
+/// arrived 3, 5.5, 6.4 and 10.5 s into five scans, and then every few hundred milliseconds. Within
+/// [`SCAN_TIME`] alone, `--name <first name>` failed one run in five. So a name nothing answers to
+/// keeps the scan open until every robot heard has said its first name, up to this much past the
+/// deadline. A name that answers stops the scan as before, and a robot on a release from before the
+/// first name was advertised costs only a failing lookup this long.
+const FIRST_NAME_GRACE: Duration = Duration::from_secs(7);
 /// How often the scan results are re-read while waiting.
 ///
 /// A single snapshot after a fixed sleep is what this used to do, and it failed intermittently:
@@ -122,6 +143,16 @@ const FOLLOW_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// far below every budget here and costs one cheap CoreBluetooth query each time.
 const LINK_POLL: Duration = Duration::from_secs(2);
 
+/// How often `wifi connect` asks `net.status` how far the join has got.
+///
+/// The steps a join passes through last seconds each, so polling faster would mostly repeat the
+/// same answer over a link that carries twenty bytes a write.
+const JOIN_POLL: Duration = Duration::from_secs(2);
+
+/// The `id` of those polls. The call itself is `1`, so a reply carrying this one is progress, not
+/// the answer.
+const JOIN_POLL_ID: u64 = 2;
+
 /// Every step before the first reply gets its own budget and its own message.
 ///
 /// btleplug bounds none of these, so without them a stall anywhere between "found the robot" and
@@ -131,6 +162,11 @@ const LINK_POLL: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long each step of the secure handshake gets. The robot answers in milliseconds, and answers a
+/// wrong key by closing its session without a word — so a short budget is what turns that silence
+/// into a message promptly. Generous next to the robot's own work; one notification each way.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many devices a failure lists before summarising the rest.
 ///
@@ -157,6 +193,8 @@ struct Seen {
     address: Address,
     /// Whether this is the extended twin of a robot's legacy advertisement — see [`one_per_robot`].
     extended: bool,
+    /// The name on the robot's label, which only the extended twin carries — see `duck_ble::adv`.
+    first_name: Option<String>,
 }
 
 /// What a device said about its IPv4 address, which is three answers rather than two.
@@ -258,6 +296,51 @@ fn answers_to(reported: &str, wanted: &str) -> bool {
     }
 }
 
+/// Whether some robot heard in this scan has not yet said its first name, which only its extended
+/// twin carries.
+///
+/// By name, not by device: on Linux the twin is a peripheral of its own, so the legacy one never
+/// carries the first name even once the twin has been heard. `born` is as in [`renamed_from`].
+fn first_name_pending<'a>(
+    robots: impl IntoIterator<Item = &'a str>,
+    born: &[(String, String)],
+) -> bool {
+    robots.into_iter().any(|name| {
+        !born
+            .iter()
+            .any(|(_, reported)| advertised_half(reported) == advertised_half(name))
+    })
+}
+
+/// The advertised half of a name [`answers_to`] would split, or the whole name when there is one.
+fn advertised_half(reported: &str) -> &str {
+    reported
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once(" ["))
+        .map_or(reported, |(_, advertised)| advertised)
+}
+
+/// The robot a name on its label points at, once it has been renamed: the advertised name of the
+/// one robot whose twin carried `wanted` as its first name.
+///
+/// `born` is `(first name, reported name)` per advertisement that carried one. `None` when the name
+/// is not a first name in range, or when it already answers as an advertised name — a robot never
+/// renamed advertises its first name, and nothing needs translating. Two robots claiming one first
+/// name is `None` too, for [`choose`]'s reason: there is nothing to prefer.
+fn renamed_from(born: &[(String, String)], wanted: &str) -> Option<String> {
+    let mut names: Vec<&str> = born
+        .iter()
+        .filter(|(first, _)| first == wanted)
+        .map(|(_, reported)| advertised_half(reported))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    match names.as_slice() {
+        [name] if *name != wanted => Some((*name).to_owned()),
+        _ => None,
+    }
+}
+
 /// The default PIN, which every robot has until somebody sets one.
 const DEFAULT_PIN: &str = "000000";
 
@@ -313,11 +396,12 @@ impl Target {
     }
 
     /// Is this the device the name points at? Answers the question a listing is read to ask.
-    fn marks(&self, local_name: Option<&str>) -> bool {
-        match (self.wanted(), local_name) {
-            (Some(wanted), Some(reported)) => answers_to(reported, wanted),
-            _ => false,
-        }
+    fn marks(&self, local_name: Option<&str>, first_name: Option<&str>) -> bool {
+        let Some(wanted) = self.wanted() else {
+            return false;
+        };
+        local_name.is_some_and(|reported| answers_to(reported, wanted))
+            || first_name == Some(wanted)
     }
 
     /// What to blame for the name, in a line that points at one device.
@@ -384,16 +468,28 @@ fn resolve_pin(flag: Option<String>, var: Option<String>) -> String {
 ///
 /// Paired on name *and* address rather than name alone: two robots that share a name are the
 /// collision `choose` exists to refuse, and they cannot share a LAN address.
+///
+/// **Two twins under one name and one LAN address are one robot too**, and only the first is kept.
+/// macOS can hold a robot as two devices — its twin alone, and one it merged both advertisements
+/// into, which `duck_ble::adv` reads as a twin as well. Only for an address actually broadcast: two
+/// robots that both say nothing, or both `0.0.0.0`, may well be two.
 fn one_per_robot<T>(found: Vec<(T, String, Address, bool)>) -> Vec<(T, String)> {
     let twins: Vec<(String, Address)> = found
         .iter()
         .filter(|(_, _, _, extended)| *extended)
         .map(|(_, name, address, _)| (name.clone(), *address))
         .collect();
+    let mut kept: Vec<(String, Address)> = Vec::new();
     found
         .into_iter()
         .filter(|(_, name, address, extended)| {
-            *extended || !twins.iter().any(|(n, a)| n == name && a == address)
+            if !*extended {
+                return !twins.iter().any(|(n, a)| n == name && a == address);
+            }
+            let again = matches!(address, Address::At(_))
+                && kept.iter().any(|(n, a)| n == name && a == address);
+            kept.push((name.clone(), *address));
+            !again
         })
         .map(|(candidate, name, _, _)| (candidate, name))
         .collect()
@@ -464,13 +560,18 @@ fn choose<T>(found: Vec<(T, String)>, target: &Target) -> Result<(T, String), St
 /// **`ip` prints the address and nothing else**, because the tool's split is diagnostics on stderr
 /// and data on stdout: `ssh microduck@$(duckctl ip)` only works if that is the whole of what
 /// stdout carries. Every note this command emits goes to stderr for the same reason.
-fn deliver(command: &Command, address: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn deliver(
+    command: &Command,
+    address: &str,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Ip => {
             println!("{address}");
             Ok(())
         }
         Command::Ssh { user, command } => {
+            ssh_refusal(address)?;
             let user = ssh_user(user.as_deref(), std::env::var("DUCK_BOARD_USER").ok());
             become_program("ssh", &ssh_argv(&user, address, command))
         }
@@ -478,24 +579,94 @@ fn deliver(command: &Command, address: &str) -> Result<(), Box<dyn std::error::E
             let user = ssh_user(user.as_deref(), std::env::var("DUCK_BOARD_USER").ok());
             become_program("scp", &scp_argv(&user, address, paths))
         }
-        Command::Open { print, port } => {
-            let url = console_url(address, *port);
-            if *print {
-                println!("{url}");
-                return Ok(());
-            }
-            eprintln!("opening {url}");
-            webbrowser::open(&url).map_err(|e| {
-                format!(
-                    "could not open a browser: {e}\nThe robot is at {url} — `duckctl open --print` \
-                     gives the URL without launching anything."
-                )
-                .into()
+        Command::Open { print } => {
+            let (robot, code) = gateway_target(address, name)?;
+            let print = *print;
+            console::serve(robot, code, |url| {
+                eprintln!("console for {name} at {url} — Ctrl-C to close it");
+                if print {
+                    println!("{url}");
+                } else if let Err(e) = webbrowser::open(url) {
+                    eprintln!("could not open a browser ({e}); open {url} yourself");
+                }
             })
+            .await
         }
-        // `run` only calls this for the four above; every other command's answer is its JSON.
+        Command::Record {
+            path,
+            no_audio,
+            user,
+            audio_device,
+            duration,
+            av_offset,
+        } => {
+            let (robot, code) = gateway_target(address, name)?;
+            let audio = if *no_audio {
+                None
+            } else {
+                ssh_refusal(address).map_err(|e| {
+                    format!(
+                        "{e}\nThe microphone is read over ssh; `--no-audio` records video alone."
+                    )
+                })?;
+                let user = ssh_user(user.as_deref(), std::env::var("DUCK_BOARD_USER").ok());
+                Some(record::Audio {
+                    login: format!("{user}@{address}"),
+                    device: audio_device.clone(),
+                })
+            };
+            let (signalling, tunnel) = console::program_tunnel(robot, code).await?;
+            eprintln!("{name} at {address}");
+            record::run(
+                record::Recording {
+                    out: path.clone(),
+                    container: record::Container::of(path)?,
+                    audio,
+                    duration: duration.map(Duration::from_secs),
+                    av_offset_ms: *av_offset,
+                },
+                signalling,
+                tunnel,
+            )
+            .await
+        }
+        Command::UdpPad {
+            hz,
+            invert_y,
+            pad,
+            mute,
+            voice,
+            robot_sound_on,
+            ..
+        } => udp_pad::run(
+            address,
+            *hz,
+            *invert_y,
+            udp_pad::pick(*pad),
+            udp_pad::sound(*mute, *voice),
+            *robot_sound_on,
+        ),
+        // `run` only calls this for the six above; every other command's answer is its JSON.
         _ => Err("this command does not resolve an address".into()),
     }
+}
+
+/// The robot's address and the setup code its gateway wants, for `open` and `record`.
+fn gateway_target(
+    address: &str,
+    name: &str,
+) -> Result<(std::net::IpAddr, setup_code::SetupCode), String> {
+    let robot = address
+        .parse()
+        .map_err(|_| format!("{address} is not an IP address"))?;
+    let code = setup_code::lookup(&setup_code::read(), name).ok_or_else(|| {
+        format!(
+            "no setup code for {name} on this machine. The camera goes through the robot's \
+             authenticated gateway, which needs it: `duckctl setup-code add` with the code from \
+             the robot's QR (or `sudo robotctl system setup-code` on it)."
+        )
+    })?;
+    Ok((robot, code))
 }
 
 /// Which account `ssh` and `scp` log into: the flag, else a non-empty `DUCK_BOARD_USER`, else
@@ -508,6 +679,29 @@ fn ssh_user(flag: Option<&str>, env: Option<String>) -> String {
     flag.map(str::to_owned)
         .or_else(|| env.filter(|user| !user.trim().is_empty()))
         .unwrap_or_else(|| "microduck".to_owned())
+}
+
+/// Say why ssh will fail, before `ssh` says it less helpfully.
+///
+/// A shipping image refuses port 22 on wifi by design (microduck_yocto#110), and `ssh`'s own
+/// "Connection refused" reads as a dead robot. A refusal is cheap to detect and has one fix, so it
+/// is named here; anything else — a timeout, a network that cannot route — is left to `ssh`, which
+/// reports those as well as anything could.
+fn ssh_refusal(address: &str) -> Result<(), String> {
+    let Ok(ip) = address.parse::<std::net::IpAddr>() else {
+        return Ok(());
+    };
+    let target = std::net::SocketAddr::new(ip, 22);
+    match std::net::TcpStream::connect_timeout(&target, Duration::from_secs(3)) {
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => Err(format!(
+            "{address} refused ssh. A shipping image answers ssh only over the head's USB-C link \
+             (microduck@192.168.42.1), on purpose. Holding the face button 5 s opens wifi \
+             ssh for 30 minutes (the network LED blinks blue); over the USB link, \
+             `sudo touch /run/microduck-ssh-wifi` opens it until the next reboot; the dev image \
+             has it open always."
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// `ssh`'s arguments: `user@address`, then whatever is to run there.
@@ -591,13 +785,103 @@ fn become_program(program: &str, argv: &[String]) -> Result<(), Box<dyn std::err
     }
 }
 
-/// Where the console is, given where the robot is.
+/// How long a remembered address gets to answer on port 22 before the radio is turned on instead.
 ///
-/// Plain `http`, because a robot on a LAN has no certificate to offer and `ws://` from an `https`
-/// page is blocked outright as mixed content. `webrtc-console.md` §1.3 says what that costs — a
-/// microphone, and on some browsers a gamepad, both being secure-context APIs — and when it changes.
-fn console_url(address: &str, port: u16) -> String {
-    format!("http://{address}:{port}/")
+/// A robot on the same LAN answers a SYN in milliseconds; this is generous for wifi and still a
+/// tenth of [`SCAN_TIME`], which is what it is saving.
+const REMEMBERED_PROBE: Duration = Duration::from_millis(800);
+
+/// How many robots' addresses are remembered. A bench, not a fleet.
+const REMEMBERED_ROBOTS: usize = 16;
+
+/// Where the last address of each robot is kept: `$XDG_CACHE_HOME/duckctl/addresses`, else
+/// `~/.cache/duckctl/addresses`, else under `%LOCALAPPDATA%`.
+///
+/// A cache in the strict sense — deleting it costs one scan and nothing else — so it goes where
+/// caches go rather than beside configuration.
+fn remembered_path() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+    Some(base.join("duckctl").join("addresses"))
+}
+
+/// The remembered address for `wanted`, or for whichever robot was reached last when nobody named
+/// one — the same "no name, first one wins" rule the scan follows, with the last run as "first".
+///
+/// One line per robot, most recent first: the address, a space, and the name it advertised under.
+/// Address first because a macOS name can have spaces in it (`radxa-zero3 [duck-c51b]`).
+fn recall(contents: &str, wanted: Option<&str>) -> Option<(Ipv4Addr, String)> {
+    contents
+        .lines()
+        .filter_map(|line| {
+            let (address, name) = line.split_once(' ')?;
+            Some((address.parse().ok()?, name.to_owned()))
+        })
+        .find(|(_, name)| wanted.is_none_or(|wanted| answers_to(name, wanted)))
+}
+
+/// `contents` with `name` at `address` moved to the top, and any older line for that robot gone.
+fn remembered(contents: &str, name: &str, address: &str) -> String {
+    let mut lines = vec![format!("{address} {name}")];
+    lines.extend(
+        contents
+            .lines()
+            .filter(|line| line.split_once(' ').is_some_and(|(_, other)| other != name))
+            .take(REMEMBERED_ROBOTS - 1)
+            .map(str::to_owned),
+    );
+    lines.join("\n") + "\n"
+}
+
+/// Note where a robot was found, for the next `ssh` or `scp` to try before scanning.
+///
+/// Best effort, and silent when it fails: a read-only home costs the next run a scan, which is what
+/// every run cost before this existed.
+fn remember(name: &str, address: &str) {
+    let Some(path) = remembered_path() else {
+        return;
+    };
+    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, remembered(&contents, name, address));
+}
+
+/// The remembered address for the target, if something there still answers on ssh's port.
+///
+/// **Only for `ssh` and `scp`**, because they are the commands that check what they reach: a robot
+/// whose lease went to another machine is a host-key warning from ssh, not a silent wrong answer.
+/// `ip` and `open` would print or browse to whatever holds the address now, so they always scan —
+/// and refresh this file as they do.
+///
+/// Nothing answering is the case this exists to fall through: the robot moved, is off, or this
+/// laptop is on another network. The scan then runs exactly as it would have, and records the new
+/// address.
+///
+/// **A refusal is somebody there saying no**, not an empty address: on a shipping image it is
+/// usually the robot itself, which answers ssh on its USB-C link only, so it is not reported as a
+/// robot that moved. It still falls through to the scan — a refusal cannot tell the robot from
+/// another machine that took its lease — and the scan says which.
+fn recall_reachable(target: &Target) -> Option<(Ipv4Addr, String)> {
+    let contents = std::fs::read_to_string(remembered_path()?).ok()?;
+    let (address, name) = recall(&contents, target.wanted())?;
+    let socket = std::net::SocketAddr::from((address, 22));
+    match std::net::TcpStream::connect_timeout(&socket, REMEMBERED_PROBE) {
+        Ok(_) => Some((address, name)),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            eprintln!("{address} refused ssh; scanning to check it is still {name}");
+            None
+        }
+        Err(_) => {
+            eprintln!("{name} is no longer at {address}; scanning instead");
+            None
+        }
+    }
 }
 
 /// What to say when the robot is right there and has no address.
@@ -668,8 +952,8 @@ async fn device_list(mut devices: Vec<&Seen>, target: &Target) -> String {
     // holds more devices than that: sorted by identity alone, the one line the reader is looking for
     // lands in "… and 6 more" as often as not, and a marker nobody can see is not an answer.
     devices.sort_by(|a, b| {
-        (!target.marks(a.local_name.as_deref()))
-            .cmp(&!target.marks(b.local_name.as_deref()))
+        (!target.marks(a.local_name.as_deref(), a.first_name.as_deref()))
+            .cmp(&!target.marks(b.local_name.as_deref(), b.first_name.as_deref()))
             .then(a.local_name.is_none().cmp(&b.local_name.is_none()))
             .then(a.identity.cmp(&b.identity))
     });
@@ -680,6 +964,16 @@ async fn device_list(mut devices: Vec<&Seen>, target: &Target) -> String {
         // The leading note, because it is what the line is read for: `scan` is how someone finds the
         // robot to ssh into or point a browser at, and the service count is diagnosis by comparison.
         notes.extend(device.address.note());
+        // The name on its label, when it is not the name it advertises: the one way to recognise a
+        // renamed robot from the QR in hand.
+        if let Some(first) = device.first_name.as_deref().filter(|first| {
+            device
+                .local_name
+                .as_deref()
+                .is_none_or(|name| advertised_half(name) != *first)
+        }) {
+            notes.push(format!("first name {first}"));
+        }
         if device.services > 0 {
             notes.push(format!("{} service(s)", device.services));
         }
@@ -696,7 +990,7 @@ async fn device_list(mut devices: Vec<&Seen>, target: &Target) -> String {
         // The line the reader is looking for, marked. `scan` with a default set is read to answer
         // "is my robot here", and that is otherwise a string comparison done by eye against a list
         // of hex — worse on macOS, where the robot is reported under two names joined together.
-        let mark = if target.marks(device.local_name.as_deref()) {
+        let mark = if target.marks(device.local_name.as_deref(), device.first_name.as_deref()) {
             format!("  ← {}", target.source())
         } else {
             String::new()
@@ -885,6 +1179,22 @@ async fn missed_the_named_robot(seen: &[Seen], target: &Target) -> String {
     message
 }
 
+/// What to add when nothing answered to a name that is the first name in a setup code held here.
+///
+/// That name is on the robot's label, and a renamed robot advertises its new one. A current robot
+/// pairs the two in its extended twin and the search follows the rename by itself, so reaching this
+/// means a robot on a release from before that, or a scan that never saw the twin — and then the
+/// only way to it is the name it advertises.
+fn first_name_hint(contents: &str, wanted: &str) -> Option<String> {
+    setup_code::by_id(contents, wanted)?;
+    Some(format!(
+        "{wanted} is the first name in a setup code held here — the name on the robot's label. A \
+         renamed robot advertises its new name, and this scan did not see one pair it with \
+         {wanted}. Use the name it advertises, one of those above, and file the code under it \
+         too: `duckctl --name '<new name>' setup-code add`."
+    ))
+}
+
 /// Run one step with a budget, naming it if the budget runs out.
 async fn step<T>(
     what: &str,
@@ -915,7 +1225,8 @@ struct Cli {
     /// robot found wins.
     ///
     /// The advertised name, which is what `system.info` reports and what `name` below sets: a
-    /// board that has never been renamed answers to its derived default, `duck-7f3a`.
+    /// board that has never been renamed answers to its derived default, `duck-7f3a`. That first
+    /// name, the one on the label, still reaches a renamed robot whose advertisement carries it.
     ///
     /// `export DUCK_ROBOT=duck-c51b` in a shell profile makes that the robot every command talks
     /// to. `DUCK_ROBOT= duckctl …` ignores it for one command.
@@ -947,6 +1258,26 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum SetupCodeCmd {
+    /// Store a robot's setup code: scan the QR on the robot's label with this computer's camera,
+    /// or paste `md1:<robot id>:<key>` (or the QR's text). It asks which; scanning is the default.
+    ///
+    /// Piped, it reads the code on stdin and asks nothing.
+    ///
+    /// `duckctl ssh -- sudo robotctl system setup-code` prints it. On stdin so the key is in no
+    /// command line or shell history. Filed under the robot id in the code, and under `--name` (or
+    /// `DUCK_ROBOT`) as well when that names the robot differently — a renamed one.
+    Add,
+    /// The robots this laptop holds a code for, by name and id. Never the keys.
+    List,
+    /// Forget a robot's code, under every name it was filed under.
+    Remove {
+        #[arg(value_name = "ROBOT_NAME")]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1010,21 +1341,66 @@ enum Command {
         )]
         paths: Vec<String>,
     },
-    /// Open the robot's console in a browser.
+    /// Open the robot's console in a browser, through its authenticated gateway.
     ///
-    /// The page `mediad` serves: the camera, and the controls a WebRTC peer is allowed to drive.
-    /// Finds the robot the way `ip` above does.
+    /// The robot serves its console on its own loopback only; the one door a LAN has is the media
+    /// gateway, which admits a peer that proves the robot's setup code. So this runs a small bridge
+    /// on this machine — the page on 127.0.0.1, and a tunnel that authenticates to the gateway with
+    /// the code `duckctl setup-code add` stored — and stays running until Ctrl-C. Finds the robot
+    /// the way `ip` above does.
+    ///
+    /// The page is this duckctl's copy of the console, so keep duckctl current; the page's banner
+    /// says when its API version and the robot's differ. Snapshots (`/frame`) are not available
+    /// through the gateway.
     Open {
-        /// Print the URL instead of opening it — for a machine with no browser, or a script.
+        /// Print the URL instead of opening a browser — for a script, or a browser on this machine
+        /// that is not the default. The bridge still runs until Ctrl-C: the URL is only good while
+        /// it does.
         #[arg(long)]
         print: bool,
-        /// The console's port, for a robot started with a non-default `--web-port`.
-        //
-        // The same default as `mediad --web-port`, and the reason this command exists rather than a
-        // documented `open "http://$(duckctl ip):8080"`: the port belongs in one place that nobody
-        // has to read.
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
+    },
+    /// Record the robot's camera and microphone into a file on this machine.
+    ///
+    /// `duckctl record clip.mp4`, then Ctrl-C to stop. The video is the robot's WebRTC stream,
+    /// through the same authenticated gateway `open` uses, and is written as it arrives, never
+    /// re-encoded; the audio is `arecord` on the robot over ssh. Nothing on the robot changes.
+    ///
+    /// Needs GStreamer with gst-plugins-rs on this machine — on macOS, `brew install gstreamer`.
+    /// `.mp4` plays anywhere; `.mkv` is the same with Opus audio. Until it stops, the recording is
+    /// in `<path>.part.mkv`, which is playable as it stands if anything goes wrong.
+    ///
+    /// The ssh user resolves the way `ssh`'s does: `--user`, else `DUCK_BOARD_USER`, else
+    /// `microduck`.
+    Record {
+        /// The file to write: `.mp4` or `.mkv`.
+        path: std::path::PathBuf,
+        /// Video only: no ssh, no microphone.
+        #[arg(long)]
+        no_audio: bool,
+        /// The account on the robot that runs `arecord`.
+        #[arg(long, value_name = "USER", conflicts_with = "no_audio")]
+        user: Option<String>,
+        /// The ALSA capture device on the robot. `default` is the face microphone on a beta board.
+        #[arg(
+            long,
+            default_value = "default",
+            value_name = "DEVICE",
+            conflicts_with = "no_audio"
+        )]
+        audio_device: String,
+        /// Stop after this many seconds instead of at Ctrl-C.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        duration: Option<u64>,
+        /// Move the audio this many milliseconds later (negative: earlier), when the two tracks
+        /// come out of step. They are lined up to within roughly a tenth of a second.
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_name = "MS",
+            allow_negative_numbers = true,
+            conflicts_with = "no_audio"
+        )]
+        av_offset: i64,
     },
     /// The tail of one daemon's journal.
     ///
@@ -1066,13 +1442,71 @@ enum Command {
     /// and the first one to ask of a robot that is behaving unexpectedly — a `revision` of `null`
     /// means the release was built on somebody's laptop rather than by CI.
     Version,
+    /// The setup codes this laptop holds, for robots in secure mode. Touches no robot.
+    ///
+    /// A robot with a setup code (`robotctl system setup-code` on it) refuses the PIN and serves
+    /// only a client that proves its key. Add the code once and every command finds it by the
+    /// robot's name. The file holding them is a credential: whoever copies it can talk to the robot.
+    #[command(subcommand)]
+    SetupCode(SetupCodeCmd),
     /// Updates: what is available, installing it, and going back.
     #[command(subcommand)]
     Update(Update),
+    /// The operating system: which build each A/B slot holds, installing another, going back.
+    ///
+    /// Not `update`, which installs the daemon release. This is the whole root filesystem, from
+    /// the channel the robot follows, and every change ends in a reboot. Only a robot flashed with
+    /// a `microduck_yocto` image has slots; any other answers that it cannot.
+    #[command(subcommand)]
+    Os(Os),
     /// Name, serial and uptime.
     Info,
+    /// Play this robot's quack — the loudest way to tell ducks apart.
+    ///
+    /// `robotctl quack` on the robot. Every voice is generated from the SoC serial, so the duck
+    /// that answers, in a voice that is only its own, is the one `--name` reached.
+    Quack,
+    /// Write a text onto an NFC tag: run this, then touch a tag to the duck's head.
+    ///
+    /// `robotctl nfc-flash` on the robot. The tag then reads as that text — `walk_mode`,
+    /// `microduck_gamepad_pairing`, anything — and the duck quacks when it took. An NTAG or an
+    /// ISO 15693 tag is written; anything else is refused with why, and left as it was.
+    NfcFlash {
+        /// What the tag will read.
+        text: String,
+        /// How long the duck waits for a tag, in seconds (at most 120).
+        #[arg(long, default_value_t = duck_ipc_proto::NfcWriteParams::DEFAULT_TIMEOUT_S)]
+        timeout: u32,
+    },
+    /// Read an NFC tag: run this, then touch a tag to the duck's head.
+    ///
+    /// `robotctl nfc-read` on the robot. Prints the tag's UID and its text and URI records, as
+    /// the duck reads them. While this waits the tag is only read: a pairing tag does not pair, a
+    /// mode tag does not switch the mode. The duck quacks when it has read it.
+    NfcRead {
+        /// How long the duck waits for a tag, in seconds (at most 120).
+        #[arg(long, default_value_t = duck_ipc_proto::NfcWriteParams::DEFAULT_TIMEOUT_S)]
+        timeout: u32,
+    },
     /// Is the control loop healthy?
     Health,
+    /// Send Pollen Robotics a report of this robot, and print the ID to quote.
+    ///
+    /// Reads its health, services, software, wifi, account (signed in or not, never who), vet book
+    /// and the `robotd` log plus that of any service not simply running, and sends it with your
+    /// note to the microduck reports drop box — the same report the app's Get help sends. The ID
+    /// goes to stdout, everything else to stderr.
+    Report {
+        /// What is wrong, in your words: "falls to the left when it walks".
+        #[arg(long, short = 'm', default_value = "")]
+        note: String,
+        /// Also write the report to this file.
+        #[arg(long, value_name = "FILE")]
+        out: Option<std::path::PathBuf>,
+        /// Read it but do not send it: with `--out`, only the file; without, the JSON on stdout.
+        #[arg(long)]
+        no_send: bool,
+    },
     /// Wifi.
     #[command(subcommand)]
     Wifi(Wifi),
@@ -1124,6 +1558,39 @@ enum Command {
     /// Which pad button runs which skill.
     #[command(subcommand)]
     Pad(Pad),
+    /// Drive a duck running `netpadd` from the pad plugged into this machine, over UDP on the LAN.
+    ///
+    /// Give the duck's address, or leave it out and the address is found the way `ip` finds it —
+    /// so `duckctl --name ducky udp-pad` works, and so does `DUCK_ROBOT`. The duck needs
+    /// `[netpad] enabled = true` — docs/robot/udp-pad.md.
+    UdpPad {
+        /// The duck's address, optionally with `:port` (default 4210). Without it, the address
+        /// comes from `--name`, `DUCK_ROBOT` or the first robot found, over Bluetooth.
+        host: Option<String>,
+        /// Most datagrams a second.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(10..=100))]
+        hz: u32,
+        /// Flip both sticks' Y before sending, for a pad that drives backwards. On top of the
+        /// flip macOS always gets, which makes it send what `padd` reads on the robot.
+        #[arg(long)]
+        invert_y: bool,
+        /// Send the Nth pad on this machine, from 1. Without it, the pad sent is the first one a
+        /// button is pressed on — one `udp-pad` per duck, each claiming its own pad.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        pad: Option<u64>,
+        /// Keep this machine quiet. Without it, RT's quack and LT's wheee play from its default
+        /// audio output as well as from the duck.
+        #[arg(long)]
+        mute: bool,
+        /// Which voice this machine quacks in. Without it, a voice of its own, drawn on the first
+        /// run and kept in `duckctl/voice-seed` under the user's configuration directory.
+        #[arg(long, value_name = "SEED", conflicts_with = "mute")]
+        voice: Option<u32>,
+        /// Have the duck quack and wheee too. Without it the duck only opens its mouth, and the
+        /// sound is this machine's.
+        #[arg(long)]
+        robot_sound_on: bool,
+    },
     /// Reboot it.
     Reboot,
     /// Send any method, for whatever is not wrapped above.
@@ -1203,8 +1670,8 @@ enum Policy {
     /// Put a policy in a slot, live.
     ///
     /// The robot returns to its home pose with torque on, loads it, and drives again. A file that
-    /// is not `obs[1,61] -> actions[1,14]` is refused before anything changes, and a load that
-    /// fails anyway keeps the policy that was running.
+    /// is neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` is refused before
+    /// anything changes, and a load that fails anyway keeps the policy that was running.
     Load {
         /// `walk`, `stand`, `sitstand`, `ground_pick`, `kick_left`, `kick_right` or `roulade`.
         slot: String,
@@ -1331,8 +1798,8 @@ enum Update {
         version: Option<duck_ipc_proto::semver::Version>,
         /// Install what a branch last built, e.g. `--ref my-branch`.
         ///
-        /// A dev build, so a robot only accepts one if the team key is in its trusted set and
-        /// `allow_dev_keys` is on: a customer robot refuses it.
+        /// A dev build, so a robot only accepts one once it is a dev board
+        /// (`sudo robotctl configure --allow-dev-daemon on` on it): a customer robot refuses it.
         #[arg(long = "ref", value_name = "REF", conflicts_with = "version")]
         git_ref: Option<String>,
         /// Install the release candidate from the staging channel.
@@ -1384,6 +1851,40 @@ enum Update {
     Watch,
 }
 
+/// `os.*`: the robot's A/B root filesystem.
+#[derive(Subcommand)]
+enum Os {
+    /// Which build each slot holds, what the channel offers, and how an update is going.
+    ///
+    /// The command to repeat while an update runs, and the first one after the reboot it ends
+    /// in: `last_result` says whether the new OS came up or the robot went back to the old one.
+    Status,
+    /// Ask the channel what is newest. Changes nothing.
+    Check,
+    /// Download a build, install it to the other slot and reboot into it.
+    ///
+    /// Answers once the download has started; the robot then reboots by itself when the install
+    /// is done, and this tool's next connection finds it on the new slot. If the new slot does
+    /// not come up healthy, the robot boots the old one again.
+    Apply {
+        /// A build from `os status`'s `builds`, by id (`20261028093000`), older ones included.
+        /// Omit for the channel's newest.
+        #[arg(long, value_name = "BUILD")]
+        build: Option<String>,
+        /// Go ahead even if someone is watching the robot remotely; their session drops.
+        #[arg(long)]
+        interrupt_sessions: bool,
+    },
+    /// Reboot into the other slot as it is, downloading nothing: the undo of an OS update.
+    ///
+    /// Only a slot that last booted healthy. `os status`'s `other` says which build that is.
+    Switch {
+        /// Go ahead even if someone is watching the robot remotely; their session drops.
+        #[arg(long)]
+        interrupt_sessions: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Wifi {
     /// What the wifi is doing — SSID, signal, addresses.
@@ -1420,16 +1921,62 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    // Before anything Bluetooth: given an address, this command talks UDP to it and nothing else.
+    if let Command::UdpPad {
+        host: Some(host),
+        hz,
+        invert_y,
+        pad,
+        mute,
+        voice,
+        robot_sound_on,
+    } = &cli.command
+    {
+        // By hand, because clap's `conflicts_with` does not reach a global flag from a subcommand.
+        if let Some(name) = &cli.name {
+            return Err(format!(
+                "`--name {name}` and the address {host:?} both say which robot — give one or the other"
+            )
+            .into());
+        }
+        return udp_pad::run(
+            host,
+            *hz,
+            *invert_y,
+            udp_pad::pick(*pad),
+            udp_pad::sound(*mute, *voice),
+            *robot_sound_on,
+        );
+    }
     // Read once, here, so everything below asks `target` rather than the environment: which robot
     // was chosen and who chose it is one decision, and a second reader of `DUCK_ROBOT` could
     // disagree with the first.
-    let target = Target::new(cli.name.clone(), std::env::var("DUCK_ROBOT").ok());
+    let mut target = Target::new(cli.name.clone(), std::env::var("DUCK_ROBOT").ok());
     let pin = resolve_pin(cli.pin.clone(), std::env::var("DUCK_PIN").ok());
+
+    // Local bookkeeping, before anything Bluetooth.
+    if let Command::SetupCode(action) = &cli.command {
+        return setup_code_command(action, &target);
+    }
 
     // Before the scan rather than after it: a copy that names no path on the robot is wrong on its
     // own terms, and finding the robot first would charge eight seconds for the privilege.
     if let Command::Scp { paths, .. } = &cli.command {
         scp_refusal(paths)?;
+    }
+    // The same for `record`: an output it cannot write, or a laptop without the GStreamer plugins
+    // it runs, is known before any radio is involved.
+    if let Command::Record { path, no_audio, .. } = &cli.command {
+        record::check_tools(record::Container::of(path)?, !no_audio)?;
+    }
+
+    // The last address this robot was found at, before the eight seconds: a laptop reaches the
+    // same robot at the same address nearly every time. `recall_reachable` says why only these two.
+    if matches!(cli.command, Command::Ssh { .. } | Command::Scp { .. })
+        && let Some((address, name)) = recall_reachable(&target)
+    {
+        eprintln!("{name} at {address}, remembered from the last run");
+        return deliver(&cli.command, &address.to_string(), &name).await;
     }
 
     // `scan` shares the discovery below and then stops, because a listing and a search look for the
@@ -1437,14 +1984,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // what makes it the safe command to reach for when a robot cannot be reached, and it is also why
     // it can only report what an advertisement carries.
     let list_only = matches!(cli.command, Command::Scan);
-    // `ip`, `open`, `ssh` and `scp` want one field out of an advertisement, so they read it the way
-    // `scan` does — and unlike `scan` they connect after all when no advertisement carried one.
+    // `ip`, `open`, `record`, `ssh`, `scp` and an address-less `udp-pad` want one field out of an
+    // advertisement, so they read it the way `scan` does — and unlike `scan` they connect after all
+    // when no advertisement carried one.
     // Cheap read first, call second: without the fallback these commands would fail on exactly the
     // laptops that use them most, because a robot bonded to this Mac often stops advertising the
     // service to it.
     let resolving = matches!(
         cli.command,
-        Command::Ip | Command::Open { .. } | Command::Ssh { .. } | Command::Scp { .. }
+        Command::Ip
+            | Command::Open { .. }
+            | Command::Record { .. }
+            | Command::Ssh { .. }
+            | Command::Scp { .. }
+            | Command::UdpPad { host: None, .. }
     );
 
     let manager = Manager::new().await?;
@@ -1494,6 +2047,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // learned this on the other side — a failed `pad pair` lists what the radio saw, because the
     // escape hatch needs an address nobody has otherwise.
     let mut seen: Vec<Seen> = Vec::new();
+    // `(first name, reported name)` for each robot whose twin carried its first name.
+    let mut born: Vec<(String, String)> = Vec::new();
     let deadline = Instant::now() + SCAN_TIME;
 
     loop {
@@ -1505,11 +2060,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // everything known to this scan session rather than only what arrived since the last poll,
         // so the final sweep is the fullest one.
         seen.clear();
+        born.clear();
 
         for peripheral in adapter.peripherals().await? {
             let Some(properties) = peripheral.properties().await? else {
                 continue;
             };
+            // **Not heard during this scan: a cache entry, not a robot.** BlueZ keeps every device
+            // it has bonded with, and hands btleplug its *last* advertisement — name, services, and
+            // the address in it — with no RSSI until it hears the device again. A robot that was
+            // reflashed, renamed or moved network still shows up that way under its old identity:
+            // on cream-dvt that was a second "cream-dvt" at an address it had left days before,
+            // listed beside the real one, and the one `--name` then picked and could not connect
+            // to. CoreBluetooth only reports what it heard, so this changes nothing on a Mac.
+            if properties.rssi.is_none() {
+                if cli.verbose && properties.services.contains(&SERVICE_UUID) {
+                    eprintln!(
+                        "ignoring {} ({}): known to this machine's Bluetooth but not heard in \
+                         this scan",
+                        properties.local_name.as_deref().unwrap_or("?"),
+                        properties.address,
+                    );
+                }
+                continue;
+            }
             let name = properties
                 .local_name
                 .clone()
@@ -1518,8 +2092,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let duck = properties.services.contains(&SERVICE_UUID);
             let address = Address::read(&properties, duck);
             let extended = duck && adv::is_extended(&properties.manufacturer_data);
+            let first_name = duck
+                .then(|| adv::first_name_in(&properties.service_data))
+                .flatten();
             if duck {
                 addresses_raw.push((address, name.clone(), address, extended));
+            }
+            if let Some(first) = &first_name {
+                born.push((first.clone(), name.clone()));
             }
             seen.push(Seen {
                 peripheral: peripheral.clone(),
@@ -1529,6 +2109,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 duck,
                 address,
                 extended,
+                first_name,
             });
 
             if list_only {
@@ -1549,6 +2130,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // an explicit name suppresses the tier entirely rather than being merged into it.
                 connected.push((peripheral, name));
             }
+        }
+
+        // A name from the robot's label, for a robot that has since been renamed: from here on the
+        // search is for the name it advertises, which is what every rule below matches on.
+        if let Some(wanted) = target.wanted().map(str::to_owned)
+            && !advertised_raw
+                .iter()
+                .any(|(_, name, ..)| answers_to(name, &wanted))
+            && let Some(advertised) = renamed_from(&born, &wanted)
+        {
+            eprintln!("{wanted} is the first name of {advertised}, which it was renamed to");
+            target.name = Some(advertised);
         }
 
         // Whether the candidate already includes an extended twin, before the collapse hides which
@@ -1573,15 +2166,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let settled = twin_seen
             || advertised.is_empty()
             || first_worth.is_some_and(|first| first.elapsed() >= TWIN_GRACE);
-        // Past the deadline only while a robot is still nameless, and then for [`NAME_GRACE`].
+        // Past the deadline only while a robot is still nameless, and then for [`NAME_GRACE`]; or,
+        // when nothing answers to the name asked for, while a robot has not said its first name, and
+        // then for [`FIRST_NAME_GRACE`].
         let nameless = seen.iter().any(|d| d.duck && d.local_name.is_none());
+        let unlabelled = !list_only
+            && !worth
+            && target.wanted().is_some()
+            && first_name_pending(
+                seen.iter()
+                    .filter(|d| d.duck)
+                    .filter_map(|d| d.local_name.as_deref()),
+                &born,
+            );
         let now = Instant::now();
-        if (worth && settled) || (now >= deadline && (!nameless || now >= deadline + NAME_GRACE)) {
+        let waiting = (nameless && now < deadline + NAME_GRACE)
+            || (unlabelled && now < deadline + FIRST_NAME_GRACE);
+        if (worth && settled) || (now >= deadline && !waiting) {
             break;
         }
         tokio::time::sleep(SCAN_POLL).await;
     }
     let _ = adapter.stop_scan().await;
+    // A setup code is filed under the robot's first name, and found by the name it advertises. A
+    // twin that carried both is what links them, so the code is filed under the advertised name
+    // too — what `duckctl name` does after a rename this laptop made, for one made anywhere else.
+    setup_code::alias_renamed(
+        born.iter()
+            .map(|(first, reported)| (first.as_str(), advertised_half(reported))),
+    );
 
     if list_only {
         // Nothing at all is a fault on this machine rather than a report about robots, and
@@ -1599,7 +2212,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // which a new lease has already broken ssh.
     if resolving {
         match choose(std::mem::take(&mut addresses), &target) {
-            Ok((Address::At(address), _)) => return deliver(&cli.command, &address.to_string()),
+            Ok((Address::At(address), name)) => {
+                let address = address.to_string();
+                remember(&name, &address);
+                return deliver(&cli.command, &address, &name).await;
+            }
             // The robot broadcast `0.0.0.0`, which is a robot with no network rather than a robot
             // that did not say. Asking `net.status` over a connection would return the same nothing
             // more slowly, so this answers now.
@@ -1660,23 +2277,52 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (peripheral, name) = match choose(found, &target) {
         Ok(chosen) => chosen,
         Err(why) if missed => {
-            return Err(
-                format!("{why}\n\n{}", missed_the_named_robot(&seen, &target).await).into(),
-            );
+            let label = target
+                .wanted()
+                .and_then(|wanted| first_name_hint(&setup_code::read(), wanted))
+                .map(|hint| format!("\n\n{hint}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "{why}{label}\n\n{}",
+                missed_the_named_robot(&seen, &target).await
+            )
+            .into());
         }
         Err(why) => return Err(why.into()),
     };
     eprintln!("connecting to {name}…");
 
+    // Before connecting, so it is in place when the first encrypted read starts pairing. Held to
+    // the end of the command. A failure costs only a first pairing — a laptop already bonded to
+    // the robot never asks — so it is reported, not fatal.
+    #[cfg(target_os = "linux")]
+    let _agent = match agent::register(&peripheral.address().to_string()).await {
+        Ok(agent) => Some(agent),
+        Err(why) => {
+            if cli.verbose {
+                eprintln!("could not register a pairing agent ({why}); a first pairing may stall");
+            }
+            None
+        }
+    };
+
+    let bd_addr = peripheral.address();
     step(
         "connecting",
-        "The robot advertised but would not accept a connection. The usual reason is that \
-         something else already holds it — the phone app, or another `duckctl` — because a robot \
-         serving one central advertises non-connectably and is listed without being reachable. \
-         Otherwise: if macOS shows it as paired, forget it there and retry; `sudo pkill \
-         bluetoothd` also clears a half-finished bond. On Linux, a robot whose release predates its \
-         extended advertisement fails here every time against most Intel controllers \
-         (`le-connection-abort-by-local`); update it from a Mac.",
+        &format!(
+            "The robot advertised but would not accept a connection. The usual reason is that \
+             something else already holds it — the phone app, or another `duckctl` — because a \
+             robot serving one central advertises non-connectably and is listed without being \
+             reachable.\n\
+             The next most likely: this machine is still bonded to it from before the robot was \
+             reflashed or reset. A reflash wipes the robot's half of the bond, and this side keeps \
+             offering keys the robot no longer has. On Linux, `bluetoothctl info {bd_addr}` shows \
+             `Paired: yes`; `bluetoothctl remove {bd_addr}` clears it. On macOS, forget it in \
+             System Settings → Bluetooth. Then retry.\n\
+             Otherwise: `sudo pkill bluetoothd` clears a half-finished bond. On Linux, a robot \
+             whose release predates its extended advertisement fails here every time against most \
+             Intel controllers (`le-connection-abort-by-local`); update it from a Mac."
+        ),
         CONNECT_TIMEOUT,
         peripheral.connect(),
     )
@@ -1708,8 +2354,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let read = step(
         "reading the API version",
         "This read requires an encrypted link, so it is what triggers pairing. A hang here usually \
-         means the bond did not complete: forget the robot in macOS Bluetooth settings, or run \
-         `sudo pkill bluetoothd`, and retry.",
+         means the bond did not complete. On macOS: forget the robot in Bluetooth settings, or run \
+         `sudo pkill bluetoothd`, and retry. On Linux: `journalctl -u bluetooth -b` names what \
+         BlueZ refused, and `bluetoothctl remove <robot address>` clears a half-finished bond.",
         READ_TIMEOUT,
         peripheral.read(&response),
     )
@@ -1734,40 +2381,85 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     peripheral.subscribe(&response).await?;
     let mut notifications = peripheral.notifications().await?;
 
-    // Prove the PIN before anything else. The bond is just-works, so it encrypts the link and
-    // authenticates nobody; the robot serves nothing until this succeeds. See
-    // `btd/src/pairing.rs` for why the check is here rather than in the pairing.
-    let auth = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "system.authenticate",
-        "params": { "pin": pin },
-    });
-    let auth = serde_json::to_string(&auth)?;
-    if cli.verbose {
-        // The PIN is deliberately not printed, even here: a terminal is a log too.
-        eprintln!("→ system.authenticate (pin redacted)");
-    }
-    write_line(&peripheral, &request, &auth).await?;
+    // A robot this laptop holds a setup code for is in secure mode: it serves nothing in plaintext,
+    // the PIN included, until the key is proved in a Noise handshake (`btd/src/secure.rs`). Every
+    // line after that, both ways, is one encrypted `Data` frame.
+    let held = setup_code::lookup(&setup_code::read(), &name);
+    let mut secure = match &held {
+        Some(code) => Some(
+            secure_handshake(&peripheral, &request, &mut notifications, code, cli.verbose).await?,
+        ),
+        None => None,
+    };
 
-    let reply = read_line(&mut notifications, REPLY_TIMEOUT).await?;
-    if cli.verbose {
-        eprintln!("← {reply}");
-    }
-    let parsed: serde_json::Value = serde_json::from_str(&reply)?;
-    if parsed["result"]["authenticated"] != serde_json::json!(true) {
-        let left = parsed["result"]["attempts_remaining"].as_u64();
-        return Err(match left {
-            Some(0) => "wrong PIN, and no attempts left — the robot closed the session. \
-                        Check it with `robotctl system pin` on the robot."
-                .to_owned()
-                .into(),
-            Some(n) => format!(
-                "wrong PIN ({n} attempt(s) left). Check it with `robotctl system pin` on the robot."
-            )
-            .into(),
-            None => format!("authentication failed: {reply}").into(),
+    if secure.is_none() {
+        // Prove the PIN before anything else. The bond is just-works, so it encrypts the link and
+        // authenticates nobody; the robot serves nothing until this succeeds. See
+        // `btd/src/pairing.rs` for why the check is here rather than in the pairing.
+        let auth = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "system.authenticate",
+            "params": { "pin": pin },
         });
+        let auth = serde_json::to_string(&auth)?;
+        if cli.verbose {
+            // The PIN is deliberately not printed, even here: a terminal is a log too.
+            eprintln!("→ system.authenticate (pin redacted)");
+        }
+        write_line(&peripheral, &request, &auth).await?;
+
+        let reply = read_line(&mut notifications, REPLY_TIMEOUT)
+            .await
+            .map_err(|e| format!("{e}\n{NO_PIN_PATH}"))?;
+        if cli.verbose {
+            eprintln!("← {reply}");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&reply)?;
+        if parsed["result"]["authenticated"] != serde_json::json!(true) {
+            let left = parsed["result"]["attempts_remaining"].as_u64();
+            return Err(match left {
+                Some(0) => "wrong PIN, and no attempts left — the robot closed the session. \
+                            Check it with `robotctl system pin` on the robot."
+                    .to_owned()
+                    .into(),
+                Some(n) => format!(
+                    "wrong PIN ({n} attempt(s) left). Check it with `robotctl system pin` on the robot."
+                )
+                .into(),
+                None => format!("authentication failed: {reply}").into(),
+            });
+        }
+    }
+
+    if let Command::Report { note, out, no_send } = &cli.command {
+        let mut link = report::Link {
+            peripheral: &peripheral,
+            request: &request,
+            notifications: &mut notifications,
+            secure: &mut secure,
+            verbose: cli.verbose,
+            next_id: 0,
+        };
+        let report = report::collect(&mut link, note).await;
+        let _ = peripheral.disconnect().await;
+        let text = serde_json::to_string_pretty(&report)?;
+        if let Some(path) = out {
+            std::fs::write(path, &text)
+                .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            eprintln!("· written to {}", path.display());
+        }
+        if *no_send {
+            if out.is_none() {
+                println!("{text}");
+            }
+            return Ok(());
+        }
+        eprintln!("· sending");
+        let id = report::send(&report).await?;
+        eprintln!("Sent. Quote this ID when you ask for help:");
+        println!("{id}");
+        return Ok(());
     }
 
     let (line, timeout) = request_line(&cli.command)?;
@@ -1775,13 +2467,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("→ {line}");
     }
 
-    // Chunked by the same code the robot uses. btleplug does not expose the negotiated MTU, so
-    // 20 bytes — the floor every BLE link guarantees — is the safe assumption. Slower than
-    // necessary on a good link, and correct on every link.
-    for chunk in framing::chunks(&line, 20) {
-        peripheral
-            .write(&request, &chunk, WriteType::WithoutResponse)
-            .await?;
+    send_line(&peripheral, &request, &mut secure, &line).await?;
+
+    if let Command::NfcFlash { timeout, .. } | Command::NfcRead { timeout } = &cli.command {
+        eprintln!(
+            "Touch a tag to the duck's head (waiting {} s)…",
+            (*timeout).clamp(1, duck_ipc_proto::NfcWriteParams::MAX_TIMEOUT_S)
+        );
     }
 
     // `for_replies`, not `new`: this is the client end, and the robot's answers are bounded by
@@ -1792,21 +2484,66 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // because a robot sending progress is a robot that is working. See `REPLY_TIMEOUT`.
     let mut deadline = tokio::time::Instant::now() + timeout;
 
+    // A join takes up to a minute and answers once, at the end. Asking `net.status` alongside it
+    // turns that minute into steps; `btd` serves the two on separate connections to `configd`, so
+    // the poll is answered while the join is still waiting on NetworkManager.
+    let polls_join = matches!(cli.command, Command::Wifi(Wifi::Connect { .. }));
+    let mut next_poll = tokio::time::Instant::now() + JOIN_POLL;
+    let mut last_join_line: Option<String> = None;
+
     loop {
-        let notification = match next_chunk(&peripheral, &mut notifications, deadline).await {
+        let wake = if polls_join {
+            deadline.min(next_poll)
+        } else {
+            deadline
+        };
+        let notification = match next_chunk(&peripheral, &mut notifications, wake).await {
             Waited::Chunk(notification) => notification,
             Waited::Dropped => return Err(dropped(&cli.command).into()),
+            Waited::Silent if tokio::time::Instant::now() < deadline => {
+                let poll = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": JOIN_POLL_ID,
+                    "method": "net.status",
+                    "params": {},
+                });
+                send_line(&peripheral, &request, &mut secure, &poll.to_string()).await?;
+                next_poll = tokio::time::Instant::now() + JOIN_POLL;
+                continue;
+            }
             Waited::Silent => return Err(silence(timeout).into()),
         };
-        deadline = tokio::time::Instant::now() + timeout;
+        // The answers to this tool's own polls do not count as the robot getting on with the
+        // call: they would keep a join that configd never answers waiting forever. So while
+        // polling, the clock restarts per line, on lines that are not poll replies, below.
+        if !polls_join {
+            deadline = tokio::time::Instant::now() + timeout;
+        }
 
         for line in reassembler.push(&notification.value)? {
+            let line = match &mut secure {
+                Some(session) => open_line(session, &line)?,
+                None => line,
+            };
             if cli.verbose {
                 eprintln!("← {line}");
             }
             // Notifications with no `id` are a progress stream, not an answer; report them and
             // keep waiting for the response that closes the call.
             let value: serde_json::Value = serde_json::from_str(&line)?;
+
+            if polls_join {
+                if value["id"] == serde_json::json!(JOIN_POLL_ID) {
+                    let line = join_line(&value["result"]);
+                    if line.is_some() && line != last_join_line {
+                        eprintln!("· {}", line.as_deref().unwrap_or_default());
+                    }
+                    last_join_line = line;
+                    continue;
+                }
+                deadline = tokio::time::Instant::now() + timeout;
+            }
+
             let is_answer = value.get("id").is_some_and(|id| !id.is_null());
 
             if !is_answer {
@@ -1833,7 +2570,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .into());
                 }
                 return match value["result"]["ip4"].as_str().filter(|ip| !ip.is_empty()) {
-                    Some(address) => deliver(&cli.command, address),
+                    Some(address) => {
+                        remember(&name, address);
+                        deliver(&cli.command, address, &name).await
+                    }
                     None => Err(no_address(&name).into()),
                 };
             }
@@ -1871,6 +2611,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 // After the reply, and only for one that succeeded: a rename that the robot
                 // refused leaves nothing stale.
+                // A renamed robot advertises the new name, so the code is filed under it too, or
+                // the next command would find nothing and try the PIN the robot no longer serves.
+                if let (Some(code), Command::Name { name: new }) = (&held, &cli.command) {
+                    setup_code::alias(code, new);
+                }
                 if let Some(note) = target.stale_after_rename(&cli.command) {
                     eprintln!("{note}");
                 }
@@ -1881,6 +2626,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("{note}");
                 }
                 if let Some(note) = account_note(&cli.command, &value) {
+                    eprintln!("{note}");
+                }
+                if let Some(note) = os_note(&cli.command, &value) {
                     eprintln!("{note}");
                 }
                 Ok(())
@@ -2066,6 +2814,253 @@ fn silence(idle: Duration) -> String {
     )
 }
 
+/// What a PIN path that hears nothing back most likely means.
+const NO_PIN_PATH: &str = "If this robot has a setup code it refuses the PIN and closes the link \
+     instead: store the code with `duckctl setup-code add` (`duckctl ssh -- sudo robotctl system \
+     setup-code` prints it).";
+
+/// Sealing fails only on a session already closed by an earlier failure, or a line over 64 KiB.
+const SEAL_FAILED: &str = "could not encrypt the request for the robot";
+
+/// Prove this laptop holds the robot's setup code, and open the encrypted session.
+///
+/// The phone app's half of `btd/src/secure.rs`, built from the same `duck-auth` the robot answers
+/// with: `Start`, the robot's `Challenge`, `Confirm`, the robot's `Ready`. **A wrong key is a
+/// silence**, not a refusal — the robot drops the link without a word, by design, so the failure
+/// below has to say what the likely causes are rather than relay one.
+async fn secure_handshake(
+    peripheral: &Peripheral,
+    request: &Characteristic,
+    notifications: &mut (impl futures::Stream<Item = btleplug::api::ValueNotification> + Unpin),
+    code: &setup_code::SetupCode,
+    verbose: bool,
+) -> Result<duck_auth::Session, Box<dyn std::error::Error>> {
+    let refused = |what: &str| -> Box<dyn std::error::Error> {
+        format!(
+            "the robot did not accept the setup code stored for {id}: {what}. A wrong key is \
+             answered with silence, so this is almost always the key — run `sudo robotctl system \
+             setup-code` on the robot and `duckctl setup-code add` what it prints. A robot with no \
+             setup code at all wants the PIN instead: `duckctl setup-code remove {id}`.",
+            id = code.id
+        )
+        .into()
+    };
+    // `next_chunk` rather than `read_line`, so a link that goes is reported when it goes. The
+    // robot answers each handshake step in milliseconds, so the budget is short: a wrong key
+    // closes the robot's session at once, and waiting out a call-sized budget for an answer that
+    // will never come only delays saying so.
+    let receive = async |notifications: &mut _| -> Result<Frame, String> {
+        let mut reassembler = Reassembler::for_replies();
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        loop {
+            let notification = match next_chunk(peripheral, notifications, deadline).await {
+                Waited::Chunk(notification) => notification,
+                Waited::Dropped => return Err("it closed the link".to_owned()),
+                Waited::Silent => {
+                    return Err(format!("it said nothing for {HANDSHAKE_TIMEOUT:?}"));
+                }
+            };
+            let lines = reassembler
+                .push(&notification.value)
+                .map_err(|e| e.to_string())?;
+            if let Some(line) = lines.into_iter().next() {
+                return Frame::decode(&line, MAX_ROBOT_LINE)
+                    .map_err(|_| "it answered something that is not a handshake frame".to_owned());
+            }
+        }
+    };
+
+    if verbose {
+        // The key is not printed, even here: a terminal is a log too.
+        eprintln!("→ secure handshake as {} (key redacted)", code.id);
+    }
+    let (client, first) = duck_auth::ClientStart::begin(&code.key, &code.id)
+        .map_err(|_| refused("could not start"))?;
+    write_line(
+        peripheral,
+        request,
+        &Frame::Start(first)
+            .encode(MAX_CLIENT_LINE)
+            .map_err(|_| refused("could not encode"))?,
+    )
+    .await?;
+    let Frame::Challenge(challenge) = receive(notifications).await.map_err(|e| refused(&e))? else {
+        return Err(refused("the robot did not answer with a challenge"));
+    };
+    let (client, proof) = client
+        .receive(&challenge)
+        .map_err(|_| refused("the robot's challenge did not verify"))?;
+    write_line(
+        peripheral,
+        request,
+        &Frame::Confirm(proof)
+            .encode(MAX_CLIENT_LINE)
+            .map_err(|_| refused("could not encode"))?,
+    )
+    .await?;
+    let Frame::Ready(ready) = receive(notifications).await.map_err(|e| refused(&e))? else {
+        return Err(refused("the robot did not confirm"));
+    };
+    let session = client
+        .receive(&ready)
+        .map_err(|_| refused("the robot's confirmation did not verify"))?;
+    if verbose {
+        eprintln!("← secure session open");
+    }
+    Ok(session)
+}
+
+/// Send one request line, sealed into a `Data` frame when the session is secure.
+///
+/// Chunked by the same code the robot uses. btleplug does not expose the negotiated MTU, so 20
+/// bytes — the floor every BLE link guarantees — is the safe assumption. Slower than necessary on a
+/// good link, and correct on every link.
+async fn send_line(
+    peripheral: &Peripheral,
+    characteristic: &Characteristic,
+    secure: &mut Option<duck_auth::Session>,
+    line: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sealed;
+    let line = match secure {
+        Some(session) => {
+            sealed = Frame::Data(session.seal(line.as_bytes()).map_err(|_| SEAL_FAILED)?)
+                .encode(MAX_CLIENT_LINE)
+                .map_err(|_| "the request is too long to send encrypted")?;
+            sealed.as_str()
+        }
+        None => line,
+    };
+    for chunk in framing::chunks(line, 20) {
+        peripheral
+            .write(characteristic, &chunk, WriteType::WithoutResponse)
+            .await?;
+    }
+    Ok(())
+}
+
+/// How far a join has got, from a `net.status` result, as a line for a person — or `None` when
+/// no join is in flight, or the robot's `configd` predates `joining` (API v57).
+fn join_line(status: &serde_json::Value) -> Option<String> {
+    use duck_ipc_proto as proto;
+    let joining: proto::Joining = serde_json::from_value(status.get("joining")?.clone()).ok()?;
+    let step = match joining.step {
+        proto::JoinStep::Scanning => "looking for the network",
+        proto::JoinStep::Associating => "associating",
+        proto::JoinStep::Authenticating => "checking the passphrase",
+        proto::JoinStep::KeyRejected => "passphrase rejected",
+        proto::JoinStep::Addressing => "waiting for an address",
+    };
+    Some(format!("joining {}: {step}", joining.ssid))
+}
+
+/// One line from a secure robot, decrypted: every line it sends is a `Data` frame.
+fn open_line(
+    session: &mut duck_auth::Session,
+    line: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let Frame::Data(ciphertext) = Frame::decode(line, MAX_ROBOT_LINE)
+        .map_err(|_| "the robot sent a line that is not an encrypted frame")?
+    else {
+        return Err("the robot sent a handshake frame inside the session".into());
+    };
+    let plain = session.open(&ciphertext).map_err(
+        |_| "a reply from the robot did not decrypt — the session is no longer trustworthy",
+    )?;
+    Ok(String::from_utf8(plain)?)
+}
+
+/// `setup-code add` with a person at the keyboard: scan the label's QR, or paste the code.
+///
+/// Scanning is the default, since the label is what a new robot comes with. A scan that cannot
+/// happen — no camera, access refused, Esc — falls through to the paste prompt rather than ending
+/// the command, so the other way in is one step away. A code pasted at the first question is taken
+/// as it is, for whoever has it on the clipboard already.
+fn ask_setup_code() -> Result<setup_code::SetupCode, Box<dyn std::error::Error>> {
+    eprint!(
+        "Scan the QR on the robot's label with this computer's camera [S], or paste the code [p]? "
+    );
+    let answer = read_answer()?;
+    if answer.contains("md1:") {
+        return Ok(setup_code::SetupCode::parse(&answer)?);
+    }
+    if !answer.eq_ignore_ascii_case("p") {
+        // `block_in_place` because the camera blocks between frames, and this is on the runtime.
+        match tokio::task::block_in_place(qr_scan::scan) {
+            Ok(code) => {
+                eprintln!("read the setup code for {} from its QR", code.id);
+                return Ok(code);
+            }
+            Err(why) => eprintln!("{why}"),
+        }
+    }
+    eprintln!("Paste the setup code (md1:<robot id>:<key>, or the QR's text) and press Enter:");
+    Ok(setup_code::SetupCode::parse(&read_answer()?)?)
+}
+
+/// One line from the person, trimmed. End of input is an answer nobody gave, so it ends the command.
+fn read_answer() -> Result<String, Box<dyn std::error::Error>> {
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        return Err("no answer — nothing stored".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+/// `duckctl setup-code …`: the file of codes, and nothing on the radio.
+fn setup_code_command(
+    action: &SetupCodeCmd,
+    target: &Target,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        SetupCodeCmd::Add => {
+            use std::io::IsTerminal as _;
+            let code = if std::io::stdin().is_terminal() {
+                ask_setup_code()?
+            } else {
+                let mut text = String::new();
+                std::io::stdin().read_line(&mut text)?;
+                setup_code::SetupCode::parse(&text)?
+            };
+            let mut names = vec![code.id.as_str()];
+            if let Some(wanted) = target.wanted().filter(|wanted| *wanted != code.id) {
+                names.push(wanted);
+            }
+            let path = setup_code::write(&setup_code::with(&setup_code::read(), &code, &names))?;
+            eprintln!(
+                "stored the setup code for {} under {} in {}",
+                code.id,
+                names.join(", "),
+                path.display()
+            );
+            Ok(())
+        }
+        SetupCodeCmd::List => {
+            let entries = setup_code::entries(&setup_code::read());
+            if entries.is_empty() {
+                eprintln!("no setup codes stored — `duckctl setup-code add` stores one");
+            }
+            for (name, code) in entries {
+                if name == code.id {
+                    println!("{name}");
+                } else {
+                    println!("{name} ({})", code.id);
+                }
+            }
+            Ok(())
+        }
+        SetupCodeCmd::Remove { name } => {
+            let (left, removed) = setup_code::without(&setup_code::read(), name);
+            if removed == 0 {
+                return Err(format!("no setup code stored for {name:?}").into());
+            }
+            setup_code::write(&left)?;
+            eprintln!("forgot {name}'s setup code ({removed} name(s))");
+            Ok(())
+        }
+    }
+}
+
 /// Write one NDJSON line, chunked.
 ///
 /// Chunked by the same code the robot uses. btleplug does not expose the negotiated MTU, so 20
@@ -2199,20 +3194,36 @@ fn request_line(command: &Command) -> Result<(String, Duration), Box<dyn std::er
         // `scan` returns from `run` as soon as the discovery loop ends, so it never reaches a
         // request: there is no method to send, and connecting is the thing it exists not to do.
         Command::Scan => unreachable!("scan returns before anything connects"),
+        Command::SetupCode(_) => unreachable!("setup-code returns before anything connects"),
+        Command::Report { .. } => {
+            unreachable!("report makes its own calls and returns before this")
+        }
         Command::Status => ("update.status", serde_json::json!({}), REPLY_TIMEOUT),
         // The fallback, reached only when no advertisement carried an address. `net.status` is what
         // the advertisement is made of — `btd` re-reads it every five seconds — so this asks the
         // same question over a connection that costs a bond and a PIN.
-        Command::Ip | Command::Open { .. } | Command::Ssh { .. } | Command::Scp { .. } => {
-            ("net.status", serde_json::json!({}), REPLY_TIMEOUT)
-        }
+        Command::Ip
+        | Command::Open { .. }
+        | Command::Record { .. }
+        | Command::Ssh { .. }
+        | Command::Scp { .. }
+        | Command::UdpPad { .. } => ("net.status", serde_json::json!({}), REPLY_TIMEOUT),
         Command::Version => (
             "hello",
             serde_json::json!({ "api_version": duck_ipc_proto::API_VERSION }),
             REPLY_TIMEOUT,
         ),
         Command::Update(update) => return update_request_line(update),
+        Command::Os(os) => return os_request_line(os),
         Command::Info => ("system.info", serde_json::json!({}), REPLY_TIMEOUT),
+        Command::Quack => (
+            proto::method::ROBOT_SOUND,
+            serde_json::to_value(proto::SoundParams {
+                tag: proto::SoundTag::Chirp,
+                hold: None,
+            })?,
+            REPLY_TIMEOUT,
+        ),
         // A journal read is a `journalctl` spawn on the robot plus a reply several times larger
         // than any other, chunked at 20 bytes a notification — seconds rather than milliseconds,
         // so it gets the slow budget for the same reason `wifi scan` does.
@@ -2226,6 +3237,27 @@ fn request_line(command: &Command) -> Result<(String, Duration), Box<dyn std::er
             SLOW_REPLY_TIMEOUT,
         ),
         Command::Health => ("robot.health", serde_json::json!({}), REPLY_TIMEOUT),
+        // The robot answers once a tag is written (or read) or its own wait runs out, so this waits that
+        // long and the ordinary budget on top.
+        Command::NfcFlash { text, timeout } => {
+            let params = proto::NfcWriteParams {
+                text: text.clone(),
+                timeout_s: Some(*timeout),
+            };
+            let wait = params.timeout() + REPLY_TIMEOUT;
+            (
+                proto::method::NFC_WRITE,
+                serde_json::to_value(params)?,
+                wait,
+            )
+        }
+        Command::NfcRead { timeout } => {
+            let params = proto::NfcReadParams {
+                timeout_s: Some(*timeout),
+            };
+            let wait = params.timeout() + REPLY_TIMEOUT;
+            (proto::method::NFC_READ, serde_json::to_value(params)?, wait)
+        }
         Command::Name { name } => (
             "system.setName",
             serde_json::json!({ "name": name }),
@@ -2411,6 +3443,37 @@ fn request_line(command: &Command) -> Result<(String, Duration), Box<dyn std::er
         "method": method,
         "params": params,
     });
+    Ok((serde_json::to_string(&request)?, timeout))
+}
+
+/// The `os` commands, from `duck_ipc_proto`'s types for `update_request_line`'s reason.
+fn os_request_line(os: &Os) -> Result<(String, Duration), Box<dyn std::error::Error>> {
+    use duck_ipc_proto as proto;
+
+    let (call, timeout) = match os {
+        Os::Status => (proto::Call::OsStatus, REPLY_TIMEOUT),
+        // Two downloads from the channel.
+        Os::Check => (proto::Call::OsCheck, SLOW_REPLY_TIMEOUT),
+        // The robot answers once the download is under way, which takes the channel's two small
+        // fetches first — seconds, or half a minute on a slow mirror.
+        Os::Apply {
+            build,
+            interrupt_sessions,
+        } => (
+            proto::Call::OsApply(proto::OsApplyParams {
+                build: build.clone(),
+                interrupt_sessions: *interrupt_sessions,
+            }),
+            SLOW_REPLY_TIMEOUT,
+        ),
+        Os::Switch { interrupt_sessions } => (
+            proto::Call::OsSwitch(proto::OsSwitchParams {
+                interrupt_sessions: *interrupt_sessions,
+            }),
+            SLOW_REPLY_TIMEOUT,
+        ),
+    };
+    let request = proto::Request::call(proto::Id::Number(1), &call);
     Ok((serde_json::to_string(&request)?, timeout))
 }
 
@@ -2605,8 +3668,23 @@ fn limp_note(command: &Command, reply: &serde_json::Value) -> Option<&'static st
     }
     // Only when `robotd` took it. A refusal prints as JSON above and leaves the robot as it was.
     reply["result"]["accepted"].as_bool()?.then_some(
-        "note: torque is off on every joint while the servos come back — hold the robot, or have          it down. It stays limp until something stands it up: press Start on the pad, or          `duckctl call robot.init`.",
+        "note: torque is off on every joint while the servos come back — hold the robot, or have \
+         it down. It stays limp until something stands it up: press Start on the pad, or \
+         `duckctl call robot.init`.",
     )
+}
+
+/// What happens after `os apply` or `os switch` answered: a reboot this tool will not see.
+fn os_note(command: &Command, reply: &serde_json::Value) -> Option<String> {
+    if !matches!(command, Command::Os(Os::Apply { .. } | Os::Switch { .. })) {
+        return None;
+    }
+    let phase = reply["result"]["phase"].as_str()?;
+    Some(format!(
+        "note: the robot is {phase}. It reboots by itself once the new OS is installed, and is \
+         gone for a minute or so — that is the update working. `duckctl os status` follows it; \
+         after the reboot, `last_result` says whether the new slot came up or it went back."
+    ))
 }
 
 fn restart_note(command: &Command, reply: &serde_json::Value) -> Option<&'static str> {
@@ -2627,7 +3705,7 @@ fn restart_note(command: &Command, reply: &serde_json::Value) -> Option<&'static
     }
     // Only when something actually moved. `already_current` and `dry_run_passed` restart nothing.
     match reply["result"]["outcome"].as_str()? {
-        "applied" | "rolled_back" => Some(
+        "applied" | "rolled_back" | "stuck" => Some(
             "note: the robot restarts its daemons now, and `btd` about five seconds after this \
              reply — so this connection drops. That is the update working. Reconnect and run \
              `duckctl update status`: `last_attempt` carries the outcome of what just ran.",
@@ -2640,11 +3718,97 @@ fn restart_note(command: &Command, reply: &serde_json::Value) -> Option<&'static
 mod tests {
     use super::*;
 
+    /// Without a name the last robot reached wins; with one, that robot's line, matched the way a
+    /// scan matches it — so `DUCK_ROBOT=duck-c51b` finds the line macOS wrote as a composite.
+    #[test]
+    fn recall_picks_the_last_robot_or_the_named_one() {
+        let contents = "192.168.1.42 radxa-zero3 [duck-c51b]\n10.0.0.7 duck-ffff\n";
+        let last = (
+            Ipv4Addr::new(192, 168, 1, 42),
+            "radxa-zero3 [duck-c51b]".to_owned(),
+        );
+        assert_eq!(recall(contents, None), Some(last.clone()));
+        assert_eq!(recall(contents, Some("duck-c51b")), Some(last));
+        assert_eq!(
+            recall(contents, Some("duck-ffff")),
+            Some((Ipv4Addr::new(10, 0, 0, 7), "duck-ffff".to_owned()))
+        );
+        assert_eq!(recall(contents, Some("duck-0000")), None);
+        assert_eq!(
+            recall("garbage\n", None),
+            None,
+            "an unreadable line is skipped"
+        );
+    }
+
+    /// A robot that moved has one line, at the top, with its new address.
+    #[test]
+    fn remembering_moves_the_robot_to_the_top() {
+        let before = "10.0.0.7 duck-ffff\n192.168.1.42 duck-c51b\n";
+        assert_eq!(
+            remembered(before, "duck-c51b", "192.168.1.50"),
+            "192.168.1.50 duck-c51b\n10.0.0.7 duck-ffff\n"
+        );
+        assert_eq!(
+            remembered("", "duck-c51b", "1.2.3.4"),
+            "1.2.3.4 duck-c51b\n"
+        );
+    }
+
     /// The ordinary case, and the only one on Linux: one name, reported as it was advertised.
     #[test]
     fn a_single_name_answers_to_itself() {
         assert!(answers_to("duck-c51b", "duck-c51b"));
         assert!(!answers_to("duck-c51b", "duck-ffff"));
+    }
+
+    /// The name on a renamed robot's label finds it, through the first name its twin carries.
+    #[test]
+    fn the_name_on_the_label_finds_the_renamed_robot() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        let born = pairs(&[("duck-7bf7", "First!"), ("duck-511a", "duck-511a")]);
+        assert_eq!(renamed_from(&born, "duck-7bf7").as_deref(), Some("First!"));
+        // Never renamed: the name already answers, and there is nothing to translate.
+        assert_eq!(renamed_from(&born, "duck-511a"), None);
+        assert_eq!(renamed_from(&born, "duck-0000"), None);
+        // The macOS composite and the plain name are one robot.
+        let mac = pairs(&[
+            ("duck-7bf7", "radxa-zero3 [First!]"),
+            ("duck-7bf7", "First!"),
+        ]);
+        assert_eq!(renamed_from(&mac, "duck-7bf7").as_deref(), Some("First!"));
+        // Two robots claiming one first name: nothing to prefer.
+        let two = pairs(&[("duck-7bf7", "First!"), ("duck-7bf7", "Second")]);
+        assert_eq!(renamed_from(&two, "duck-7bf7"), None);
+    }
+
+    /// A scan for a name nothing answers to waits for each robot's twin, which carries its first name.
+    #[test]
+    fn a_scan_waits_for_first_names_by_robot_not_by_device() {
+        let born = vec![("duck-7bf7".to_owned(), "First!".to_owned())];
+        assert!(!first_name_pending(["First!"], &born));
+        // Linux: the legacy advertisement is a device of its own and never carries it.
+        assert!(!first_name_pending(["First!", "First!"], &born));
+        // macOS: the composite name is the same robot.
+        assert!(!first_name_pending(["radxa-zero3 [First!]"], &born));
+        assert!(first_name_pending(["First!", "arena-04"], &born));
+        assert!(first_name_pending(["arena-04"], &[]));
+        assert!(!first_name_pending([], &[]));
+    }
+
+    /// Nothing answered to a name in a setup code held here: say it is the label's, and what to do.
+    #[test]
+    fn a_label_name_nothing_answers_to_is_explained() {
+        let code =
+            setup_code::SetupCode::parse(&format!("md1:duck-7bf7:{}", "ab".repeat(32))).unwrap();
+        let file = setup_code::with("", &code, &["duck-7bf7"]);
+        let hint = first_name_hint(&file, "duck-7bf7").unwrap();
+        assert!(hint.contains("setup-code add"), "{hint}");
+        assert_eq!(first_name_hint(&file, "duck-0000"), None);
     }
 
     /// The case that made `--name` unusable: the exact string a person types is *neither* of the
@@ -2733,6 +3897,26 @@ mod tests {
             one_per_robot(found),
             vec![("extended", "duck-c51b".to_owned())]
         );
+    }
+
+    /// macOS can report one robot as its twin alone and as a device it merged both into: one
+    /// candidate, when they broadcast the same address — and only then.
+    #[test]
+    fn a_twin_seen_twice_on_one_address_is_one_candidate() {
+        let here = Address::At(Ipv4Addr::new(192, 168, 10, 137));
+        let found = vec![
+            ("twin", "arena-04".to_owned(), here, true),
+            ("merged", "arena-04".to_owned(), here, true),
+            ("legacy", "arena-04".to_owned(), here, false),
+        ];
+        assert_eq!(one_per_robot(found), vec![("twin", "arena-04".to_owned())]);
+        for nowhere in [Address::Unsaid, Address::Unassigned] {
+            let found = vec![
+                ("a", "radxa-zero3".to_owned(), nowhere, true),
+                ("b", "radxa-zero3".to_owned(), nowhere, true),
+            ];
+            assert_eq!(one_per_robot(found).len(), 2, "{nowhere:?}");
+        }
     }
 
     /// Two robots under one name stay two, so `choose` still refuses them — a shared name is not a
@@ -3055,18 +4239,22 @@ mod tests {
     fn a_listing_marks_the_robot_the_default_names() {
         let target = Target::new(None, Some("duck-c51b".to_owned()));
 
-        assert!(target.marks(Some("duck-c51b")));
+        assert!(target.marks(Some("duck-c51b"), None));
         assert!(
-            target.marks(Some("radxa-zero3 [duck-c51b]")),
+            target.marks(Some("radxa-zero3 [duck-c51b]"), None),
             "the macOS pair"
         );
-        assert!(!target.marks(Some("duck-ffff")));
+        assert!(!target.marks(Some("duck-ffff"), None));
         assert!(
-            !target.marks(None),
+            target.marks(Some("First!"), Some("duck-c51b")),
+            "renamed, and the twin carried the first name"
+        );
+        assert!(
+            !target.marks(None, None),
             "an unnamed device is not the named one"
         );
         assert!(
-            !Target::new(None, None).marks(Some("duck-c51b")),
+            !Target::new(None, None).marks(Some("duck-c51b"), Some("duck-c51b")),
             "with no default there is nothing to mark"
         );
     }
@@ -3083,21 +4271,6 @@ mod tests {
             },
             duck,
         )
-    }
-
-    /// The whole point of the change: a listing says where to reach the robot, with no connection.
-    /// The one thing `open` adds over `ip`, and the reason it is a command rather than a documented
-    /// `open "http://$(duckctl ip):8080"`: the port has one home.
-    #[test]
-    fn the_console_url_is_the_address_and_the_port() {
-        assert_eq!(
-            console_url("192.168.1.42", 8080),
-            "http://192.168.1.42:8080/"
-        );
-        assert_eq!(
-            console_url("192.168.1.42", 9000),
-            "http://192.168.1.42:9000/"
-        );
     }
 
     /// `ip` picks a robot the same way every other command does. Two robots on one bench, one of
@@ -3129,27 +4302,51 @@ mod tests {
         assert!(message.contains("wifi connect"));
     }
 
-    /// `--print` and `--port` are the two things `open` takes, and neither is positional.
+    /// `--print` is the one thing `open` takes. `--port` is gone: the robot's console port is not
+    /// reachable from a LAN any more, and the local bridge picks its own.
     #[test]
-    fn open_takes_a_port_and_can_print_instead() {
-        let cli = Cli::try_parse_from(["duckctl", "open", "--print", "--port", "9000"])
-            .expect("open --print --port parses");
-        assert!(matches!(
-            cli.command,
-            Command::Open {
-                print: true,
-                port: 9000
-            }
-        ));
-
+    fn open_can_print_instead() {
+        let cli = Cli::try_parse_from(["duckctl", "open", "--print"]).expect("open --print parses");
+        assert!(matches!(cli.command, Command::Open { print: true }));
         let cli = Cli::try_parse_from(["duckctl", "open"]).expect("open parses on its own");
-        assert!(matches!(
-            cli.command,
-            Command::Open {
-                print: false,
-                port: 8080
-            }
-        ));
+        assert!(matches!(cli.command, Command::Open { print: false }));
+        assert!(Cli::try_parse_from(["duckctl", "open", "--port", "9000"]).is_err());
+    }
+
+    /// `record` takes the file, and the audio flags are refused alongside `--no-audio`, which has
+    /// no microphone for them to configure. A negative `--av-offset` is a value, not a flag.
+    #[test]
+    fn record_parses_its_file_and_audio_flags() {
+        let cli = Cli::try_parse_from(["duckctl", "record", "clip.mp4", "--av-offset", "-120"])
+            .expect("record parses");
+        let Command::Record {
+            path,
+            no_audio,
+            audio_device,
+            av_offset,
+            duration,
+            ..
+        } = &cli.command
+        else {
+            panic!("not a record command");
+        };
+        assert_eq!(path, std::path::Path::new("clip.mp4"));
+        assert!(!no_audio);
+        assert_eq!(audio_device, "default");
+        assert_eq!(*av_offset, -120);
+        assert_eq!(*duration, None);
+        assert!(
+            Cli::try_parse_from([
+                "duckctl",
+                "record",
+                "c.mkv",
+                "--no-audio",
+                "--user",
+                "pierre"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["duckctl", "record", "c.mkv", "--duration", "0"]).is_err());
     }
 
     /// `ssh` takes a user and a trailing command, and the user falls back the documented way: the
@@ -3510,12 +4707,32 @@ mod tests {
         let note = limp_note(&cli.command, &accepted).expect("a note");
         assert!(note.contains("torque is off"), "{note}");
         assert!(note.contains("robot.init"), "{note}");
+        assert!(
+            !note.contains("  "),
+            "a line break leaked its indent: {note}"
+        );
 
         let refused = serde_json::json!({ "error": { "code": 14, "message": "no" } });
         assert_eq!(limp_note(&cli.command, &refused), None);
 
         let health = Cli::try_parse_from(["duckctl", "health"]).expect("parses");
         assert_eq!(limp_note(&health.command, &accepted), None);
+    }
+
+    /// `os apply` answers mid-download; the reboot that follows is the update, not a fault.
+    #[test]
+    fn an_os_apply_says_the_robot_will_reboot() {
+        let cli = Cli::try_parse_from(["duckctl", "os", "apply"]).expect("parses");
+        let reply = serde_json::json!({ "result": { "phase": "downloading" } });
+        let note = os_note(&cli.command, &reply).expect("a note");
+        assert!(note.contains("the robot is downloading"), "{note}");
+        assert!(
+            !note.contains("  "),
+            "a line break leaked its indent: {note}"
+        );
+
+        let status = Cli::try_parse_from(["duckctl", "os", "status"]).expect("parses");
+        assert_eq!(os_note(&status.command, &reply), None);
     }
 
     /// **A load homes the robot before it answers**, so it gets the budget a slow call gets.
@@ -3614,6 +4831,33 @@ mod tests {
         }
     }
 
+    /// Each `os` command reaches its own method, and `apply` sends only what was given.
+    #[test]
+    fn every_os_command_asks_for_its_own_method() {
+        for (args, method, params) in [
+            (vec!["status"], "os.status", "{}"),
+            (vec!["check"], "os.check", "{}"),
+            (vec!["apply"], "os.apply", r#"{"interrupt_sessions":false}"#),
+            (
+                vec!["apply", "--build", "20261028093000"],
+                "os.apply",
+                r#"{"build":"20261028093000","interrupt_sessions":false}"#,
+            ),
+            (
+                vec!["switch", "--interrupt-sessions"],
+                "os.switch",
+                r#"{"interrupt_sessions":true}"#,
+            ),
+        ] {
+            let mut argv = vec!["duckctl", "os"];
+            argv.extend_from_slice(&args);
+            let cli = Cli::try_parse_from(argv).expect("parses");
+            let (line, _) = request_line(&cli.command).expect("a request");
+            assert!(line.contains(&format!(r#""method":"{method}""#)), "{line}");
+            assert!(line.contains(&format!(r#""params":{params}"#)), "{line}");
+        }
+    }
+
     /// `select` sends the version as a version, and defaults the component like the rest.
     #[test]
     fn select_names_a_version_and_defaults_the_component() {
@@ -3650,6 +4894,29 @@ mod tests {
     ///
     /// The phase is always there; the percent only during a download, and the detail rarely. A
     /// `None` percent must not print as `null%`, which is what a naive format would do.
+    /// Printed only when it changes, so the line must not carry the elapsed time — or every poll
+    /// would print.
+    #[test]
+    fn a_join_prints_its_step_and_nothing_without_one() {
+        let status = serde_json::json!({
+            "state": "connecting",
+            "joining": {
+                "ssid": "Pollen",
+                "step": "authenticating",
+                "elapsed_seconds": 7,
+                "timeout_seconds": 55,
+            },
+        });
+        assert_eq!(
+            join_line(&status).as_deref(),
+            Some("joining Pollen: checking the passphrase")
+        );
+        assert_eq!(
+            join_line(&serde_json::json!({ "state": "connected" })),
+            None
+        );
+    }
+
     #[test]
     fn progress_prints_as_a_line() {
         let full = serde_json::json!({

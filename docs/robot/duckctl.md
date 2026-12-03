@@ -14,7 +14,52 @@ below.
 
 ## Getting it
 
-Run it from a clone of this repo:
+On any machine with [`uv`](https://docs.astral.sh/uv/) — Linux, macOS or Windows:
+
+```bash
+uvx duckctl --name <robot-name> info
+```
+
+That runs the latest release, downloaded once and cached; nothing is compiled. To have a plain
+`duckctl` on the PATH instead, `uv tool install duckctl` (`uv tool upgrade duckctl` to move it on).
+It is the build of the latest `daemon-v*` release, so it can be behind `main`;
+[`ci-setup.md`](../project/ci-setup.md#duckctl-on-pypi) has how it is published.
+
+With Homebrew, on macOS or Linux:
+
+```bash
+brew install pierre-rouanet/tools/duckctl
+```
+
+`brew upgrade duckctl` moves it to each new release.
+
+For what a branch last built — `main` included — on Linux or macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pollen-robotics/microduck/main/scripts/install-duckctl.sh | sh
+```
+
+It installs what `main` last built to `~/.local/bin`. For another branch's build, name it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pollen-robotics/microduck/main/scripts/install-duckctl.sh | sh -s -- udp-pad
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://github.com/pollen-robotics/microduck/releases/download/daemon-dev-main/duckctl-windows-x86_64.zip -OutFile duckctl.zip
+```
+
+```powershell
+Expand-Archive duckctl.zip -DestinationPath .
+```
+
+Every branch push publishes these builds on the `daemon-dev-<branch>` prerelease, beside the daemon. A macOS binary
+downloaded in a browser rather than with the script is quarantined; clear it with
+`xattr -d com.apple.quarantine duckctl`.
+
+With a Rust toolchain, run it from a clone of this repo:
 
 ```bash
 cargo run -q -p duckctl -- --name <robot-name> info
@@ -25,6 +70,14 @@ Or install it once, at the cost of a snapshot that no longer follows the branch:
 ```bash
 cargo install --path duckctl
 ```
+
+Without a clone, the same from GitHub — `main`, or add `--branch <name>` for another:
+
+```bash
+cargo install --locked --git https://github.com/pollen-robotics/microduck duckctl
+```
+
+Building needs no system headers: libdbus is compiled in. Then:
 
 ```bash
 duckctl --name <robot-name> info
@@ -89,6 +142,21 @@ the exit status are ssh's own. The account is `--user`, else `DUCK_BOARD_USER` f
 — the variable [`dev-push.sh`](dev-push.md) reads, so a laptop set up for pushing is set up for this
 — else `microduck`. Words after `--` run on the robot instead of opening a shell.
 
+A shipping image answers ssh only on the head's USB-C link (`microduck@192.168.42.1`), never on
+wifi (microduck_yocto#110), so over wifi `duckctl ssh` stops with "refused ssh" before ssh would.
+That is deliberate, and there is no way to change it from Bluetooth: a shell on wifi takes hands
+on the robot. Holding the face button for 5 s (a pin through the hole) opens it for 30 minutes, with a honk,
+and the network LED blinks blue while it is open; holding again restarts the 30 minutes. Over the
+USB link, `sudo touch /run/microduck-ssh-wifi` opens it until the next reboot. Either way a reboot
+closes it, and sessions already open outlive the 30 minutes. Or flash the dev image, which keeps
+ssh open on wifi.
+
+`ssh` and `scp` remember where they last found each robot, in `~/.cache/duckctl/addresses`
+(`$XDG_CACHE_HOME` if set), and try that address first: if something answers on port 22 within a
+second, the scan is skipped. If nothing does — the robot moved, is off, or the laptop is on another
+network — it scans as before and remembers the new address. A lease handed to another machine shows
+up as ssh's host-key warning; `duckctl ip` always scans, and refreshes the file as it does.
+
 Files go the same way:
 
 ```bash
@@ -125,6 +193,12 @@ A robot that has never been renamed calls itself `duck-` plus four characters de
 serial, so `duck-c51b`. Either half of a robot reported under two names at once — macOS shows
 `radxa-zero3 [duck-c51b]` — works as `--name`.
 
+That first name is the one on the robot's label, and it keeps working as `--name` after a rename:
+`scan` lists the robot as `First! … first name duck-7bf7`, and `--name duck-7bf7` reaches it. The
+robot needs a daemon newer than 0.23.1 for this. A Mac can take up to 10 seconds to hear it, so if
+`scan` shows no `first name` on a renamed robot, scan again; if it still shows none, use the name it
+advertises.
+
 A robot that scanned as `duck-c51b` and then, after one connection, only as `radxa-zero3` is on a
 release that gave its name to the advertisement but not to the adapter, and the client cached the
 adapter's. Update the robot. That does not clear what the client already cached, so clear it too:
@@ -153,12 +227,13 @@ The robot serves a page that streams its camera and drives it:
 duckctl open
 ```
 
-Finds the robot, then opens `http://<address>:8080/` in a browser. `--print` gives the URL instead,
-for a machine with no browser or for a script; `--port` for a robot started with a non-default
-`mediad --web-port`.
-
-Nothing to install and nothing to serve — `mediad` embeds the page, so a robot running that daemon
-is a robot with a console.
+Finds the robot, then runs a small bridge on this machine and opens it in a browser; Ctrl-C closes
+it. `--print` gives the URL instead of opening a browser. It needs the robot's setup code
+(`duckctl setup-code add`), because since daemon 0.19 the robot serves its console on its own
+loopback and the LAN reaches it only through the authenticated media gateway. The page is this
+duckctl's copy, so keep duckctl current. Why it works this way, and what the bridge checks before
+it lets a browser through:
+[`webrtc-console.md` §2.2](../design/webrtc-console.md#22-duckctl-open).
 
 What is on it: the camera with the link's bitrate, frame rate, loss and round trip beside it; two
 pads and the keys `W`/`A`/`S`/`D` and `Q`/`E` to drive, at a gamepad's 0.3 m/s and 1.5 rad/s; a drag
@@ -181,6 +256,46 @@ The camera and the drive controls are on WebRTC and nothing else, so a robot wit
 has no console. Join it to one over the radio first — `duckctl wifi connect` below needs no network
 of its own.
 
+## Recording video and sound
+
+```bash
+duckctl record clip.mp4
+```
+
+Ctrl-C stops it, and the file is written. To stop after a set time:
+
+```bash
+duckctl record clip.mp4 --duration 30
+```
+
+`.mp4` plays anywhere, QuickTime included. `.mkv` is the same recording with Opus audio. While it
+runs, the recording is in `clip.mp4.part.mkv`, which plays as it stands if anything goes wrong
+before the end.
+
+It needs the setup code, like `open`, and GStreamer on this machine:
+
+```bash
+brew install gstreamer
+```
+
+On Linux, GStreamer's `-good`, `-bad` and `libav` plugins, and gst-plugins-rs's `webrtc` plugin
+for `webrtcsrc`, which not every distribution packages. `duckctl record` names whatever is missing
+before it looks for the robot.
+
+The sound is read over ssh, so it also needs the ssh access `duckctl ssh` needs. Without it,
+record the picture alone:
+
+```bash
+duckctl record clip.mp4 --no-audio
+```
+
+`--audio-device` picks another ALSA capture device than `default`, which is the face microphone
+on a beta board. If the sound is out of step with the picture, `--av-offset 120` moves it 120 ms
+later and `--av-offset -120` earlier.
+
+How the two tracks get there and are lined up:
+[`record.rs`](../../duckctl/src/record.rs)'s module comment.
+
 ## Always the same robot
 
 Put the name in the environment instead of on every command line:
@@ -200,6 +315,45 @@ duckctl info
 ```bash
 export DUCK_PIN=418299
 ```
+
+### A robot with a setup code
+
+A robot with a setup code — `sudo robotctl system setup-code` on it prints one — is in secure mode:
+it refuses the PIN and serves only a client that proves the code's key, in the handshake
+[`btd/src/secure.rs`](../../btd/src/secure.rs) answers. Store the code once and every command finds
+it by the robot's name:
+
+```bash
+duckctl setup-code add                           # scan the label's QR with the camera, or paste
+duckctl ssh -- sudo robotctl system setup-code   # prints md1:<robot id>:<key>, and the QR
+```
+
+`add` asks whether to scan or paste, and Enter scans: the camera shows in the terminal and the first
+setup-code QR it sees is stored — the one on the robot's label, or the one `robotctl system
+setup-code` draws. Esc, or a computer with no camera, falls back to pasting; a code pasted at the
+first question is taken as it is. Piped, `add` reads the code on stdin and asks nothing, so the key
+stays out of any command line or shell history either way. While scanning, `c` moves to the next
+camera when there is more than one. On macOS the first scan asks for camera access for the
+terminal app, and a refusal stays refused until it is allowed in System Settings › Privacy &
+Security › Camera.
+
+`duckctl ssh` needs no code, since the address comes from the advertisement — so a robot already on
+a network is where to copy it from. The text under the QR works too, label serial and all.
+
+The code is stored under the robot's first name, the one on its label. A renamed robot is still
+found by that name, and the code is filed under its new name the first time a scan sees it — on
+a daemon newer than 0.23.1. On an older robot, file the code under its new name yourself:
+
+```bash
+duckctl --name 'First!' setup-code add
+```
+
+`setup-code list` shows what is held and `setup-code remove <name>` forgets one. The file is
+`~/.config/duckctl/setup-codes`, mode `0600`, and it is a credential: whoever copies it can talk to
+the robot.
+
+A wrong key is a silence, not a refusal — the robot drops the link — so a stale code shows up as a
+failed handshake that names both causes: the wrong code, or a robot with no code at all.
 
 For one command against a different robot, `--name` still wins:
 
@@ -224,6 +378,13 @@ duckctl --name <robot-name> info
 ```
 
 Name, serial and uptime.
+
+```bash
+duckctl --name <robot-name> quack
+```
+
+The robot quacks in its own voice — every voice is generated from the serial — so the duck that
+answers is the one the name reached. A muted robot refuses and says so rather than staying silent.
 
 ```bash
 duckctl --name <robot-name> name <new-name>
@@ -259,7 +420,8 @@ duckctl --name <robot-name> wifi connect <ssid> --psk <passphrase>
 ```
 
 Omit `--psk` for an open network. Joining disconnects the robot from the network it is on, so an ssh
-session over wifi drops; that is the command working. It can take up to 45 seconds to answer.
+session over wifi drops; that is the command working. It can take up to a minute to answer, and
+prints each step on the way (`· joining <ssid>: checking the passphrase`).
 
 ```bash
 duckctl --name <robot-name> wifi forget <ssid>
@@ -348,6 +510,45 @@ ssh microduck@$(duckctl --name <robot-name> ip)
 journalctl -u robotd -f
 ```
 
+## Sending a report
+
+When a duck is not doing what it should and you want Pollen Robotics to look:
+
+```bash
+duckctl --name <robot-name> report -m "falls to the left when it walks"
+```
+
+```
+· reading its health
+· …
+· reading the robotd log
+· sending
+Sent. Quote this ID when you ask for help:
+MD-7K3Q9X
+```
+
+It reads the robot's health, services, software and wifi status, whether its Hugging Face account
+is signed in (never which account), its vet book, its policies, mode and gamepads, the log of
+every installed daemon, and `robotd`'s log from the boot before (what it said before a crash or a
+reboot), and sends them with your note to the microduck reports drop box
+([`pollen-robotics/microduck-reports`](https://huggingface.co/spaces/pollen-robotics/microduck-reports)),
+which keeps them private to the team. It is the same report the app's **Get help** sends, so the
+README there describes both. A part the robot cannot answer goes into the report as an error
+rather than stopping it.
+
+The ID is the only thing on stdout. To look before sending, or to keep a copy:
+
+```bash
+duckctl --name <robot-name> report --no-send > report.json
+```
+
+```bash
+duckctl --name <robot-name> report -m "…" --out report.json
+```
+
+The report holds the robot's name, serial, wifi network and IPv4 address. The wifi MAC, the IPv6
+address and the account name are left out.
+
 ## Updates
 
 Same words as `robotctl update`, so a command learned on the robot works here. Every one of them
@@ -433,6 +634,51 @@ duckctl --name <robot-name> update watch
 It prints where the update in flight has got to and then everything that follows. It never receives
 a reply, so it ends with Ctrl-C.
 
+## The operating system
+
+`update` above installs the daemon release. `os` installs the whole root filesystem, into the A/B
+slot the robot is not running, and every change ends in a reboot. Only a robot flashed with a
+`microduck_yocto` image has slots; any other answers error 15, "cannot be updated over the air".
+
+Which build each slot holds, what the robot's channel offers, and how an update is going:
+
+```bash
+duckctl --name <robot-name> os status
+```
+
+Ask the channel what is newest, changing nothing:
+
+```bash
+duckctl --name <robot-name> os check
+```
+
+Install the channel's newest:
+
+```bash
+duckctl --name <robot-name> os apply
+```
+
+Or a given build from `os status`'s `builds` list, older ones included:
+
+```bash
+duckctl --name <robot-name> os apply --build 20261028093000
+```
+
+`apply` answers once the download has started, not when it is done. The robot then downloads,
+installs and reboots by itself, and is gone for a minute or so. Run `os status` to follow it, and
+again after the reboot: `last_result` says whether the new OS came up, or whether the robot went
+back to the old slot because the new one did not pass its health check.
+
+Going back to the other slot as it is, with no download:
+
+```bash
+duckctl --name <robot-name> os switch
+```
+
+Both refuse while the robot is moving, or while someone is watching it remotely —
+`--interrupt-sessions` lifts the second — and while another update of either kind is running.
+[`updater-design.md`](../design/updater-design.md) §11 has the mechanism.
+
 ## The Hugging Face account
 
 ```
@@ -513,8 +759,8 @@ duckctl policy reload
 ```
 
 The robot goes to its home pose with torque on, loads, and drives again — a few seconds, and the
-timeout allows for it. A file that is not `obs[1,61] -> actions[1,14]` is refused before anything
-changes, and a load that fails anyway keeps the policy that was running.
+timeout allows for it. A file that is neither `obs[1,61] -> actions[1,14]` nor
+`obs[1,65] -> actions[1,15]` is refused before anything changes, and a load that fails anyway keeps the policy that was running.
 
 ### From the Hub
 
@@ -534,7 +780,8 @@ Install the newest official set — or `--version v1` to go back:
 duckctl policy update
 ```
 
-Download somebody else's, without running it:
+Download somebody else's, without running it. The robot refuses until
+`policy.allow_community` is `true` in `sudo robotctl configure` on it:
 
 ```bash
 duckctl policy fetch RemiFabre/microduck-flamingo-cycle
@@ -616,6 +863,39 @@ Pairing a pad is a different namespace and a different daemon — `pad.pair` and
 `configd`'s, reached with `call`. These two are `robotd`'s, because checking a skill name needs
 the list of skills.
 
+## A pad on this machine, over UDP
+
+```bash
+duckctl udp-pad
+```
+
+Sends the state of the gamepad a button is pressed on (or `--pad N`) to a duck whose
+`[netpad] enabled` is true. The address is found the way `ip` finds it, so `--name` picks the robot;
+give one instead (`duckctl udp-pad 192.168.1.42`) and no Bluetooth is involved at all. `--hz` (10 to 100, default 30) is the most it
+sends a second. One per duck drives several ducks from one laptop. The quack and the wheee play
+from this machine, in a voice of its own, while the duck only opens its mouth; `--mute` keeps this
+machine quiet and `--robot-sound-on` has the duck quack too. It is a LAN tool, and
+[`udp-pad.md`](udp-pad.md) has the setup, several ducks, the laptop's voice, and the wire format.
+
+## Writing an NFC tag
+
+```bash
+duckctl --name <robot-name> nfc-flash walk_mode
+```
+
+The duck asks for a tag with its pad-lost sound; touch a tag to its head within 20 seconds
+(`--timeout`, up to 120). It quacks when the tag took. What is written and what is refused is in
+[`nfc-tags.md`](nfc-tags.md#writing-a-tag).
+
+## Reading an NFC tag
+
+```bash
+duckctl --name <robot-name> nfc-read
+```
+
+The same wait, then the tag's UID and records as `nfc.read` answers them, as JSON. While it waits
+the tag is only read, never acted on — [`nfc-tags.md`](nfc-tags.md#reading-a-tag).
+
 ## Anything else — `call`
 
 ```bash
@@ -654,8 +934,11 @@ escaped JSON is unreadable; a refusal from it still prints as JSON. So `duckctl 
 from the robot still exits non-zero. Progress lines start with `·` and are one line each, so
 `update apply > outcome.json` leaves them on screen and keeps the outcome in the file.
 
-One command is one connection: it finds the robot, pairs if it has to, proves the PIN, asks, and
-disconnects.
+One command is one connection: it finds the robot, pairs if it has to, proves the PIN — or the
+setup code, for a robot it holds one for — asks, and disconnects. On Linux it registers a pairing agent of its own
+while it runs, consenting for that robot and refusing everything else, so a first pairing needs no
+desktop Bluetooth settings open — without one BlueZ refuses the bond (`No agent available` in
+`journalctl -u bluetooth`).
 
 Every command gives up after a period of silence rather than after a fixed total, so a slow update
 is never cut off and a robot that stops answering is reported in seconds. A link that *drops* is
@@ -702,3 +985,16 @@ sudo pkill bluetoothd
 
 Forgetting the robot in macOS Bluetooth settings does the same thing. On the robot itself,
 `journalctl -u btd -b` says whether the GATT application registered at all.
+
+**After the robot has been reflashed**, a laptop that was bonded with it before still holds its
+half of a bond the robot no longer has: connecting times out every time, though nothing else holds
+the robot. On Linux, `bluetoothctl info <mac>` shows `Paired: yes`, and
+
+```bash
+bluetoothctl remove <mac>
+```
+
+clears it; on macOS, forget the robot in Bluetooth settings. The same goes for a phone: forget the
+robot in the phone's Bluetooth settings, not only in the app. `scan` ignores a device that BlueZ
+remembers but has not heard in this scan — the cached copy of an old advertisement, with an
+address the robot may have left days ago — and `--verbose` says when it does.

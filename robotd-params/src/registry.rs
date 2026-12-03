@@ -116,6 +116,46 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Read the bus with fast sync read — needs XL330 firmware v46+",
     ),
+    entry(
+        "bus.impact_guard",
+        Kind::Bool,
+        "Impact guard on V3 and V4 servos; off = factory firmware with Current Limit only",
+    ),
+    feature(
+        "bus.battery_voltage_based_pwm_limit",
+        Kind::Bool,
+        "Cap motor PWM so the motors see ~6 V whatever the battery charge",
+    ),
+    entry(
+        "bus.impact_guard_v_min",
+        Kind::Integer,
+        "Impact guard: an impact counts only above this speed toward the goal, rad/s",
+    ),
+    entry(
+        "bus.impact_guard_brake_ms",
+        Kind::Integer,
+        "Impact guard: brake time after an impact, ms",
+    ),
+    entry(
+        "bus.impact_guard_decel",
+        Kind::Integer,
+        "Impact guard: deceleration that counts as an impact, rad/s²",
+    ),
+    entry(
+        "bus.impact_guard_i_hold_ma",
+        Kind::Integer,
+        "Impact guard: current allowed after the brake until the goal comes back, mA",
+    ),
+    entry(
+        "bus.impact_guard_v_fast",
+        Kind::Integer,
+        "Impact guard: speed where the PWM limit reaches impact_guard_pwm_fast, rad/s",
+    ),
+    entry(
+        "bus.impact_guard_pwm_fast",
+        Kind::Integer,
+        "Impact guard: PWM limit at speed, % of PWM Limit",
+    ),
     // ── [control] ────────────────────────────────────────────────────────────
     entry("control.hz", Kind::Integer, "Control loop rate"),
     entry(
@@ -148,6 +188,16 @@ pub const REGISTRY: &[Entry] = &[
         "update_gate.max_consecutive_errors",
         Kind::Integer,
         "Consecutive bus read failures before reporting unhealthy",
+    ),
+    entry(
+        "update_gate.boot_deadline_s",
+        Kind::Integer,
+        "Seconds after boot by which the boot check decides (20–300)",
+    ),
+    entry(
+        "update_gate.auto_rollback",
+        Kind::Bool,
+        "Revert a release that fails its gate or its boot, unasked — default off",
     ),
     // ── [policy] ─────────────────────────────────────────────────────────────
     feature(
@@ -234,6 +284,21 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Gain multiplier during the ground pick",
     ),
+    entry(
+        "policy.accel_vx",
+        Kind::OptionalFloat,
+        "Forward/back acceleration limit, m/s²; unset: none walking, 1.0 roller; 0 none",
+    ),
+    entry(
+        "policy.accel_vy",
+        Kind::OptionalFloat,
+        "Sideways acceleration limit, m/s²; unset or 0: none",
+    ),
+    entry(
+        "policy.accel_vyaw",
+        Kind::OptionalFloat,
+        "Yaw acceleration limit, rad/s²; unset or 0: none",
+    ),
     feature(
         "policy.voltage_adapt",
         Kind::Bool,
@@ -243,6 +308,11 @@ pub const REGISTRY: &[Entry] = &[
         "policy.nominal_voltage",
         Kind::Float,
         "Reference voltage the gains were identified at",
+    ),
+    feature(
+        "policy.allow_community",
+        Kind::Bool,
+        "Allow fetching policies from outside pollen-robotics on the Hub",
     ),
     // ── [safety] ─────────────────────────────────────────────────────────────
     entry(
@@ -296,6 +366,11 @@ pub const REGISTRY: &[Entry] = &[
         "How long the fall verdict holds before the gains drop",
     ),
     entry(
+        "safety.limp_fall_arm_ms",
+        Kind::Integer,
+        "How long the robot must stand before a fall can fire",
+    ),
+    entry(
         "safety.limp_fall_still_rate",
         Kind::Float,
         "Angular rate below which the robot counts as landed, rad/s",
@@ -320,32 +395,207 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Integer,
         "Gain for that ramp — softened standing, not limp",
     ),
+    entry(
+        "safety.limp_fall_standup_ms",
+        Kind::Integer,
+        "How long a stand-up may take before it is re-posed and retried",
+    ),
+    entry(
+        "safety.limp_fall_standup_retries",
+        Kind::Integer,
+        "Stuck stand-ups retried in a row before parking at home; 0 is off",
+    ),
+    entry(
+        "safety.limp_fall_standup_resume_ms",
+        Kind::Integer,
+        "How long a parked robot must stand still on its feet to resume",
+    ),
     // ── [duck_detector] ──────────────────────────────────────────────────────
     feature(
         "duck_detector.enabled",
         Kind::Bool,
-        "Look for other ducks in the camera (mediad runs it; needs a restart)",
+        "Look for other ducks all the time, for the console's overlay (mediad; needs a restart)",
     ),
     entry(
         "duck_detector.model",
         Kind::OptionalPath,
-        "Model to run; unset = the release's, .rknn on the NPU before .onnx on the CPU",
+        "Model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
     ),
     entry(
         "duck_detector.hz",
-        Kind::Float,
-        "Looks per second. 2 is a thermal limit, not a preference — flat out cooks the board",
+        Kind::OptionalFloat,
+        "Overlay looks per second; unset = 2, a thermal limit — flat out cooks the board",
     ),
     entry(
         "duck_detector.threshold",
-        Kind::Float,
-        "Confidence a detection needs, on this model's own scale (int8 scores are not 0..1)",
+        Kind::OptionalFloat,
+        "Confidence a detection needs; unset = the model's own",
+    ),
+    // ── [person_detector] ──────────────────────────────────────────────────────
+    feature(
+        "person_detector.enabled",
+        Kind::Bool,
+        "Look for people all the time, for the console's overlay (mediad; needs a restart)",
+    ),
+    entry(
+        "person_detector.model",
+        Kind::OptionalPath,
+        "Model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
+    ),
+    entry(
+        "person_detector.hz",
+        Kind::OptionalFloat,
+        "Overlay looks per second; unset = 2, a thermal limit — flat out cooks the board",
+    ),
+    entry(
+        "person_detector.threshold",
+        Kind::OptionalFloat,
+        "Confidence a detection needs; unset = the model's own",
     ),
     // ── [chorale] ────────────────────────────────────────────────────────────
     feature(
         "chorale.accept",
         Kind::Bool,
         "Sing with nearby ducks — off means silent AND invisible on the air",
+    ),
+    // ── [idle] ───────────────────────────────────────────────────────────────
+    feature(
+        "idle.enabled",
+        Kind::TriBool,
+        "Look around while nothing is happening; unset: on walking, off on the roller",
+    ),
+    entry(
+        "idle.after_s",
+        Kind::Float,
+        "Seconds still before it starts looking around",
+    ),
+    entry("idle.fade_s", Kind::Float, "Seconds to fade in, and out"),
+    entry(
+        "idle.glance_yaw",
+        Kind::Float,
+        "Furthest a glance turns left or right, radians",
+    ),
+    entry(
+        "idle.glance_pitch",
+        Kind::Float,
+        "Furthest a glance tips up or down, radians",
+    ),
+    entry(
+        "idle.glance_neck",
+        Kind::Float,
+        "Furthest a glance leans the neck forward or back, radians",
+    ),
+    entry(
+        "idle.glance_mouth",
+        Kind::Float,
+        "How far a look opens the beak at most, 0..1",
+    ),
+    entry(
+        "idle.tilt_roll",
+        Kind::Float,
+        "The curious sideways tilt, radians",
+    ),
+    entry(
+        "idle.tilt_chance",
+        Kind::Float,
+        "How often a glance comes with the tilt, 0..1",
+    ),
+    entry(
+        "idle.centre_chance",
+        Kind::Float,
+        "How often a glance goes back to the middle, 0..1",
+    ),
+    entry(
+        "idle.glance_min",
+        Kind::Float,
+        "Least a new look moves from the last, radians",
+    ),
+    entry(
+        "idle.hold_min_s",
+        Kind::Float,
+        "Shortest look before picking somewhere new, seconds",
+    ),
+    entry(
+        "idle.hold_max_s",
+        Kind::Float,
+        "Longest look before picking somewhere new, seconds",
+    ),
+    entry(
+        "idle.move_min_s",
+        Kind::Float,
+        "Seconds a move takes, plus move_s_per_rad per radian",
+    ),
+    entry(
+        "idle.move_s_per_rad",
+        Kind::Float,
+        "Extra seconds a move takes per radian travelled",
+    ),
+    entry(
+        "idle.nudge_yaw",
+        Kind::Float,
+        "Small gaze shifts while holding a look, yaw radians; 0 = none",
+    ),
+    entry(
+        "idle.nudge_pitch",
+        Kind::Float,
+        "Small gaze shifts while holding a look, pitch radians; 0 = none",
+    ),
+    entry(
+        "idle.nudge_every_min_s",
+        Kind::Float,
+        "Shortest gap between those shifts, seconds",
+    ),
+    entry(
+        "idle.nudge_every_max_s",
+        Kind::Float,
+        "Longest gap between those shifts, seconds",
+    ),
+    entry(
+        "idle.drift",
+        Kind::Float,
+        "Slow drift on every head axis, radians",
+    ),
+    entry(
+        "idle.drift_hz",
+        Kind::Float,
+        "How fast the drift wanders, Hz",
+    ),
+    entry(
+        "idle.breath_m",
+        Kind::Float,
+        "Breath, metres of body height (standing network only)",
+    ),
+    entry("idle.breath_period_s", Kind::Float, "Seconds per breath"),
+    entry(
+        "idle.doze_tau_s",
+        Kind::Float,
+        "Seconds until it has mostly calmed down",
+    ),
+    entry(
+        "idle.doze_floor",
+        Kind::Float,
+        "How calm it gets, 0..1 — 1 never dozes",
+    ),
+    entry(
+        "idle.yawn_after_s",
+        Kind::Float,
+        "Seconds idle before it may yawn",
+    ),
+    entry(
+        "idle.yawn_every_s",
+        Kind::Float,
+        "About how often it yawns after that, seconds; 0 = never",
+    ),
+    entry("idle.yawn_s", Kind::Float, "How long a yawn lasts, seconds"),
+    entry(
+        "idle.yawn_open",
+        Kind::Float,
+        "How far a yawn opens the mouth, 0..1",
+    ),
+    entry(
+        "idle.yawn_pitch",
+        Kind::Float,
+        "How far a yawn tips the head, radians; negative is up",
     ),
     // ── [pickup] ─────────────────────────────────────────────────────────────
     feature(
@@ -400,11 +650,353 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Integer,
         "How long a note rides over a sensor dropout, milliseconds",
     ),
+    // ── [laser] ──────────────────────────────────────────────────────────────
+    feature(
+        "laser.enabled",
+        Kind::Bool,
+        "Laser tracking is on from boot — robotctl laser-track on|off switches it live",
+    ),
+    entry(
+        "laser.socket",
+        Kind::Text,
+        "mediad's local socket (media.laser)",
+    ),
+    entry(
+        "laser.core_y",
+        Kind::Integer,
+        "Luma a dot's white core must reach, 0-255",
+    ),
+    entry(
+        "laser.core_min",
+        Kind::Integer,
+        "Fewest sampled pixels in a dot's core — fewer is a glint",
+    ),
+    entry(
+        "laser.core_max",
+        Kind::Integer,
+        "Most sampled pixels in a dot's core — more is a lamp",
+    ),
+    entry(
+        "laser.v_min",
+        Kind::Integer,
+        "Red chroma (V) a halo pixel must reach to count as red, 128 = grey",
+    ),
+    entry(
+        "laser.u_max",
+        Kind::Integer,
+        "Blue chroma (U) a halo pixel must stay under to count as red, 128 = grey",
+    ),
+    entry(
+        "laser.min_red",
+        Kind::Float,
+        "Share of the halo that must be red, 0-1 — read red= in robotctl laser-track",
+    ),
+    entry(
+        "laser.min_contrast",
+        Kind::Integer,
+        "How much redder the halo must be than beyond it — raise if it chases red things",
+    ),
+    entry(
+        "laser.search_hz",
+        Kind::Float,
+        "Looks per second with no dot in sight",
+    ),
+    entry(
+        "laser.track_hz",
+        Kind::Float,
+        "Looks per second while following a dot",
+    ),
+    entry("laser.head", Kind::Bool, "Point the head at the dot"),
+    entry("laser.walk", Kind::Bool, "Walk to the dot"),
+    entry(
+        "laser.memory_ms",
+        Kind::Integer,
+        "How long a dot out of sight is still followed, milliseconds",
+    ),
+    entry(
+        "laser.stop_m",
+        Kind::Float,
+        "Stop walking this close to the dot, metres",
+    ),
+    entry(
+        "laser.max_range_m",
+        Kind::Float,
+        "Ignore dots projected farther than this, metres",
+    ),
+    entry(
+        "laser.k_dist",
+        Kind::Float,
+        "Forward speed per metre of distance left — higher is keener",
+    ),
+    entry(
+        "laser.k_yaw",
+        Kind::Float,
+        "Turn rate per radian of bearing — higher turns harder, too high wobbles",
+    ),
+    entry("laser.vx_max", Kind::Float, "Fastest forward speed, m/s"),
+    entry("laser.vyaw_max", Kind::Float, "Fastest turn, rad/s"),
+    entry(
+        "laser.floor_offset_m",
+        Kind::Float,
+        "Raise (+) or lower (-) the floor if reported distances are off, metres",
+    ),
+    // ── [soccer] ─────────────────────────────────────────────────────────────
+    entry(
+        "soccer.socket",
+        Kind::Text,
+        "mediad's local socket (media.ball)",
+    ),
+    entry(
+        "soccer.u_min",
+        Kind::Integer,
+        "Blue chroma (U) a ball pixel must reach, 0-255, 128 = grey — read peak in robotctl soccer",
+    ),
+    entry(
+        "soccer.v_min",
+        Kind::Integer,
+        "Red chroma (V) a ball pixel must reach, 0-255, 128 = grey",
+    ),
+    entry(
+        "soccer.y_min",
+        Kind::Integer,
+        "Luma a ball pixel must reach, 0-255",
+    ),
+    entry(
+        "soccer.min_cells",
+        Kind::Integer,
+        "Fewest 4x4-pixel cells that make a ball — raise if it chases specks",
+    ),
+    entry(
+        "soccer.min_fill",
+        Kind::Float,
+        "How much of its box the blob must fill, 0-1 (a disc is 0.79)",
+    ),
+    entry(
+        "soccer.max_aspect",
+        Kind::Float,
+        "Longest over shortest side of the blob, for a blob clear of the edge",
+    ),
+    entry(
+        "soccer.search_hz",
+        Kind::Float,
+        "Looks per second with no ball in sight",
+    ),
+    entry(
+        "soccer.track_hz",
+        Kind::Float,
+        "Looks per second while following the ball",
+    ),
+    entry("soccer.head", Kind::Bool, "Point the head at the ball"),
+    entry(
+        "soccer.walk",
+        Kind::Bool,
+        "Walk to the ball — off to tune the detector on a robot that stays put",
+    ),
+    entry("soccer.kick", Kind::Bool, "Kick once lined up"),
+    entry(
+        "soccer.ball_radius_m",
+        Kind::Float,
+        "The ball's radius, metres",
+    ),
+    entry(
+        "soccer.memory_ms",
+        Kind::Integer,
+        "How long a ball out of sight is still walked to, milliseconds",
+    ),
+    entry(
+        "soccer.close_memory_ms",
+        Kind::Integer,
+        "The same within approach_m, where the ball is under the beak, milliseconds",
+    ),
+    entry(
+        "soccer.max_range_m",
+        Kind::Float,
+        "Ignore balls projected farther than this, metres",
+    ),
+    entry(
+        "soccer.floor_offset_m",
+        Kind::Float,
+        "Raise (+) or lower (-) the floor if reported distances are off, metres",
+    ),
+    entry(
+        "soccer.search_vyaw",
+        Kind::Float,
+        "Turn rate while no ball is known, rad/s, + is left; 0 stands still",
+    ),
+    entry(
+        "soccer.approach_m",
+        Kind::Float,
+        "Nearer than this, line a foot up rather than walk at the ball, metres",
+    ),
+    entry(
+        "soccer.align_rad",
+        Kind::Float,
+        "Turn in place until the ball is this close to straight ahead, then walk, radians",
+    ),
+    entry(
+        "soccer.kick_x_m",
+        Kind::Float,
+        "Ball centre this far ahead of the trunk to kick, metres",
+    ),
+    entry(
+        "soccer.kick_y_m",
+        Kind::Float,
+        "Ball centre this far to the side to kick, metres (+ for kick_left)",
+    ),
+    entry(
+        "soccer.tol_x_m",
+        Kind::Float,
+        "How far off kick_x_m still kicks, metres",
+    ),
+    entry(
+        "soccer.tol_y_m",
+        Kind::Float,
+        "How far off kick_y_m still kicks, metres",
+    ),
+    entry(
+        "soccer.settle_ms",
+        Kind::Integer,
+        "How long the ball must sit in the kick spot first, milliseconds",
+    ),
+    entry(
+        "soccer.stall_ms",
+        Kind::Integer,
+        "Near the spot this long without reaching it, kick from there, milliseconds",
+    ),
+    entry(
+        "soccer.ready_ms",
+        Kind::Integer,
+        "Lined up, stand still with the head neutral this long before kicking, milliseconds",
+    ),
+    entry(
+        "soccer.cooldown_ms",
+        Kind::Integer,
+        "After a kick, how long before looking again, milliseconds",
+    ),
+    entry("soccer.k_x", Kind::Float, "Forward speed per metre to go"),
+    entry(
+        "soccer.k_y",
+        Kind::Float,
+        "Sideways speed per metre to go while lining up",
+    ),
+    entry(
+        "soccer.k_yaw",
+        Kind::Float,
+        "Turn rate per radian of bearing",
+    ),
+    entry("soccer.vx_max", Kind::Float, "Fastest forward speed, m/s"),
+    entry(
+        "soccer.vy_max",
+        Kind::Float,
+        "Fastest sideways speed while lining up, m/s",
+    ),
+    entry("soccer.vyaw_max", Kind::Float, "Fastest turn, rad/s"),
+    // ── [follow] ─────────────────────────────────────────────────────────────
+    feature(
+        "follow.enabled",
+        Kind::Bool,
+        "Follow a duck or a person: head on it, walking after it (switches live)",
+    ),
+    entry(
+        "follow.socket",
+        Kind::Text,
+        "mediad's local socket, where media.detect is served",
+    ),
+    entry(
+        "follow.target",
+        Kind::Choice(crate::FOLLOW_TARGET_LABELS),
+        "What to follow: any, duck or person — locked on one until it is gone",
+    ),
+    entry("follow.head", Kind::Bool, "Point the head at it"),
+    entry(
+        "follow.walk",
+        Kind::Bool,
+        "Walk after it — off, only the head follows",
+    ),
+    entry(
+        "follow.search_hz",
+        Kind::Float,
+        "Looks per second with nothing in sight",
+    ),
+    entry(
+        "follow.track_hz",
+        Kind::Float,
+        "Looks per second while following",
+    ),
+    entry(
+        "follow.memory_ms",
+        Kind::Integer,
+        "How long a target out of sight is still followed and kept, milliseconds",
+    ),
+    entry(
+        "follow.gate_m",
+        Kind::Float,
+        "How far the target may move between looks and still be the same one, metres",
+    ),
+    entry(
+        "follow.duck_stop_m",
+        Kind::Float,
+        "Distance kept from a duck, metres",
+    ),
+    entry(
+        "follow.person_stop_m",
+        Kind::Float,
+        "Distance kept from a person, metres",
+    ),
+    entry(
+        "follow.max_range_m",
+        Kind::Float,
+        "Ignore anything farther than this, metres",
+    ),
+    entry(
+        "follow.duck_veto",
+        Kind::Float,
+        "A person box this much covered by a duck box is the duck, 0–1",
+    ),
+    entry(
+        "follow.k_dist",
+        Kind::Float,
+        "Forward speed per metre of distance left, 1/s",
+    ),
+    entry(
+        "follow.k_yaw",
+        Kind::Float,
+        "Turn rate per radian of bearing, 1/s",
+    ),
+    entry("follow.vx_max", Kind::Float, "Fastest forward speed, m/s"),
+    entry("follow.vyaw_max", Kind::Float, "Fastest turn, rad/s"),
+    entry(
+        "follow.floor_offset_m",
+        Kind::Float,
+        "Raises the floor under the trunk, metres — for distances consistently off",
+    ),
     // ── [head_imu] ───────────────────────────────────────────────────────────
     feature(
         "head_imu.enabled",
         Kind::Bool,
         "Read the head IMU at all — default off on zero3 (BMI088, ~4% of a core), on on beta (LSM6DSV16X, fused on the chip)",
+    ),
+    // ── [map] ────────────────────────────────────────────────────────────────
+    feature(
+        "map.enabled",
+        Kind::Bool,
+        "Build the onboard map from the ToF and the legs (mapd); it maps where the robot stops",
+    ),
+    entry("map.path", Kind::Text, "Where the map is kept"),
+    entry(
+        "map.autosave_s",
+        Kind::Integer,
+        "Seconds between saves while the map changes — what a power cut can lose",
+    ),
+    entry(
+        "map.state_hz",
+        Kind::Integer,
+        "How often mapd reads the robot state, Hz",
+    ),
+    entry(
+        "map.tof_latency_ms",
+        Kind::Float,
+        "How long before its stamp a depth frame was captured, ms — wrong smears walls",
     ),
     // ── [audio] ──────────────────────────────────────────────────────────────
     feature(
@@ -438,6 +1030,17 @@ pub const REGISTRY: &[Entry] = &[
         "audio.pet_exit_threshold",
         Kind::Float,
         "…and ends below this one (hysteresis)",
+    ),
+    entry(
+        "audio.volume",
+        Kind::Integer,
+        "Speaker level, 0–100 % (0 mutes) — ←→ on the slider at the top of this editor",
+    ),
+    // ── [emotions] ───────────────────────────────────────────────────────────
+    entry(
+        "emotions.dir",
+        Kind::Text,
+        "Your own emotions, on top of the shipped set: <name>.json + <name>.wav",
     ),
     // ── [media] ──────────────────────────────────────────────────────────────
     feature(
@@ -531,6 +1134,442 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Full turn right, rad/s — negative",
     ),
+    // ── [pad_axes], [pad_head], [pad_body], [pad_roller] ───────────────────────
+    //
+    // Which stick drives which command, and how far. Live in padd and netpadd, like [pad].
+    entry(
+        "pad_axes.deadzone",
+        Kind::Float,
+        "Stick deflection below this counts as centre, 0–1",
+    ),
+    entry(
+        "pad_axes.drive.vx.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Drive (D-pad left): stick axis for forward speed, or none",
+    ),
+    entry(
+        "pad_axes.drive.vx.invert",
+        Kind::Bool,
+        "Drive (D-pad left): reverse the forward speed stick",
+    ),
+    entry(
+        "pad_axes.drive.vx.gain",
+        Kind::Float,
+        "Drive (D-pad left): forward speed sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.drive.vy.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Drive (D-pad left): stick axis for strafe, or none",
+    ),
+    entry(
+        "pad_axes.drive.vy.invert",
+        Kind::Bool,
+        "Drive (D-pad left): reverse the strafe stick",
+    ),
+    entry(
+        "pad_axes.drive.vy.gain",
+        Kind::Float,
+        "Drive (D-pad left): strafe sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.drive.vyaw.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Drive (D-pad left): stick axis for turn, or none",
+    ),
+    entry(
+        "pad_axes.drive.vyaw.invert",
+        Kind::Bool,
+        "Drive (D-pad left): reverse the turn stick",
+    ),
+    entry(
+        "pad_axes.drive.vyaw.gain",
+        Kind::Float,
+        "Drive (D-pad left): turn sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head.neck_pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head (D-pad up): stick axis for neck pitch, or none",
+    ),
+    entry(
+        "pad_axes.head.neck_pitch.invert",
+        Kind::Bool,
+        "Head (D-pad up): reverse the neck pitch stick",
+    ),
+    entry(
+        "pad_axes.head.neck_pitch.gain",
+        Kind::Float,
+        "Head (D-pad up): neck pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head.head_pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head (D-pad up): stick axis for head pitch, or none",
+    ),
+    entry(
+        "pad_axes.head.head_pitch.invert",
+        Kind::Bool,
+        "Head (D-pad up): reverse the head pitch stick",
+    ),
+    entry(
+        "pad_axes.head.head_pitch.gain",
+        Kind::Float,
+        "Head (D-pad up): head pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head.head_yaw.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head (D-pad up): stick axis for head yaw, or none",
+    ),
+    entry(
+        "pad_axes.head.head_yaw.invert",
+        Kind::Bool,
+        "Head (D-pad up): reverse the head yaw stick",
+    ),
+    entry(
+        "pad_axes.head.head_yaw.gain",
+        Kind::Float,
+        "Head (D-pad up): head yaw sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head.head_roll.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head (D-pad up): stick axis for head roll, or none",
+    ),
+    entry(
+        "pad_axes.head.head_roll.invert",
+        Kind::Bool,
+        "Head (D-pad up): reverse the head roll stick",
+    ),
+    entry(
+        "pad_axes.head.head_roll.gain",
+        Kind::Float,
+        "Head (D-pad up): head roll sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.vx.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for forward speed, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.vx.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the forward speed stick",
+    ),
+    entry(
+        "pad_axes.head_drive.vx.gain",
+        Kind::Float,
+        "Head + move (D-pad right): forward speed sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.vy.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for strafe, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.vy.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the strafe stick",
+    ),
+    entry(
+        "pad_axes.head_drive.vy.gain",
+        Kind::Float,
+        "Head + move (D-pad right): strafe sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.vyaw.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for turn, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.vyaw.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the turn stick",
+    ),
+    entry(
+        "pad_axes.head_drive.vyaw.gain",
+        Kind::Float,
+        "Head + move (D-pad right): turn sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.neck_pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for neck pitch, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.neck_pitch.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the neck pitch stick",
+    ),
+    entry(
+        "pad_axes.head_drive.neck_pitch.gain",
+        Kind::Float,
+        "Head + move (D-pad right): neck pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.head_pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for head pitch, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.head_pitch.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the head pitch stick",
+    ),
+    entry(
+        "pad_axes.head_drive.head_pitch.gain",
+        Kind::Float,
+        "Head + move (D-pad right): head pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.head_yaw.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for head yaw, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.head_yaw.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the head yaw stick",
+    ),
+    entry(
+        "pad_axes.head_drive.head_yaw.gain",
+        Kind::Float,
+        "Head + move (D-pad right): head yaw sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.head_drive.head_roll.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Head + move (D-pad right): stick axis for head roll, or none",
+    ),
+    entry(
+        "pad_axes.head_drive.head_roll.invert",
+        Kind::Bool,
+        "Head + move (D-pad right): reverse the head roll stick",
+    ),
+    entry(
+        "pad_axes.head_drive.head_roll.gain",
+        Kind::Float,
+        "Head + move (D-pad right): head roll sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.z.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for body height, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.z.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the body height stick",
+    ),
+    entry(
+        "pad_axes.body_pose.z.gain",
+        Kind::Float,
+        "Body + head (D-pad down): body height sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for body pitch, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.pitch.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the body pitch stick",
+    ),
+    entry(
+        "pad_axes.body_pose.pitch.gain",
+        Kind::Float,
+        "Body + head (D-pad down): body pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.roll.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for body roll, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.roll.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the body roll stick",
+    ),
+    entry(
+        "pad_axes.body_pose.roll.gain",
+        Kind::Float,
+        "Body + head (D-pad down): body roll sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.neck_pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for neck pitch, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.neck_pitch.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the neck pitch stick",
+    ),
+    entry(
+        "pad_axes.body_pose.neck_pitch.gain",
+        Kind::Float,
+        "Body + head (D-pad down): neck pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.head_pitch.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for head pitch, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.head_pitch.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the head pitch stick",
+    ),
+    entry(
+        "pad_axes.body_pose.head_pitch.gain",
+        Kind::Float,
+        "Body + head (D-pad down): head pitch sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.head_yaw.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for head yaw, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.head_yaw.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the head yaw stick",
+    ),
+    entry(
+        "pad_axes.body_pose.head_yaw.gain",
+        Kind::Float,
+        "Body + head (D-pad down): head yaw sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_axes.body_pose.head_roll.source",
+        Kind::Choice(crate::pad_axes::AXIS_SOURCES),
+        "Body + head (D-pad down): stick axis for head roll, or none",
+    ),
+    entry(
+        "pad_axes.body_pose.head_roll.invert",
+        Kind::Bool,
+        "Body + head (D-pad down): reverse the head roll stick",
+    ),
+    entry(
+        "pad_axes.body_pose.head_roll.gain",
+        Kind::Float,
+        "Body + head (D-pad down): head roll sensitivity, ≥ 0 — above 1 reaches the limit early",
+    ),
+    entry(
+        "pad_head.neck_pitch_max",
+        Kind::Float,
+        "Full-deflection neck pitch, radians",
+    ),
+    entry(
+        "pad_head.head_pitch_max",
+        Kind::Float,
+        "Full-deflection head pitch, radians",
+    ),
+    entry(
+        "pad_head.head_yaw_max",
+        Kind::Float,
+        "Full-deflection head yaw, radians",
+    ),
+    entry(
+        "pad_head.head_roll_max",
+        Kind::Float,
+        "Full-deflection head roll, radians",
+    ),
+    entry(
+        "pad_head.expo",
+        Kind::Float,
+        "Head stick response curve, 0–1 — higher is finer near the centre, full stick unchanged",
+    ),
+    entry(
+        "pad_head.max_speed",
+        Kind::Float,
+        "Fastest the sticks move the head target, rad/s; 0 is no cap",
+    ),
+    entry(
+        "pad_body.z_min",
+        Kind::Float,
+        "Full crouch, metres — negative",
+    ),
+    entry("pad_body.z_max", Kind::Float, "Full rise, metres"),
+    entry(
+        "pad_body.pitch_max",
+        Kind::Float,
+        "Full-deflection body pitch, radians",
+    ),
+    entry(
+        "pad_body.roll_max",
+        Kind::Float,
+        "Full-deflection body roll, radians",
+    ),
+    entry(
+        "pad_roller.vx_max",
+        Kind::Float,
+        "On wheels: full push, m/s",
+    ),
+    entry(
+        "pad_roller.vx_min",
+        Kind::Float,
+        "On wheels: full brake, m/s — negative",
+    ),
+    entry(
+        "pad_roller.vy_max",
+        Kind::Float,
+        "On wheels: full strafe left, m/s",
+    ),
+    entry(
+        "pad_roller.vy_min",
+        Kind::Float,
+        "On wheels: full strafe right, m/s — negative",
+    ),
+    entry(
+        "pad_roller.vyaw_max",
+        Kind::Float,
+        "On wheels: full turn left, rad/s",
+    ),
+    entry(
+        "pad_roller.vyaw_min",
+        Kind::Float,
+        "On wheels: full turn right, rad/s — negative",
+    ),
+    // ── [netpad] ─────────────────────────────────────────────────────────────
+    //
+    // The pad over UDP. `enabled` picks between `padd` and `netpadd`; restart both after.
+    entry(
+        "netpad.enabled",
+        Kind::Bool,
+        "Drive from UDP (netpadd) instead of the Bluetooth pad (padd) — restart both after",
+    ),
+    entry("netpad.port", Kind::Integer, "UDP port netpadd listens on"),
+    entry(
+        "netpad.max_hz",
+        Kind::Integer,
+        "Most intent frames a second sent to robotd, 10–100",
+    ),
+    entry(
+        "netpad.stale_ms",
+        Kind::Integer,
+        "Nothing new from the UDP client for this long stops the robot — below safety.deadman_ms",
+    ),
+    entry(
+        "netpad.timeout_ms",
+        Kind::Integer,
+        "Silence after which the UDP client counts as gone — at least stale_ms",
+    ),
+    // ── [autonomous] ─────────────────────────────────────────────────────────
+    //
+    // Read by `autod`, and by `padd`, which stays silent until the pad is touched while it is on.
+    feature(
+        "autonomous.enabled",
+        Kind::Bool,
+        "The duck on its own at boot: stands up with no pad, wanders, plays; touching the pad takes over — `robotctl autonomous on` switches it now",
+    ),
+    entry(
+        "autonomous.pad_idle_s",
+        Kind::Float,
+        "Seconds of an untouched pad before the duck takes back over",
+    ),
 ];
 
 /// Sections that changed name: `(old, new)`.
@@ -596,6 +1635,22 @@ mod tests {
         fields
     }
 
+    fn collect_missing(key: &str, registry: &[&str], missing: &mut Vec<String>) {
+        if registry.contains(&key) {
+            return;
+        }
+        if registry
+            .iter()
+            .any(|entry| entry.starts_with(&format!("{key}.")))
+        {
+            for field in fields_of(key) {
+                collect_missing(&format!("{key}.{field}"), registry, missing);
+            }
+        } else {
+            missing.push(key.to_owned());
+        }
+    }
+
     /// The drift-proofing this module exists for: the registry names every key `Params`
     /// has — `Option` fields included — and nothing else. Add a field or a section and this
     /// test lists exactly the keys the registry (and so `robotctl configure`) does not know.
@@ -633,9 +1688,7 @@ mod tests {
         for section in &sections {
             for field in fields_of(section) {
                 let key = format!("{section}.{field}");
-                if !registry.contains(&key.as_str()) {
-                    missing.push(key);
-                }
+                collect_missing(&key, &registry, &mut missing);
             }
         }
         assert!(
@@ -647,7 +1700,7 @@ mod tests {
         for entry in REGISTRY {
             let (section, key) = entry
                 .key
-                .split_once('.')
+                .rsplit_once('.')
                 .expect("registry keys are section.key");
             let probe = match entry.kind {
                 Kind::Bool => format!("[{section}]\n{key} = true\n"),
@@ -693,7 +1746,7 @@ mod tests {
             let Kind::Choice(choices) = entry.kind else {
                 continue;
             };
-            let (section, key) = entry.key.split_once('.').expect("section.key");
+            let (section, key) = entry.key.rsplit_once('.').expect("section.key");
             for choice in choices {
                 let toml = format!("[{section}]\n{key} = \"{choice}\"\n");
                 assert!(
@@ -723,16 +1776,23 @@ mod tests {
         assert_eq!(
             features,
             vec![
+                "bus.battery_voltage_based_pwm_limit",
                 "policy.enabled",
                 "policy.mode",
                 "policy.voltage_adapt",
+                "policy.allow_community",
                 "safety.battery_empty_shutdown",
                 "safety.limp_fall",
                 "duck_detector.enabled",
+                "person_detector.enabled",
                 "chorale.accept",
+                "idle.enabled",
                 "pickup.enabled",
                 "theremin.enabled",
+                "laser.enabled",
+                "follow.enabled",
                 "head_imu.enabled",
+                "map.enabled",
                 "audio.enabled",
                 "audio.greet",
                 "audio.pet_detect",
@@ -747,6 +1807,7 @@ mod tests {
                 "pad.lb",
                 "pad.rb",
                 "pad_imu_head_control.enabled",
+                "autonomous.enabled",
             ]
         );
     }

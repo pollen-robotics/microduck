@@ -90,7 +90,8 @@ enum Command {
         #[arg(long)]
         min_supported: Option<semver::Version>,
 
-        /// Extra files to include, as `src=dest` (e.g. a post-install hook).
+        /// Extra files to include, as `src=dest` (e.g. a post-install hook). A directory is
+        /// every file directly in it, under `dest/`.
         #[arg(long = "include")]
         includes: Vec<String>,
 
@@ -355,7 +356,24 @@ fn package(args: PackageArgs) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 0o644
             };
-            append_file(&mut builder, Path::new(src), dest, mode)?;
+            let src = Path::new(src);
+            if src.is_dir() {
+                // Sorted, so the same tree packs into the same archive.
+                let mut files: Vec<_> = std::fs::read_dir(src)?
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<Result<_, _>>()?;
+                files.retain(|p| p.is_file());
+                files.sort();
+                for file in files {
+                    let name = file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| format!("{}: not a UTF-8 file name", file.display()))?;
+                    append_file(&mut builder, &file, &format!("{dest}/{name}"), mode)?;
+                }
+            } else {
+                append_file(&mut builder, src, dest, mode)?;
+            }
         }
 
         // The preinstall hook, always, generated from its template.
@@ -555,8 +573,10 @@ fn keygen(
         KeyKind::Dev => {
             println!("This is a DEV key, for signing branch builds.");
             println!();
-            println!("  public  → trusted_keys_dir of DEVELOPER boards only, alongside");
-            println!("            allow_dev_keys = true in updater.toml");
+            println!("  public  → deploy/dev-key/team.dev.pub, which updaterd compiles in and");
+            println!(
+                "            uses only on a dev board (robotctl configure --allow-dev-daemon on)"
+            );
             println!("  private → shared with the team (password manager / CI secret)");
             println!();
             println!("It must NOT reach a customer robot: a robot that trusts this key");
@@ -1235,17 +1255,36 @@ mod tests {
         }
     }
 
-    /// **The detector's file list lives in three places and they must agree**: what the seeder
-    /// downloads, what `robotctl duck-detector update` downloads, and what `mediad` looks for. A name
-    /// missing from either downloader is a detector that is installed and cannot be found; a
-    /// name only the downloaders know is dead weight on the eMMC.
+    /// The duck's row in `robotd_params::DETECTORS` is the repo the seeder pins — `robotctl
+    /// detector update` asks the row's repo only for a set with no record, but a board seeded from
+    /// one repo and offered updates from another would be two detectors under one name.
+    #[test]
+    fn the_seeded_detector_is_the_tables_duck() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+        let duck = robotd_params::detector_kind(Some("duck")).expect("a duck row");
+        assert_eq!(
+            manifest["workspace"]["metadata"]["detector"]["repo"].as_str(),
+            Some(duck.repo)
+        );
+        assert_eq!(
+            robotd_params::detector_kind(None),
+            Some(duck),
+            "an unnamed detector.* call means the duck"
+        );
+    }
+
+    /// **The seeder's file list and the table's must agree**: `mediad` looks for and `updaterd`
+    /// downloads `DetectorKind::files`, and the seeder cannot read Rust. A name only the seeder
+    /// knows is dead weight on the eMMC; one it lacks is a detector installed and never found.
     #[test]
     fn the_detector_file_list_is_the_same_everywhere() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let expected: Vec<String> = robotd_params::DETECTOR_FILES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        let expected: Vec<String> = robotd_params::detector_kind(Some("duck"))
+            .expect("a duck row")
+            .files()
+            .to_vec();
 
         let script = std::fs::read_to_string(root.join("scripts/seed-detector.sh")).unwrap();
         let line = script
@@ -1261,22 +1300,6 @@ mod tests {
         assert_eq!(
             listed, expected,
             "seed-detector.sh and robotd_params have drifted"
-        );
-
-        // `updater` cannot depend on `robotd-params`, so its copy is checked as text.
-        let updater = std::fs::read_to_string(root.join("updater/src/policy.rs")).unwrap();
-        let rendered = format!(
-            "pub const DETECTOR_FILES: [&str; {}] = [{}];",
-            expected.len(),
-            expected
-                .iter()
-                .map(|f| format!("{f:?}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        assert!(
-            updater.contains(&rendered),
-            "updater/src/policy.rs must carry {rendered}"
         );
     }
 
@@ -1303,22 +1326,51 @@ mod tests {
             .expect("sh");
         assert!(status.success(), "the seeder must never fail an update");
 
-        let link = std::fs::read_link(root.join("current"))
+        let duck = root.join("duck");
+        let link = std::fs::read_link(duck.join("current"))
             .ok()
             .map(|p| p.display().to_string());
-        let content = std::fs::read_to_string(root.join("current/duck_detect.rknn")).ok();
+        let content = std::fs::read_to_string(duck.join("current/duck_detect.rknn")).ok();
         (link, content)
+    }
+
+    fn duck_files() -> [String; 2] {
+        robotd_params::detector_kind(Some("duck"))
+            .expect("a duck row")
+            .files()
     }
 
     fn fake_detector_hub(dir: &std::path::Path, marker: &str) {
         std::fs::create_dir_all(dir).expect("mkdir");
-        for name in robotd_params::DETECTOR_FILES {
-            std::fs::write(dir.join(name), format!("{marker}-{name}")).expect("model");
+        for name in duck_files() {
+            std::fs::write(dir.join(&name), format!("{marker}-{name}")).expect("model");
         }
     }
 
+    /// A board seeded before there was a second detector has the duck's set at the top of the
+    /// root. It is moved under `duck/`, symlink and all, and not downloaded again — the Hub here
+    /// is unreachable, so a download could not be what put it there.
+    #[test]
+    fn the_old_layout_is_moved_under_duck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("detector");
+        let set = root.join("releases/seed-v3");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(set.join("duck_detect.rknn"), "old").unwrap();
+        std::os::unix::fs::symlink("releases/seed-v3", root.join("current")).unwrap();
+
+        let (link, content) = seed_detector(&root, "v4", None);
+        assert_eq!(link.as_deref(), Some("releases/seed-v3"));
+        assert_eq!(content.as_deref(), Some("old"), "moved, not re-fetched");
+        assert!(!root.join("current").exists() && !root.join("releases").exists());
+
+        // And once moved, it is the ordinary installed set: left alone.
+        let (link, _) = seed_detector(&root, "v4", None);
+        assert_eq!(link.as_deref(), Some("releases/seed-v3"));
+    }
+
     /// Nothing installed, the Hub reachable: both files arrive, `current` points at the pin,
-    /// and the provenance record names the repo `robotctl duck-detector check` will ask.
+    /// and the provenance record names the repo `robotctl detector check` will ask.
     #[test]
     fn the_pinned_detector_is_downloaded_from_the_hub() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1330,10 +1382,13 @@ mod tests {
         let (link, content) = seed_detector(&root, "duck-v1", Some(&hub));
         assert_eq!(link.as_deref(), Some("releases/seed-duck-v1"));
         assert_eq!(content.as_deref(), Some("hub-duck_detect.rknn"));
-        for name in robotd_params::DETECTOR_FILES {
-            assert!(root.join("current").join(name).exists(), "{name} missing");
+        for name in duck_files() {
+            assert!(
+                root.join("duck/current").join(&name).exists(),
+                "{name} missing"
+            );
         }
-        let source = std::fs::read_to_string(root.join("current/.source")).unwrap();
+        let source = std::fs::read_to_string(root.join("duck/current/.source")).unwrap();
         assert!(
             source.contains("repo=pollen-robotics/microduck-duck-detector"),
             "{source}"
@@ -1355,13 +1410,13 @@ mod tests {
         let (link, _) = seed_detector(&root, "duck-v1", Some(&hub));
         assert_eq!(link, None, "nothing partial goes live");
         assert!(
-            !root.join("releases/.staging").exists(),
+            !root.join("duck/releases/.staging").exists(),
             "staging is cleaned up"
         );
     }
 
     /// The rule the handover rests on: a set already installed — the pin, a newer one from
-    /// `robotctl duck-detector update`, or somebody else's — is never replaced by a daemon update.
+    /// `robotctl detector update`, or somebody else's — is never replaced by a daemon update.
     #[test]
     fn an_installed_detector_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1381,10 +1436,10 @@ mod tests {
         assert_eq!(content.as_deref(), Some("one-duck_detect.rknn"));
 
         // Something else's set, under a name that is not ours.
-        let theirs = root.join("releases/theirs");
+        let theirs = root.join("duck/releases/theirs");
         std::fs::create_dir_all(&theirs).unwrap();
-        std::fs::remove_file(root.join("current")).unwrap();
-        std::os::unix::fs::symlink("releases/theirs", root.join("current")).unwrap();
+        std::fs::remove_file(root.join("duck/current")).unwrap();
+        std::os::unix::fs::symlink("releases/theirs", root.join("duck/current")).unwrap();
         let (link, _) = seed_detector(&root, "duck-v2", Some(&hub));
         assert_eq!(link.as_deref(), Some("releases/theirs"));
     }
@@ -1429,6 +1484,57 @@ mod tests {
             policies_robotd_expects(),
             "the fallback list and robotd's own defaults have drifted"
         );
+    }
+
+    /// **The twin must walk on what a robot walks on.**
+    ///
+    /// `duck-sim` names every slot explicitly, because robotd's own default paths point into a
+    /// release directory a laptop does not have — so its `[policy]` block is a hand-kept copy of
+    /// robotd's walk-mode defaults. It drifted once: set v5 made the default `velstand` with no
+    /// standing network, and the twin stayed on `alpha_walking` + `alpha_stand` for weeks,
+    /// walking on a gait no robot ran and unable to turn on the spot. A slot robotd leaves
+    /// unloaded must be `"none"` here, not merely absent, since absent means robotd's default.
+    #[test]
+    fn duck_sim_names_robotds_walk_defaults() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let script = std::fs::read_to_string(root.join("scripts/duck-sim")).unwrap();
+        let block: Vec<&str> = script
+            .lines()
+            .skip_while(|l| !l.contains("cat > \"$STATE/robotd.toml\""))
+            .skip_while(|l| *l != "[policy]")
+            .skip(1)
+            .take_while(|l| !l.is_empty() && !l.starts_with('['))
+            .collect();
+        assert!(!block.is_empty(), "duck-sim must write a [policy] block");
+
+        let resolved = robotd_params::PolicyParams {
+            mode: robotd_params::Mode::Walk,
+            ..Default::default()
+        }
+        .resolved();
+        for slot in robotd_params::Slot::ALL {
+            let key = format!("{} = ", slot.as_str());
+            let named = block
+                .iter()
+                .find_map(|l| l.strip_prefix(&key))
+                .unwrap_or_else(|| panic!("duck-sim must name the {} slot", slot.as_str()))
+                .trim_matches('"');
+            let named = (named != "none").then(|| {
+                named
+                    .strip_prefix("$POLICIES/")
+                    .unwrap_or_else(|| panic!("{named:?} is not under $POLICIES"))
+                    .to_owned()
+            });
+            let default = resolved
+                .slot(slot)
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+            assert_eq!(
+                named,
+                default,
+                "duck-sim's {} slot has drifted from robotd's walk-mode default",
+                slot.as_str()
+            );
+        }
     }
 
     /// **The seeder's `sed` must match what the manifest actually says.**
@@ -1837,6 +1943,28 @@ mod tests {
         }
     }
 
+    /// The emotions ship inside the release, and robotd loads them from there
+    /// (`emotion::Library::load_release`). A site that forgets them produces robots on which every
+    /// pad button bound to an emotion is refused as an unknown skill.
+    #[test]
+    fn the_emotions_are_packaged_at_every_site() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask/ has a parent");
+        assert!(
+            root.join("robotd/emotions/yes.json").exists(),
+            "the vendored emotions are gone"
+        );
+        for site in PACKAGING_SITES {
+            let text =
+                std::fs::read_to_string(root.join(site)).unwrap_or_else(|e| panic!("{site}: {e}"));
+            assert!(
+                text.contains("--include \"robotd/emotions=emotions\""),
+                "{site} does not package the emotions"
+            );
+        }
+    }
+
     /// The pick-up classifier ships inside the release like the petting one, for the same
     /// reasons: small, a detector rather than a policy, versioned with the loop that feeds it —
     /// its input is the loop's own feature layout, so a model from another release is the wrong
@@ -1978,6 +2106,47 @@ mod tests {
             }
         }
         assert!(found >= 2, "expected several sysusers files, found {found}");
+    }
+
+    /// A daemon's udev rule must be in the artifact too, or `hooks/postinstall` has nothing to
+    /// install and the daemon finds its device root-only — `padd` and a Nintendo pad's hidraw, whose
+    /// battery then never shows, with nothing failing anywhere but one line in `padd`'s journal.
+    /// Discovered from `<crate>/systemd/udev/*.rules`, like the sysusers files above.
+    #[test]
+    fn every_udev_rule_in_the_repo_is_packaged() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask/ has a parent");
+
+        let mut found = 0;
+        for crate_dir in std::fs::read_dir(root).expect("the workspace root must be readable") {
+            let rules = crate_dir
+                .expect("readable entry")
+                .path()
+                .join("systemd/udev");
+            if !rules.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&rules).expect("readable udev").flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".rules") {
+                    continue;
+                }
+                found += 1;
+                for workflow in PACKAGING_SITES {
+                    let text = std::fs::read_to_string(root.join(workflow))
+                        .unwrap_or_else(|e| panic!("{workflow}: {e}"));
+                    assert!(
+                        text.contains(&format!("=systemd/udev/{name}")),
+                        "{workflow} does not package {name}, so hooks/postinstall cannot install it"
+                    );
+                }
+            }
+        }
+        assert!(
+            found >= 1,
+            "expected padd's hidraw rule, found {found} rules"
+        );
     }
 
     /// A hook that exists in the repository must be in the artifact.

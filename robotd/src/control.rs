@@ -10,8 +10,8 @@
 //! skill windows ← advance / expire (roulade window, kick timer, ground-pick phase, sit↔stand rise)
 //! command      ← the caller's smoothed command, re-encoded for the active skill
 //! net          ← roulade > kick > ground pick > sit/rise > stand-by-magnitude > walk
-//! action       ← ONNX
-//! targets      ← home pose + action_scale × action
+//! action       ← ONNX, in the layout of the network's own family (61-D or 65-D)
+//! targets      ← home pose + action_scale × action — the mouth too, under a mouth-family net
 //! filters      ← optional first-order low-pass on head and legs
 //! ```
 //!
@@ -34,11 +34,95 @@
 //!
 //! A second: **one move at a time, and none from the seat** ([`Controller::move_blocked`]). The
 //! prototype let a pick preempt a kick's tail and a chaining skill roll out of a kick or the seat;
-//! here each is refused, and a seated robot accepts only standing up.
+//! here each is refused, and a seated robot accepts only standing up — and a skill whose
+//! `entry_pose` is seated, which runs in the seat's place and hands the seat back when it ends.
 
-use duck_control::model::{DEFAULT_POSITION, NUM_JOINTS};
-use duck_control::obs::{ACTION_LEN, Command, Observation};
+use duck_control::model::{DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS};
+use duck_control::obs::{Action, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError};
+use robotd_params::EntryPose;
+
+/// Where the robot is in the sit↔stand cycle, from outside the controller.
+///
+/// [`Sit`] with the two things that change what may start folded in: the glide down
+/// (`sit_settle`) and a seat about to rise by itself (`auto_rise`). Published by the loop as a
+/// byte, so `robot.do` refuses exactly what the loop would drop — see [`pose_blocks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Seat {
+    Up = 0,
+    /// Sat down and still gliding into the seat.
+    SittingDown = 1,
+    /// In the seat, settled.
+    Seated = 2,
+    /// Standing up, by request or by itself.
+    Rising = 3,
+}
+
+impl Seat {
+    /// The byte [`Self::from_u8`] reads back.
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Seat {
+        match value {
+            1 => Seat::SittingDown,
+            2 => Seat::Seated,
+            3 => Seat::Rising,
+            _ => Seat::Up,
+        }
+    }
+
+    /// In the seat or on the way into it: what `robot.state`'s `sitting` says, and what tells a
+    /// client that standing up is `sit_toggle` rather than `robot.init`.
+    pub fn is_sitting(self) -> bool {
+        matches!(self, Seat::SittingDown | Seat::Seated)
+    }
+}
+
+/// Why a move that starts from `entry` cannot start with the robot at `seat`, or `None` when it
+/// can. **The one rule**, read by the loop ([`Controller::start_skill`] and the ground pick) and
+/// by `robot.do` at the door, so the two cannot drift apart into "queued" followed by nothing.
+pub fn pose_blocks(seat: Seat, entry: EntryPose) -> Option<&'static str> {
+    match (seat, entry) {
+        (Seat::Rising, _) => Some("the robot is standing up"),
+        (Seat::SittingDown, EntryPose::Seated) => Some("still sitting down"),
+        (Seat::SittingDown | Seat::Seated, EntryPose::Standing) => Some(SITTING),
+        (Seat::Up, EntryPose::Seated) => Some(STANDING),
+        (Seat::Seated, EntryPose::Seated) | (Seat::Up, EntryPose::Standing) => None,
+    }
+}
+
+/// Why a standing move is refused from the seat, and a seated one standing. `robot.do` answers
+/// with the same words before the request reaches the loop.
+pub const SITTING: &str = "the robot is sitting — stand it up first";
+pub const STANDING: &str = "this skill starts from the seat — sit the robot down first";
+
+/// A skill's scale and gain: its own overrides, falling back to the tuning of the pose it runs in.
+///
+/// Standing, that is the gait's — at standing tuning while the twist is inside the standing
+/// threshold, which is how a kick keeps running at the tuning it was tuned against while a roulade
+/// can ask for something else. **Seated, it is the seat's**: scale 1.0 and full gain, what the
+/// sitstand network holds the seat at, so a seated skill takes the seat over and hands it back
+/// with no jump in stiffness, whatever its twist.
+fn skill_tuning(
+    tuning: &Tuning,
+    overrides: Option<&robotd_params::SkillOverrides>,
+    seated: bool,
+    standing_tuned: bool,
+) -> (f64, u16) {
+    let (scale, ratio) = if seated {
+        (1.0, 1.0)
+    } else if standing_tuned {
+        (tuning.standing_action_scale, tuning.standing_gain_ratio)
+    } else {
+        (tuning.action_scale, 1.0)
+    };
+    let scale = overrides.and_then(|o| o.action_scale).unwrap_or(scale);
+    let ratio = overrides.and_then(|o| o.gain_ratio).unwrap_or(ratio);
+    (scale, (tuning.gain as f64 * ratio).round() as u16)
+}
 
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
@@ -133,6 +217,10 @@ pub struct Step {
     /// A scripted move is mid-flight — the robot is moving regardless of the twist, so
     /// restarting the daemon now would put it on the floor.
     pub busy: bool,
+    /// The network that drove is of the mouth family, so `targets[MOUTH_INDEX]` is its output
+    /// and the caller must not overwrite it. `false` is a legacy network, which leaves the mouth
+    /// at home for the caller to drive directly, as it always has.
+    pub drives_mouth: bool,
 }
 
 /// Where the robot is in the sit↔stand cycle.
@@ -215,8 +303,10 @@ pub struct Controller {
     skills: SkillTuning,
     /// Raw previous policy output, which the observation feeds back. Raw, not scaled: the
     /// policy was trained observing its own output, not the actuator command derived from
-    /// it. Shared across every network, as the prototype shares it.
-    last_action: [f32; ACTION_LEN],
+    /// it. Shared across every network, as the prototype shares it — in joint order, all 15,
+    /// so it carries across a switch between families: a legacy network reads 14 of them, a
+    /// mouth-family one all 15.
+    last_action: [f32; NUM_JOINTS],
     /// Previous filtered targets, kept only for the low-pass. `None` until the first tick,
     /// so the filter starts from reality rather than dragging up from zero.
     previous: Option<[f64; NUM_JOINTS]>,
@@ -249,7 +339,7 @@ impl Controller {
             policy,
             tuning,
             skills,
-            last_action: [0.0; ACTION_LEN],
+            last_action: [0.0; NUM_JOINTS],
             previous: None,
             ground_pick: None,
             active: None,
@@ -310,7 +400,7 @@ impl Controller {
     /// it was before. Recurrent networks also discard their episode memory.
     pub fn reset(&mut self) {
         self.policy.reset();
-        self.last_action = [0.0; ACTION_LEN];
+        self.last_action = [0.0; NUM_JOINTS];
         self.previous = None;
     }
 
@@ -349,17 +439,30 @@ impl Controller {
     /// One move at a time, and none from the seat: a kick or a pick from a sitting robot
     /// throws it over, and one move started inside another hands the second network a robot
     /// mid-pose it was never trained from.
-    fn move_blocked(&self) -> Option<&'static str> {
+    ///
+    /// Each move starts only from the pose it was trained from ([`EntryPose`]). A seated one
+    /// only from a *settled* seat: on the way down the robot is still travelling, and a seat about
+    /// to rise by itself is about to be a stand.
+    fn move_blocked(&self, entry: EntryPose) -> Option<&'static str> {
         if self.ground_pick.is_some() {
             return Some("a ground pick is running");
         }
         if self.active.is_some() {
             return Some("a scripted move is already running");
         }
+        pose_blocks(self.seat(), entry)
+    }
+
+    /// Where the robot is in the sit↔stand cycle, as [`pose_blocks`] needs it — and as the loop
+    /// publishes it, so `robot.do` asks the same question of the same answer.
+    pub fn seat(&self) -> Seat {
         match self.sit {
-            Sit::Sitting => Some("the robot is sitting — stand it up first"),
-            Sit::Rising { .. } => Some("the robot is standing up"),
-            Sit::Up => None,
+            Sit::Up => Seat::Up,
+            Sit::Rising { .. } => Seat::Rising,
+            // A seat about to rise by itself is already a stand.
+            Sit::Sitting if self.auto_rise => Seat::Rising,
+            Sit::Sitting if self.sit_settle > 0.0 => Seat::SittingDown,
+            Sit::Sitting => Seat::Seated,
         }
     }
 
@@ -392,7 +495,7 @@ impl Controller {
         if !self.policy.has_ground_pick() {
             return Err("no ground-pick policy loaded");
         }
-        if let Some(reason) = self.move_blocked() {
+        if let Some(reason) = self.move_blocked(EntryPose::Standing) {
             return Err(reason);
         }
         self.ground_pick = Some(0.0);
@@ -418,11 +521,15 @@ impl Controller {
     /// running skill accepts is a request for itself when it chains: that is the button being
     /// held, not a second move. The prototype also let a chaining skill preempt a kick's tail or
     /// roll out of the seat; both were a move started from a pose it was not trained from.
+    ///
+    /// A seated skill starts only from a settled seat, and a standing one only standing. Nothing
+    /// about the seat changes under a seated one: the skill outranks the sitstand network while it
+    /// runs, and when it ends the seat is still the seat, so the sitstand network holds it again.
     pub fn start_skill(&mut self, index: usize) -> Result<bool, &'static str> {
         let Some(def) = self.skills.skills.get(index) else {
             return Err("no such skill on this robot");
         };
-        let (duration, chains) = (def.duration, def.chain);
+        let (duration, chains, entry) = (def.duration, def.chain, def.entry_pose);
 
         if let Some(active) = &mut self.active
             && active.index == index
@@ -431,7 +538,7 @@ impl Controller {
             active.chain = CHAIN_WINDOW;
             return Ok(false);
         }
-        if let Some(reason) = self.move_blocked() {
+        if let Some(reason) = self.move_blocked(entry) {
             return Err(reason);
         }
         self.active = Some(ActiveSkill {
@@ -518,8 +625,7 @@ impl Controller {
     /// have produced `pose` (the sitstand network runs at action scale 1), and the filter starts
     /// from it.
     pub fn seed_from_pose(&mut self, pose: &[f64; NUM_JOINTS]) {
-        let offsets: [f64; NUM_JOINTS] = std::array::from_fn(|j| pose[j] - DEFAULT_POSITION[j]);
-        self.last_action = Observation::gather_action(&offsets);
+        self.last_action = std::array::from_fn(|j| (pose[j] - DEFAULT_POSITION[j]) as f32);
         self.previous = Some(*pose);
     }
 
@@ -596,7 +702,9 @@ impl Controller {
             // Head and body are zeroed whatever the phase — every one-shot published so far
             // declares them unused, and a policy trained with `zero_command_padding` expects
             // exactly that. Only the twist differs, and for most skills it is zero too, which is
-            // what made the kick and roulade arms the same arm.
+            // what made the kick and roulade arms the same arm. The mouth command stays live:
+            // every mouth-family env, tricks included, trains on a random mouth command, so a
+            // skill follows `robot.mouth` like the gait does.
             let def = self.skills.skills.get(active.index);
             let twist = def.map_or([0.0; 3], |d| match active.phase {
                 SkillPhase::Holding => d.command,
@@ -610,15 +718,18 @@ impl Controller {
             });
             let c = Command {
                 twist,
+                mouth: command.mouth,
                 ..Command::default()
             };
             (Net::Skill(active.index), c, label)
         } else if let Some(phase) = self.ground_pick {
             // The twist slots carry the phase encoding; head and body are zero-padded,
-            // mirroring the training env's `zero_command_padding`.
+            // mirroring the training env's `zero_command_padding`. The mouth stays live, so a
+            // client can close the beak on what the pick is reaching for.
             let angle = std::f64::consts::TAU * phase;
             let c = Command {
                 twist: [angle.cos(), angle.sin(), 0.0],
+                mouth: command.mouth,
                 ..Command::default()
             };
             (Net::GroundPick, c, "ground_pick".into())
@@ -652,7 +763,11 @@ impl Controller {
 
         self.last_net = Some(net);
 
+        // The layout is the network's, asked of the network about to run, so a legacy gait and a
+        // mouth-family skill each see their own.
+        let family = self.policy.family(net);
         let observation = Observation::build(
+            family,
             &sensors.imu,
             &sensors.positions,
             &sensors.velocities,
@@ -662,37 +777,27 @@ impl Controller {
         );
 
         let action = self.policy.infer(&observation, net)?;
-        self.last_action = action;
 
         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
         // applies whenever the *effective* command is inside the standing threshold and the
         // standing network exists — which is how a kick window and the sitstand rise end up
         // at standing gain in the prototype, so they do here too.
+        //
+        // **Never in the seat.** The heuristic is about a robot on its feet; a seated skill's
+        // slow twist (the scoot's 0.05) is not a robot standing still, and without this its gain
+        // would flip with the speed someone typed and jump at the hand-over either way.
+        let seated = self.sit == Sit::Sitting;
         let standing_tuned = matches!(net, Net::Stand)
             || (matches!(net, Net::Skill(_) | Net::SitStand)
+                && !seated
                 && self.policy.will_stand(effective.twist_magnitude()));
         let (scale, gain) = match net {
-            // A skill's own overrides, falling back to the gait's — which is how a kick keeps
-            // running at the standing tuning it was tuned against while a roulade can ask for
-            // something else.
-            Net::Skill(index) => {
-                let overrides = self.skills.skills.get(index).map(|d| &d.params);
-                let scale = overrides
-                    .and_then(|o| o.action_scale)
-                    .unwrap_or(if standing_tuned {
-                        self.tuning.standing_action_scale
-                    } else {
-                        self.tuning.action_scale
-                    });
-                let ratio = overrides.and_then(|o| o.gain_ratio).unwrap_or({
-                    if standing_tuned {
-                        self.tuning.standing_gain_ratio
-                    } else {
-                        1.0
-                    }
-                });
-                (scale, (self.tuning.gain as f64 * ratio).round() as u16)
-            }
+            Net::Skill(index) => skill_tuning(
+                &self.tuning,
+                self.skills.skills.get(index).map(|d| &d.params),
+                seated,
+                standing_tuned,
+            ),
             Net::GroundPick => (
                 self.skills.ground_pick_action_scale,
                 (self.tuning.gain as f64 * self.skills.ground_pick_gain_ratio).round() as u16,
@@ -715,11 +820,8 @@ impl Controller {
         };
         let scale = scale * scale_mult;
 
-        let offsets = Observation::scatter_action(&action);
-        let mut targets = [0.0; NUM_JOINTS];
-        for joint in 0..NUM_JOINTS {
-            targets[joint] = DEFAULT_POSITION[joint] + scale * offsets[joint];
-        }
+        let (mut targets, drives_mouth) = apply_action(&action, scale);
+        self.last_action = feedback(&action, effective.mouth, scale);
 
         if let Some(previous) = self.previous {
             if let Some(alpha) = self.tuning.head_lowpass {
@@ -729,7 +831,7 @@ impl Controller {
             }
             if let Some(alpha) = self.tuning.legs_lowpass {
                 for (joint, target) in targets.iter_mut().enumerate() {
-                    if HEAD_JOINTS.contains(&joint) || joint == duck_control::model::MOUTH_INDEX {
+                    if HEAD_JOINTS.contains(&joint) || joint == MOUTH_INDEX {
                         continue;
                     }
                     *target = alpha * *target + (1.0 - alpha) * previous[joint];
@@ -760,8 +862,41 @@ impl Controller {
             label,
             gain,
             busy: self.busy(),
+            drives_mouth,
         })
     }
+}
+
+/// Targets from one policy output: home pose plus `scale` times the action, joint by joint, and
+/// whether the mouth's target is the policy's.
+///
+/// A mouth-family action covers all 15 joints and drives the mouth like any other. A legacy
+/// action covers 14: the mouth stays at home here, untouched by any output, for the caller to
+/// drive directly.
+pub fn apply_action(action: &Action, scale: f64) -> ([f64; NUM_JOINTS], bool) {
+    let (offsets, drives_mouth) = action.joints();
+    (
+        std::array::from_fn(|j| DEFAULT_POSITION[j] + scale * offsets[j] as f64),
+        drives_mouth,
+    )
+}
+
+/// The previous action the next observation feeds back, in joint order.
+///
+/// The policy's own output wherever it has one. A legacy network has none for the mouth, and
+/// the slot is only read if a mouth-family network takes over next: it gets the action that
+/// would have put the mouth where it was being asked to be, `mouth` (radians from home) over the
+/// scale — the mouth that network inherits, rather than a mouth it believes it left at home.
+fn feedback(action: &Action, mouth: f64, scale: f64) -> [f32; NUM_JOINTS] {
+    let (mut joints, drives_mouth) = action.joints();
+    if !drives_mouth {
+        joints[MOUTH_INDEX] = if scale.abs() > 1e-6 {
+            (mouth / scale) as f32
+        } else {
+            0.0
+        };
+    }
+    joints
 }
 
 #[cfg(test)]
@@ -801,6 +936,55 @@ mod tests {
                 .unwrap()
                 .targets
         );
+    }
+
+    /// **The pose rule, every case**, without a network — so CI covers what the ignored
+    /// controller tests cover on a machine with ONNX Runtime.
+    #[test]
+    fn pose_blocks_every_seat_and_entry() {
+        use EntryPose::{Seated, Standing};
+        let cases = [
+            (Seat::Up, Standing, None),
+            (Seat::Up, Seated, Some(STANDING)),
+            (Seat::SittingDown, Standing, Some(SITTING)),
+            (Seat::SittingDown, Seated, Some("still sitting down")),
+            (Seat::Seated, Standing, Some(SITTING)),
+            (Seat::Seated, Seated, None),
+            (Seat::Rising, Standing, Some("the robot is standing up")),
+            (Seat::Rising, Seated, Some("the robot is standing up")),
+        ];
+        for (seat, entry, expected) in cases {
+            assert_eq!(pose_blocks(seat, entry), expected, "{seat:?} / {entry:?}");
+        }
+    }
+
+    /// The byte the loop publishes reads back as the seat it was, and `sitting` on the wire is
+    /// the seat or the way into it.
+    #[test]
+    fn a_seat_survives_the_byte_and_says_whether_it_sits() {
+        for seat in [Seat::Up, Seat::SittingDown, Seat::Seated, Seat::Rising] {
+            assert_eq!(Seat::from_u8(seat.as_u8()), seat);
+        }
+        assert!(Seat::SittingDown.is_sitting() && Seat::Seated.is_sitting());
+        assert!(!Seat::Up.is_sitting() && !Seat::Rising.is_sitting());
+    }
+
+    /// **A seated skill runs at the seat's tuning, whatever its twist**: scale 1.0 and full gain,
+    /// what the sitstand network holds the seat at — not the standing heuristic, which would make
+    /// the scoot's gain depend on the speed someone typed. Its own overrides still win.
+    #[test]
+    fn a_seated_skill_runs_at_the_seats_tuning() {
+        let t = Tuning::default();
+        assert_eq!(skill_tuning(&t, None, true, false), (1.0, 200));
+        // Standing, unchanged: standing tuning inside the threshold, the gait's outside it.
+        assert_eq!(skill_tuning(&t, None, false, true), (1.0, 160));
+        assert_eq!(skill_tuning(&t, None, false, false), (0.9, 200));
+        let own = robotd_params::SkillOverrides {
+            action_scale: Some(0.8),
+            gain_ratio: Some(0.5),
+        };
+        assert_eq!(skill_tuning(&t, Some(&own), true, false), (0.8, 100));
+        assert_eq!(skill_tuning(&t, Some(&own), false, true), (0.8, 100));
     }
 
     /// The prototype's **current alpha configuration** — its built-in defaults, which the
@@ -859,7 +1043,8 @@ mod tests {
     }
 
     /// A controller with every slot loaded — the feedforward fixture stands in for each net, which
-    /// is all the gating needs — and two skills: a kick that does not chain and a roll that does.
+    /// is all the gating needs — and three skills: a kick that does not chain, a roll that does,
+    /// and a scoot that starts seated.
     fn full_controller() -> Controller {
         let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../duck-control/tests/fixtures/feedforward.onnx");
@@ -868,7 +1053,7 @@ mod tests {
                 walk: net.clone(),
                 sitstand: Some(net.clone()),
                 ground_pick: Some(net.clone()),
-                skills: vec![net.clone(), net],
+                skills: vec![net.clone(), net.clone(), net],
                 ..Default::default()
             },
             0.05,
@@ -884,7 +1069,14 @@ mod tests {
             policy,
             Tuning::default(),
             SkillTuning {
-                skills: vec![skill("kick_left", 0.5, false), skill("roulade", 1.0, true)],
+                skills: vec![
+                    skill("kick_left", 0.5, false),
+                    skill("roulade", 1.0, true),
+                    robotd_params::SkillDef {
+                        entry_pose: EntryPose::Seated,
+                        ..skill("scoot", 1.0, false)
+                    },
+                ],
                 ..SkillTuning::default()
             },
         )
@@ -918,6 +1110,49 @@ mod tests {
         assert!(c.start_ground_pick().is_err(), "not while it rises");
         tick(&mut c, 1.1);
         assert_eq!(c.start_ground_pick(), Ok(()), "standing again, it may");
+    }
+
+    /// **A seated skill starts from a settled seat and ends in it.** Not on the way down, and the
+    /// seat is the seat again afterwards — the sitstand network holds it, and standing up is still
+    /// the sit toggle's.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seated_skill_runs_from_the_seat_and_hands_it_back() {
+        let mut c = full_controller();
+        assert_eq!(c.sit_toggle(), Ok("sit"));
+        tick(&mut c, 1.0);
+        assert!(c.start_skill(2).is_err(), "not while still sitting down");
+        tick(&mut c, 2.0);
+
+        assert_eq!(c.start_skill(2), Ok(true), "from the settled seat");
+        assert!(
+            c.start_skill(0).is_err(),
+            "and it is still one move at a time"
+        );
+        assert!(c.sit_toggle().is_err(), "no standing up out of it");
+        tick(&mut c, 0.1);
+        assert_eq!(c.driving(), Some(Driving::Skill("scoot".into())));
+        assert!(c.is_sitting() && c.busy());
+
+        tick(&mut c, 1.0);
+        assert!(!c.busy(), "it has ended");
+        assert_eq!(c.driving(), Some(Driving::Seated), "back in the seat");
+        assert!(c.start_skill(0).is_err(), "which still refuses a kick");
+        assert_eq!(c.sit_toggle(), Ok("stand"));
+    }
+
+    /// **A seated skill is refused standing**, the mirror of a kick refused from the seat: a
+    /// standing robot is the pose it was never trained from. Mid-rise too.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seated_skill_is_refused_standing() {
+        let mut c = full_controller();
+        assert_eq!(c.start_skill(2), Err(STANDING));
+        assert!(!c.busy());
+
+        c.enter_seat();
+        assert_eq!(c.sit_toggle(), Ok("stand"));
+        assert!(c.start_skill(2).is_err(), "not while it rises");
     }
 
     /// The glide down into the seat is a move too: standing up halfway down is refused.
@@ -981,6 +1216,197 @@ mod tests {
         assert!(!c.is_sitting() && c.busy(), "rising by itself");
         tick(&mut c, 1.1);
         assert!(!c.is_sitting() && !c.busy(), "standing: the gait has it");
+    }
+
+    /// **The applier follows the action's family.** Fifteen outputs drive every joint, the mouth
+    /// at index 9 among them; fourteen skip the mouth — every joint after it moves up one — and
+    /// leave it at home, whatever the outputs say, for the loop to drive directly.
+    #[test]
+    fn the_applier_maps_15_actions_with_the_mouth_and_14_around_it() {
+        let scale = 0.5;
+        let mouth: [f32; 15] = std::array::from_fn(|i| i as f32 + 1.0);
+        let (targets, drives_mouth) = apply_action(&Action::from(mouth), scale);
+        assert!(drives_mouth);
+        for j in 0..NUM_JOINTS {
+            let want = DEFAULT_POSITION[j] + scale * (j as f64 + 1.0);
+            assert!((targets[j] - want).abs() < 1e-9, "joint {j}");
+        }
+        assert!(
+            (targets[MOUTH_INDEX] - 5.0).abs() < 1e-9,
+            "the mouth is applied"
+        );
+
+        let legacy: [f32; 14] = std::array::from_fn(|i| i as f32 + 1.0);
+        let (targets, drives_mouth) = apply_action(&Action::from(legacy), scale);
+        assert!(!drives_mouth);
+        assert_eq!(
+            targets[MOUTH_INDEX], DEFAULT_POSITION[MOUTH_INDEX],
+            "no output reaches the mouth"
+        );
+        assert!((targets[8] - (DEFAULT_POSITION[8] + scale * 9.0)).abs() < 1e-9);
+        assert!((targets[10] - (DEFAULT_POSITION[10] + scale * 10.0)).abs() < 1e-9);
+        assert!((targets[14] - (DEFAULT_POSITION[14] + scale * 14.0)).abs() < 1e-9);
+    }
+
+    /// The previous action fed back is the policy's own output wherever it has one. A legacy
+    /// network has none for the mouth; the slot carries the action that would have put the mouth
+    /// where it was asked to be, so a mouth-family network taking over inherits that mouth.
+    #[test]
+    fn the_feedback_carries_the_mouth_across_a_family_switch() {
+        let legacy = Action::from([1.0f32; 14]);
+        let fed = feedback(&legacy, 0.3, 0.5);
+        assert!((fed[MOUTH_INDEX] - 0.6).abs() < 1e-6);
+        assert!(
+            fed.iter()
+                .enumerate()
+                .all(|(j, v)| j == MOUTH_INDEX || *v == 1.0)
+        );
+        assert_eq!(
+            feedback(&legacy, 0.3, 0.0)[MOUTH_INDEX],
+            0.0,
+            "no scale, no division"
+        );
+
+        let mouth: [f32; 15] = std::array::from_fn(|i| i as f32);
+        assert_eq!(
+            feedback(&Action::from(mouth), 0.3, 0.5),
+            mouth,
+            "its own output"
+        );
+    }
+
+    /// A legacy walk and a mouth-family stand in one controller — the swap the runtime does every
+    /// time the stick returns to zero. The mouth command reaches `obs[64]` only for the mouth
+    /// network (its fixture's action 9 *is* `obs[64]`), that network drives the mouth servo, and
+    /// the legacy one hands the mouth back to the loop: the same command, only who applies it
+    /// changes.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn each_family_applies_the_mouth_its_own_way_and_a_switch_keeps_the_command() {
+        let fixture = |name: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../duck-control/tests/fixtures/{name}.onnx"))
+        };
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: fixture("feedforward"),
+                stand: Some(fixture("feedforward_mouth")),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            head_lowpass: None,
+            legs_lowpass: None,
+            ..Tuning::default()
+        };
+        let mut c = Controller::new(policy, tuning, SkillTuning::default());
+        let sensors = duck_control::Sensors::default();
+        let walking = Command {
+            twist: [0.3, 0.0, 0.0],
+            mouth: 0.4,
+            ..Command::default()
+        };
+        let standing = Command {
+            twist: [0.0; 3],
+            ..walking
+        };
+
+        let step = c.step(&sensors, &walking, false, 0.02, 1.0).unwrap();
+        assert!(
+            !step.drives_mouth,
+            "the legacy walk leaves the mouth to the loop"
+        );
+        assert_eq!(step.targets[MOUTH_INDEX], DEFAULT_POSITION[MOUTH_INDEX]);
+
+        let step = c.step(&sensors, &standing, false, 0.02, 1.0).unwrap();
+        assert_eq!(step.label, "stand");
+        assert!(step.drives_mouth, "the mouth-family stand drives it");
+        let want = DEFAULT_POSITION[MOUTH_INDEX] + tuning.standing_action_scale * 0.4;
+        assert!(
+            (step.targets[MOUTH_INDEX] - want).abs() < 1e-6,
+            "the command reached obs[64] and action 9 reached the servo: {}",
+            step.targets[MOUTH_INDEX]
+        );
+
+        // Out of range, the command the network sees is clamped to the mouth's travel.
+        let wide = Command {
+            mouth: 5.0,
+            ..standing
+        };
+        let step = c.step(&sensors, &wide, false, 0.02, 1.0).unwrap();
+        let want = tuning.standing_action_scale * duck_control::model::MOUTH_OPEN;
+        assert!((step.targets[MOUTH_INDEX] - want).abs() < 1e-6);
+
+        let step = c.step(&sensors, &walking, false, 0.02, 1.0).unwrap();
+        assert!(!step.drives_mouth, "and back: the loop has the mouth again");
+    }
+
+    /// **Skills and the ground pick follow the live mouth command.** Every mouth-family env,
+    /// tricks and the pick included, trains on a random mouth command — and a pick has to be able
+    /// to close the beak on what it reaches for. Head and body stay zero-padded; only the mouth
+    /// passes through. The fixture's action 9 is `obs[64]`, so the mouth target moves with the
+    /// command, in proportion, at whatever scale the move runs at.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn skills_and_the_ground_pick_follow_the_live_mouth_command() {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/feedforward_mouth.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                ground_pick: Some(net.clone()),
+                skills: vec![net],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            head_lowpass: None,
+            legs_lowpass: None,
+            ..Tuning::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            tuning,
+            SkillTuning {
+                skills: vec![robotd_params::SkillDef {
+                    name: "trick".into(),
+                    duration: 1.0,
+                    ..Default::default()
+                }],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let with_mouth = |mouth: f64| Command {
+            head: [0.3; 4],
+            mouth,
+            ..Command::default()
+        };
+        let check = |c: &mut Controller, label: &str| {
+            let open = c
+                .step(&sensors, &with_mouth(0.3), false, 0.02, 1.0)
+                .unwrap();
+            let shut = c
+                .step(&sensors, &with_mouth(-0.05), false, 0.02, 1.0)
+                .unwrap();
+            assert!(open.label.starts_with(label) && shut.label.starts_with(label));
+            assert!(open.drives_mouth && shut.drives_mouth);
+            let (a, b) = (open.targets[MOUTH_INDEX], shut.targets[MOUTH_INDEX]);
+            assert!(
+                a > 0.0 && b < 0.0,
+                "{label}: the mouth follows the command: {a}, {b}"
+            );
+            assert!((a / 0.3 - b / -0.05).abs() < 1e-6, "{label}: in proportion");
+        };
+        c.start_ground_pick().unwrap();
+        check(&mut c, "ground_pick");
+        c.forget();
+        assert_eq!(c.start_skill(0), Ok(true));
+        check(&mut c, "trick");
     }
 
     /// Seeding from a pose makes the previous action the offset that pose is from home.

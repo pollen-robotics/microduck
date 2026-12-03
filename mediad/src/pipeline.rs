@@ -25,7 +25,8 @@
 //! NV12 because that is what the rkisp capture path emits and what `mpph264enc` takes, so nothing
 //! *converts* anywhere: no `videoconvert`, and no RGA pass, between capture and either consumer.
 //!
-//! **Nothing converts and nothing rotates.** The head camera is mounted a quarter turn off, and for
+//! **Nothing converts and nothing rotates.** The Zero 3W's head camera is mounted a quarter turn
+//! off (the beta boards' is upright — `robotd_params::board` owns the mount), and for
 //! one afternoon this pipeline fixed that with a `videoflip` before the tee — which broke
 //! `mpph264enc`'s zero-copy path to the 2D engine and had MPP converting every frame in software:
 //! 97 °C, the CPU throttled to 408 MHz, 8 fps out of a 30 fps camera. Rotation is now the
@@ -100,6 +101,8 @@ use duck_ipc_proto as proto;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_rtp as gst_rtp;
+use gstreamer_rtp::prelude::RTPHeaderExtensionExt;
 use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use tokio::sync::mpsc;
@@ -114,8 +117,8 @@ use tokio::sync::mpsc;
 /// lost by `v4l2src` in one session, and 8 fps out of a 30 fps camera. The boot before that change
 /// had zero RGA failures and zero lost frames.
 ///
-/// So the pipeline no longer rotates pixels. The camera is still mounted a quarter turn off, and the
-/// consumer that has to care rotates for itself, for free: the console does it with a CSS transform
+/// So the pipeline no longer rotates pixels. Where the camera is mounted off upright — a quarter
+/// turn on the Zero 3W — the consumer that has to care rotates for itself, for free: the console does it with a CSS transform
 /// on the GPU, and a perception consumer folds the turn into the resampling it already does.
 /// [`Settings::rotation`] stays for a consumer that genuinely needs an upright *encoded* stream —
 /// `--flip-in-pipeline` — and now that its cost is written down, that is a choice rather than a
@@ -124,7 +127,7 @@ use tokio::sync::mpsc;
 pub enum Rotation {
     /// Leave the frame as the sensor delivered it.
     None,
-    /// A quarter turn clockwise: what this robot's mount needs.
+    /// A quarter turn clockwise: what the Zero 3W's mount needs. The beta boards' is `None`.
     Cw90,
     Cw180,
     /// A quarter turn anticlockwise, for a head assembled the other way round.
@@ -431,6 +434,7 @@ pub fn start(
 
     // `GST_DEBUG` has to be in the environment before `init`, which is when GStreamer parses it.
     set_gstreamer_log_threshold();
+    cap_mpp_encoder_pending_frames();
 
     gst::init().context("gstreamer would not initialise")?;
 
@@ -617,12 +621,19 @@ pub fn start(
 
     set_congestion_control(&sink, congestion_control);
 
+    // A weak link drops the frame rate, never the resolution. Lowering the resolution puts a
+    // software `videoscale` in front of `mpph264enc`, and a system-memory frame into
+    // `mpph264enc` is what oopsed the board kernel twice; `videorate` only drops frames, so the
+    // camera's buffers still reach the encoder untouched.
+    sink.set_property_from_str("enable-mitigation-modes", "downsampled");
+
     // The encoder settings, applied through the hook that exists for it.
     //
     // Handing `webrtcsink` the encoder would otherwise *lose* them, which would make this change a
     // regression rather than an improvement: `profile` defaults to High and `header-mode` to
     // first-frame, and both matter — see `wire_encoder_setup`.
     wire_encoder_setup(&sink)?;
+    wire_payloader_setup(&sink)?;
 
     let consumers: Consumers = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (channels_tx, channels_rx) = mpsc::channel::<Channel>(4);
@@ -1169,6 +1180,41 @@ fn set_gstreamer_log_threshold() {
         // SAFETY: single-threaded here — this runs before `gst::init` and before any task is
         // spawned, which is the only point at which setting an env var is sound.
         unsafe { std::env::set_var("GST_DEBUG", "*:WARNING") };
+    }
+}
+
+/// How many frames an `mpph264enc` may hold before it must hand one back. Upstream's default is
+/// sixteen.
+///
+/// **Sixteen starves the camera.** The capture pool is eight deep — `CAPTURE_BUFFERS` plus the
+/// four `v4l2src` adds on top (`raise_capture_buffers` has the arithmetic), and `bufcnt:8` in
+/// `/proc/rkisp-vir0` on an idle board — and since gstreamer-rockchip took DMABuf input on its
+/// encoders (JeffyCN/mirrors 048e72f) an encoder holds the capture buffers themselves rather than
+/// RGA copies of them. One allowed sixteen can hold all eight, `v4l2src` has nothing to queue, and
+/// capture stops for good — no error, no EOS, just
+/// `frameloss` climbing in `/proc/rkisp-vir0` with `bufcnt:0`. On microduck OS 1.1.0 that happened
+/// three seconds after start, on every boot and before anyone had connected: `webrtcsink`'s codec
+/// discovery pipeline encodes from the same buffers.
+///
+/// Two keeps the encoder pipelined, and an encoder then holds at most three — two in MPP and the
+/// one waiting in `handle_frame` for a slot. Two encoders at once, discovery and a viewer's
+/// session, hold six and leave the pool two. Measured on the beta board: capture held 30 fps where
+/// it had stopped dead, and a 30 s WebRTC session kept it there with `bufcnt` at 7–8.
+const MPP_ENC_MAX_PENDING: &str = "2";
+
+/// Cap every `mpph264enc` this process will create, before any exists. See
+/// [`MPP_ENC_MAX_PENDING`].
+///
+/// The environment rather than the `max-pending` property, because one of those encoders is not
+/// ours to configure: `webrtcsink` builds its discovery pipeline itself, and that is the one that
+/// stalled the camera. The plugin reads `GST_MPP_ENC_MAX_PENDING` once, when the element class is
+/// first initialised, so it reaches every instance including that one. Honoured if already set,
+/// so a board can still be tuned by hand.
+fn cap_mpp_encoder_pending_frames() {
+    if std::env::var_os("GST_MPP_ENC_MAX_PENDING").is_none() {
+        // SAFETY: as in `set_gstreamer_log_threshold`, which runs at the same point and for the
+        // same reason — before `gst::init`, and before any task is spawned.
+        unsafe { std::env::set_var("GST_MPP_ENC_MAX_PENDING", MPP_ENC_MAX_PENDING) };
     }
 }
 
@@ -2001,6 +2047,121 @@ fn meter_capture_rate(
     Ok(())
 }
 
+/// Give every consumer's payloader the RFC 6051 `ntp-64` extension, so each frame states its own
+/// capture time from the first packet rather than from the first sender report.
+fn wire_payloader_setup(sink: &gst::Element) -> Result<()> {
+    if glib::subclass::signal::SignalId::lookup("payloader-setup", sink.type_()).is_none() {
+        return Err(anyhow!(
+            "webrtcsink has no payloader-setup signal; without it no frame states its capture time"
+        ));
+    }
+
+    sink.connect("payloader-setup", false, move |values| {
+        // (webrtcsink, consumer_id, stream_name, payloader).
+        let Some(payloader) = values.get(3).and_then(|v| v.get::<gst::Element>().ok()) else {
+            tracing::warn!(
+                arity = values.len(),
+                "payloader-setup did not carry a payloader; its frames carry no capture time"
+            );
+            return Some(false.to_value());
+        };
+
+        let Some(extension) = gst_rtp::RTPHeaderExtension::create_from_uri(NTP64_URI) else {
+            tracing::warn!("no RTP header extension for {NTP64_URI}; frames carry no capture time");
+            return Some(false.to_value());
+        };
+
+        extension.set_id(NTP64_EXT_ID);
+
+        if let Some(taken) = extension_at_id(&payloader, NTP64_EXT_ID) {
+            tracing::warn!(
+                id = NTP64_EXT_ID,
+                existing = %taken,
+                "the payloader already has an extension at this id; leaving capture time out \
+                 rather than replacing it"
+            );
+            return Some(false.to_value());
+        }
+
+        payloader.emit_by_name::<()>("add-extension", &[&extension]);
+        // `false`, so `webrtcsink`'s own handler still runs: it owns the payload type, the SSRC
+        // and the TWCC extension.
+        Some(false.to_value())
+    });
+
+    Ok(())
+}
+
+const NTP64_URI: &str = "urn:ietf:params:rtp-hdrext:ntp-64";
+
+/// Not 1: `webrtcsink` gives TWCC the smallest free id, and an id it has to move around is one
+/// whose feedback a peer can negotiate away.
+const NTP64_EXT_ID: u32 = 4;
+
+/// The URI already registered at `id`, if one is: `add-extension` replaces rather than refuses,
+/// and the extension it would replace is TWCC.
+fn extension_at_id(payloader: &gst::Element, id: u32) -> Option<glib::GString> {
+    let extensions = payloader.find_property("extensions")?;
+    if extensions.value_type() != gst::Array::static_type() {
+        return None;
+    }
+
+    payloader
+        .property::<gst::Array>("extensions")
+        .as_slice()
+        .iter()
+        .filter_map(|value| value.get::<gst_rtp::RTPHeaderExtension>().ok())
+        .find(|extension| extension.id() == id)
+        .and_then(|extension| extension.uri())
+}
+
+/// State one consumer's RTCP sender reports on the robot's clock, at capture time.
+///
+/// Every value is checked first: `set_property_from_str` panics on a name this build lacks, and a
+/// panic in a signal handler aborts the daemon.
+fn configure_sender_reports(webrtcbin: &gst::Element, peer: &str) {
+    let Some(rtpbin) = webrtcbin
+        .downcast_ref::<gst::Bin>()
+        .and_then(|bin| bin.by_name("rtpbin"))
+    else {
+        tracing::warn!(
+            peer,
+            "webrtcbin has no rtpbin on these plugins; sender reports stay on the wall clock"
+        );
+        return;
+    };
+
+    match rtpbin.find_property("ntp-time-source") {
+        Some(pspec)
+            if glib::EnumClass::with_type(pspec.value_type())
+                .and_then(|class| class.to_value_by_nick("clock-time"))
+                .is_some() =>
+        {
+            rtpbin.set_property_from_str("ntp-time-source", "clock-time");
+        }
+        Some(_) => tracing::warn!(
+            peer,
+            "rtpbin's ntp-time-source has no `clock-time` value on these plugins; sender reports \
+             stay on the wall clock"
+        ),
+        None => tracing::warn!(
+            peer,
+            "rtpbin has no ntp-time-source property on these plugins; sender reports stay on the \
+             wall clock"
+        ),
+    }
+
+    if rtpbin.find_property("rtcp-sync-send-time").is_some() {
+        rtpbin.set_property("rtcp-sync-send-time", false);
+    } else {
+        tracing::warn!(
+            peer,
+            "rtpbin has no rtcp-sync-send-time property on these plugins; sender reports state \
+             the send time rather than the capture time"
+        );
+    }
+}
+
 /// Give every consumer a `control` datachannel, and hand its ends to the caller.
 ///
 /// The robot creates the channel rather than waiting for the peer to, which is what
@@ -2062,6 +2223,7 @@ fn wire_consumers(
 
         // Before the datachannel, because this is what the *offer* needs and the offer is
         // generated as soon as this handler returns. §6 of `remote-access-design.md`.
+        configure_sender_reports(&webrtcbin, &peer);
         let turn_servers = offer_relay_candidates(&webrtcbin, &peer, &relays);
         // And before the offer too, for the same reason: gathering starts when the offer is
         // built, so a listener attached after this handler returns can miss the early candidates.

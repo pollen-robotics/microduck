@@ -105,6 +105,79 @@ behave, and those numbers stay radians whatever the screen is set to. The joint 
 robotctl monitor --json --hz 50 > run.jsonl
 ```
 
+On a robot whose servos run ROBOTIS's impact guard firmware (V3 or V4), each line also carries
+`impact_guard`: per joint, 0 armed, 1 braking after an impact, 2 holding softly until the goal
+comes back past the position, `null` for a servo on another firmware. Reading it costs the bus a
+millisecond per tick, after the goal positions go out and only while something is subscribed,
+and `loop.hz` and `loop.missed` on the same line say whether the loop kept its rate. `robotd`
+names any servo on neither in the journal once a start, and sets every servo's Current Limit to
+1000 mA, at the next start with torque off if the robot was standing. V4 hides the guard behind
+Impact Guard Enable (register 67), which every power-up turns off: `robotd` sets it to
+`bus.impact_guard` with every torque on, so with the guard on a V4 servo is guarded from the
+first Start.
+
+`bus.impact_guard` in `sudo robotctl configure` switches every guard servo between the guard (on)
+and settings that never fire (off, the default): the factory firmware with only Current Limit, to
+compare the two on the same robot. It is off until it is understood why the stress test robot on
+it, cream-dvt-antoine, fell on its own far more often than any other (2026-11-09): about half its
+falls, against 8-14 % elsewhere. On writes the six `bus.impact_guard_*` rows beside it, which
+default to setting R below: V Min (rad/s), Brake Time (ms), Deceleration (rad/s²), i Hold (mA),
+V Fast (rad/s) and PWM Fast (%). Changing them is how to look for another guard; a start on
+anything but the defaults names them in the journal. They are written when `robotd` starts
+with torque off, so relax and restart it: the servos run them from the next Start, no reboot
+needed. On V4 the on/off switch needs none of this: it follows `bus.impact_guard` at the
+first Start after a restart, relaxed or not, and off leaves the six settings as they are.
+`impact_guard` staying at 0 in the recording is what off looks like.
+
+The levels a robot test steps through, gentlest first (V Min rad/s, Brake Time ms, Deceleration
+rad/s², i Hold mA, V Fast rad/s, PWM Fast %):
+
+| level | v_min | brake_ms | decel | i_hold_ma | v_fast | pwm_fast | what it is |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 off | | | | | | | `impact_guard = false`: Current Limit only |
+| 1 taper only | 1 | 50 | 32767 | 32767 | 9 | 80 | no brake, no hold, a gentle speed taper |
+| 2 light | 3 | 20 | 1500 | 1000 | 9 | 80 | hard impacts only, a short brake, a near-normal hold |
+| 3 medium | 2 | 30 | 1000 | 800 | 9 | 70 | |
+| 4 strong | 1 | 40 | 600 | 650 | 9 | 60 | close to the factory |
+| 5 factory | 1 | 50 | 400 | 500 | 9 | 50 | ROBOTIS's factory values, the gear bench's |
+| 5a factory, no taper | 1 | 50 | 400 | 500 | 9 | 100 | isolates the taper |
+| 5b factory, no hold | 1 | 50 | 400 | 32767 | 9 | 50 | the brake and the taper, no soft hold |
+| 6 factory taper only | 1 | 50 | 32767 | 32767 | 9 | 50 | never brakes |
+| 7 late short brake | 6 | 20 | 400 | 32767 | 9 | 50 | brakes on arrivals above 6 rad/s only |
+| 8 late brake | 6 | 50 | 400 | 32767 | 9 | 50 | 7 with the factory brake length |
+| 9 earlier short brake | 4 | 20 | 400 | 32767 | 9 | 50 | 7 from 4 rad/s |
+| R default | 6 | 20 | 400 | 32767 | 7 | 40 | 7 with a stronger taper: arrivals capped near 7 rad/s |
+
+With the same ONNX, 0 walks and 5, 5a and 5b keep falling. The taper is not the cause: in a
+guard-off walk the gait never needed more PWM than the factory taper leaves (one sample in 3,455).
+The brake is: at 5 it fired about 6 times a second across the legs while walking, on nearly every
+step of each knee, mostly from under 3 rad/s, and 50 ms of shorted bridge is close to limp for a
+knee in stance. The hold made it worse, since it lasts until the goal comes back past the position,
+which in stance it does not.
+
+On lavandiere (2026-11-05, same ONNX, a minute of walking and about ten pushes per setting), 6 and
+7 walked and recovered like 0: no fall in 20 pushes. Every hold (800, 650 or 500 mA, on 7 or 8)
+and the 50 ms brake weakened push recovery: 6 falls in 31 pushes. A recovery step trips the brake,
+and the hold then softens the stance leg; a hold reads about half its setting in Present Current.
+So the hold stays off until the firmware can end it on its own (after 100-150 ms, or once the servo
+is still). The taper costs nothing up to 40 % from 7 rad/s, which keeps arrivals near 7 rad/s
+(8.5 guard off). 30 % from 7 felt slightly less steady, so R is one notch inside that edge. R held
+over 13 minutes of walking and 32 pushes, its battery going from 7.7 to 7.5 V. R is what
+`impact_guard = true` writes; a robot that should run ROBOTIS's factory values instead takes, in
+`/var/lib/robot/robotd.toml`:
+
+```toml
+[bus]
+impact_guard = true
+impact_guard_v_min = 1
+impact_guard_brake_ms = 50
+impact_guard_i_hold_ma = 500
+impact_guard_v_fast = 9
+impact_guard_pwm_fast = 50
+```
+
+Record every run: `impact_guard` says which joints braked or held.
+
 ### Configuring the robot
 
 ```
@@ -121,13 +194,15 @@ A robot nobody has touched prints nothing — that is the answer. Add `--json` f
 bundle. It needs no root and no terminal, which is the point: it is the first question to ask
 about a robot behaving oddly, and until now answering it meant a full-screen editor over ssh.
 
-An interactive editor over `/etc/robot/robotd.toml`: every key the daemons know, the feature
+An interactive editor over this robot's own settings, `/var/lib/robot/robotd.toml`, layered over the image's `/etc/robot/robotd.toml` ([architecture.md](../design/architecture.md), "Where the state lives"): every key the daemons know, the feature
 switches first (policy on/off, walk/roller, limp-fall, audio, pet detection, battery
 shutdown, camera and video quality…), current value against default, one line of doc. SPACE toggles, ENTER types a
 value, `u` reverts a key to its default, `ctrl+f` opens a fuzzy search over everything on
 screen (the selection follows as you type; ENTER or ESC keeps it there). Values in yellow (marked `•`) are the keys where
-this robot diverges from the defaults; everything else is the built-in default, and `unset`
-optionals show what they resolve to `(auto)`.
+this robot diverges from the defaults; everything else is the default, and `unset`
+optionals show what they resolve to `(auto)`. A key's default is the image's value where the
+image sets one and the built-in default otherwise, so reverting a key goes back to what the image
+says — and keeps following it through the next OS update.
 
 Three properties worth trusting:
 
@@ -142,9 +217,9 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]` and `[duck_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
-`[pad_imu_head_control]` and `[pad_drive]`, which `padd` picks up within a second. `sudo`, because the file
+`[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
 `--file` points it elsewhere for a bench copy. The shipped `deploy/robotd.toml` stays the
 reference for *why* each knob exists; this is for flipping them.
@@ -224,22 +299,27 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### A newer duck detector
+#### The detectors (ducks, people)
 
-The model `mediad` finds other ducks with lives on the Hub the same way
-(`pollen-robotics/microduck-duck-detector`) and versions on its own line:
-
-```
-robotctl duck-detector check
-```
+The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
+(`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
+version on their own lines:
 
 ```
-sudo robotctl duck-detector update
+robotctl detector check [duck|person]
 ```
 
-Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing. `update`
-restarts `mediad`, which drops the console's video for a moment; whether the detector then runs at
-all is `[duck_detector] enabled` in `robotctl configure`.
+```
+sudo robotctl detector update [duck|person]
+```
+
+Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
+is the duck. **The duck's is installed with the daemon; the person detector is not** — run
+`sudo robotctl detector update person` once, before following people. `update` restarts `mediad`,
+which drops the console's video for a moment. Whether a detector then runs all the time, for the
+console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
+[following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
+`robotctl duck-detector` still works, as the old name of `robotctl detector`.
 
 #### Trying your own file
 
@@ -261,6 +341,15 @@ Other people publish policies for this robot:
 ```
 robotctl policy search microduck
 ```
+
+A robot only fetches policies from `pollen-robotics` until you allow others. Run this, set
+`policy.allow_community` to `true`, and save:
+
+```
+sudo robotctl configure
+```
+
+Then:
 
 ```
 sudo robotctl policy load walk RemiFabre/microduck-flamingo-cycle
@@ -308,6 +397,15 @@ when you do, since removing the entry only removes the override.
 The robot must be driving for a skill to run — press **Start** on the pad first, or the request
 is refused saying so.
 
+Each skill starts from one pose — standing, or the seat — and is refused in the other: a kick
+from the seat throws the robot over, and a policy trained from the seat is lost standing. The
+manifest's `entry_pose` says which; standing when it does not, and `policy add` says so when it had
+to assume. A seated skill ends seated, and standing up is still A. To set it yourself:
+
+```
+sudo robotctl policy add scoot HannesVonEssen/microduck-backwards-scoot --entry-pose seated --hold 2.5 --command=-0.05,0,0
+```
+
 #### Putting a skill on a button
 
 ```
@@ -317,9 +415,9 @@ robotctl pad bindings
 a           sit_toggle
 b           ground_pick
 x             (nothing)
-y             (nothing)
-lb          kick_left
-rb          kick_right
+y           excited
+lb          yes
+rb          no
 
 `robotctl pad bind <button> <skill>` changes one; padd picks it up within a second.
 ```
@@ -331,9 +429,9 @@ sudo robotctl pad bind x polite-bow
 a           sit_toggle
 b           ground_pick
 x           polite-bow
-y             (nothing)
-lb          kick_left
-rb          kick_right
+y           excited
+lb          yes
+rb          no
 ```
 
 That writes one line, and only the button you named:
@@ -356,13 +454,40 @@ silently doing nothing when you press it.
 
 Six buttons are bindable: `a`, `b`, `x`, `y`, `lb`, `rb`. **`lb`/`rb` are the bumpers**, not
 the analog triggers, which are the mouth and the quack. An empty name switches a button off, and
-`pad reset <button>` puts one back. X and Y ship empty, so they are the place for a new skill; X
-re-sends while held, which is what a chaining skill like the roulade wants.
+`pad reset <button>` puts one back. Three ship with emotions (see *Emotions*): LB yes, RB no, Y
+excited. X ships empty, so it is the place for a new skill; it re-sends while held, which is what a
+chaining skill like the roulade wants.
 
 The rest of the pad is not bindable: Start stands the robot up and toggles the policy, the D-pad
 picks what the sticks mean, and held Select cuts torque and powers the robot off — the button that stops a robot is the one worth not
 being able to lose to a config edit. A name is checked against what the robot actually has, so a
 typo is refused with the list rather than becoming a dead button.
+
+#### Emotions
+
+An emotion is a head, body and beak animation with its sound: a nod, a sigh, a laugh. Each is two
+files, `<name>.json` (keyframes) and `<name>.wav`, and its name is a skill like any other. **The
+set made for Microduck ships with every release** — `angry`, `curious`, `defiant`, `devastated`,
+`excited`, `impatient`, `laugh`, `mmh`, `mock`, `no`, `sad`, `yes`, `yes_fast`, from
+[microduck_emotions](https://github.com/pollen-robotics/microduck_emotions) — so there is nothing
+to install. Your own go in `/var/lib/robot/emotions/`, and one there with a shipped name replaces
+it:
+
+```
+sudo mkdir -p /var/lib/robot/emotions && sudo cp mine.json mine.wav /var/lib/robot/emotions/
+sudo systemctl restart robotd
+```
+
+```
+robotctl robot do sad
+sudo robotctl pad bind y sad
+```
+
+While one plays it has the head, the body pose and the beak, the sticks wait, and another request
+is dropped until it ends; on X, which re-sends while held, it plays again for as long as X is held.
+A keyframe with `"skill": "sit"` sits the robot down (devastated); it stays seated, and the sit
+toggle stands it up. The directory is read once at startup, so new files need the restart;
+`[emotions] dir` moves it, and in the simulator it is the checkout's `robotd/emotions/`.
 
 #### Putting it all back
 
@@ -383,20 +508,22 @@ oddly and you are not sure what was left set.
 #### The slots, and four things worth knowing
 
 The slots are `walk`, `stand`, `sitstand`, `ground_pick`, `kick_left`, `kick_right` and
-`roulade`. `load` writes the choice into `/etc/robot/robotd.toml`, so it survives a reboot and
+`roulade`. `load` writes the choice into `/var/lib/robot/robotd.toml`, so it survives a reboot and
 survives updates — a release replaces the binaries and the policies it ships, not the line that
 points elsewhere.
 
 - **Resetting something already reset does nothing, and says so.** No homing, no reload, and no
   `sudo` needed when there is also nothing to write.
-- **A policy that is not `obs[1,61] -> actions[1,14]` is refused before anything changes.** The
+- **A policy that is neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` (the
+  mouth family) is refused before anything changes.** The
   file is opened and checked while the robot is still running the old one.
 - **A load that fails anyway keeps the policy that was running.** Trying a gait cannot cost you
   the one you had.
 - **A file that has gone missing by the next boot costs its slot, not the robot.** The slot falls
   back to this robot's own policy, `robotctl health` reports *degraded* and names the file, and
   `policy reset <slot>` clears it. An official policy that will not load is still **unhealthy** —
-  that is a broken release, and the updater rolls it back.
+  that is a broken release, and the update reports it stuck (or rolls it back, with
+  `auto_rollback` on).
 
 `none` switches a slot off — every slot except `walk`, which is what the others fall back to and
 cannot be empty. Some policies need that: one that does its own standing wants the standing
@@ -498,6 +625,115 @@ pause while the robot is walking normally (the walk freezes for a moment, then r
 that stays paused after being put down. `pause_threshold` and `resume_threshold` in the
 same section move the two edges; the design is [`robotd-design.md` §2.4.2](../design/robotd-design.md).
 
+### The vet book
+
+The duck's whole life, in numbers — kept by `robotd` from its first start, through every update,
+until the board is reflashed:
+
+```
+robotctl vetbook           # the live page: life, motors, diary — q quits, ←/→ tabs
+robotctl vetbook | less    # the same as plain text
+robotctl vetbook --json    # the book as robot.vetbook answers it
+```
+
+**★ Records** holds a personal best from every sensor: fastest spin and steepest tilt survived
+(body IMU), top speed and longest walk without a fall (odometry), peak current and fastest joint
+(servos), sounds, beak flaps and flashlight time, photos and video streamed (`mediad`), the laser's
+new surface seen and the nearest and farthest things (`tofd`), and the longest stretch on one
+charge. `mediad` and `tofd` report theirs to `robotd` once a minute (`robot.vetbookTally`).
+
+`n` on the page writes a dated line in the diary — "reglued the beak", "new feet" — and Enter
+saves it on the robot.
+
+**`s` shares it.** It first asks whether to list the duck in the **gallery**, the Space's front page
+(<https://pollen-robotics-microduck-vetbook.hf.space>), where anybody can search ducks by name, sort
+and filter them by their stats, and follow one to its owner's Hugging Face profile: `y` lists it,
+`n` shares without listing, Esc cancels. Each share asks again, and an unlisted share takes a listed
+duck back out. On a robot signed in to Hugging Face (`robotctl account login`), `updaterd`
+publishes the book to a **public** dataset on that account, `<user>/<robot name>-vetbook`, and the
+page shows a link to its card on the `microduck-vetbook` Space, with a QR code to open it on a
+phone. The card is one of eight designs, drawn at random each share, in a palette the duck's name
+picks, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
+duck's mood (from "Feeling great!" to "Vet time!"), its rarest badges and its most remarkable fun
+facts. A 1080 × 1920 story for Instagram and TikTok sits beside it; the Space's page has the buttons to
+post it, and a pasted link unfurls as the card. Diary notes stay on the robot. Renaming the duck
+shares to a new dataset; the old one stays. The Space's source is `spaces/vetbook/`.
+
+**Life**: hours awake, with torque, walking, standing, sitting, held in hands and on the floor —
+walking is the gait being asked to move, so velstand standing still counts as standing; metres
+walked (contact odometry, only while walking); falls, soft landings, pickups,
+pets, ground picks, sit-downs, stand-ups, songs and every skill by name; boots, updates and
+guessed charges; the hottest servo and board and the battery's range. **Motors**: per joint, the
+torque hours, shaft travel, current carried and heat of the servo in it now; every
+overload/overheat/shock/encoder trip it has latched (not input voltage — every servo latches that
+on a charged pack, which is above its own rating); and how long the servos before it lasted. **Diary**: updates, servo swaps, charges and notes, dated.
+
+**A servo swap writes itself down.** When `robotd` adopts a factory-fresh servo (id 1, 57600 baud)
+into a missing joint, it retires the old servo's record with what it did and starts the new one
+at zero. A servo that went in already set to the joint's id is invisible — Dynamixels carry no
+serial number — and carries on the old one's record.
+
+The book is `/var/lib/robot/vetbook.json`, saved once a minute and when `robotd` stops, so
+switching off at the battery loses at most a minute. `--fake` and `--sim` keep it in memory
+unless `robotd --vetbook <file>` names one.
+
+### Changing joystick mappings
+
+Run `sudo robotctl configure`, then search for `pad_axes` to select axes, directions and gains.
+Head, body and roller limits are under `pad_head`, `pad_body` and `pad_roller`; walking speed
+limits remain under `pad_drive`. These share `robotd.toml` with the `[pad]` button
+bindings, and apply within a second without restarting — to the Bluetooth pad and the pad over
+UDP alike.
+
+For example, forward/back on the right stick and steering on the left, with gentler steering:
+
+```toml
+[pad_axes.drive.vx]
+source = "right_y"
+
+[pad_axes.drive.vyaw]
+source = "left_x"
+gain = 0.7
+
+[pad_drive]
+vx_min = -0.2
+vx_max = 0.3
+```
+
+The steering binding keeps its default inversion; set `invert = false` to reverse it. Use
+`source = "none"` to disable a command. Remove an override to restore that mode's default.
+An invalid edit is logged and the previous mapping stays active.
+The full evaluation order and IMU behavior are in
+[controller configuration](../design/robotd-design.md#42-params).
+
+### Battery and heat test
+
+```
+sudo robotctl endurance
+robotctl endurance status
+sudo robotctl endurance stop
+```
+
+Walks, stands and sits at random, for random lengths, within half a metre of where it started, until
+the battery is empty — and logs the charge, every thermal zone, the CPU clock and throttle, servo
+temperature and current, and odometry every 10 s. It starts in the background as the
+`robotctl-endurance` unit and returns, so you can close the ssh session; `journalctl -u
+robotctl-endurance -f` is the live view. Put the robot on clear floor first, with no pad connected:
+an idle pad sends zero velocities that cancel these.
+
+At 0% `robotd` sits the robot down and powers off by itself; from 2% on the test stops driving so as
+not to fight that, and only logs. Every row is on disk as it is written, so after the reboot the run
+is in `/var/lib/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
+off and draw it on your machine:
+
+```
+scp -r microduck@<duck>:/var/lib/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
+```
+
+`stop` leaves the robot standing. `--dry-run` logs without moving — the idle-drain baseline — and
+`--out` on an existing run directory appends to it, so a restarted test stays one battery curve.
+Walk speed, turn rate, the radius and the activity mix are options; `--help` lists them.
+
 ### Gamepad (`configd`)
 
 What each button *does* — and how to change it — is under **Policies and skills** above
@@ -524,6 +760,9 @@ Pairing is once per pad and has a page of its own —
 pad without forgetting the first, and what to do when it will not bond (the `Privacy` setting in
 `/etc/bluetooth/main.conf` is the answer more often than anything else).
 
+On a robot with an NFC reader, a tag does the pairing with nothing typed, and other tags switch the
+mode — [`nfc-tags.md`](nfc-tags.md), which also has `robotctl nfc-flash` for writing one and `robotctl nfc-read` for reading one.
+
 `padd.service` runs from boot and drives whatever pad connects, so pairing is the only step. Each
 part of the pad has one job — face buttons and bumpers run skills, the D-pad picks what the sticks
 mean, and the two small middle buttons are holds, so nothing that cuts torque fires on a brush of
@@ -533,20 +772,21 @@ the thumb:
 | --- | --- |
 | **A** / cross | sit ↔ stand |
 | **B** / circle | ground pick |
-| **X**, **Y** | nothing — free for a skill of your own (`robotctl pad bind`) |
-| **LB / RB** | left / right kick |
+| **LB / RB** | the yes / no emotions — the kicks in [soccer mode](#play-soccer) |
+| **Y** | the excited emotion |
+| **X** | nothing — free for a skill of your own (`robotctl pad bind`, e.g. `x kick_left`) |
 | **RT / LT** | mouth (either trigger) — RT also quacks; LT rides the "wheee" while held |
 | **D-pad left** | move mode: left stick forward/back and strafe, right stick turns. The mode a pad starts in |
 | **D-pad up** | head mode: left stick head yaw and pitch, right stick neck pitch and head roll. The body holds still |
 | **D-pad right** | head + move: left stick forward/back and turn, right stick looks around (head yaw and pitch). With `[pad_imu_head_control] enabled` and a pad that has an IMU, the pad's tilt poses the head instead and the sticks keep the move mapping — see below |
-| **D-pad down** | body + head: left stick up/down rises and crouches, left/right leans the body sideways; right stick looks around (head yaw and pitch). The body does not walk |
+| **D-pad down** | body + head: left stick up/down rises and crouches, left/right leans the body sideways; right stick looks around (head yaw and pitch). The body does not walk. In [soccer mode](#play-soccer), the robot plays by itself instead |
 | **Start**, press | first press: torque on and a 2 s ramp — to the seat if the robot is sitting (or nearly), to the home pose otherwise. Second press: the robot is measured again — seated, the sitstand policy settles it into its seat for ~2 s, rises, and then walks; anything else, the policy walks straight away. The journal says what it saw each time. After that a press toggles the policy: stopping it returns the robot to its home pose, stiff (a seated robot stays seated) |
 | **Start**, held 1.5 s | home pose, motors stiff, policy off — the "put everything back" button, from anywhere. Sitting, it stays seated, stiff: A stands it up after the next Start |
-| **Select**, let go between 2 and 4 s | rest (`robot.rest`): a driving robot sits, eases into the rest pose, then torque goes off and every servo reboots — also the way back from a tripped overload without pulling the battery. A robot not driving is rebooted where it is. Start stands it up again |
-| **Select**, held 4 s | power off (`robot.shutdown`): the same sit and rest pose, then the board switches off. The release afterwards does nothing more |
+| **Select**, held 2 s | rest (`robot.rest`), at once, without waiting for the release — the robot sitting down says the two seconds are up: a driving robot sits, eases into the rest pose, then torque goes off and every servo reboots — also the way back from a tripped overload without pulling the battery. A robot not driving is rebooted where it is. Start stands it up again |
+| **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off. The release afterwards does nothing more |
 
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
-seated robot only accepts A (stand up). Stopping the policy while it sits keeps it seated; cutting
+seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
 torque or rebooting the servos forgets the seat entirely.
 
 The D-pad selects rather than toggles: a press lands in the mode its arrow names, whatever mode
@@ -569,17 +809,29 @@ the switch off, the right stick poses the head in that mode. `padd` picks the ch
 second; no restart.
 
 There is no stop button: release the sticks and the robot stands, and `robotd`'s deadman stops it
-if `padd` dies. **If the pad drops out while driving**, the robot asks where it went (a rising
-quack), and after a second sits down if it was standing — kicks and picks are let finish first.
+if `padd` dies. **If the pad drops out while driving**, after a second the robot asks where it
+went (a rising quack) and sits down if it was standing — kicks and picks are let finish first. A
+shorter drop-out is silent.
 When the pad comes back it greets you with a quack; A stands the robot up.
 
-**Left alone, the robot looks around.** After 2 s with the policy running, no motion asked for
-and nobody steering the head, it glances about every few seconds — mostly left and right, a
-little up and down, now and then with a curious tilt — holds each look, drifts very slightly
-while it does, and breathes (a millimetre of height, standing only). The longer nothing happens
-the calmer it gets. It fades in and out, and any stick or head command takes the head back. In
-the D-pad's head modes the pad keeps the head, so this only happens in move mode. On a roller robot (`mode = "roller"` in `robotd.toml`) the sticks take the roller
-shaping automatically — asymmetric push/brake, no strafe — and B triggers the crouch. The
+**Left alone, the robot looks around.** After 2 s with the policy running, no motion asked for and
+nobody steering the head, it glances about every second or few — mostly left and right, a little up
+and down, the neck leaning and the beak opening a touch with each look, now and then with a curious tilt — and while it
+holds a look its gaze keeps shifting a little around it. It drifts slightly and breathes (a
+millimetre of height, standing only). The longer nothing happens the calmer it gets, and after a
+while it yawns now and then — beak open, head back, silently. It looks around the straight head:
+a head you left turned eases back to the middle as it starts. It fades in and out, and any stick or
+head command takes the head back. In the D-pad's head modes the pad keeps the head, so this only
+happens in move mode. `journalctl -fu robotd` logs each spell starting and stopping. Every number is
+in `[idle]` — `sudo robotctl configure`, then restart `robotd`.
+
+On a roller robot (`mode = "roller"` in `robotd.toml`) the sticks take the roller
+shaping automatically — asymmetric push/brake, no strafe — and B triggers the crouch. A and X
+run nothing on wheels, whatever `[pad]` binds to them. Forward and
+back ramp at 1 m/s² (`[policy] accel_vx`), so a full reversal takes about a second rather than
+throwing it over; turning keeps its usual response. It does not
+look around when idle: the head command is a policy input, and the roller network collapses under
+one it was not trained with (`[idle] enabled = true` turns it back on). The
 other skills ride along: sit and the kicks work on wheels too, as the prototype has it.
 
 **`robot.setMode` switches between the two**, for when you have just put wheels on the duck or
@@ -699,18 +951,26 @@ that has not opted in puts nothing on the air, rather than politely declining.
 
 How it works, in the order the questions come up:
 
-- **Nobody is in charge.** Both ducks see the same beacons and the lower id conducts, so there is no
-  election to lose and no message that has to arrive.
-- **There is no shared clock.** The boards have no NTP and no RTC agreement, so the conductor's beat
-  counter *is* the timebase: it bumps a byte in a BLE advertisement once per beat, and the arrival of
-  a new value is the downbeat. Followers average the phase over about 25 beats, which brings the
-  radio's jitter inside the ±20 ms an ensemble needs.
+- **Nobody is in charge.** Ducks that hear only idle ducks let the lowest id conduct — and if that
+  duck never starts (it may have heard nobody yet), the next one up takes over after a moment.
+- **Every singer says what it is singing.** Not just the conductor: each duck in a performance
+  advertises whose it is, the piece, the roster and the beat. So a duck arriving joins the moment it
+  hears *anyone* singing, and two halves of a room that started separately end on one song as soon
+  as any two of their ducks hear each other — the lower conductor id's.
+- **There is no shared clock.** The conductor's beat counter *is* the timebase: it bumps a byte in a
+  BLE advertisement once per beat, and the arrival of a new value is the downbeat. Followers average
+  the phase over about 25 beats; a duck that cannot hear the conductor takes the beat from a duck
+  that can.
+- **Every piece starts with a silent count-in** of a few beats, so everyone comes in on the first
+  note together. Pieces follow each other with a breath between them, on the same beat.
 - **Parts are worked out, not assigned.** The lowest duck sings bass. The conductor broadcasts the
-  roster and everyone replays the same seating over it — which is what stops two ducks singing the
-  same line when they can each see a different subset of the room.
-- **Joining changes nobody's part.** A duck arriving takes the part that is free. A duck that leaves
-  keeps its *seat* — its line simply goes unsung, exactly as in a choir somebody walked out of —
-  because reseating the survivors is the one thing worth avoiding mid-piece.
+  roster and everyone replays the same seating over it. A duck the conductor cannot hear is proposed
+  for a seat by the ducks that can; failing that, it takes the part it would be given rather than
+  sitting the piece out.
+- **Joining changes nobody's part** mid-piece, and a duck that leaves keeps its seat — its line simply
+  goes unsung. Its seat is given up between pieces.
+- **All ducks need the same release.** The beacon's layout changed in v70 (`0xC1`); a duck on an older
+  one does not hear a newer one at all.
 
 The readout names the part as soon as it is settled, so what a duck ended up singing survives in the
 scrollback:
@@ -721,8 +981,8 @@ listening for other ducks — Ctrl-C to stop
   tenor    bar   12  beat  45.2  3 voices
 ```
 
-The conductor picks the piece per performance, and a performance *ends* — after the last
-note everyone goes back to listening, re-settles, and sings something else after a breath.
+The conductor picks the piece per performance, and after the last note and a breath it goes
+straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
 refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
@@ -761,8 +1021,9 @@ runs regardless, so the depth grid below works on a duck that has never played a
 
 An explicit mode with nothing clever inside it: while it is up, the nearest return inside the
 playable band is the hand. Point the duck at open space and it is silent; point it at a wall
-40 cm away and it plays a steady note. It plays sitting, standing or walking — the mouth is
-not part of any policy.
+40 cm away and it plays a steady note. It plays sitting, standing or walking — under a policy
+that drives the mouth, the note is that policy's mouth command
+([`robotd-design.md`](../design/robotd-design.md) §2.2).
 
 The readout's last column is **what the sensor said about that frame**, and it is the answer
 to every "why did it stop playing":
@@ -785,6 +1046,170 @@ a distance that is perfectly good for a pitch. If the reach is short, add codes 
 Note that `robotctl monitor`'s ToF grid is stricter than the theremin — it marks anything
 outside 5/9 as `x`, *could not measure*. A grid full of `x` does not mean the sensor is
 broken; it means it is being pessimistic about numbers it does have.
+
+### Follow a laser dot
+
+```
+robotctl laser-track on      # and watch; Ctrl-C stops watching, tracking stays on
+robotctl laser-track         # just watch
+robotctl laser-track off
+```
+
+A red laser dot on the floor is looked at and walked to. It shares the robot rather than taking
+it: a pushed stick wins over the dot, and with no dot in sight the robot does what the pad says —
+so it can be left on while driving. An NFC tag reading `laser_mode` switches it on, and the walk,
+roller and soccer tags off — [`nfc-tags.md`](nfc-tags.md). The video stream is untouched; `mediad` scans the frames it
+already has, once a second while searching and ~15 times once it sees a dot. Measured on a
+face-board-v1: searching costs about 1% of one core, tracking about 15%.
+
+`on`/`off` do not write the config. `[laser] enabled` in `robotctl configure` is whether it starts
+on at boot — and, like every `[laser]` key, an edit to it applies within a second, no restart.
+
+The readout is how the thresholds are tuned:
+
+```
+  DOT ( 412, 903) n=14     halo Y131 U116 V178 red=0.48 +18   15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
+  red on 2 sides (n=9)     halo Y160 U125 V171 red=0.15  -4    1Hz
+```
+
+The web console shows the same thing over the video while tracking is on: a red ring on a dot
+that passed, a dashed amber ring on the best near miss with the reason, and the `laser` entry in
+the stats row.
+
+A dot is a white core — the laser clips the sensor — with a red halo around it, and that is what
+is tested: a core of `core_min`–`core_max` sampled pixels, whose halo is red on **all four sides**,
+at least `min_red` red, and at least `min_contrast` redder than the ring beyond it. The readout is
+for the dot, or for the best near miss: its core size `n`, the halo's median colour, its red share
+and its contrast. Chasing something red: raise `min_contrast`, then `min_red`. Missing a far dot:
+lower `min_red`, or `core_min`. `v_min`/`u_max` decide which halo pixels count as red — set them
+against the halo colour of a dot that passed. Distances consistently off against a tape measure: `floor_offset_m`. Then
+`k_yaw`, `k_dist`, `vx_max`, `vyaw_max` and `stop_m` for how it walks; `head` and `walk` switch either
+half off.
+
+It uses the camera geometry `mediad` already publishes — the family calibration for the board's
+sensor (IMX219 on the Zero 3W, GC2093 on `beta` and `face-board-v1`), or this robot's own
+`[media.intrinsics]` — and the board's mount (a quarter turn on the Zero 3W, upright on the
+others). If neither is known, the readout says so instead of guessing.
+
+### Follow a duck or a person
+
+```
+sudo robotctl detector update person     # once, to follow people
+sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
+robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
+```
+
+The head stays on the duck or person, and while the robot walks it walks after them, stopping
+20 cm from a duck and 30 cm from a person (`duck_stop_m`, `person_stop_m`). Not walking — standing,
+seated — it is the head alone. **It locks on**: with several people in view it keeps the one it has,
+and takes another only after that one has been out of sight for `memory_ms` (1.5 s). Ducks following
+ducks each take the nearest one ahead, so several in a room form a line. It shares the robot like
+the laser: a pushed stick wins, and the laser or soccer, when on, come first.
+
+`[follow]` applies live, `enabled` included — no restart. While it is on, `mediad` runs the
+detectors the target needs at `search_hz` (2), and at `track_hz` (8) while something is in sight;
+a person target runs the duck detector too, because the person model calls a distant duck a person
+and the duck's boxes are how those are dropped (`duck_veto`). Two models at 8 Hz is about half the
+NPU and ~20% of one core.
+
+The `follow` block of `robotctl monitor --json` is the readout: `camera` says what is running — and which
+detector is not, e.g. a person model never installed — `target` and `target_m` what it is locked on
+and where (+x ahead, +y left), `seen` how many of each the last look found. The web console draws the
+boxes it is acting on, dashed — ducks green, people amber. `clipped` means the target's feet are
+below the picture: its distance is then only an upper bound, so the robot turns to it but does not
+walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
+`k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
+
+### Play soccer
+
+```
+robotctl soccer on      # soccer mode by hand, and watch; Ctrl-C stops watching, the mode stays
+robotctl soccer auto    # play by itself
+robotctl soccer         # just watch
+robotctl soccer off
+```
+
+Touching an NFC tag that says `soccer_mode` does what `on` does (and puts the robot in `walk`); the
+walk, roller and laser tags end it — [`nfc-tags.md`](nfc-tags.md).
+
+**Soccer mode** changes two things on the pad: **LB / RB kick** with the left and right foot,
+whatever they are bound to, and **D-pad down** sets the robot **playing by itself** — it turns in
+place until it sees the purple ball, walks to it, steps sideways until the ball is in front of the
+foot on its side, kicks, and looks for it again. **Any button** takes it back to soccer by hand;
+that press does nothing else (A does not also sit it down). **The robot quacks once as it starts
+playing by itself and twice as it stops**, whoever switched it: the pad, `robotctl soccer` or the
+duck on its own. The quacks are always the same ones, and the two of the pair differ. A pushed stick wins over autonomous play while it is pushed, as it does over
+the laser. Soccer and laser tracking switch each other off.
+
+The pad learns of a switch made elsewhere — a tag, `robotctl` — within a second.
+
+The readout, while playing:
+
+```
+  BALL ( 402, 611) r=22    peak Y 86 U169 V145  15Hz  → 0.62 m  -14° (size 0.60 m)  approaching +0.20 +0.00 m/s -0.37 rad/s  kicks 2
+  not round (n=40)         peak Y 90 U160 V140   5Hz                                searching +0.00 +0.00 m/s +0.50 rad/s  kicks 2
+```
+
+The web console draws the same over the video while the robot plays: a purple ring at the size the
+ball was seen, a dashed amber one on a purple blob that was rejected, and `ball` in the stats row.
+
+Tuning, all in `[soccer]` (`robotctl configure`, every key applies live; `walk = false` tunes on a
+robot that stays put):
+
+- **Colour.** Purple is the hue with both chromas above grey (128): `peak` is the most purple
+  thing in the picture, passed or not. Hold the ball up, read it, and set `u_min` and `v_min` a
+  little below; take it away and check the room's `peak` sits clearly short of them.
+- **Shape.** `min_cells` (4×4-pixel cells), `min_fill` and `max_aspect`; `too small`, `not filled`
+  and `not round` say which rejected a blob. A ball cut by the picture's edge skips the roundness
+  test — it is under the beak for the last steps.
+- **Distance.** The `→` distance is from the floor; `size` is from the ball's apparent width. Two
+  that disagree want `floor_offset_m` (or a camera calibration).
+- **The kick.** The ball is kicked once it sits at `kick_x_m` ahead and `kick_y_m` to the side of the
+  trunk, within `tol_x_m`/`tol_y_m`, for `settle_ms`. +`kick_y_m` is the left foot (`kick_left`); a
+  robot whose kicks come out mirrored wants it negative. `cooldown_ms` covers the kick and the ball
+  rolling away.
+- **Walking.** It turns in place until it faces the ball within `align_rad`, then walks straight
+  at it; within `approach_m` it does the same aiming the kicking foot. `search_vyaw` (0 stands
+  still while searching), `k_x`, `k_y`, `k_yaw`, `vx_max`, `vy_max`, `vyaw_max`.
+- **No kick?** `spot +x +y` in the readout is how far the ball is from the kick spot, metres. The
+  robot kicks once that is inside `tol_x_m`/`tol_y_m` for `settle_ms`, or inside twice them for
+  `stall_ms` (it has stalled short) — then it stands still with its head neutral for `ready_ms`
+  (`getting ready`) and kicks, because the kick starts from where it was trained to. A refused kick says `soccer: kick refused; trying again` in
+  the journal with robotd's reason, and the robot keeps the ball and asks again. Within `approach_m` the ball is remembered for
+  `close_memory_ms`, since the camera may not see it under the beak.
+
+The kicks are the `kick_left` / `kick_right` skills, which ship in the policy set; a robot without
+them says so in the journal when it tries.
+
+### The duck on its own (`autod`)
+
+Off by default. Switch it on now — or touch an `autonomous_mode` NFC tag to the head:
+
+```bash
+robotctl autonomous on         # until the next boot; `off` stops it, no argument says
+sudo robotctl configure        # features → autonomous.enabled: on at every boot
+```
+
+The robot stands itself up with no pad, and wanders, looks around, grooms, naps, answers when
+spoken to, and turns away from what the head ToF sees ahead. It chases a laser dot whenever one
+shows up, until it is tired and naps. Now and then it goes looking for the purple ball and plays
+with it for a while, until it has had enough; if there is no ball around, it stops looking for a
+while. It maps the room as it goes (`robotctl map`).
+
+At boot it stands up **once**: if you stop it (Start, Select), it stays stopped until you press
+Start again, switch it off and on, or reboot, even if `autod` restarts. Any other mode tag (walk,
+roller, laser, soccer) switches it off, and it then stands still where it is.
+
+A connected pad stays silent until you touch it. Touching it takes over at once, and
+`autonomous.pad_idle_s` (30 s) after your last touch the duck takes back over. What it thinks it is
+doing, one line per change of mind:
+
+```bash
+journalctl -u autod -f
+```
+
+With no depth frames it still looks around and grooms, but it never walks: it only advances along a
+path it has seen. [`autonomous.md`](../design/autonomous.md) is the design.
 
 ### The ToF sensor (`tofd`)
 
@@ -858,6 +1283,7 @@ robotctl led blink cam:red
 robotctl led trigger green1:green heartbeat
 robotctl flashlight on --color cyan
 robotctl flashlight toggle
+robotctl flashlight on --brightness 0.1   # a tenth of full; PWM boards only, a beta is on/off
 ```
 
 The beta board's face has twelve LEDs (`face:<place>:<colour>`, on a GPIO expander), and `led`
@@ -877,7 +1303,8 @@ camera 1280×720 · mount 90° · answered in 41 ms                    0.5 s ago
 ```
 
 The picture is drawn two pixels per character cell, the right way up whatever the mount angle is.
-It is small — after this robot's quarter turn the picture is portrait, about 16 pixels across —
+It is small — on the Zero 3W, after its camera's quarter turn, the picture is portrait, about 16
+pixels across; on the beta boards it is landscape —
 and that is enough for what a number cannot say: where the head is really pointing, whether the
 room is lit well enough to detect anything in, whether the lens is smeared or a thumb is over it.
 
@@ -1092,6 +1519,13 @@ sudo robotctl update reset-to-golden daemon
 `select` activates an installed release, `rollback` goes to the previously installed one, and
 `reset-to-golden` goes to the never-pruned known-good one.
 
+A release that fails its health gate stays live and is reported stuck; `rollback` is how you go
+back. To have the robot revert on its own instead:
+
+```
+sudo robotctl configure      # update_gate → auto_rollback
+```
+
 And refusing to move at all:
 
 ```
@@ -1136,7 +1570,7 @@ journalctl -b -u robotd -u updaterd -u btd -u configd
 
 ### The robot may have done this already
 
-Three minutes into every boot, a timer asks whether the release brought its daemons up, and falls back
+Every boot, a check watches whether the release brought its daemons up, and falls back
 to golden if it did not. So a robot that rebooted on its own and is running an older release than you
 installed has probably rescued itself. What it did:
 
@@ -1167,7 +1601,7 @@ sudo robot-rescue --force --reboot
 
 **`rollback` needs a predecessor, but an update creates one.** A freshly provisioned board has
 exactly one release, so `rollback` right then has nothing older to go to and says so. Auto-rollback
-is *not* affected: applying a release unpacks it alongside the current one and only then moves
+(when `auto_rollback` is on) is *not* affected: applying a release unpacks it alongside the current one and only then moves
 `current`, so by the time the health gate runs there are two, and the release you came from is the
 target. `rollback_target` picks the highest installed version below `current` that the journal has
 not already recorded as bad — so a board with one release is fully protected from the moment it

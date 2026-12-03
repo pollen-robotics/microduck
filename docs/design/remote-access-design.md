@@ -10,7 +10,7 @@ a **credential that names an account**, and a **service to present it to**.
 **Built so far** (2026-09-02): §2 — the account. `account.login`, `account.status` and
 `account.logout` are served by `updaterd` and reachable locally, over BLE and over a WebRTC
 datachannel; `robotctl account login` prints a code and waits, `duckctl account login` prints one
-and hangs up. The credential lands in `/etc/robot/hf-token` and renews itself. Nothing consumes it
+and hangs up. The credential lands in `/var/lib/robot/hf-token` and renews itself. Nothing consumes it
 yet — that is §3, and it is the next slice.
 
 What is **established** about the services this depends on, by probing them rather than by reading
@@ -236,12 +236,31 @@ doing before a duck goes home with anybody, because the failure mode is asymmetr
 has been able to write all along cannot be un-done, while a robot that needs a wider scope later
 just asks for one.
 
+**One feature now uses the write scope: sharing the vet book** (`vetbook.share`,
+`updater/src/vetbook.rs`) creates and commits to a public dataset on the owner's account. Narrowing
+the client to `openid profile read-repos` would end that; the alternative already weighed is the
+robot proving its owner to the `microduck-vetbook` Space, and the Space holding the books in a
+Pollen-owned dataset instead of the owner's.
+
 ### 2.5 Where the token lives, and who writes it
 
-`/etc/robot/hf-token`, `root:robot`, `0640`. JSON: the access token, the refresh token, an
+`/var/lib/robot/hf-token`, `root:robot`, `0640`. JSON: the access token, the refresh token, an
 absolute `expires_at` (the response gives a duration, and a duration means nothing after a reboot)
 and the username, so `account.status` answers with no network at all — a robot that is offline
 still knows who it belongs to.
+
+**Under `/var/lib/robot`, not `/etc/robot`, where it began.** A robot that updates its OS by A/B
+slots replaces `/etc` with each image, so a token there signed the robot out at every OS update
+([`architecture.md`](architecture.md), "Where the state lives"). `updaterd` moves a token it finds at the old path at
+startup (`updater::account::migrate_legacy`). When an OS update arrives first, the bundle's install
+hook (`microduck_yocto`, `microduck-bundle-hook`) copies it to the new path instead, before the
+old slot's `/etc` is left behind.
+
+The old path is left as a **symlink** to the new one, for a rollback to a release that reads only
+`/etc`: it finds the current credential, and after a logout the link dangles and reads as signed
+out. A rolled-back `updaterd` that signs in replaces the link with a file; the next start of a
+newer one keeps whichever credential is more recent. One case is not covered: a *logout* made
+while rolled back deletes only the link, so the robot is signed in again once it moves forward.
 
 **Written `0600` and relaxed to `0640` after the group is set**, rather than through
 `fsutil::write_atomic` like everything else this daemon writes. That helper does not set a mode,
@@ -1115,7 +1134,7 @@ Five slices, and the first two are independently useful and need no client:
    which is what made it the first slice: it prints the Hugging Face username.
 2. **The relay, registering only** — producer registration, the negotiated heartbeat, reconnect and
    backoff, the split-brain poll. `mediad`. **Done**: `mediad::relay`, a task with no GStreamer in
-   it, inert until `/etc/robot/hf-token` exists and picking it up without a restart when it does.
+   it, inert until `/var/lib/robot/hf-token` exists and picking it up without a restart when it does.
    Verifiable with no client at all: the service's dashboard counts a producer and
    `/api/robot-status` lists the duck.
 3. **The client, hosted.** §5. Ahead of session translation rather than after it, which is a change
@@ -1142,7 +1161,7 @@ Five slices, and the first two are independently useful and need no client:
 |---|---|
 | §2.4 the scope breadth | one public device-code client in the `pollen-robotics` HF org with `openid profile read-repos`, created by somebody with org admin. Not blocking — a scope change is a re-login — and it should not ship without it |
 | a calibration for the camera | `media.video` publishes the module's design figures with `calibrated: false`, which is enough to map a room and not enough for metrology. Measuring one robot and writing `[media.intrinsics]` closes it for that robot; a per-unit calibration in provisioning closes it for the family. §11 of `remote-webrtc.md` |
-| everything on the wire should be timestamped at source | `remote-webrtc.md` §11: `abs-capture-time` on the media, checked against what `webrtcsink`, a browser and `aiortc` actually surface; and a monotonic-plus-epoch field on every control-channel notification that describes a moment. Wanted for any consumer that has to relate what the robot saw to what it felt — visual-inertial SLAM is the case that makes it concrete — and it wants its own version bump rather than riding along with a transport |
+| everything on the wire should be timestamped at source | `remote-webrtc.md` §11. **The control half is built** (v24: `t_ns` on `robot.state`/`tof.frame`/`head_imu.frame`). **The media half is built and measured on loopback only**: `abs-capture-time` was checked and is a dead end — nothing on the wire or in a receiver fills it — so frames are dated by an RTCP sender report on the robot's `CLOCK_MONOTONIC` at capture time, plus RFC 6051 `ntp-64` on every packet. A robot run is what remains |
 | §2.6 `logout` revokes nothing | whether Hugging Face accepts a revocation for the first-party device-code client, checked rather than assumed. Not blocking — signing out stops the robot being reachable, and a stolen board is answered on hf.co — but it is the difference between "forgotten" and "revoked" |
 | §6 the relay check needs a token | `.github/workflows/turn-endpoint.yml` exists and runs daily, and fails until an `HF_TOKEN` secret is set on the repository — a Hugging Face token with no scope beyond sign-in, used only to mint TURN credentials. Failing loudly is deliberate; the alternative is a check that skips itself into silence |
 | §6 the relay is somebody else's Space | a credentials proxy of our own, holding the Cloudflare key in one place instead of trusting a dormant project's Space to keep its name. `--turn-url` is the seam. Not blocking — the Space answers — but `*.hf.space` is `{owner}-{space}` and there is no alias left to repoint if it moves |
