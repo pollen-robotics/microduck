@@ -462,7 +462,9 @@ TOML
         # whenever robotd's or tofd's stream closes, and on a robot systemd brings it back. Without
         # this loop one hiccup left the sim's duck without a brain, and `ctl autonomous on` did
         # nothing. The loop's own command line names the state dir, so `down` finds it; its trap
-        # takes the autod it is waiting on down with it.
+        # takes the autod it is waiting on down with it. Single quotes on purpose: the loop's own
+        # shell expands `$0`, `$@` and `$c`, not this one.
+        # shellcheck disable=SC2016
         DUCK_RUNTIME_DIR="$STATE" RUST_LOG="${RUST_LOG:-info}" $SETSID nohup sh -c '
             trap "kill \$c 2>/dev/null; exit 0" TERM INT
             while :; do
