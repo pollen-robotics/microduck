@@ -71,8 +71,13 @@ const ZONES: usize = ROWS * COLS;
 /// ST documents only 5 and 9 as valid, and past ~30 cm a dark or moving target comes back 4 or 13
 /// with a distance that is fine. The confirmation rule is what keeps the extra noise out.
 pub const TRUSTED: [u8; 7] = [4, 5, 6, 9, 10, 12, 13];
-/// "No target": the beam saw nothing in range. That is *observed clear*, not unknown.
+/// "No target": the beam saw nothing in range. That is *observed clear*, not unknown — except on
+/// a steep beam whose floor was within [`NO_RETURN_DROP_M`].
 const NO_TARGET: u8 = 255;
+/// A steep beam whose floor lies within this slant range and that saw no target went over an
+/// edge too high for its return: a table. Within it the floor comes back reliably (the median
+/// valid return is ~0.5 m, `mapping-design.md` §1); beyond it, "nothing" is a far floor.
+pub const NO_RETURN_DROP_M: f64 = 0.6;
 
 /// The brain's view of the path ahead, in the current body frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,6 +247,16 @@ impl Model {
         let t_s = secs(frame.t_ns);
 
         let judged = self.reprojector.judged(at.head, &posture);
+        let reach = self.reprojector.floor_reach(at.head, &posture);
+        // Where each zone saw an edge, in the trunk frame: below the floor, or nothing at all
+        // where the floor was close.
+        let edge_at: [Option<[f64; 3]>; ZONES] = std::array::from_fn(|i| match zones[i] {
+            Zone::Drop { edge, .. } => Some(edge),
+            Zone::Empty if frame.status[i] == NO_TARGET => reach[i]
+                .filter(|&(r, _)| r <= NO_RETURN_DROP_M)
+                .map(|(_, point)| point),
+            _ => None,
+        });
         let (mut forward, mut forward_low) = (0usize, 0usize);
         let mut hits: Vec<[f64; 3]> = Vec::new();
         let mut drops: Vec<bool> = Vec::new();
@@ -250,7 +265,9 @@ impl Model {
             let ahead = dir[0] > 0.0 && dir[1].atan2(dir[0]).abs() < FORWARD_AZ_RAD;
             // Observed means the beam came back with something to say: a range, the floor, or
             // a confident "nothing there". A failed status says nothing either way.
-            let observed = !matches!(zone, Zone::Empty) || frame.status[i] == NO_TARGET;
+            // A steep beam's "nothing" where the floor was close is an edge, not clear.
+            let observed = !matches!(zone, Zone::Empty)
+                || (frame.status[i] == NO_TARGET && edge_at[i].is_none());
             if ahead && observed {
                 forward += 1;
                 forward_low += usize::from(judged[i]);
@@ -274,7 +291,29 @@ impl Model {
             self.seen = Some(Seen { t_s, pose: at.pose });
         }
 
-        // Drops: autonomous.md §5 step 3.
+        // Drops: autonomous.md §5 step 3. A drop zone needs a neighbour that is one too, in the
+        // same frame: an edge crosses several zones, and one glinting zone stops nothing.
+        let in_range =
+            |e: &[f64; 3]| (e[0] - sensor.pos[0]).hypot(e[1] - sensor.pos[1]) <= MAX_RANGE_M;
+        let candidate: [bool; ZONES] =
+            std::array::from_fn(|i| edge_at[i].as_ref().is_some_and(in_range));
+        let edge_zone: [Option<[f64; 3]>; ZONES] = std::array::from_fn(|i| {
+            let (row, col) = ((i / COLS) as isize, (i % COLS) as isize);
+            let neighbour = (-1..=1).any(|dr| {
+                (-1..=1).any(|dc| {
+                    let (r, c) = (row + dr, col + dc);
+                    (dr, dc) != (0, 0)
+                        && (0..ROWS as isize).contains(&r)
+                        && (0..COLS as isize).contains(&c)
+                        && candidate[(r * COLS as isize + c) as usize]
+                })
+            });
+            if candidate[i] && neighbour {
+                edge_at[i]
+            } else {
+                None
+            }
+        });
         let bearing = |p: [f64; 2]| (p[1] - sensor.pos[1]).atan2(p[0] - sensor.pos[0]);
         let mut drop_now = [false; ZONES];
         let mut unplaced: Vec<[f64; 3]> = Vec::new();
@@ -282,41 +321,36 @@ impl Model {
             let mut floor_here: Option<[f64; 2]> = None;
             for row in (0..ROWS).rev() {
                 let i = row * COLS + col;
-                match zones[i] {
-                    Zone::Floor { point } if judged[i] => {
-                        let xy = to_world(at.pose, [point[0], point[1]]);
-                        floor_here = Some(xy);
-                        self.floor_seen[i] = Some((xy, at.pose));
+                if let Zone::Floor { point } = zones[i]
+                    && judged[i]
+                {
+                    let xy = to_world(at.pose, [point[0], point[1]]);
+                    floor_here = Some(xy);
+                    self.floor_seen[i] = Some((xy, at.pose));
+                } else if let Some(edge) = edge_zone[i] {
+                    drop_now[i] = true;
+                    if !(row..ROWS).any(|r| self.previous_drop[r * COLS + col]) {
+                        continue;
                     }
-                    Zone::Drop { edge, .. }
-                        if (edge[0] - sensor.pos[0]).hypot(edge[1] - sensor.pos[1])
-                            <= MAX_RANGE_M =>
-                    {
-                        drop_now[i] = true;
-                        if !(row..ROWS).any(|r| self.previous_drop[r * COLS + col]) {
-                            continue;
+                    let earlier = self.floor_seen[i]
+                        .filter(|&(xy, from)| {
+                            let b = to_body(at.pose, xy);
+                            (from[0] - at.pose[0]).hypot(from[1] - at.pose[1]) < FLOOR_KEPT_M
+                                && b[0] <= edge[0]
+                                && crate::brain::wrap_angle(
+                                    bearing(b) - bearing([edge[0], edge[1]]),
+                                )
+                                .abs()
+                                    < ALONG_RAD
+                        })
+                        .map(|(xy, _)| xy);
+                    match floor_here.or(earlier) {
+                        Some(xy) => {
+                            hits.push([xy[0], xy[1], 0.0]);
+                            drops.push(true);
                         }
-                        let earlier = self.floor_seen[i]
-                            .filter(|&(xy, from)| {
-                                let b = to_body(at.pose, xy);
-                                (from[0] - at.pose[0]).hypot(from[1] - at.pose[1]) < FLOOR_KEPT_M
-                                    && b[0] <= edge[0]
-                                    && crate::brain::wrap_angle(
-                                        bearing(b) - bearing([edge[0], edge[1]]),
-                                    )
-                                    .abs()
-                                        < ALONG_RAD
-                            })
-                            .map(|(xy, _)| xy);
-                        match floor_here.or(earlier) {
-                            Some(xy) => {
-                                hits.push([xy[0], xy[1], 0.0]);
-                                drops.push(true);
-                            }
-                            None => unplaced.push(edge),
-                        }
+                        None => unplaced.push(edge),
                     }
-                    _ => {}
                 }
             }
         }
@@ -585,13 +619,20 @@ mod tests {
         let above_floor = sensor.pos[2] + kinematics::Model::alpha().trunk_height_m();
         let mut f = frame(t_ns, 0, NO_TARGET);
         for row in 0..8 {
-            for col in cols.clone() {
+            for col in 0..8 {
                 let dir = sensor.quat.rotate(rp.beams()[row * 8 + col]);
                 let down = -dir[2];
                 if down < Reprojector::DROP_MIN_DOWNWARD {
                     continue;
                 }
                 let at_floor = above_floor / down;
+                // The other columns see the floor, as a steep beam over a floor does: a steep
+                // "nothing" where the floor is close is an edge (`NO_RETURN_DROP_M`).
+                if !cols.contains(&col) {
+                    f.distance_mm[row * 8 + col] = (at_floor * 1000.0) as i16;
+                    f.status[row * 8 + col] = 5;
+                    continue;
+                }
                 let lands = to_world(
                     pose,
                     [
@@ -1089,5 +1130,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A floor frame looking down at `head`: every steep beam returns the floor, except where
+    /// `edit` says otherwise.
+    fn floor_frame(
+        t_ns: u64,
+        head: [f64; 4],
+        edit: impl Fn(usize, f64) -> Option<(i16, u8)>,
+    ) -> proto::TofFrame {
+        let rp = Reprojector::alpha();
+        let sensor = rp.sensor_in_trunk(head);
+        let above_floor = sensor.pos[2] + kinematics::Model::alpha().trunk_height_m();
+        let mut f = frame(t_ns, 0, NO_TARGET);
+        for i in 0..64 {
+            let down = -sensor.quat.rotate(rp.beams()[i])[2];
+            if down < Reprojector::DROP_MIN_DOWNWARD {
+                continue;
+            }
+            let at_floor = above_floor / down;
+            (f.distance_mm[i], f.status[i]) =
+                edit(i, at_floor).unwrap_or(((at_floor * 1000.0) as i16, 5));
+        }
+        f
+    }
+
+    /// A table: past its edge the steep beams find nothing at all, the floor being too far
+    /// below for a return. That is an edge, not clear floor.
+    #[test]
+    fn nothing_where_the_floor_should_be_is_an_edge() {
+        let head = [0.0, 0.3, 0.0, 0.0];
+        let at = Sample {
+            head,
+            ..upright(1000 * MS, [0.0; 3])
+        };
+        let rp = Reprojector::alpha();
+        let sensor = rp.sensor_in_trunk(head);
+        let above_floor = sensor.pos[2] + kinematics::Model::alpha().trunk_height_m();
+        // Halfway along the steep beams' landings, so the nearer rows still see the table top.
+        let lands: Vec<f64> = (0..64)
+            .map(|i| sensor.quat.rotate(rp.beams()[i]))
+            .filter(|d| -d[2] >= Reprojector::DROP_MIN_DOWNWARD)
+            .map(|d| sensor.pos[0] + above_floor / -d[2] * d[0])
+            .collect();
+        let edge_x = (lands.iter().copied().fold(f64::MAX, f64::min)
+            + lands.iter().copied().fold(f64::MIN, f64::max))
+            / 2.0;
+        let table = |t| {
+            floor_frame(t, head, |i, at_floor| {
+                let d = sensor.quat.rotate(rp.beams()[i]);
+                (sensor.pos[0] + at_floor * d[0] > edge_x).then_some((0, NO_TARGET))
+            })
+        };
+        let mut model = Model::default();
+        let at = twice(&mut model, &at, table);
+        let o = model.summary(&at).unwrap();
+        assert!(
+            o.drop_m <= edge_x - BEAK_M + 0.01,
+            "the edge {:.2} m past the beak is a drop: {o:?}",
+            edge_x - BEAK_M
+        );
+    }
+
+    /// Far floor that comes back as nothing is still clear: only a steep beam whose floor is
+    /// within `NO_RETURN_DROP_M` says "edge" by saying nothing.
+    #[test]
+    fn nothing_from_far_floor_is_clear() {
+        let head = [0.0, 0.3, 0.0, 0.0];
+        let at = Sample {
+            head,
+            ..upright(1000 * MS, [0.0; 3])
+        };
+        let far = |t| {
+            floor_frame(t, head, |_, at_floor| {
+                (at_floor > NO_RETURN_DROP_M).then_some((0, NO_TARGET))
+            })
+        };
+        let mut model = Model::default();
+        let at = twice(&mut model, &at, far);
+        assert_eq!(model.summary(&at).unwrap().drop_m, f64::INFINITY);
+    }
+
+    /// One zone reading below the floor frame after frame — a glint — is not an edge: an edge
+    /// crosses several zones.
+    #[test]
+    fn one_glinting_zone_is_not_an_edge() {
+        let head = [0.0, 0.3, 0.0, 0.0];
+        let at = Sample {
+            head,
+            ..upright(1000 * MS, [0.0; 3])
+        };
+        let rp = Reprojector::alpha();
+        let sensor = rp.sensor_in_trunk(head);
+        let above_floor = sensor.pos[2] + kinematics::Model::alpha().trunk_height_m();
+        let zone = 6 * COLS + 4;
+        let down = -sensor.quat.rotate(rp.beams()[zone])[2];
+        assert!(down >= Reprojector::DROP_MIN_DOWNWARD, "a judged zone");
+        let glint = |t| {
+            floor_frame(t, head, |i, _| {
+                (i == zone).then_some((((above_floor + 0.3) / down * 1000.0) as i16, 5))
+            })
+        };
+        let mut model = Model::default();
+        // Five frames running: enough for any single-zone rule to have believed it.
+        let mut at = at;
+        for _ in 0..5 {
+            model.observe(&glint(at.t_ns), &at);
+            at.t_ns += 66 * MS;
+        }
+        let o = model.summary(&at).unwrap();
+        assert_eq!(o.drop_m, f64::INFINITY, "{o:?}");
+        assert_eq!(o.ahead_m, f64::INFINITY, "{o:?}");
     }
 }

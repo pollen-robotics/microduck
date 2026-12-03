@@ -2783,6 +2783,7 @@ mod tests {
             // Nothing clear ahead, so the brace stands rather than stepping away.
             w.obstacle = Some(Obstacle {
                 ahead_m: REACT_M / 2.0,
+                drop_m: f64::INFINITY,
                 away: 1.0,
                 age_s: 0.0,
             });

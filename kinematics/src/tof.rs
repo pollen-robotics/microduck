@@ -180,6 +180,38 @@ impl Reprojector {
         })
     }
 
+    /// Where each judged beam would meet the floor, at this head pose and posture: its slant
+    /// range and the point, in the trunk frame. `None` for a beam not steep enough to judge.
+    ///
+    /// For a beam that came back with nothing: a steep beam that should have met the floor
+    /// within reach and saw no target went over an edge too high to return from — the table.
+    pub fn floor_reach(
+        &self,
+        head_joints: [f64; 4],
+        posture: &Posture,
+    ) -> [Option<(f64, [f64; 3])>; N_ZONES] {
+        let sensor = self.fk.tof_in_trunk(head_joints);
+        let level = level_from_gravity(posture.gravity);
+        let trunk_height = posture.trunk_height_m.unwrap_or(self.trunk_height_m);
+        let above_floor = level.rotate(sensor.pos)[2] + trunk_height;
+        std::array::from_fn(|i| {
+            let dir = sensor.quat.rotate(self.beams[i]);
+            let downward = -level.rotate(dir)[2];
+            if above_floor <= 0.0 || downward < Self::DROP_MIN_DOWNWARD {
+                return None;
+            }
+            let r = above_floor / downward;
+            Some((
+                r,
+                [
+                    r.mul_add(dir[0], sensor.pos[0]),
+                    r.mul_add(dir[1], sensor.pos[1]),
+                    r.mul_add(dir[2], sensor.pos[2]),
+                ],
+            ))
+        })
+    }
+
     /// Reproject one frame.
     ///
     /// `ranges_m` is the frame's 64 slant ranges in row-major order, `None`
