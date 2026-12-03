@@ -77,3 +77,24 @@ onnx.save(nan, ROOT / 'nan_state.onnx')
 
 variant('lstm_changed', lambda m: next(x for x in m.graph.initializer if x.name == 'B').CopyFrom(
     nh.from_array(np.full((1, 16), .3, dtype=np.float32), 'B')))
+
+# The mouth family, obs[1,65] -> actions[1,15]. Action 9 (the mouth) reads obs[64], the mouth
+# command, and every other action reads its own index — so a test can see the command reach the
+# network and the network's mouth output reach the servo.
+gather = lambda name, obs, indices: save(
+    name, [h.make_node('Gather', ['obs', 'indices'], ['output'], axis=1)],
+    [info('obs', [1, obs])], [info('output', [1, len(indices)])],
+    [nh.from_array(np.array(indices, dtype=np.int64), 'indices')])
+gather('feedforward_mouth', 65, [*range(9), 64, *range(10, 15)])
+# Neither family: each width belongs to one, the pair to none.
+gather('mixed_65_14', 65, list(range(14)))
+gather('mixed_61_15', 61, list(range(15)))
+
+# The training export names its observation layout in the ONNX metadata (`layout`). The name this
+# daemon knows for the shape loads; any other is refused, whatever the width says.
+def tagged(name, source, layout):
+    m = onnx.load(ROOT / (source + '.onnx'))
+    m.metadata_props.add(key='layout', value=layout)
+    onnx.save(m, ROOT / (name + '.onnx'))
+tagged('mouth_v1_tagged', 'feedforward_mouth', 'mouth-v1')
+tagged('mouth_unknown_layout', 'feedforward_mouth', 'mouth-v2')

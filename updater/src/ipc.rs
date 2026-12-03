@@ -703,12 +703,16 @@ impl Server {
             // The detector's set: the same two questions against the other root, and the same
             // locking — a read that takes no lock, an install that must not run beside a release
             // install because both would be restarting daemons at once.
-            Call::DetectorCheck => {
-                Response::ok(Some(id), &crate::policy::check(
-                    std::path::Path::new(crate::policy::DETECTOR_ROOT),
-                ).await)
+            Call::DetectorCheck(params) => {
+                let Some(kind) = robotd_params::detector_kind(params.detector.as_deref()) else {
+                    return Response::err(Some(id), unknown_detector(params.detector.as_deref()));
+                };
+                Response::ok(Some(id), &crate::policy::check_or(&kind.root(), Some(kind.repo)).await)
             }
             Call::DetectorInstall(params) => {
+                let Some(kind) = robotd_params::detector_kind(params.detector.as_deref()) else {
+                    return Response::err(Some(id), unknown_detector(params.detector.as_deref()));
+                };
                 let engine = match self.engine.try_lock() {
                     Ok(engine) => engine,
                     Err(_) => {
@@ -721,7 +725,7 @@ impl Server {
                         );
                     }
                 };
-                match engine.install_detector(params.version.as_deref()).await {
+                match engine.install_detector(kind, params.version.as_deref()).await {
                     Ok(result) => Response::ok(Some(id), &result),
                     Err(e) => Response::err(Some(id), e.to_rpc_error()),
                 }
@@ -1286,4 +1290,18 @@ async fn write_line<T: serde::Serialize>(
     line.push(b'\n');
     out.write_all(&line).await?;
     out.flush().await
+}
+
+/// A `detector.*` naming a detector this build does not have: an unknown parameter value, which is
+/// the one thing allowed to refuse — and the answer lists what it does have.
+fn unknown_detector(name: Option<&str>) -> proto::Error {
+    let known: Vec<&str> = robotd_params::DETECTORS.iter().map(|k| k.name).collect();
+    proto::Error::new(
+        proto::code::INVALID_PARAMS,
+        format!(
+            "no detector called {:?} — this build has {}",
+            name.unwrap_or_default(),
+            known.join(", ")
+        ),
+    )
 }

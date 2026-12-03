@@ -298,9 +298,10 @@ enum Namespace {
     /// the dot whenever a stick is pushed. With no argument, or after `on`, this watches what the
     /// camera sees until Ctrl-C (which leaves tracking as it is).
     ///
-    /// The readout is how `[laser]` is tuned (`robotctl configure`, applies live): `peak` is the
-    /// colour of the reddest bright thing in the picture whether it passed or not — point the
-    /// laser, read it, and set y_min / v_min a little below and u_max a little above.
+    /// The readout is how `[laser]` is tuned (`robotctl configure`, applies live): for the dot, or
+    /// the best near miss and why it missed, the colour of the halo around its white core, the
+    /// share of that halo that is red (`red=`, against min_red) and how much redder it is than
+    /// beyond it (`+N`, against min_contrast).
     LaserTrack {
         /// `on` or `off`. Absent: just watch.
         #[arg(value_parser = ["on", "off"])]
@@ -421,7 +422,7 @@ enum Namespace {
     /// The swap is live, without a restart and without going limp. Only a change to the network
     /// that is driving right now sends the robot to its home pose first; a `walk` reset while it
     /// sits, or a `stand` load while it walks, happens without the robot moving. A file that is
-    /// not `obs[1,61] -> actions[1,14]` is refused
+    /// neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` is refused
     /// before anything changes, and a load that fails anyway leaves the policy that was running
     /// in place — trying a gait must not be able to cost you the one you had.
     ///
@@ -436,17 +437,22 @@ enum Namespace {
         file: PathBuf,
     },
 
-    /// The duck detector — which model `mediad` looks for other ducks with.
+    /// The detectors — which models `mediad` looks for ducks and people with.
     ///
-    /// The model is trained in `pollen-robotics/duck_detector` and published on the Hub as
-    /// `pollen-robotics/microduck-duck-detector`; a robot installs it from there the way it
-    /// installs the official policy set, into `/opt/robot/detector/current`, so a retrain is a
-    /// tag rather than a daemon release. `[duck_detector]` in the config says whether the detector runs
-    /// at all (`robotctl configure`); this is about which model it runs.
-    #[command(subcommand_required = true, arg_required_else_help = true)]
-    DuckDetector {
+    /// Each is trained or exported in `pollen-robotics/duck_detector` and published on the Hub in
+    /// its own repo; a robot installs it from there the way it installs the official policy set,
+    /// into `/opt/robot/detector/<name>/current`, so a retrain is a tag rather than a daemon
+    /// release. The duck's is installed with the daemon; the others the first time `update` is run
+    /// for them. `[<name>_detector]` in the config says whether one runs for the overlay, and
+    /// `[follow]` runs the ones it needs (`robotctl configure`); this is about which model runs.
+    #[command(
+        subcommand_required = true,
+        arg_required_else_help = true,
+        alias = "duck-detector"
+    )]
+    Detector {
         #[command(subcommand)]
-        command: DuckDetectorCommand,
+        command: DetectorCommand,
     },
 
     /// Watch what the robot is doing, live.
@@ -1088,11 +1094,15 @@ fn laser_line(laser: &proto::LaserTrackState) -> String {
                 (_, _, Some(why)) => format!("{why} (n={})", dot.pixels),
                 _ => "no dot".to_owned(),
             };
-            let peak = dot
-                .peak_yuv
-                .map(|[y, u, v]| format!("peak Y{y:3} U{u:3} V{v:3}"))
-                .unwrap_or_default();
-            format!("{seen:<24} {peak}  {:2.0}Hz", dot.hz)
+            let halo = match (dot.peak_yuv, dot.red, dot.contrast) {
+                (Some([y, u, v]), Some(red), Some(contrast)) => {
+                    format!("halo Y{y:3} U{u:3} V{v:3} red={red:.2} {contrast:+3}")
+                }
+                // An older mediad: the colour alone, of its reddest bright pixel.
+                (Some([y, u, v]), ..) => format!("peak Y{y:3} U{u:3} V{v:3}"),
+                _ => String::new(),
+            };
+            format!("{seen:<24} {halo:<34} {:2.0}Hz", dot.hz)
         }
     };
     let target = match laser.target_m {
@@ -1531,31 +1541,48 @@ enum AccountCommand {
     },
 }
 
-/// `robotctl duck-detector …`
+/// `robotctl detector …`
 #[derive(Subcommand, Debug)]
-enum DuckDetectorCommand {
-    /// Is there a newer duck detector than the one installed?
+enum DetectorCommand {
+    /// Is there a newer detector than the one installed?
     ///
     /// Asks the Hub what revisions the detector's own repo offers, against the one on the
     /// board. Changes nothing, and an unreachable Hub is reported rather than treated as a
     /// failure.
     Check {
+        /// Which detector: duck, person. Omit for the duck.
+        #[arg(value_parser = detector_name)]
+        name: Option<&'static robotd_params::DetectorKind>,
         #[arg(long)]
         json: bool,
     },
 
-    /// Install a duck detector from the Hub and run it.
+    /// Install a detector from the Hub and run it.
     ///
     /// The newest revision unless `--version` names one, which is also how to go back. `mediad`
     /// is restarted onto it — the model is loaded once, at its start — which drops the console's
-    /// video for a moment; `[duck_detector] enabled` decides whether the detector then runs at all.
+    /// video for a moment.
     Update {
+        /// Which detector: duck, person. Omit for the duck.
+        #[arg(value_parser = detector_name)]
+        name: Option<&'static robotd_params::DetectorKind>,
         /// A revision in the detector repo — a tag like `v2`. Omit for the newest.
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
         json: bool,
     },
+}
+
+/// A detector named on the command line, refused here when this build has no such row.
+fn detector_name(name: &str) -> Result<&'static robotd_params::DetectorKind, String> {
+    robotd_params::detector_kind(Some(name)).ok_or_else(|| {
+        let known: Vec<&str> = robotd_params::DETECTORS.iter().map(|k| k.name).collect();
+        format!(
+            "no detector called {name:?} — this build has {}",
+            known.join(", ")
+        )
+    })
 }
 
 /// `robotctl policy …`
@@ -4358,9 +4385,10 @@ fn slots_the_request_changes(
 ///
 /// Two halves, and both have to happen for the command to mean what it says. The daemon is asked
 /// first, because it is the half that can say no: it opens the file and checks
-/// `obs[1,61] -> actions[1,14]` before accepting, so a policy that cannot run is refused here
-/// rather than written into config and discovered at the next boot. Config is written second, so
-/// the choice survives a reboot — which is the whole reason this is not a flag on `robotd`.
+/// `obs[1,61] -> actions[1,14]` or `obs[1,65] -> actions[1,15]` before accepting, so a policy that
+/// cannot run is refused here rather than written into config and discovered at the next boot.
+/// Config is written second, so the choice survives a reboot — which is the whole reason this is
+/// not a flag on `robotd`.
 ///
 /// Then it waits. The swap happens at the home pose seconds later, and a command that returned
 /// the moment the request was accepted would report success for a load that had not happened yet.
@@ -5021,45 +5049,48 @@ fn run_policy_search(updater_socket: &Path, query: &str, json: bool) -> Result<(
 }
 
 /// `robotctl policy check` — what is installed against what the repo offers.
-/// The two Hub-installed sets `updaterd` manages the same way: the official policy set and the
-/// duck detector. Same layout on disk, same provenance record, same two questions — what differs
+/// The Hub-installed sets `updaterd` manages the same way: the official policy set and each
+/// detector. Same layout on disk, same provenance record, same two questions — what differs
 /// is which daemon runs the result and what to tell a person when it did not pick it up.
 #[derive(Clone, Copy)]
 enum Set {
     Policies,
-    Detector,
+    Detector(&'static robotd_params::DetectorKind),
 }
 
 impl Set {
     fn check_call(self) -> proto::Call {
         match self {
             Set::Policies => proto::Call::PolicyCheck,
-            Set::Detector => proto::Call::DetectorCheck,
+            Set::Detector(kind) => proto::Call::DetectorCheck(proto::DetectorSelect {
+                detector: Some(kind.name.to_owned()),
+            }),
         }
     }
 
     fn install_call(self, version: Option<&str>) -> proto::Call {
-        let params = proto::PolicyInstallParams {
-            version: version.map(str::to_owned),
-        };
+        let version = version.map(str::to_owned);
         match self {
-            Set::Policies => proto::Call::PolicyInstall(params),
-            Set::Detector => proto::Call::DetectorInstall(params),
+            Set::Policies => proto::Call::PolicyInstall(proto::PolicyInstallParams { version }),
+            Set::Detector(kind) => proto::Call::DetectorInstall(proto::DetectorInstallParams {
+                version,
+                detector: Some(kind.name.to_owned()),
+            }),
         }
     }
 
-    /// The `robotctl` namespace, for the hint that names the install command.
-    fn namespace(self) -> &'static str {
+    /// The command that installs the newest, for the hint.
+    fn update_command(self) -> String {
         match self {
-            Set::Policies => "policy",
-            Set::Detector => "duck-detector",
+            Set::Policies => "sudo robotctl policy update".to_owned(),
+            Set::Detector(kind) => format!("sudo robotctl detector update {}", kind.name),
         }
     }
 
-    fn what(self) -> &'static str {
+    fn what(self) -> String {
         match self {
-            Set::Policies => "the official set",
-            Set::Detector => "the duck detector",
+            Set::Policies => "the official set".to_owned(),
+            Set::Detector(kind) => format!("the {} detector", kind.name),
         }
     }
 
@@ -5067,12 +5098,12 @@ impl Set {
     fn where_it_shows(self) -> &'static str {
         match self {
             Set::Policies => "`robotctl health` says if a slot could not be loaded.",
-            Set::Detector => "`journalctl -u mediad` says if it could not be loaded.",
+            Set::Detector(_) => "`journalctl -u mediad` says if it could not be loaded.",
         }
     }
 }
 
-/// `robotctl policy check` and `robotctl duck-detector check` — what is installed, against the Hub.
+/// `robotctl policy check` and `robotctl detector check` — what is installed, against the Hub.
 fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Failure> {
     let mut client = Client::connect_to("updaterd", updater_socket)?;
     client.hello()?;
@@ -5083,6 +5114,20 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
     }
     let check: proto::PolicyCheckResult = decode(&result)?;
 
+    // A detector not installed yet, which only the duck's is at install: `updaterd` names the
+    // repo it would come from and what it offers, and the answer is the command that fetches it.
+    if let (Some(repo), None) = (&check.repo, &check.installed) {
+        println!("installed  nothing yet  ({repo})");
+        if let Some(why) = &check.unreachable {
+            println!("the Hub    could not be reached — {why}");
+        } else if let Some(available) = &check.available {
+            println!("newest     {available}");
+            println!("\n`{}` installs it.", set.update_command());
+        } else {
+            println!("newest     the repo has no tagged revisions");
+        }
+        return Ok(());
+    }
     let (Some(repo), Some(installed)) = (&check.repo, &check.installed) else {
         // No set, or one too old to carry a provenance record. Either way there is no repo to
         // ask about, and the fix is the same — the daemon's post-install hook installs the set,
@@ -5107,7 +5152,7 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
         }
         (Some(available), _) => {
             println!("newest     {available}");
-            println!("\n`sudo robotctl {} update` installs it.", set.namespace());
+            println!("\n`{}` installs it.", set.update_command());
         }
         (None, _) => println!("newest     the repo has no tagged revisions"),
     }
@@ -5117,7 +5162,7 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
     Ok(())
 }
 
-/// `robotctl policy update` and `robotctl duck-detector update` — fetch a set and run it.
+/// `robotctl policy update` and `robotctl detector update` — fetch a set and run it.
 fn run_set_update(
     updater_socket: &Path,
     set: Set,
@@ -5133,10 +5178,13 @@ fn run_set_update(
     }
     let installed: proto::PolicyInstallResult = decode(&result)?;
 
-    match &installed.previous {
-        None => println!("{} was already installed", installed.installed),
-        Some(previous) => {
-            println!("installed {} (was {previous})", installed.installed);
+    match (&installed.previous, installed.first) {
+        (None, false) => println!("{} was already installed", installed.installed),
+        (previous, _) => {
+            match previous {
+                Some(previous) => println!("installed {} (was {previous})", installed.installed),
+                None => println!("installed {} (nothing was before)", installed.installed),
+            }
             // Worth its own line rather than silence: the files are right and the robot is not
             // running them, which looks from the outside exactly like an update that did nothing.
             match (set, installed.reloaded) {
@@ -5145,10 +5193,12 @@ fn run_set_update(
                     "the robot did not pick it up — it is still running the old set. \n\
                      `sudo systemctl restart robotd`, or check `robotctl health`."
                 ),
-                (Set::Detector, true) => println!(
-                    "mediad restarted onto it — if [duck_detector] enabled is on, it is looking with it now"
+                (Set::Detector(kind), true) => println!(
+                    "mediad restarted onto it — it looks with it whenever [{}_detector] enabled or \
+                     [follow] asks",
+                    kind.name
                 ),
-                (Set::Detector, false) => println!(
+                (Set::Detector(_), false) => println!(
                     "mediad did not restart — it is still running the old model. \n\
                      `sudo systemctl restart mediad`, or check `journalctl -u mediad`."
                 ),
@@ -6033,14 +6083,22 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::Policy { command, file } => {
             return run_policy(&cli.robot_socket, &cli.socket, &file, command);
         }
-        Namespace::DuckDetector { command } => {
+        Namespace::Detector { command } => {
+            let duck = || robotd_params::detector_kind(None).expect("DETECTORS has the duck");
             return match command {
-                DuckDetectorCommand::Check { json } => {
-                    run_set_check(&cli.socket, Set::Detector, json)
+                DetectorCommand::Check { name, json } => {
+                    run_set_check(&cli.socket, Set::Detector(name.unwrap_or_else(duck)), json)
                 }
-                DuckDetectorCommand::Update { version, json } => {
-                    run_set_update(&cli.socket, Set::Detector, version.as_deref(), json)
-                }
+                DetectorCommand::Update {
+                    name,
+                    version,
+                    json,
+                } => run_set_update(
+                    &cli.socket,
+                    Set::Detector(name.unwrap_or_else(duck)),
+                    version.as_deref(),
+                    json,
+                ),
             };
         }
         Namespace::Robot { command } => {

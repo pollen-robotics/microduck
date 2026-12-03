@@ -217,7 +217,7 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]` and `[duck_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
 `[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
@@ -299,22 +299,27 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### A newer duck detector
+#### The detectors (ducks, people)
 
-The model `mediad` finds other ducks with lives on the Hub the same way
-(`pollen-robotics/microduck-duck-detector`) and versions on its own line:
-
-```
-robotctl duck-detector check
-```
+The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
+(`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
+version on their own lines:
 
 ```
-sudo robotctl duck-detector update
+robotctl detector check [duck|person]
 ```
 
-Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing. `update`
-restarts `mediad`, which drops the console's video for a moment; whether the detector then runs at
-all is `[duck_detector] enabled` in `robotctl configure`.
+```
+sudo robotctl detector update [duck|person]
+```
+
+Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
+is the duck. **The duck's is installed with the daemon; the person detector is not** — run
+`sudo robotctl detector update person` once, before following people. `update` restarts `mediad`,
+which drops the console's video for a moment. Whether a detector then runs all the time, for the
+console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
+[following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
+`robotctl duck-detector` still works, as the old name of `robotctl detector`.
 
 #### Trying your own file
 
@@ -509,7 +514,8 @@ points elsewhere.
 
 - **Resetting something already reset does nothing, and says so.** No homing, no reload, and no
   `sudo` needed when there is also nothing to write.
-- **A policy that is not `obs[1,61] -> actions[1,14]` is refused before anything changes.** The
+- **A policy that is neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` (the
+  mouth family) is refused before anything changes.** The
   file is opened and checked while the robot is still running the old one.
 - **A load that fails anyway keeps the policy that was running.** Trying a gait cannot cost you
   the one you had.
@@ -1015,8 +1021,9 @@ runs regardless, so the depth grid below works on a duck that has never played a
 
 An explicit mode with nothing clever inside it: while it is up, the nearest return inside the
 playable band is the hand. Point the duck at open space and it is silent; point it at a wall
-40 cm away and it plays a steady note. It plays sitting, standing or walking — the mouth is
-not part of any policy.
+40 cm away and it plays a steady note. It plays sitting, standing or walking — under a policy
+that drives the mouth, the note is that policy's mouth command
+([`robotd-design.md`](../design/robotd-design.md) §2.2).
 
 The readout's last column is **what the sensor said about that frame**, and it is the answer
 to every "why did it stop playing":
@@ -1061,19 +1068,21 @@ on at boot — and, like every `[laser]` key, an edit to it applies within a sec
 The readout is how the thresholds are tuned:
 
 ```
-  DOT ( 412, 903) n=14     peak Y231 U112 V196  15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
-  no dot                   peak Y174 U121 V151   3Hz
+  DOT ( 412, 903) n=14     halo Y131 U116 V178 red=0.48 +18   15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
+  red on 2 sides (n=9)     halo Y160 U125 V171 red=0.15  -4    1Hz
 ```
 
 The web console shows the same thing over the video while tracking is on: a red ring on a dot
-that passed, a dashed amber ring on a candidate rejected for its size, and the `laser` entry in the
-stats row with the peak colour.
+that passed, a dashed amber ring on the best near miss with the reason, and the `laser` entry in
+the stats row.
 
-`peak` is the reddest bright thing in the picture, **whether it passed or not**. Point the laser at
-the floor, read it, and set `y_min` and `v_min` a little below it and `u_max` a little above; then
-take the laser away and check that `peak` for the empty room sits clearly short of them. Chasing a
-red object: raise `v_min`, or lower `max_pixels`. `too small` / `too big` say which size bound
-rejected a candidate. Distances consistently off against a tape measure: `floor_offset_m`. Then
+A dot is a white core — the laser clips the sensor — with a red halo around it, and that is what
+is tested: a core of `core_min`–`core_max` sampled pixels, whose halo is red on **all four sides**,
+at least `min_red` red, and at least `min_contrast` redder than the ring beyond it. The readout is
+for the dot, or for the best near miss: its core size `n`, the halo's median colour, its red share
+and its contrast. Chasing something red: raise `min_contrast`, then `min_red`. Missing a far dot:
+lower `min_red`, or `core_min`. `v_min`/`u_max` decide which halo pixels count as red — set them
+against the halo colour of a dot that passed. Distances consistently off against a tape measure: `floor_offset_m`. Then
 `k_yaw`, `k_dist`, `vx_max`, `vyaw_max` and `stop_m` for how it walks; `head` and `walk` switch either
 half off.
 
@@ -1081,6 +1090,35 @@ It uses the camera geometry `mediad` already publishes — the family calibratio
 sensor (IMX219 on the Zero 3W, GC2093 on `beta` and `face-board-v1`), or this robot's own
 `[media.intrinsics]` — and the board's mount (a quarter turn on the Zero 3W, upright on the
 others). If neither is known, the readout says so instead of guessing.
+
+### Follow a duck or a person
+
+```
+sudo robotctl detector update person     # once, to follow people
+sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
+robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
+```
+
+The head stays on the duck or person, and while the robot walks it walks after them, stopping
+20 cm from a duck and 30 cm from a person (`duck_stop_m`, `person_stop_m`). Not walking — standing,
+seated — it is the head alone. **It locks on**: with several people in view it keeps the one it has,
+and takes another only after that one has been out of sight for `memory_ms` (1.5 s). Ducks following
+ducks each take the nearest one ahead, so several in a room form a line. It shares the robot like
+the laser: a pushed stick wins, and the laser or soccer, when on, come first.
+
+`[follow]` applies live, `enabled` included — no restart. While it is on, `mediad` runs the
+detectors the target needs at `search_hz` (2), and at `track_hz` (8) while something is in sight;
+a person target runs the duck detector too, because the person model calls a distant duck a person
+and the duck's boxes are how those are dropped (`duck_veto`). Two models at 8 Hz is about half the
+NPU and ~20% of one core.
+
+The `follow` block of `robotctl monitor --json` is the readout: `camera` says what is running — and which
+detector is not, e.g. a person model never installed — `target` and `target_m` what it is locked on
+and where (+x ahead, +y left), `seen` how many of each the last look found. The web console draws the
+boxes it is acting on, dashed — ducks green, people amber. `clipped` means the target's feet are
+below the picture: its distance is then only an upper bound, so the robot turns to it but does not
+walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
+`k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
 
 ### Play soccer
 

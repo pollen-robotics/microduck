@@ -90,8 +90,9 @@ serde_json.workspace = true
 # on the manylinux or Windows builds.
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json", "http2", "charset"] }
 socket2.workspace = true
-# `net`, `io-util` and `signal` for `open`'s local console bridge (`src/console.rs`).
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "signal"] }
+# `net`, `io-util` and `signal` for `open`'s local console bridge (`src/console.rs`); `process` for
+# `record`, which runs `gst-launch-1.0` and `ssh` (`src/record.rs`).
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "signal", "process"] }
 # The console's per-run access token: an access credential, so the OS's generator.
 getrandom = "0.3"
 

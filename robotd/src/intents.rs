@@ -718,6 +718,9 @@ impl Intents {
                 // the raw target travels in `pose` below. Nominal zero is the trained
                 // encoding, not a placeholder.
                 body: BodyPose::default(),
+                // The loop makes the mouth command from every source that moves the mouth, the
+                // intent in `mouth` below among them — see `mouth_command` there.
+                mouth: 0.0,
             },
             twist_age: Duration::from_micros(now.saturating_sub(twist.at_us)),
             head_age: Duration::from_micros(now.saturating_sub(head.at_us)),
