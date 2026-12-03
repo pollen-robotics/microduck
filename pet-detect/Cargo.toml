@@ -21,11 +21,16 @@ path = "src/bin/detect.rs"
 name = "pet-features"
 path = "src/bin/features.rs"
 
+[[bin]]
+name = "pet-replay"
+path = "src/bin/replay.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { workspace = true, features = ["derive"] }
 hound.workspace = true
 rustfft = "6.2"
 tracing.workspace = true
+tracing-subscriber.workspace = true
 # The same pin as duck-control: one ONNX Runtime on the board serves both.
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic"] }

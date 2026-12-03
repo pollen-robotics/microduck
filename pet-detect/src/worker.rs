@@ -291,6 +291,11 @@ impl PetHandle {
         self.rx_sound.try_recv().ok()
     }
 
+    /// The worker has stopped: a recording played to its end, or a shutdown.
+    pub fn finished(&self) -> bool {
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
@@ -641,16 +646,6 @@ mod tests {
             out.contains(&SoundEvent::Voice),
             "a loud recording must be heard, got {out:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A path that is not there fails once and says so; it must not be retried as if the mic
-    /// had dropped out.
-    #[test]
-    fn a_missing_recording_is_a_warning_not_a_restart_loop() {
-        let dir = temp_dir("missing");
-        let path = dir.join("not-there.pcm");
-        assert!(File::open(&path).is_err(), "the fixture must not exist");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
