@@ -29,10 +29,56 @@ pub const CELL: usize = 4;
 
 /// A blob of passing cells, in cell coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Blob {
-    cells: u32,
-    min: [usize; 2],
-    max: [usize; 2],
+pub struct Blob {
+    pub cells: u32,
+    pub min: [usize; 2],
+    pub max: [usize; 2],
+}
+
+/// The 4-connected blobs of a `gw × gh` cell mask, biggest first. The mask is cleared as it goes,
+/// so each cell is visited once.
+pub(crate) fn blobs(mask: &mut [bool], gw: usize, gh: usize) -> Vec<Blob> {
+    let mut blobs = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..mask.len().min(gw * gh) {
+        if !mask[start] {
+            continue;
+        }
+        mask[start] = false;
+        stack.push(start);
+        let mut blob = Blob {
+            cells: 0,
+            min: [usize::MAX; 2],
+            max: [0; 2],
+        };
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % gw, i / gw);
+            blob.cells += 1;
+            blob.min = [blob.min[0].min(x), blob.min[1].min(y)];
+            blob.max = [blob.max[0].max(x), blob.max[1].max(y)];
+            let mut push = |j: usize| {
+                if mask[j] {
+                    mask[j] = false;
+                    stack.push(j);
+                }
+            };
+            if x > 0 {
+                push(i - 1);
+            }
+            if x + 1 < gw {
+                push(i + 1);
+            }
+            if y > 0 {
+                push(i - gw);
+            }
+            if y + 1 < gh {
+                push(i + gw);
+            }
+        }
+        blobs.push(blob);
+    }
+    blobs.sort_by_key(|b| std::cmp::Reverse(b.cells));
+    blobs
 }
 
 /// One scan's answer, in the delivered frame's pixels.
@@ -100,49 +146,9 @@ pub fn find(data: &[u8], width: usize, height: usize, p: &BallDetectParams) -> F
     }
     let peak = peak.map(|(_, yuv)| yuv);
 
-    // Blobs by flood fill, clearing the mask as it goes so each cell is visited once.
-    let mut blobs = Vec::new();
-    let mut stack = Vec::new();
-    for start in 0..mask.len() {
-        if !mask[start] {
-            continue;
-        }
-        mask[start] = false;
-        stack.push(start);
-        let mut blob = Blob {
-            cells: 0,
-            min: [usize::MAX; 2],
-            max: [0; 2],
-        };
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % gw, i / gw);
-            blob.cells += 1;
-            blob.min = [blob.min[0].min(x), blob.min[1].min(y)];
-            blob.max = [blob.max[0].max(x), blob.max[1].max(y)];
-            let mut push = |j: usize| {
-                if mask[j] {
-                    mask[j] = false;
-                    stack.push(j);
-                }
-            };
-            if x > 0 {
-                push(i - 1);
-            }
-            if x + 1 < gw {
-                push(i + 1);
-            }
-            if y > 0 {
-                push(i - gw);
-            }
-            if y + 1 < gh {
-                push(i + gw);
-            }
-        }
-        blobs.push(blob);
-    }
     // Biggest first: the first that passes is the ball, and the first at all is what a rejection
     // reports.
-    blobs.sort_by_key(|b| std::cmp::Reverse(b.cells));
+    let blobs = blobs(&mut mask, gw, gh);
     let Some(biggest) = blobs.first().copied() else {
         return Found { peak, ..none };
     };

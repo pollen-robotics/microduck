@@ -16,7 +16,8 @@
 //! The socket is group-readable like the other observation sockets: whoever may watch
 //! `robot.state` may ask for a picture.
 //!
-//! It also serves `media.laser` ([`crate::laser`]) and `media.ball` ([`crate::ball`]): each a
+//! It also serves `media.laser` ([`crate::laser`]), `media.ball` ([`crate::ball`]),
+//! `media.detect` ([`crate::detect`]) and `media.motion` ([`crate::motion`]): each a
 //! subscription rather than a request, so the connection that asks for one leaves the five-second
 //! bound every other request lives under and stays open for as long as the subscriber does.
 
@@ -139,7 +140,7 @@ pub async fn serve(
     }
 }
 
-/// A connection that asked for `media.laser`, `media.ball` or `media.detect`, handed back out of [`handle`] so
+/// A connection that asked for `media.laser`, `media.ball`, `media.detect` or `media.motion`, handed back out of [`handle`] so
 /// the subscription can outlive the bound a request is served under.
 pub(crate) struct Subscription {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -153,6 +154,7 @@ pub(crate) enum Detector {
     Laser(proto::LaserDetectParams),
     Ball(proto::BallDetectParams),
     Objects(proto::DetectParams),
+    Motion(proto::MotionDetectParams),
 }
 
 impl Subscription {
@@ -161,6 +163,7 @@ impl Subscription {
             Detector::Laser(_) => proto::method::MEDIA_LASER,
             Detector::Ball(_) => proto::method::MEDIA_BALL,
             Detector::Objects(_) => proto::method::MEDIA_DETECT,
+            Detector::Motion(_) => proto::method::MEDIA_MOTION,
         }
     }
 }
@@ -218,6 +221,9 @@ async fn subscribe(
         }
         Detector::Ball(params) => {
             crate::ball::serve(reader, write, frames, geometry, params, laser.balls.clone()).await
+        }
+        Detector::Motion(params) => {
+            crate::motion::serve(reader, write, frames, geometry, params).await
         }
         Detector::Objects(params) => {
             // Set by `main` before this endpoint starts; unset would be a mediad bug, and the
@@ -307,6 +313,8 @@ async fn handle(stream: UnixStream, frames: Frames, rotate: u32) -> Result<Optio
             Some(detector_params(&request).map(Detector::Ball))
         } else if request.method == proto::method::MEDIA_DETECT {
             Some(detector_params(&request).map(Detector::Objects))
+        } else if request.method == proto::method::MEDIA_MOTION {
+            Some(detector_params(&request).map(Detector::Motion))
         } else {
             None
         };

@@ -648,7 +648,8 @@ impl Brain {
 
     /// A look's sightings, placed by `main.rs` (`attention::place`).
     pub fn see(&mut self, sightings: &[Sighting]) {
-        self.attention.observe(sightings, self.clock);
+        self.attention
+            .observe(sightings, self.clock, self.last_pose);
     }
 
     /// A turn's forward speed: zero, except with a wall close behind and clear floor ahead, where
@@ -1930,7 +1931,12 @@ impl Brain {
             .look_at(attention::in_trunk(f.xy, f.z, self.last_pose), neck)
             .joints;
         let look = [neck, -g[1], g[2], 0.0];
-        *alpha = alpha.max(0.2);
+        // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn.
+        *alpha = alpha.max(if f.label == attention::MOTION {
+            0.45
+        } else {
+            0.2
+        });
         std::array::from_fn(|i| head[i] + w * (look[i] - head[i]))
     }
 

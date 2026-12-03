@@ -21,6 +21,13 @@ use kinematics::head::HeadFk;
 
 /// A track not seen for this long is forgotten: out of the picture and out of mind.
 pub const FORGET_S: f64 = 8.0;
+/// Motion is a moment, not a thing: forgotten this much sooner.
+const MOTION_FORGET_S: f64 = 1.5;
+/// Motion within this angle of a person or a duck seen lately is that one moving, not something
+/// else. Motion has no distance, so it is matched by direction alone.
+const MOTION_GATE_RAD: f64 = 0.3;
+/// The label of what moved without being anything a detector knows.
+pub const MOTION: &str = "motion";
 /// A sighting continues a track whose place is within this, metres, growing with how long the
 /// track has been unseen (people walk).
 const GATE_M: f64 = 0.5;
@@ -83,46 +90,58 @@ pub struct At {
 
 /// One look's boxes, placed in the odometry frame from where the head was.
 pub fn place(fk: &HeadFk, seen: &proto::ObjectsSeen, at: &At) -> Vec<Sighting> {
+    seen.objects
+        .iter()
+        .filter(|o| o.ray.iter().chain(&o.foot_ray).all(|v| v.is_finite()))
+        .map(|o| place_ray(fk, &o.label, o.ray, Some(o.foot_ray), at))
+        .collect()
+}
+
+/// One look's moving regions, placed the same way. A region has no foot, so it is taken at
+/// [`DEFAULT_DIST_M`]: for looking at, the direction is what matters.
+pub fn place_motion(fk: &HeadFk, seen: &proto::MotionSeen, at: &At) -> Vec<Sighting> {
+    seen.moved
+        .iter()
+        .filter(|m| m.ray.iter().all(|v| v.is_finite()))
+        .map(|m| place_ray(fk, MOTION, m.ray, None, at))
+        .collect()
+}
+
+fn place_ray(fk: &HeadFk, label: &str, ray: [f64; 2], foot: Option<[f64; 2]>, at: &At) -> Sighting {
     let cam = fk.camera_in_trunk_cv2(at.head);
     let dir = |ray: [f64; 2]| {
         let v = cam.quat.rotate([ray[0], ray[1], 1.0]);
         let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         [v[0] / n, v[1] / n, v[2] / n]
     };
+    // How far: where the foot meets the floor, when it does, ahead of the camera.
+    let floor_z = -at.trunk_height_m;
+    let dist = match foot.map(dir) {
+        Some(f) if f[2] < -0.02 => {
+            let t = (floor_z - cam.pos[2]) / f[2];
+            (t * f[0]).hypot(t * f[1])
+        }
+        _ => DEFAULT_DIST_M,
+    }
+    .clamp(0.15, MAX_DIST_M);
+    // The centre ray, out to that horizontal distance.
+    let d = dir(ray);
+    let planar = d[0].hypot(d[1]).max(1e-3);
+    let k = dist / planar;
+    let p = [
+        cam.pos[0] + k * d[0],
+        cam.pos[1] + k * d[1],
+        cam.pos[2] + k * d[2],
+    ];
     let (s, c) = at.pose[2].sin_cos();
-    seen.objects
-        .iter()
-        .filter(|o| o.ray.iter().chain(&o.foot_ray).all(|v| v.is_finite()))
-        .map(|o| {
-            // How far: where the foot meets the floor, when it does, ahead of the camera.
-            let foot = dir(o.foot_ray);
-            let floor_z = -at.trunk_height_m;
-            let dist = if foot[2] < -0.02 {
-                let t = (floor_z - cam.pos[2]) / foot[2];
-                (t * foot[0]).hypot(t * foot[1])
-            } else {
-                DEFAULT_DIST_M
-            }
-            .clamp(0.15, MAX_DIST_M);
-            // The centre ray, out to that horizontal distance.
-            let d = dir(o.ray);
-            let planar = d[0].hypot(d[1]).max(1e-3);
-            let k = dist / planar;
-            let p = [
-                cam.pos[0] + k * d[0],
-                cam.pos[1] + k * d[1],
-                cam.pos[2] + k * d[2],
-            ];
-            Sighting {
-                label: o.label.clone(),
-                xy: [
-                    at.pose[0] + c * p[0] - s * p[1],
-                    at.pose[1] + s * p[0] + c * p[1],
-                ],
-                z: p[2],
-            }
-        })
-        .collect()
+    Sighting {
+        label: label.to_owned(),
+        xy: [
+            at.pose[0] + c * p[0] - s * p[1],
+            at.pose[1] + s * p[0] + c * p[1],
+        ],
+        z: p[2],
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,20 +170,57 @@ pub struct Attention {
 fn salience(label: &str) -> f64 {
     match label {
         "person" => 1.0,
+        MOTION => 0.8,
         "duck" => 0.7,
         _ => 0.4,
     }
 }
 
+fn forget_s(label: &str) -> f64 {
+    if label == MOTION {
+        MOTION_FORGET_S
+    } else {
+        FORGET_S
+    }
+}
+
 impl Attention {
-    /// Fold in a look's sightings, at behaviour time `now`.
-    pub fn observe(&mut self, sightings: &[Sighting], now: f64) {
+    /// Fold in a look's sightings, at behaviour time `now`, the duck at `pose`.
+    pub fn observe(&mut self, sightings: &[Sighting], now: f64, pose: [f64; 3]) {
         let mut taken: Vec<u32> = Vec::new();
+        let bearing = |xy: [f64; 2]| (xy[1] - pose[1]).atan2(xy[0] - pose[0]);
         for s in sightings {
+            if s.label == MOTION {
+                // Motion where a person or a duck is: that one moved.
+                let b = bearing(s.xy);
+                let near = |t: &Track| {
+                    crate::brain::wrap_angle(bearing(t.xy) - b).abs() <= MOTION_GATE_RAD
+                };
+                if let Some(t) = self
+                    .tracks
+                    .iter_mut()
+                    .filter(|t| t.label != MOTION && now - t.seen_s <= 2.0)
+                    .find(|t| near(t))
+                {
+                    t.moved_s = now;
+                    continue;
+                }
+                // Motion where motion was: the same moment, still going.
+                if let Some(t) = self
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.label == MOTION && near(t))
+                {
+                    t.xy = s.xy;
+                    t.z = s.z;
+                    t.seen_s = now;
+                    continue;
+                }
+            }
             let best = self
                 .tracks
                 .iter_mut()
-                .filter(|t| t.label == s.label && !taken.contains(&t.id))
+                .filter(|t| t.label == s.label && t.label != MOTION && !taken.contains(&t.id))
                 .map(|t| {
                     let d = (t.xy[0] - s.xy[0]).hypot(t.xy[1] - s.xy[1]);
                     let gate = GATE_M + GATE_PER_S * (now - t.seen_s).max(0.0);
@@ -212,7 +268,7 @@ impl Attention {
 
     /// Advance by `dt` at behaviour time `now`, from `pose`; what to look at, if anything.
     pub fn step(&mut self, dt: f64, now: f64, pose: [f64; 3]) -> Option<Focus> {
-        self.tracks.retain(|t| now - t.seen_s <= FORGET_S);
+        self.tracks.retain(|t| now - t.seen_s <= forget_s(&t.label));
         for t in &mut self.tracks {
             if Some(t.id) == self.focus {
                 t.interest *= (-dt / BORED_TAU_S).exp();
@@ -224,7 +280,7 @@ impl Attention {
             let new = if now - t.born_s < NEW_S { 1.5 } else { 1.0 };
             let moving = if now - t.moved_s < 2.0 { 1.3 } else { 1.0 };
             // A track not seen for a while is a fading memory, not a thing in view.
-            let fresh = (1.0 - (now - t.seen_s) / FORGET_S).clamp(0.0, 1.0);
+            let fresh = (1.0 - (now - t.seen_s) / forget_s(&t.label)).clamp(0.0, 1.0);
             salience(&t.label) * new * moving * fresh * t.interest
         };
         let current = self
@@ -239,7 +295,13 @@ impl Attention {
             .filter(|t| t.interest >= MIN_INTEREST)
             .map(|t| (t.id, score(t)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
-        let held = now - self.focus_since >= MIN_HOLD_S;
+        // Motion is a glance at a moment: anything worth more takes over at once — which is how
+        // a person found where something moved gets looked at.
+        let on_motion = self
+            .focus
+            .and_then(|id| self.tracks.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.label == MOTION);
+        let held = on_motion || now - self.focus_since >= MIN_HOLD_S;
         let next = match (current, best) {
             (Some(cur), Some(b)) if held && b.0 != cur.0 && b.1 > SWITCH_FACTOR * cur.1 => {
                 Some(b.0)
@@ -299,7 +361,7 @@ mod tests {
         for k in 0..ticks {
             let now = from + k as f64 * 0.02;
             if k % 25 == 0 {
-                a.observe(&sightings(now), now);
+                a.observe(&sightings(now), now, [0.0; 3]);
             }
             out.push(a.step(0.02, now, [0.0; 3]));
         }
@@ -411,6 +473,7 @@ mod tests {
                 person(2.0, 1.0),
             ],
             0.0,
+            [0.0; 3],
         );
         assert_eq!(a.step(0.02, 0.0, [0.0; 3]).unwrap().label, "person");
     }
@@ -419,7 +482,7 @@ mod tests {
     #[test]
     fn a_thing_not_seen_is_forgotten() {
         let mut a = Attention::default();
-        a.observe(&[person(1.5, 0.0)], 0.0);
+        a.observe(&[person(1.5, 0.0)], 0.0, [0.0; 3]);
         assert!(a.step(0.02, 0.0, [0.0; 3]).is_some());
         assert!(a.step(0.02, FORGET_S + 0.1, [0.0; 3]).is_none());
     }
@@ -428,7 +491,7 @@ mod tests {
     #[test]
     fn a_new_track_is_new_once() {
         let mut a = Attention::default();
-        a.observe(&[person(1.5, 0.0)], 0.0);
+        a.observe(&[person(1.5, 0.0)], 0.0, [0.0; 3]);
         assert!(a.step(0.02, 0.0, [0.0; 3]).unwrap().new);
         assert!(!a.step(0.02, 0.02, [0.0; 3]).unwrap().new);
     }
@@ -437,7 +500,7 @@ mod tests {
     #[test]
     fn the_bearing_is_from_where_the_duck_faces() {
         let mut a = Attention::default();
-        a.observe(&[person(0.0, 2.0)], 0.0);
+        a.observe(&[person(0.0, 2.0)], 0.0, [0.0; 3]);
         let left = a.step(0.02, 0.0, [0.0; 3]).unwrap().bearing;
         let ahead = a
             .step(0.02, 0.02, [0.0, 0.0, std::f64::consts::FRAC_PI_2])
@@ -445,5 +508,43 @@ mod tests {
             .bearing;
         assert!((left - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
         assert!(ahead.abs() < 1e-6);
+    }
+
+    fn motion(x: f64, y: f64) -> Sighting {
+        Sighting {
+            label: MOTION.into(),
+            xy: [x, y],
+            z: 0.2,
+        }
+    }
+
+    /// Something moving that no detector knows gets a look, and is soon forgotten.
+    #[test]
+    fn motion_gets_a_glance_and_is_gone() {
+        let mut a = Attention::default();
+        a.observe(&[motion(1.0, 1.0)], 0.0, [0.0; 3]);
+        assert_eq!(a.step(0.02, 0.0, [0.0; 3]).unwrap().label, MOTION);
+        assert!(a.step(0.02, MOTION_FORGET_S + 0.1, [0.0; 3]).is_none());
+    }
+
+    /// Motion where a person stands is that person moving, not a second thing.
+    #[test]
+    fn motion_on_a_person_is_the_person_moving() {
+        let mut a = Attention::default();
+        a.observe(&[person(3.0, 0.0)], 0.0, [0.0; 3]);
+        // Placed at the default distance, on the same bearing.
+        a.observe(&[motion(1.5, 0.05)], 0.5, [0.0; 3]);
+        assert_eq!(a.tracks.len(), 1);
+        assert_eq!(a.tracks[0].moved_s, 0.5);
+    }
+
+    /// A person found where something moved takes the gaze at once: motion is not held.
+    #[test]
+    fn a_person_where_it_moved_takes_over() {
+        let mut a = Attention::default();
+        a.observe(&[motion(1.5, 1.5)], 0.0, [0.0; 3]);
+        assert_eq!(a.step(0.02, 0.0, [0.0; 3]).unwrap().label, MOTION);
+        a.observe(&[person(1.0, -2.0)], 0.3, [0.0; 3]);
+        assert_eq!(a.step(0.02, 0.3, [0.0; 3]).unwrap().label, "person");
     }
 }
