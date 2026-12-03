@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use duck_detect::bench::{cpu_seconds, jpegs, percentile, soc_temperature};
+use duck_detect::bench::{cpu_seconds, images, percentile, soc_temperature};
 use duck_detect::{decode, letterbox_rgb, rknn::Model};
 
 #[derive(Parser)]
@@ -73,7 +73,7 @@ fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let paths = jpegs(&args.frames)?;
+    let paths = images(&args.frames)?;
     let mut model = Model::open(&args.model)?;
     let (height, width, channels) = model.input;
     println!(

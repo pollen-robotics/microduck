@@ -221,6 +221,82 @@ pub fn rgb_from_uyvy(
     (out_w, out_h)
 }
 
+/// The whole frame as an upright RGB picture of exactly `out_w × out_h`, stretched to fit — the
+/// shape a segmentation model wants, where [`letterbox_from_uyvy`] gives a detector its square.
+///
+/// **Stretched, not padded or cropped**, because that is how the floor model was trained: Navette
+/// resizes a 16:9 frame straight to 320×192 (5:3), a 7% squash, and a model sees that squash as part
+/// of what floor looks like.
+///
+/// **Four taps per pixel, not one.** A 4× shrink by nearest neighbour aliases — the grain of a
+/// wooden floor turns into stripes — and the model was trained on area-filtered shrinks
+/// (`cv2.INTER_AREA`). Averaging a 2×2 grid of samples inside each output pixel's footprint is
+/// most of that filter's effect for four reads instead of sixteen, and still a small fraction of
+/// converting the whole frame.
+pub fn stretch_from_uyvy(
+    uyvy: &[u8],
+    width: usize,
+    height: usize,
+    out_w: usize,
+    out_h: usize,
+    turn: Turn,
+    out: &mut Vec<u8>,
+) {
+    let (upright_w, upright_h) = turn.upright(width, height);
+    let stride = width * 2;
+    out.clear();
+    out.resize(out_w * out_h * 3, 0);
+    if upright_w == 0 || upright_h == 0 || uyvy.len() < stride * height {
+        // A short frame, mid-teardown: black rather than a panic over a picture.
+        return;
+    }
+    // Sample positions in quarters of an output pixel: 1/4 and 3/4 of the way across it.
+    let sample = |q: usize, out_n: usize, upright_n: usize| -> usize {
+        ((q * upright_n) / (4 * out_n)).min(upright_n - 1)
+    };
+    for y in 0..out_h {
+        let rows = [
+            sample(4 * y + 1, out_h, upright_h),
+            sample(4 * y + 3, out_h, upright_h),
+        ];
+        for x in 0..out_w {
+            let cols = [
+                sample(4 * x + 1, out_w, upright_w),
+                sample(4 * x + 3, out_w, upright_w),
+            ];
+            let mut sum = [0i32; 3];
+            for &uy in &rows {
+                for &ux in &cols {
+                    let (source_x, source_y) = turn.source(ux, uy, width, height);
+                    let rgb = rgb_at(uyvy, source_y * stride, source_x);
+                    sum[0] += rgb[0];
+                    sum[1] += rgb[1];
+                    sum[2] += rgb[2];
+                }
+            }
+            let target = (y * out_w + x) * 3;
+            out[target] = ((sum[0] + 2) / 4).clamp(0, 255) as u8;
+            out[target + 1] = ((sum[1] + 2) / 4).clamp(0, 255) as u8;
+            out[target + 2] = ((sum[2] + 2) / 4).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// One pixel of a UYVY row as RGB, unclamped: BT.601 limited range in fixed point, the samplers'
+/// shared convention (see [`letterbox_from_uyvy`]).
+fn rgb_at(uyvy: &[u8], row: usize, x: usize) -> [i32; 3] {
+    let pair = row + (x / 2) * 4;
+    // U Y0 V Y1: the luma is the odd byte of the half this pixel falls in.
+    let luma = uyvy[pair + 1 + 2 * (x & 1)] as i32 - 16;
+    let u = uyvy[pair] as i32 - 128;
+    let v = uyvy[pair + 2] as i32 - 128;
+    [
+        (298 * luma + 409 * v + 128) >> 8,
+        (298 * luma - 100 * u - 208 * v + 128) >> 8,
+        (298 * luma + 516 * u + 128) >> 8,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +326,32 @@ mod tests {
             &out[top_right..top_right + 3]
         );
         assert!(out[0] < 200, "and is no longer top-left: {}", out[0]);
+    }
+
+    /// The stretch fills its box exactly and turns like the others: a bright top-left pixel of a
+    /// quarter-turned frame lands top-right, and a flat grey frame stays flat grey.
+    #[test]
+    fn the_stretch_fills_its_box_and_turns() {
+        let (width, height) = (16usize, 8usize);
+        let mut uyvy = [128u8, 126, 128, 126].repeat(width * height / 2);
+        // The top-left 2x2 of the frame, white, so every tap of the first output pixel sees it.
+        for row in 0..2 {
+            uyvy[row * width * 2 + 1] = 235;
+            uyvy[row * width * 2 + 3] = 235;
+        }
+        let mut out = Vec::new();
+        stretch_from_uyvy(&uyvy, width, height, 8, 4, Turn::None, &mut out);
+        assert_eq!(out.len(), 8 * 4 * 3);
+        assert!(out[0] > 200, "top-left is bright: {}", out[0]);
+        assert!(
+            (out[3 * 5] as i32 - 128).abs() < 8,
+            "elsewhere grey: {}",
+            out[3 * 5]
+        );
+
+        stretch_from_uyvy(&uyvy, width, height, 4, 8, Turn::Right, &mut out);
+        assert!(out[3 * 3] > 200, "turned, it is top-right: {}", out[3 * 3]);
+        assert!(out[0] < 200, "and not top-left: {}", out[0]);
     }
 
     /// Never upscales: a box larger than the sensor would interpolate detail nobody captured.

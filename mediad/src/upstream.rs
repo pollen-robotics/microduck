@@ -48,6 +48,7 @@ pub struct Sockets {
     pub tof: PathBuf,
     pub nfc: PathBuf,
     pub map: PathBuf,
+    pub nav: PathBuf,
 }
 
 impl Default for Sockets {
@@ -60,6 +61,7 @@ impl Default for Sockets {
             tof: proto::socket::TOF.into(),
             nfc: proto::socket::NFC.into(),
             map: proto::socket::MAP.into(),
+            nav: proto::socket::NAV.into(),
         }
     }
 }
@@ -74,6 +76,7 @@ impl Sockets {
             proto::Service::Tof => &self.tof,
             proto::Service::Nfc => &self.nfc,
             proto::Service::Map => &self.map,
+            proto::Service::Nav => &self.nav,
         }
     }
 }
@@ -264,6 +267,7 @@ mod tests {
             tof: dir.path().join("tofd.sock"),
             nfc: dir.path().join("nfcd.sock"),
             map: dir.path().join("mapd.sock"),
+            nav: dir.path().join("navd.sock"),
         };
         let (replies, mut forwarded) = mpsc::channel(8);
         let mut pool = Pool::new(sockets, replies);

@@ -15,24 +15,40 @@ use anyhow::{Context, Result, bail};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 
-/// A YOLO detector on the CPU.
+/// A model on the CPU: the YOLO detector by default, or any one-input RGB model given its own
+/// normalisation ([`Model::open_with`] — `floor-bench` runs Navette's floor model this way).
 pub struct Model {
     session: Session,
+    /// The graph's input name, read from the graph (the detector's is `images`, the floor model's
+    /// `input`).
+    name: String,
+    /// Per channel, RGB: `(byte - mean) / std`. The detector's export wants 0..1, so 0 and 255.
+    mean: [f32; 3],
+    std: [f32; 3],
     /// `[height, width, channels]`, as the graph declares it.
     pub input: (usize, usize, usize),
 }
 
 impl Model {
     pub fn open(path: &Path) -> Result<Self> {
+        // **Two threads, not four.** The other two belong to `robotd`'s control loop and to
+        // GStreamer; a detector that takes the whole SoC to find a duck 3 m away has taken
+        // something more important than it gave.
+        Self::open_with(path, 2, [0.0; 3], [255.0; 3])
+    }
+
+    /// `threads` intra-op threads, idle ones not spinning (an idle spinner burns the CPU the rest
+    /// of the board needs, and Navette measured no gain from it on the CM4); `mean` / `std` per RGB
+    /// channel, in byte units.
+    pub fn open_with(path: &Path, threads: usize, mean: [f32; 3], std: [f32; 3]) -> Result<Self> {
         let session = Session::builder()
             .context("ort session builder")?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .context("ort optimisation level")?
-            // **Two threads, not four.** The other two belong to `robotd`'s control loop and to
-            // GStreamer; a detector that takes the whole SoC to find a duck 3 m away has taken
-            // something more important than it gave.
-            .with_intra_threads(2)
+            .with_intra_threads(threads)
             .context("ort threads")?
+            .with_intra_op_spinning(false)
+            .context("ort spinning")?
             .commit_from_file(path)
             .with_context(|| format!("cannot load {}", path.display()))?;
 
@@ -46,11 +62,22 @@ impl Model {
             [_, c, h, w] if *c == 3 => (*h as usize, *w as usize, *c as usize),
             other => bail!("expected a [1, 3, H, W] input, got {other:?}"),
         };
-        Ok(Self { session, input })
+        let name = session
+            .inputs()
+            .first()
+            .map(|input| input.name().to_owned())
+            .unwrap_or_default();
+        Ok(Self {
+            session,
+            name,
+            mean,
+            std,
+            input,
+        })
     }
 
-    /// One letterboxed RGB frame in, the raw head out — the same layout the NPU path returns, so
-    /// [`crate::decode`] does not care which one produced it.
+    /// One RGB frame in (letterboxed, for the detector), the raw output out — the same layout the
+    /// NPU path returns, so [`crate::decode`] does not care which one produced it.
     pub fn infer(&mut self, frame: &[u8], out: &mut Vec<f32>) -> Result<()> {
         let (height, width, channels) = self.input;
         if frame.len() != height * width * channels {
@@ -61,14 +88,14 @@ impl Model {
             );
         }
 
-        // HWC bytes to NCHW floats, normalised the way the export expects (0..1). The NPU runtime
-        // does this itself from the mean/std baked into the .rknn; here it is ours to do.
+        // HWC bytes to NCHW floats, normalised the way the export expects. The NPU runtime does
+        // this itself from the mean/std baked into the .rknn; here it is ours to do.
         let mut planar = vec![0.0f32; frame.len()];
         for y in 0..height {
             for x in 0..width {
                 for c in 0..channels {
                     planar[c * height * width + y * width + x] =
-                        frame[(y * width + x) * channels + c] as f32 / 255.0;
+                        (frame[(y * width + x) * channels + c] as f32 - self.mean[c]) / self.std[c];
                 }
             }
         }
@@ -80,7 +107,7 @@ impl Model {
         .context("building the input tensor")?;
         let outputs = self
             .session
-            .run(ort::inputs!["images" => tensor])
+            .run(ort::inputs![self.name.as_str() => tensor])
             .context("inference failed")?;
         let (_, data) = outputs[0]
             .try_extract_tensor::<f32>()

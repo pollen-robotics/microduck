@@ -7,10 +7,10 @@ three different documents, and the answer decides how a skew is diagnosed.
 Everything here is read from the code, and each step names the function that owns it. Where a
 narrative comment elsewhere disagrees with this page, the comment is the bug.
 
-## 1. The eleven daemons, and the unit that is not one
+## 1. The twelve daemons, and the unit that is not one
 
-A release ships eleven daemons — `robotd`, `configd`, `btd`, `padd`, `netpadd`, `autod`, `mediad`, `tofd`, `nfcd`,
-`mapd`, `updaterd` —
+A release ships twelve daemons — `robotd`, `configd`, `btd`, `padd`, `netpadd`, `autod`, `mediad`, `tofd`, `nfcd`,
+`mapd`, `navd`, `updaterd` —
 each `ExecStart`ing a path under `/opt/robot/daemon/current/bin/`, so each is stale the instant the
 symlink moves, and each is either restarted by the update or restarted after it.
 
@@ -30,6 +30,7 @@ no `[Install]` section, and that is what keeps it out — see §1.1.
 | `tofd` | yes | — |
 | `nfcd` | yes | — |
 | `mapd` | yes — it saves the map on the way down | — |
+| `navd` | yes — it stops the legs on the way down, if they were its | — |
 | `updaterd` | **never** — it is the process performing the update | yes |
 | `btd` | **never** — it may be the transport the update arrived over | yes |
 
@@ -78,7 +79,7 @@ units an update cannot touch are exactly the two it exists to watch.
 On today's release `units_to_restart` is exactly:
 
 ```
-configd, mapd, mediad, nfcd, netpadd, padd, robotd, tofd
+configd, mapd, mediad, navd, nfcd, netpadd, padd, robotd, tofd
 ```
 
 in that order — alphabetical, so the order is identical on every board and in every test. Exactly one of `padd` and `netpadd` runs, chosen by `ExecCondition=` on `[netpad] enabled` — `netpadd/systemd/netpadd.service` says why that and not `Conflicts=` — so the restart order between them does not matter. Nothing
@@ -124,7 +125,7 @@ onto the release carrying it. This cost a confused round of "the hook ran and lo
 | 9 | arm the boot counter (`pending.json`), *before* the swap | no |
 | 10 | swap `current` → `releases/<ver>` | no |
 | 11 | **`hooks/postinstall`** (cwd = `releases/<ver>`) | **starts newly shipped units** |
-| 12 | `on_apply` — `systemctl restart` each unit from §1, one at a time | **configd, mapd, mediad, nfcd, netpadd, padd, robotd, tofd** |
+| 12 | `on_apply` — `systemctl restart` each unit from §1, one at a time | **configd, mapd, mediad, navd, nfcd, netpadd, padd, robotd, tofd** |
 | 13 | `releases/<ver>/bin/updaterd --self-test` | no |
 | 14 | health gate: poll `robotd` over its socket, every 500 ms, up to 30 s | no |
 | 15 | confirm the boot counter, prune old releases | no |

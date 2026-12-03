@@ -286,6 +286,8 @@ pub struct Params {
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
     pub map: MapParams,
+    /// Navigation on the floor the camera sees (Navette). `navd` reads this, not `robotd`.
+    pub nav: NavParams,
     pub chorale: ChoraleParams,
     pub idle: IdleParams,
     pub media: MediaParams,
@@ -297,6 +299,9 @@ pub struct Params {
     pub duck_detector: DetectorParams,
     /// `[person_detector]` — the same switches, for people. See [`DETECTORS`].
     pub person_detector: DetectorParams,
+    /// `[floor_seg]` — Navette's floor segmentation on the camera: where the floor is, for the
+    /// console's overlay and for `navd`. See [`FloorSegParams`].
+    pub floor_seg: FloorSegParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -1113,6 +1118,83 @@ impl DetectorParams {
 
     pub fn threshold(&self, kind: &DetectorKind) -> f32 {
         self.threshold.unwrap_or(kind.threshold)
+    }
+}
+
+/// `[floor_seg]` — Navette's floor segmentation model on the camera: which pixels are floor the
+/// duck can walk on.
+///
+/// **Not a row of [`DETECTORS`]**: those are box detectors, and everything a row implies — the YOLO
+/// decode, the overlay's boxes, `media.detect` — would be wrong for a mask. It keeps their layout on
+/// disk all the same, `<DETECTOR_ROOT>/floor/current/`, so the set can be published and installed
+/// the way theirs are once it has a home on the Hub.
+///
+/// Read by `mediad`, like the detectors' sections. `enabled` is the always-on overlay (and what
+/// `navd` reads from); the model is the floor model of Navette (`docs/project/floor-seg-npu.md`):
+/// 320×192 RGB in, floor / not-floor / under logits out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FloorSegParams {
+    /// Off by default: ~38 ms of NPU in fp16 and ~11 ms of CPU per look.
+    pub enabled: bool,
+    /// The model, and therefore what runs it: `.rknn` on the NPU, `.onnx` on the CPU. Absent is the
+    /// installed set, NPU first — see [`FloorSegParams::models_for`].
+    pub model: Option<PathBuf>,
+    /// Looks per second. Absent is 5: Navette's loop ran at ~8 Hz on the Reachy Mini, and a duck
+    /// walks slower than its base drove.
+    pub hz: Option<f64>,
+    /// Floor probability a pixel needs to be floor. Absent is 0.7, Navette's.
+    pub floor_threshold: Option<f32>,
+    /// "Under" probability above which floor is not walkable — floor with something low above it.
+    /// Absent is 0.5, Navette's.
+    pub under_threshold: Option<f32>,
+}
+
+/// `[floor_seg] hz` unset.
+pub const FLOOR_SEG_HZ: f64 = 5.0;
+/// `[floor_seg] floor_threshold` unset.
+pub const FLOOR_SEG_FLOOR_THRESHOLD: f32 = 0.7;
+/// `[floor_seg] under_threshold` unset.
+pub const FLOOR_SEG_UNDER_THRESHOLD: f32 = 0.5;
+
+impl FloorSegParams {
+    /// Where an installed set lives, beside the detectors'.
+    pub fn dir() -> PathBuf {
+        PathBuf::from(DETECTOR_ROOT).join("floor").join("current")
+    }
+
+    /// The models to try, best first, ignoring `enabled`: the explicit `model` alone (none for the
+    /// `"none"` sentinel), else the installed `.rknn` then `.onnx` — [`DetectorParams::models_for`]'s
+    /// reasoning, for the same board whose NPU may be switched off.
+    pub fn models_for(&self) -> Vec<PathBuf> {
+        if let Some(path) = &self.model {
+            if is_none_sentinel(path) {
+                return Vec::new();
+            }
+            return vec![path.clone()];
+        }
+        let dir = Self::dir();
+        vec![dir.join("floor_seg.rknn"), dir.join("floor_seg.onnx")]
+    }
+
+    /// The overlay's models: [`FloorSegParams::models_for`], or none while `enabled` is off.
+    pub fn models(&self) -> Vec<PathBuf> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.models_for()
+    }
+
+    pub fn hz(&self) -> f64 {
+        self.hz.unwrap_or(FLOOR_SEG_HZ)
+    }
+
+    pub fn floor_threshold(&self) -> f32 {
+        self.floor_threshold.unwrap_or(FLOOR_SEG_FLOOR_THRESHOLD)
+    }
+
+    pub fn under_threshold(&self) -> f32 {
+        self.under_threshold.unwrap_or(FLOOR_SEG_UNDER_THRESHOLD)
     }
 }
 
@@ -2039,6 +2121,154 @@ impl Default for MapParams {
             state_hz: 25,
             tof_latency_ms: 60.0,
         }
+    }
+}
+
+/// `[nav]` — `navd`: Navette's navigation on the walkable floor `mediad` segments (`[floor_seg]`).
+///
+/// `docs/design/navd-design.md` owns the mechanism. These are the robot-specific numbers the
+/// Navette runtime keeps in its robot file (`robots/reachy_poussah.toml` upstream), adapted to a
+/// walking duck: a camera about a quarter of a metre up, a slower gait, a body that does not roll
+/// on after a stop the way a balancing base does. Everything else is `navette-core`'s defaults.
+///
+/// Re-read only when `navd` starts (`sudo systemctl restart navd`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NavParams {
+    /// What `navd` does when it starts: `off`, `watch` (map and plan, never move) or `explore`.
+    /// `nav.mode` switches it at any time after. Not `goto`: a goal does not survive a restart.
+    pub mode: NavStartMode,
+    /// Floor looks per second asked of `mediad`. Absent is `[floor_seg] hz`.
+    pub floor_hz: Option<f64>,
+    /// Fastest forward speed sent to the legs, m/s — and the highest the collision monitor plans
+    /// stopping distances for. The pad's full stick is 0.4; a camera at 5 looks a second sees the
+    /// floor change every 3 cm at this speed.
+    pub v_max: f64,
+    /// Fastest turn sent to the legs, rad/s.
+    pub w_max: f64,
+    /// Radius of the circle around the camera's foot point that contains the duck, metres. The
+    /// camera sits a few centimetres ahead of the trunk, so this reaches back over the tail.
+    pub radius_m: f64,
+    /// Clearance the collision monitor and the planner keep beyond `radius_m`, metres.
+    pub margin_m: f64,
+    /// How hard the gait brakes from a stop command, m/s².
+    pub decel: f64,
+    /// From a stop command to the gait braking, seconds: the policy's own lag.
+    pub lag_s: f64,
+    /// A command older than this since its frame was captured is not sent: the duck stops. Also
+    /// part of the stopping distance the collision monitor plans for, with `lag_s`.
+    pub stale_s: f64,
+    /// Radius around the duck the camera cannot see at its walking head pose, metres: the planner's
+    /// blind disk.
+    pub blind_m: f64,
+    /// Floor farther than this is not used, metres. A low camera's far pixels each cover a lot of
+    /// floor, and an error of a degree in the pitch moves them by tens of centimetres.
+    pub max_range_m: f64,
+    /// Side of the square map, metres, centred where navigation was switched on.
+    pub map_size_m: f64,
+    /// `robot.move`s per second while driving. Must outrun `robotd`'s deadman.
+    pub cmd_hz: f64,
+    /// The head may look this far off the trunk's heading, degrees, and `navd` still drive: Navette
+    /// takes straight ahead in the picture for the direction the legs walk.
+    pub max_head_yaw_deg: f64,
+}
+
+/// [`NavParams::mode`]: the modes `navd` may start in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NavStartMode {
+    #[default]
+    Off,
+    Watch,
+    Explore,
+}
+
+/// Every start mode, in the order an editor cycles them — and the strings the file uses.
+pub const NAV_START_MODE_LABELS: &[&str] = &["off", "watch", "explore"];
+
+impl Default for NavParams {
+    fn default() -> Self {
+        Self {
+            mode: NavStartMode::Off,
+            floor_hz: None,
+            v_max: 0.15,
+            w_max: 0.6,
+            radius_m: 0.15,
+            margin_m: 0.05,
+            decel: 0.5,
+            lag_s: 0.3,
+            stale_s: 0.6,
+            blind_m: 0.4,
+            max_range_m: 2.0,
+            map_size_m: 24.0,
+            cmd_hz: 10.0,
+            max_head_yaw_deg: 10.0,
+        }
+    }
+}
+
+impl NavParams {
+    /// The first key that cannot work, and why: Navette refuses these at construction, and a
+    /// daemon that refuses its own params at runtime is a duck that silently does not navigate.
+    pub fn check(&self) -> Option<(&'static str, &'static str)> {
+        if self
+            .floor_hz
+            .is_some_and(|hz| !(hz.is_finite() && hz > 0.0 && hz <= 30.0))
+        {
+            return Some(("floor_hz", "must be above 0 and at most 30"));
+        }
+        for (key, v) in [
+            ("v_max", self.v_max),
+            ("w_max", self.w_max),
+            ("decel", self.decel),
+            ("stale_s", self.stale_s),
+            ("max_range_m", self.max_range_m),
+            ("map_size_m", self.map_size_m),
+        ] {
+            if !(v.is_finite() && v > 0.0) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        for (key, v) in [
+            ("radius_m", self.radius_m),
+            ("margin_m", self.margin_m),
+            ("lag_s", self.lag_s),
+            ("blind_m", self.blind_m),
+            ("max_head_yaw_deg", self.max_head_yaw_deg),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Some((key, "must be zero or positive"));
+            }
+        }
+        if !(self.cmd_hz.is_finite() && (2.0..=50.0).contains(&self.cmd_hz)) {
+            return Some(("cmd_hz", "must be between 2 and 50"));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    /// The shipped defaults are what `navd` builds Navette with, so they must pass the check that
+    /// would otherwise stop `robotd` loading the file — and a value Navette would refuse at
+    /// construction is refused here, where `robotctl configure` sees it, not in a daemon log.
+    #[test]
+    fn the_defaults_pass_and_a_zero_speed_does_not() {
+        assert_eq!(NavParams::default().check(), None);
+        let p = NavParams {
+            v_max: 0.0,
+            ..NavParams::default()
+        };
+        assert_eq!(p.check().map(|(k, _)| k), Some("v_max"));
+        let p = NavParams {
+            cmd_hz: 1.0,
+            ..NavParams::default()
+        };
+        assert_eq!(p.check().map(|(k, _)| k), Some("cmd_hz"));
+        let parsed: Params = toml::from_str("[nav]\nmode = \"watch\"\n").unwrap();
+        assert_eq!(parsed.nav.mode, NavStartMode::Watch);
     }
 }
 
@@ -3666,6 +3896,12 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: nav.{key} {reason}")]
+    Nav {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -3863,6 +4099,13 @@ impl Params {
         }
         if let Some((key, reason)) = self.follow.check() {
             return Err(ParamsError::Follow {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.nav.check() {
+            return Err(ParamsError::Nav {
                 path: path.display().to_string(),
                 key,
                 reason,

@@ -7,7 +7,10 @@ runtime and `setup-npu.sh` are [`npu-bringup.md`](npu-bringup.md)'s; this page i
 
 ## The model
 
-`SteveNguyen/reachy-mini-floor-seg-dev`, folder `v10c_crossdoor` (Navette's current choice):
+[`pollen-robotics/floor_seg`](https://huggingface.co/pollen-robotics/floor_seg) (`floor.onnx`, the
+development model `v10c_crossdoor`, Navette's current choice; the same bytes as in
+`SteveNguyen/reachy-mini-floor-seg-dev`). The fp16 build for a DVT is published beside it as
+`floor_rk3566_fp16.rknn`, and is what `[floor_seg]` expects as `floor_seg.rknn`:
 LR-ASPP on MobileNetV3-Small, ~1 M parameters, 4.3 MB ONNX. 320×192 RGB in, ImageNet
 normalisation; three logit planes out. Planes 0-1 are not-floor / floor (softmax over the two),
 plane 2 is "under" — floor with something low above it (sigmoid). Drivable = floor > 0.7 and
@@ -58,10 +61,12 @@ shares your home directory with the VM: a model under `/tmp` is "not found" in t
 
 ## On the board
 
-`floor-bench` (in `duck-detect`, beside `duck-bench`, and like it never in a release) runs the
-`.rknn` on a directory of JPEGs, paced at 5 Hz by default, and reports inference, decode and resize
-apart, this process's CPU, the SoC temperature and the mean drivable fraction. `--save <dir>` writes
-every frame's mask over its picture.
+`floor-bench` (in `duck-detect`, beside `duck-bench`, and like it never in a release) runs a
+`.rknn` on the NPU or the `.onnx` on the CPU (`--threads`, 2 by default, as the CM4 runs it) over a
+directory of JPEG or PNG frames, paced at 5 Hz by default. It reports inference, decode and resize
+apart, this process's CPU overall and inside the model call, the SoC temperature and the mean
+drivable fraction. `--save <dir>` keeps each frame's input, floor probability and mask, plus
+`frames.csv` and `summary.txt`, so backends can be compared pixel for pixel.
 
 ```bash
 docker run --rm --platform linux/arm64 -v "$PWD:/src" -w /src \
@@ -81,11 +86,32 @@ scp -r <a DVT session> microduck@<robot>:/var/tmp/frames
 The resize in the bench is the CPU's, from a decoded JPEG; on a robot it would be `mediad`'s UYVY
 sampler or the RGA, which is why it is reported on its own line.
 
+## On a DVT: fp16 it is
+
+cream-dvt-antoine, 60 fresh `/frame` snapshots of one office, `floor-bench` at 5 Hz, 3 passes each,
+2026-12-03 (NPU runtime 2.3.2, driver 0.9.8; ONNX Runtime 1.28, 2 threads):
+
+| | inference p50 / p95 | CPU in the model call | IoU vs CPU, median | false floor, mean / worst |
+|---|---|---|---|---|
+| CPU, `floor.onnx` | 87.0 / 96.2 ms | 145.8 ms (73 % of a core) | reference | reference |
+| NPU fp16 | 38.3 / 40.1 ms | 11.0 ms (5 %) | 1.000 | 0.01 % / 0.03 % |
+| NPU INT8 `mmse` | 21.0 / 23.2 ms | 3.1 ms (2 %) | 0.946 | 2.5 % / 10.3 % |
+
+fp16 is the float model at less than half the CPU's latency and a fifteenth of its CPU, so the
+INT8 tuning above is not worth pursuing for now. INT8 on the robot was worse than in the
+simulator: it calls a black bag on the floor drivable, adds the floor under a chair's base back,
+and turns a fringe of wall base into floor along the horizon. The CPU time inside `rknn_run` is
+small, so it does not busy-wait (the open question in `npu-bringup.md`).
+
+The bench's own resize (80-90 ms on the CPU, a 1280×720 PNG to 320×192) and its unoptimised decode
+(5-12 ms) are not part of any of these, and would not be paid this way on a robot.
+
 ## Not answered yet
 
-- fp16 and INT8 latency on a DVT, and the CPU they leave.
 - Whether the masks are right from a duck's height, which only a person looking at `--save`'s
-  output (and later driving) can say. The frames used here are the duck detector's sessions, not
-  navigation.
-- Navette also needs the camera's height and pose to turn a mask into distances; nothing here does
-  that yet.
+  output (and later driving) can say. The agreement above is with the float model, not with the
+  floor.
+- Scenes other than one office.
+- Whether the camera's height and pose are right from a duck. `navd` computes both from the head
+  kinematics, the trunk's gravity and odometry ([`navd-design.md`](../design/navd-design.md) §2), and
+  the tests pin the conventions against the model, not against a tape measure on a floor.

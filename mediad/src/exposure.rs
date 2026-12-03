@@ -519,6 +519,7 @@ mod tests {
             height: 720,
             format: CAPTURE_FORMAT,
             captured_at: std::time::SystemTime::UNIX_EPOCH,
+            captured_t_ns: 0,
             data,
         }
     }

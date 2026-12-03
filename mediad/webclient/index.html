@@ -117,11 +117,11 @@
      rather than whatever the source order happened to be. */
   main { display: grid; gap: 1rem; align-items: start;
          grid-template-columns: minmax(340px, 1.3fr) minmax(300px, 1fr);
-         grid-template-areas: "video rail" "drive rail"; }
-  #s-video { grid-area: video; } #s-drive { grid-area: drive; }
+         grid-template-areas: "video rail" "drive rail" "nav rail"; }
+  #s-video { grid-area: video; } #s-drive { grid-area: drive; } #s-nav { grid-area: nav; }
   .rail { grid-area: rail; display: grid; gap: 1rem; align-content: start; }
   @media (max-width: 800px) {
-    main { grid-template-columns: 1fr; grid-template-areas: "video" "drive" "rail"; }
+    main { grid-template-columns: 1fr; grid-template-areas: "video" "drive" "nav" "rail"; }
   }
 
   /* **Nothing that needs the robot is pressable before there is one.** Every button in `posture`
@@ -182,6 +182,13 @@
   #ball .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
   #ball text { fill: #d500f9; font: 600 11px ui-monospace, monospace; }
   #ball text.miss { fill: #ffab00; stroke: none; }
+  /* The walkable floor, under the boxes: the mask's own pixels, stretched by the browser — which
+     also smooths the cells' edges — over the part of the wrapper the picture really fills. */
+  #videobox > canvas#floor { position: absolute; inset: 0; width: 100%; height: 100%;
+                             pointer-events: none; border-radius: 4px; }
+  #videobox > canvas#floor[hidden] { display: none; }
+  button.on, button[aria-pressed="true"] { border-color: var(--in); color: var(--in);
+    background: color-mix(in srgb, var(--in) 14%, transparent); }
   .stats { margin-top: .5rem; font: 12px/1.4 ui-monospace, monospace; gap: .75rem; }
   .stats b { font-weight: 600; opacity: .55; font-size: 11px; text-transform: uppercase; }
 
@@ -208,6 +215,29 @@
   #raw { flex: 1; min-width: 18rem; font: 12px ui-monospace, monospace; }
   pre { margin: 0; padding: .5rem; background: var(--fill); border-radius: 4px; height: 16rem;
         overflow: auto; white-space: pre-wrap; font: 12px/1.45 ui-monospace, monospace; }
+
+  /* ── navigation ── */
+  #s-nav .head { display: flex; gap: .5rem; align-items: center; margin-bottom: .5rem; }
+  #s-nav .head h2 { margin: 0; }
+  #s-nav .head .grow { flex: 1; }
+  #nav-body[hidden] { display: none; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; margin-left: -1px; }
+  .seg button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+  .seg button:last-child { border-radius: 0 4px 4px 0; }
+  #navbox { position: relative; margin-top: .5rem; line-height: 0; }
+  #navmap { display: block; width: 100%; height: clamp(240px, 46vh, 540px); border-radius: 4px;
+            background: var(--fill); border: 1px solid var(--line); touch-action: none;
+            cursor: crosshair; }
+  #navbox .corner { position: absolute; padding: .1rem .4rem; border-radius: 4px; line-height: 1.4;
+                    font: 11px ui-monospace, monospace; pointer-events: none;
+                    background: color-mix(in srgb, Canvas 70%, transparent); }
+  #nav-cursor { right: .4rem; bottom: .4rem; }
+  #nav-scale { left: .4rem; bottom: .4rem; }
+  #nav-why[hidden] { display: none; }
+  #nav-why { margin-top: .5rem; padding: .35rem .6rem; border-radius: 4px; font-weight: 600;
+             border: 1px solid var(--warn); color: var(--warn); overflow-wrap: anywhere;
+             background: color-mix(in srgb, var(--warn) 12%, transparent); }
 </style>
 
 </head>
@@ -245,6 +275,9 @@
       <video id="video" autoplay muted playsinline></video>
       <!-- The boxes, on an SVG whose viewBox is the *upright frame's* own pixels — so the browser
            does the scaling, and neither a resize nor a change of mount rotation needs any code. -->
+      <!-- The walkable floor (`media.floor`, while `[floor_seg]` is on): a canvas of the mask's
+           own pixels, laid over the picture's box and stretched there by the browser. -->
+      <canvas id="floor" hidden aria-hidden="true"></canvas>
       <svg id="boxes" preserveAspectRatio="none" aria-hidden="true"></svg>
       <!-- The laser detector's dot, the same way: the upright frame's pixels, scaled by the browser.
            Only while laser tracking is on, since that is the only time anything looks. -->
@@ -260,7 +293,10 @@
       <span><b>fps</b> <span id="fps">–</span></span>
       <span><b>loss</b> <span id="loss">–</span></span>
       <span><b>rtt</b> <span id="rtt">–</span></span>
+      <span id="floor-stat" hidden><b>floor</b> <span id="floorinfo">–</span></span>
       <span id="gaze" class="pill dim" hidden>gaze clamped</span>
+      <button id="floor-toggle" class="pill" hidden aria-pressed="true"
+        title="Draw the walkable floor over the picture">floor</button>
     </div>
     <p class="hint">Drag on the picture to look at a point. The robot solves the IK and says when a
       point is out of reach.</p>
@@ -288,6 +324,48 @@
   </section>
 
 
+
+  <!--
+    navd's navigation (Navette): its map, where it thinks the robot is, what it plans, and the
+    newest virtual scan out of the floor mask. Quiet — one line — on a robot without navd.
+  -->
+  <section id="s-nav">
+    <div class="head">
+      <h2>navigation</h2>
+      <span class="grow"></span>
+      <span id="nav-reach" class="pill dim">navd not running</span>
+    </div>
+    <div id="nav-body" hidden>
+      <div class="row">
+        <span class="seg" role="group" aria-label="navigation mode">
+          <button data-needs-channel data-nav-mode="off" title="no floor, no map, no motion">off</button>
+          <button data-needs-channel data-nav-mode="watch" title="map and scan, never move">watch</button>
+          <button data-needs-channel data-nav-mode="explore" title="walk to what it has not seen">explore</button>
+          <button data-needs-channel data-nav-mode="goto" title="walk to the goal">goto</button>
+        </span>
+        <span class="grow"></span>
+        <button id="nav-follow" aria-pressed="true" title="keep the robot in the middle">follow</button>
+        <button id="nav-fit" title="the whole map">fit</button>
+        <button id="nav-clear" data-needs-channel>clear goal</button>
+      </div>
+      <div id="nav-why" hidden></div>
+      <div id="navbox">
+        <canvas id="navmap" aria-label="navigation map: click to set a goal"></canvas>
+        <span id="nav-scale" class="corner dim"></span>
+        <span id="nav-cursor" class="corner" hidden></span>
+      </div>
+      <div class="row stats">
+        <span><b>state</b> <span id="nav-st">–</span></span>
+        <span><b>goal</b> <span id="nav-goal">–</span></span>
+        <span><b>cmd</b> <span id="nav-cmd">–</span></span>
+        <span><b>floor</b> <span id="nav-floor">–</span></span>
+        <span><b>pose</b> <span id="nav-pose">–</span></span>
+      </div>
+      <p class="hint">Click the map to send the robot there (it switches to <b>goto</b> unless
+        navigation is off); right-click or <b>clear goal</b> forgets it. Wheel zooms, drag pans.
+        Up is x, ahead of where navd started; left is y. Lines are a metre apart.</p>
+    </div>
+  </section>
 
   <!--
     **The right rail is one column, not three grid cells.** As five sections in a two-column grid,
@@ -1258,6 +1336,8 @@ function newPeerConnection() {
       stopTelemetry();
       // The detector's boxes came down this channel; with it gone they are stale by definition.
       clearDetections("–");
+      clearFloor();
+      navDown(null);
     };
     control.onmessage = (e) => onControl(e.data);
   };
@@ -1287,6 +1367,9 @@ const inflight = new Map();
 
 function open() { return control && control.readyState === "open"; }
 
+// `quiet: "silent"` goes one further, for a poll whose failure is a state rather than an event —
+// asking `navd` on a robot that has none — so its errors go to the log dimmed, not to the alert.
+//
 // **`quiet` is what keeps the log readable.** A twist at 10 Hz and a health poll every two seconds
 // are the page working, not something a person did — logging their requests and their answers would
 // bury the one line anybody opens this drawer to read. Errors are logged whatever `quiet` says.
@@ -1300,7 +1383,7 @@ function call(method, params = {}, quiet = false) {
   if (!quiet) log("out", "control →", line);
   control.send(line);
   return new Promise((resolve, reject) => {
-    inflight.set(id, { resolve, reject, quiet });
+    inflight.set(id, { resolve, reject, quiet, silent: quiet === "silent" });
     // Not a budget on the robot's behalf — a promise nobody settles is a leak, and a method that
     // never answers is worth seeing rather than a panel that quietly stopped updating.
     setTimeout(() => {
@@ -1337,6 +1420,10 @@ function onControl(data) {
     if (msg.method === "media.laserDot") { onLaserDot(msg.params); return; }
     // The ball detector, likewise, while autonomous soccer is on.
     if (msg.method === "media.ballSeen") { onBallSeen(msg.params); return; }
+    // The walkable floor, up to 5 Hz while `[floor_seg]` is on. Not logged either.
+    if (msg.method === "media.floor") { onFloor(msg.params); return; }
+    // navd's state, a few times a second after `nav.stream`.
+    if (msg.method === "nav.state") { onNavState(msg.params); return; }
     log("in", "control ←", data.slice(0, 400));
     return;
   }
@@ -1346,7 +1433,7 @@ function onControl(data) {
   inflight.delete(msg.id);
 
   if (msg.error) {
-    log("bad", "control ←", data.slice(0, 400));
+    log(waiting.silent ? "dim" : "bad", "control ←", data.slice(0, 400));
     if (waiting.reject) waiting.reject(msg.error);
     return;
   }
@@ -1935,6 +2022,524 @@ setInterval(async () => {
     $("gaze").hidden = !result.clamped;
   } catch { /* logged by `call` */ }
 }, 1000 / INTENT_HZ);
+
+// ── the walkable floor ─────────────────────────────────────────────────────────
+//
+// `media.floor` is the floor model's mask of the *upright* picture, stretched to its own size
+// (320×192) whatever the camera's aspect, as alternating run lengths starting with not-walkable.
+// It is drawn into a canvas of exactly those pixels, and the canvas is laid over the part of the
+// wrapper the picture really fills — so the browser does the stretching, and smooths the cells'
+// edges while it is at it. Walkable is a translucent green with a stronger rim, so the floor reads
+// as a surface without hiding what is on it.
+//
+// **The toggle is shown only while looks arrive**, because a button for an overlay that is not
+// being sent is a button that does nothing. Whether it is on is remembered.
+const FLOOR_KEY = "duck-console-floor";
+const FLOOR_TIMEOUT_MS = 2000;
+let floorOn = localStorage.getItem(FLOOR_KEY) !== "off";
+let floorLast = null, floorStale = null;
+const floorCanvas = $("floor");
+
+/// The mask, one byte per pixel (1 walkable), from its runs. A short or long run list is drawn as
+/// far as it goes rather than refused: a bad look is replaced by the next one a fifth of a second
+/// later.
+function decodeRuns(width, height, runs) {
+  const mask = new Uint8Array(width * height);
+  let at = 0, walkable = 0;
+  for (const run of runs) {
+    const end = Math.min(mask.length, at + Math.max(0, run | 0));
+    if (walkable) mask.fill(1, at, end);
+    at = end;
+    walkable ^= 1;
+    if (at >= mask.length) break;
+  }
+  return mask;
+}
+
+function onFloor(f) {
+  if (!f || !(f.width > 0) || !(f.height > 0) || !Array.isArray(f.runs)) return;
+  floorLast = f;
+  clearTimeout(floorStale);
+  floorStale = setTimeout(clearFloor, FLOOR_TIMEOUT_MS);
+  $("floor-toggle").hidden = false;
+  $("floor-stat").hidden = false;
+  $("floorinfo").textContent =
+    `${Math.round((f.walkable || 0) * 100)}% walkable (${(f.took_ms || 0).toFixed(0)} ms)`;
+  drawFloor();
+}
+
+function clearFloor() {
+  clearTimeout(floorStale);
+  floorLast = null;
+  floorCanvas.hidden = true;
+  $("floor-toggle").hidden = true;
+  $("floor-stat").hidden = true;
+  $("floorinfo").textContent = "–";
+}
+
+function drawFloor() {
+  if (!floorLast || !floorOn) { floorCanvas.hidden = true; return; }
+  const { width: w, height: h, runs } = floorLast;
+  const mask = decodeRuns(w, h, runs);
+  if (floorCanvas.width !== w || floorCanvas.height !== h) {
+    floorCanvas.width = w;
+    floorCanvas.height = h;
+  }
+  const ctx = floorCanvas.getContext("2d");
+  const image = ctx.createImageData(w, h);
+  const px = image.data;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      // The rim: walkable with a non-walkable neighbour. The picture's own edge is not a rim.
+      const rim = (x > 0 && !mask[i - 1]) || (x < w - 1 && !mask[i + 1])
+        || (y > 0 && !mask[i - w]) || (y < h - 1 && !mask[i + w]);
+      const o = i * 4;
+      px[o] = 0; px[o + 1] = 230; px[o + 2] = 118;
+      px[o + 3] = rim ? 210 : 72;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+  fitFloorCanvas();
+  floorCanvas.hidden = false;
+}
+
+/// The canvas over the picture's own box inside the wrapper: the wrapper is sized to the upright
+/// picture from `media.video`, but until that arrives (or if it ever disagrees with the stream)
+/// the video letterboxes inside it, and a mask stretched over the bars would be in the wrong place.
+function fitFloorCanvas() {
+  const box = $("videobox");
+  const W = box.clientWidth, H = box.clientHeight;
+  let vw = video.videoWidth, vh = video.videoHeight;
+  if (mountRotation === 90 || mountRotation === 270) [vw, vh] = [vh, vw];
+  let left = 0, top = 0, w = W, h = H;
+  if (vw && vh && W && H) {
+    const s = Math.min(W / vw, H / vh);
+    w = vw * s; h = vh * s; left = (W - w) / 2; top = (H - h) / 2;
+  }
+  Object.assign(floorCanvas.style,
+    { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
+}
+new ResizeObserver(() => { if (floorLast) fitFloorCanvas(); }).observe($("videobox"));
+video.addEventListener("resize", () => { if (floorLast) fitFloorCanvas(); });
+
+function showFloorToggle() { $("floor-toggle").setAttribute("aria-pressed", String(floorOn)); }
+showFloorToggle();
+$("floor-toggle").onclick = () => {
+  floorOn = !floorOn;
+  localStorage.setItem(FLOOR_KEY, floorOn ? "on" : "off");
+  showFloorToggle();
+  drawFloor();
+};
+
+// ── navigation (navd) ──────────────────────────────────────────────────────────
+//
+// `navd` is Navette's navigation, on a robot that has it: a map built from the floor mask, a pose
+// in it, a frontier, a plan to a goal, and a virtual laser scan. Reached through mediad like
+// everything else here. A robot without it answers `nav.status` with an error, and this section
+// says "navd not running" in one line and asks again every few seconds — quietly, since that is a
+// state of the robot and not something that went wrong.
+//
+// The state streams (`nav.stream`, then `nav.state` a few times a second); the grid is asked for
+// once a second, and only while the map is on screen. If the stream goes quiet, `nav.status` is
+// polled instead, which is also how navd going away is noticed.
+const NAV_POLL_MS = 1000;
+const NAV_PROBE_EVERY = 5;          // polls between asks while navd is not there
+const NAV_STATE_STALE_MS = 2500;
+const NAV_MODES = ["off", "watch", "explore", "goto"];
+let navUp = false, navState = null, navStateAt = 0, navGrid = null, navTick = 0;
+let navVisible = true, navPolling = false;
+// The view: the world point at the canvas's centre, pixels per metre, and whether it follows the
+// robot. Map x is up the screen and map y to the left — standing behind where navd started.
+const navView = { x: 0, y: 0, scale: 80, follow: true };
+
+function navCameUp() {
+  if (navUp) return;
+  navUp = true;
+  $("nav-body").hidden = false;
+  // The answer is a status like any other; the notifications follow it.
+  call("nav.stream", {}, "silent").then(onNavState).catch(() => {});
+  scheduleNavDraw();
+}
+
+function navDown(error) {
+  const was = navUp;
+  navUp = false;
+  navState = null;
+  $("nav-body").hidden = true;
+  const reach = $("nav-reach");
+  reach.textContent = "navd not running";
+  reach.className = "pill dim";
+  reach.title = error ? (error.message || JSON.stringify(error)) : "";
+  if (was && error) log("dim", "navd stopped answering:", reach.title);
+}
+
+async function navPoll() {
+  if (!open() || navPolling) return;
+  navPolling = true;
+  try {
+    navTick += 1;
+    if (!navUp) {
+      if (navTick % NAV_PROBE_EVERY !== 1) return;
+      const s = await call("nav.status", {}, "silent");
+      onNavState(s);
+      return;
+    }
+    if (performance.now() - navStateAt > NAV_STATE_STALE_MS) {
+      onNavState(await call("nav.status", {}, "silent"));
+    }
+    if (navVisible && !document.hidden) onNavGrid(await call("nav.grid", {}, "silent"));
+  } catch (e) {
+    navDown(e);
+  } finally {
+    navPolling = false;
+  }
+}
+setInterval(navPoll, NAV_POLL_MS);
+
+const fmt = (v, digits = 2) => `${v >= 0 ? "+" : ""}${v.toFixed(digits)}`;
+
+function onNavState(s) {
+  if (!s || typeof s !== "object") return;
+  navState = s;
+  navStateAt = performance.now();
+  navCameUp();
+
+  const mode = s.mode || "off";
+  const reach = $("nav-reach");
+  reach.textContent = s.state ? `${mode} · ${s.state}` : mode;
+  reach.className = `pill ${mode === "off" ? "dim" : s.why ? "warn" : "in"}`;
+  reach.title = "";
+  for (const b of document.querySelectorAll("[data-nav-mode]")) {
+    const on = b.dataset.navMode === mode;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+
+  const flags = [s.finished ? "explored" : null, s.blind_stop ? "blind stop" : null].filter(Boolean);
+  $("nav-st").textContent = [s.state || "–", ...flags].join(" · ");
+  $("nav-st").className = s.blind_stop ? "warn" : "";
+
+  const goalState = s.goal_state || (s.goal ? "set" : "none");
+  $("nav-goal").textContent = s.goal
+    ? `${fmt(s.goal[0])} ${fmt(s.goal[1])} m · ${goalState}` : goalState;
+  $("nav-goal").className = goalState === "unreachable" ? "bad" : "";
+
+  const [v, w] = s.command || [0, 0];
+  const [rv, rw] = s.request || [0, 0];
+  if (mode === "watch") {
+    $("nav-cmd").textContent = `would ${fmt(rv)} m/s ${fmt(rw)} rad/s`;
+    $("nav-cmd").className = "dim";
+  } else {
+    const cut = Math.abs(rv - v) > 1e-3 || Math.abs(rw - w) > 1e-3;
+    $("nav-cmd").textContent = `${fmt(v)} m/s ${fmt(w)} rad/s`
+      + (cut ? ` (asked ${fmt(rv)} ${fmt(rw)})` : "");
+    $("nav-cmd").className = cut ? "warn" : "";
+  }
+
+  const age = s.floor_age_ms;
+  $("nav-floor").textContent = `${(s.floor_hz || 0).toFixed(1)} Hz · `
+    + (age === undefined || age === null ? "none" : `${age} ms old`);
+  $("nav-floor").className = mode !== "off" && (age == null || age > 1000) ? "warn" : "";
+
+  const p = s.pose;
+  $("nav-pose").textContent = p
+    ? `${fmt(p.x)} ${fmt(p.y)} m ${fmt(p.yaw * 180 / Math.PI, 0)}°` : "–";
+
+  $("nav-why").hidden = !s.why;
+  $("nav-why").textContent = s.why ? `not navigating: ${s.why}` : "";
+  scheduleNavDraw();
+}
+
+function onNavGrid(g) {
+  if (!g || typeof g !== "object") return;
+  const first = !navGrid;
+  navGrid = g;
+  navGridImage = null;
+  if (first && !navView.follow) navFit();
+  scheduleNavDraw();
+}
+
+// ── drawing the map ──
+
+const navCanvas = $("navmap");
+let navGridImage = null, navDrawQueued = false;
+
+function scheduleNavDraw() {
+  if (navDrawQueued) return;
+  navDrawQueued = true;
+  requestAnimationFrame(() => { navDrawQueued = false; navDraw(); });
+}
+new ResizeObserver(scheduleNavDraw).observe(navCanvas);
+new IntersectionObserver((entries) => {
+  navVisible = entries.some((e) => e.isIntersecting);
+}).observe(navCanvas);
+
+/// The grid's cells as an image, one pixel a cell, already turned so that one `drawImage` puts
+/// it on the canvas: image column `u` is map y descending (left is +y), row `v` map x descending.
+function buildGridImage(g) {
+  const cols = g.width | 0, rows = g.height | 0;
+  if (!cols || !rows || !g.cells || g.cells.length !== cols * rows) return null;
+  const image = document.createElement("canvas");
+  image.width = rows; image.height = cols;
+  const ctx = image.getContext("2d");
+  const data = ctx.createImageData(rows, cols);
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const c = g.cells.charCodeAt(j * cols + i);
+      const o = ((cols - 1 - i) * rows + (rows - 1 - j)) * 4;
+      if (c === 46) {        // '.' free
+        data.data.set([64, 170, 180, 90], o);
+      } else if (c === 35) { // '#' occupied
+        data.data.set([235, 70, 70, 235], o);
+      }
+    }
+  }
+  ctx.putImageData(data, 0, 0);
+  return image;
+}
+
+function navSize() {
+  return { W: navCanvas.clientWidth, H: navCanvas.clientHeight };
+}
+function navToScreen(x, y) {
+  const { W, H } = navSize();
+  return [W / 2 - (y - navView.y) * navView.scale, H / 2 - (x - navView.x) * navView.scale];
+}
+function navToWorld(sx, sy) {
+  const { W, H } = navSize();
+  return [navView.x - (sy - H / 2) / navView.scale, navView.y - (sx - W / 2) / navView.scale];
+}
+function navPose() { return (navState && navState.pose) || (navGrid && navGrid.pose) || null; }
+function navGoal() {
+  if (navState) return navState.goal || null;
+  return (navGrid && navGrid.goal) || null;
+}
+
+/// The whole map in view.
+function navFit() {
+  const g = navGrid;
+  if (!g || !g.width || !g.height) return;
+  const spanX = g.width * g.res_m, spanY = g.height * g.res_m;
+  navView.x = g.origin[0] + spanX / 2;
+  navView.y = g.origin[1] + spanY / 2;
+  const { W, H } = navSize();
+  navView.scale = Math.max(5, Math.min(400, 0.92 * Math.min(H / spanX, W / spanY)));
+}
+
+function navDraw() {
+  const dpr = devicePixelRatio || 1;
+  const { W, H } = navSize();
+  if (!W || !H) return;
+  if (navCanvas.width !== Math.round(W * dpr) || navCanvas.height !== Math.round(H * dpr)) {
+    navCanvas.width = Math.round(W * dpr);
+    navCanvas.height = Math.round(H * dpr);
+  }
+  const ctx = navCanvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const style = getComputedStyle(document.documentElement);
+  const token = (name) => style.getPropertyValue(name).trim();
+  const ink = getComputedStyle(document.body).color;
+  const pose = navPose();
+  if (navView.follow && pose) { navView.x = pose.x; navView.y = pose.y; }
+  const S = navView.scale;
+  const at = navToScreen;
+
+  // The cells, one image, unsmoothed so a cell stays a cell when zoomed in.
+  const g = navGrid;
+  if (g && g.width) {
+    if (!navGridImage) navGridImage = buildGridImage(g);
+    if (navGridImage) {
+      const [sx, sy] = at(g.origin[0] + g.width * g.res_m, g.origin[1] + g.height * g.res_m);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(navGridImage, sx, sy, g.height * g.res_m * S, g.width * g.res_m * S);
+    }
+  }
+
+  // Metre lines — five when zoomed out far enough that one would be a smear — and the axes
+  // through navd's origin a little stronger.
+  const step = S < 12 ? 5 : 1;
+  const [x0, y0] = navToWorld(W, H), [x1, y1] = navToWorld(0, 0);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = ink;
+  for (let x = Math.ceil(x0 / step) * step; x <= x1; x += step) {
+    ctx.globalAlpha = x === 0 ? 0.3 : 0.08;
+    const sy = Math.round(at(x, 0)[1]) + 0.5;
+    ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(W, sy); ctx.stroke();
+  }
+  for (let y = Math.ceil(y0 / step) * step; y <= y1; y += step) {
+    ctx.globalAlpha = y === 0 ? 0.3 : 0.08;
+    const sx = Math.round(at(0, y)[0]) + 0.5;
+    ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, H); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  $("nav-scale").textContent = `${step} m grid · ${(W / S).toFixed(1)} m across`;
+
+  // The frontier: where seen floor meets the unknown, what exploring walks to.
+  if (g && g.frontier && g.frontier.length) {
+    ctx.fillStyle = token("--in");
+    const r = Math.max(1.5, (g.res_m * S) / 2);
+    for (const [x, y] of g.frontier) {
+      const [sx, sy] = at(x, y);
+      ctx.fillRect(sx - r, sy - r, 2 * r, 2 * r);
+    }
+  }
+
+  // The scan, from the newest status: a faint ray to each hit and a dot on it. Sector k of n is
+  // centred (k + 0.5)·360/n − 180 degrees from the heading; −1 saw nothing.
+  const scan = (navState && navState.scan) || [];
+  if (pose && scan.length) {
+    const [px, py] = at(pose.x, pose.y);
+    const hits = [];
+    scan.forEach((r, k) => {
+      if (!(r >= 0)) return;
+      const bearing = pose.yaw + (((k + 0.5) * 360) / scan.length - 180) * Math.PI / 180;
+      hits.push(at(pose.x + r * Math.cos(bearing), pose.y + r * Math.sin(bearing)));
+    });
+    ctx.strokeStyle = ink;
+    ctx.globalAlpha = 0.14;
+    ctx.beginPath();
+    for (const [sx, sy] of hits) { ctx.moveTo(px, py); ctx.lineTo(sx, sy); }
+    ctx.stroke();
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = ink;
+    for (const [sx, sy] of hits) { ctx.beginPath(); ctx.arc(sx, sy, 2.2, 0, 2 * Math.PI); ctx.fill(); }
+    ctx.globalAlpha = 1;
+  }
+
+  // The plan.
+  if (g && g.path && g.path.length > 1) {
+    ctx.strokeStyle = token("--out");
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    g.path.forEach(([x, y], i) => { const [sx, sy] = at(x, y); i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+    ctx.stroke();
+  }
+
+  // The goal: a ring and a cross, in the warning colour, so it is the thing that stands out.
+  const goal = navGoal();
+  if (goal) {
+    const [sx, sy] = at(goal[0], goal[1]);
+    ctx.strokeStyle = token("--warn");
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(sx, sy, 9, 0, 2 * Math.PI); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(sx - 14, sy); ctx.lineTo(sx - 4, sy); ctx.moveTo(sx + 4, sy); ctx.lineTo(sx + 14, sy);
+    ctx.moveTo(sx, sy - 14); ctx.lineTo(sx, sy - 4); ctx.moveTo(sx, sy + 4); ctx.lineTo(sx, sy + 14);
+    ctx.stroke();
+  }
+
+  // The robot: a fixed-size arrowhead pointing where it faces, so it reads at every zoom.
+  if (pose) {
+    const [sx, sy] = at(pose.x, pose.y);
+    // World heading (cos, sin) in screen terms: x is up (−sy), y is left (−sx).
+    const fx = -Math.sin(pose.yaw), fy = -Math.cos(pose.yaw);
+    const lx = -fy, ly = fx;
+    ctx.fillStyle = "#ffcc22";
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(sx + 14 * fx, sy + 14 * fy);
+    ctx.lineTo(sx - 8 * fx + 8 * lx, sy - 8 * fy + 8 * ly);
+    ctx.lineTo(sx - 4 * fx, sy - 4 * fy);
+    ctx.lineTo(sx - 8 * fx - 8 * lx, sy - 8 * fy - 8 * ly);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+  }
+
+  if (!g || !g.width) {
+    ctx.fillStyle = ink;
+    ctx.globalAlpha = 0.5;
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(navState && navState.mode === "off"
+      ? "navigation is off — watch or explore maps the floor" : "nothing mapped yet", W / 2, 20);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ── interacting with the map ──
+//
+// A click is a goal, a drag pans (and stops following), the wheel zooms about the pointer, and a
+// right-click forgets the goal. The difference between a click and a drag is four pixels.
+
+function setFollow(on) {
+  navView.follow = on;
+  $("nav-follow").setAttribute("aria-pressed", String(on));
+  scheduleNavDraw();
+}
+
+function navGoTo(x, y) {
+  const goal = [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
+  call("nav.goal", { goal }).then(() => call("nav.status", {}, true)).then(onNavState)
+    .catch(() => {});
+}
+function navForget() {
+  call("nav.goal", {}).then(() => call("nav.status", {}, true)).then(onNavState).catch(() => {});
+}
+
+let navDrag = null;
+const navPointer = (e) => {
+  const box = navCanvas.getBoundingClientRect();
+  // The canvas has a border, and it draws inside it.
+  return [e.clientX - box.left - navCanvas.clientLeft, e.clientY - box.top - navCanvas.clientTop];
+};
+
+navCanvas.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  try { navCanvas.setPointerCapture(e.pointerId); } catch { /* a drag off the canvas just ends */ }
+  const [sx, sy] = navPointer(e);
+  navDrag = { sx, sy, x: navView.x, y: navView.y, moved: false };
+});
+navCanvas.addEventListener("pointermove", (e) => {
+  const [sx, sy] = navPointer(e);
+  const [x, y] = navToWorld(sx, sy);
+  $("nav-cursor").hidden = false;
+  $("nav-cursor").textContent = `x ${fmt(x)}  y ${fmt(y)}`;
+  if (!navDrag) return;
+  const dx = sx - navDrag.sx, dy = sy - navDrag.sy;
+  if (!navDrag.moved && Math.hypot(dx, dy) < 4) return;
+  if (!navDrag.moved) { navDrag.moved = true; setFollow(false); }
+  navView.x = navDrag.x + dy / navView.scale;
+  navView.y = navDrag.y + dx / navView.scale;
+  scheduleNavDraw();
+});
+navCanvas.addEventListener("pointerup", (e) => {
+  const drag = navDrag;
+  navDrag = null;
+  if (!drag || drag.moved || e.button !== 0) return;
+  const [x, y] = navToWorld(...navPointer(e));
+  navGoTo(x, y);
+});
+navCanvas.addEventListener("pointercancel", () => { navDrag = null; });
+navCanvas.addEventListener("pointerleave", () => { $("nav-cursor").hidden = true; });
+navCanvas.addEventListener("contextmenu", (e) => { e.preventDefault(); navForget(); });
+navCanvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const [sx, sy] = navPointer(e);
+  const [x, y] = navToWorld(sx, sy);
+  const scale = Math.max(5, Math.min(400, navView.scale * Math.exp(-e.deltaY * 0.0015)));
+  navView.scale = scale;
+  // About the pointer, unless following: then the robot stays in the middle.
+  if (!navView.follow) {
+    const { W, H } = navSize();
+    navView.x = x + (sy - H / 2) / scale;
+    navView.y = y + (sx - W / 2) / scale;
+  }
+  scheduleNavDraw();
+}, { passive: false });
+
+$("nav-follow").onclick = () => setFollow(!navView.follow);
+$("nav-fit").onclick = () => { setFollow(false); navFit(); scheduleNavDraw(); };
+$("nav-clear").onclick = navForget;
+for (const b of document.querySelectorAll("[data-nav-mode]")) {
+  b.onclick = () => call("nav.mode", { mode: b.dataset.navMode })
+    .then(() => call("nav.status", {}, true)).then(onNavState).catch(() => {});
+}
 
 // ── posture, skills, sounds ────────────────────────────────────────────────────
 

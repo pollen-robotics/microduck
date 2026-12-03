@@ -521,6 +521,7 @@ mod tests {
             tof: dir.join("tof.sock"),
             nfc: dir.join("nfc.sock"),
             map: dir.join("map.sock"),
+            nav: dir.join("nav.sock"),
         }
     }
 

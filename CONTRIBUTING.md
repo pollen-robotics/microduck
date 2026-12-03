@@ -85,6 +85,7 @@ the daemons — one crate each, one unit each, all in the same release artifact
   mediad/         camera, mic, WebRTC, the remote gateway, and the console it serves
   tof/            tofd: the head's 8×8 depth sensor. Publishes frames, reads nothing
   mapd/           the onboard map: a client of robotd and tofd, keeps the map, answers map.*
+  navd/           Navette navigation on mediad's floor masks: a client of robotd, answers nav.*
   nfc/            nfcd: the NFC reader. A touched pairing tag has configd pair the pad in pairing mode
 
 the libraries they drive — no sockets, no systemd, nothing starts them

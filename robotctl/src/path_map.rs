@@ -175,48 +175,26 @@ const STOP: [u8; 3] = [140, 140, 140];
 /// `track` is the robot's pose history **in the map frame**, never raw odometry: after a reboot or
 /// a loop closure the two frames differ, and odometry drawn over the map reads as a bug.
 pub fn draw_map(grid_msg: &proto::MapGridResult, track: &PathMap, area: Rect, buf: &mut Buffer) {
-    let (w, h) = (area.width as usize, area.height as usize * 2);
-    let (cols, rows) = (grid_msg.width as usize, grid_msg.height as usize);
-    let cells = grid_msg.cells.as_bytes();
-    if w < 8 || h < 8 || cols == 0 || rows == 0 || cells.len() != cols * rows {
+    let Some(view) = GridView::fit(
+        area,
+        grid_msg.res_m,
+        grid_msg.origin,
+        grid_msg.width,
+        grid_msg.height,
+        &grid_msg.cells,
+    ) else {
         return;
-    }
-    let cell = grid_msg.res_m;
-    let (span_x, span_y) = (cols as f64 * cell, rows as f64 * cell);
-    // Map x runs up the screen and map y across it, so x is measured against the panel's height.
-    // Half-block pixels are square, so one scale serves both.
-    let scale =
-        ((h - 1) as f64 / span_x.max(MIN_SPAN_M)).min((w - 1) as f64 / span_y.max(MIN_SPAN_M));
-    let centre = (
-        grid_msg.origin[0] + span_x / 2.0,
-        grid_msg.origin[1] + span_y / 2.0,
-    );
-    let dot = |x: f64, y: f64| -> (isize, isize) {
-        (
-            (w as f64 / 2.0 - (y - centre.1) * scale).round() as isize,
-            (h as f64 / 2.0 - (x - centre.0) * scale).round() as isize,
-        )
     };
-
-    let mut px = Pixels::new(w, h);
-    // Floor first, then walls over it.
-    for (kind, colour) in [(b'.', FREE), (b'#', WALL)] {
-        for j in 0..rows {
-            for i in 0..cols {
-                if cells[j * cols + i] != kind {
-                    continue;
-                }
-                let x0 = grid_msg.origin[0] + i as f64 * cell;
-                let y0 = grid_msg.origin[1] + j as f64 * cell;
-                px.fill(dot(x0, y0), dot(x0 + cell, y0 + cell), colour);
-            }
-        }
-    }
+    let mut px = view.paint_cells(&grid_msg.cells);
     for k in &grid_msg.keyframes {
-        px.set(dot(k.x, k.y), STOP);
+        px.set(view.dot(k.x, k.y), STOP);
     }
     for pair in track.points().windows(2) {
-        px.line(dot(pair[0].0, pair[0].1), dot(pair[1].0, pair[1].1), TRACK);
+        px.line(
+            view.dot(pair[0].0, pair[0].1),
+            view.dot(pair[1].0, pair[1].1),
+            TRACK,
+        );
     }
     if let Some((x, y, yaw)) = grid_msg
         .pose
@@ -224,17 +202,163 @@ pub fn draw_map(grid_msg: &proto::MapGridResult, track: &PathMap, area: Rect, bu
         .map(|p| (p.x, p.y, p.yaw))
         .or(track.here())
     {
-        // A heading ray of a fixed panel length, so it reads at every zoom, and a 3×3 body.
-        let reach = 4.0 / scale;
-        px.line(
-            dot(x, y),
-            dot(x + reach * yaw.cos(), y + reach * yaw.sin()),
-            ROBOT,
-        );
-        let (cx, cy) = dot(x, y);
-        px.fill((cx - 1, cy - 1), (cx + 1, cy + 1), ROBOT);
+        view.robot(&mut px, x, y, yaw);
     }
     crate::cells::blit(area, buf, |x, y| px.get(x, y));
+}
+
+// Navigation's extras, on the same map colours: the plan blue, the frontier green, the goal
+// orange, the scan's hits white. Each one's own colour, because a glance at `navd` is asking
+// which of them is driving the robot.
+const PATH: [u8; 3] = [80, 160, 255];
+const FRONTIER: [u8; 3] = [60, 210, 120];
+const GOAL: [u8; 3] = [255, 150, 30];
+const SCAN: [u8; 3] = [235, 235, 235];
+
+/// `navd`'s map, oriented and coloured like [`draw_map`]'s: cells, frontier, the plan, the goal as
+/// a cross, the scan's hits around the robot, and the robot.
+///
+/// `pose` and `scan` are the newest status's — fresher than the grid's own pose, which is a
+/// second old — and the scan is drawn from that pose: sector `k` of `n` is centred on
+/// `(k + 0.5) · 360 / n − 180` degrees from the heading, and `-1` saw nothing.
+pub fn draw_nav(
+    grid: &proto::NavGridResult,
+    pose: Option<proto::NavPose>,
+    scan: &[f32],
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let Some(view) = GridView::fit(
+        area,
+        grid.res_m,
+        grid.origin,
+        grid.width,
+        grid.height,
+        &grid.cells,
+    ) else {
+        return;
+    };
+    let mut px = view.paint_cells(&grid.cells);
+    for [x, y] in &grid.frontier {
+        px.set(view.dot(*x, *y), FRONTIER);
+    }
+    for pair in grid.path.windows(2) {
+        px.line(
+            view.dot(pair[0][0], pair[0][1]),
+            view.dot(pair[1][0], pair[1][1]),
+            PATH,
+        );
+    }
+    if let Some([x, y]) = grid.goal {
+        let (cx, cy) = view.dot(x, y);
+        px.line((cx - 2, cy - 2), (cx + 2, cy + 2), GOAL);
+        px.line((cx - 2, cy + 2), (cx + 2, cy - 2), GOAL);
+    }
+    if let Some(p) = pose.or(grid.pose) {
+        let n = scan.len();
+        for (k, r) in scan.iter().enumerate() {
+            if *r < 0.0 {
+                continue;
+            }
+            let bearing = p.yaw + f64::from(crate::nav::sector_bearing_deg(k, n)).to_radians();
+            let r = f64::from(*r);
+            px.set(
+                view.dot(p.x + r * bearing.cos(), p.y + r * bearing.sin()),
+                SCAN,
+            );
+        }
+        view.robot(&mut px, p.x, p.y, p.yaw);
+    }
+    crate::cells::blit(area, buf, |x, y| px.get(x, y));
+}
+
+/// A grid's world fitted into a panel of half-block pixels: map x up the screen, y across it.
+struct GridView {
+    w: usize,
+    h: usize,
+    cols: usize,
+    rows: usize,
+    cell: f64,
+    origin: [f64; 2],
+    scale: f64,
+    centre: (f64, f64),
+}
+
+impl GridView {
+    /// `None` when the panel is a sliver or the grid is empty or malformed.
+    fn fit(
+        area: Rect,
+        res_m: f64,
+        origin: [f64; 2],
+        width: u32,
+        height: u32,
+        cells: &str,
+    ) -> Option<Self> {
+        let (w, h) = (area.width as usize, area.height as usize * 2);
+        let (cols, rows) = (width as usize, height as usize);
+        if w < 8 || h < 8 || cols == 0 || rows == 0 || cells.len() != cols * rows {
+            return None;
+        }
+        let cell = res_m;
+        let (span_x, span_y) = (cols as f64 * cell, rows as f64 * cell);
+        // Map x runs up the screen and map y across it, so x is measured against the panel's
+        // height. Half-block pixels are square, so one scale serves both.
+        let scale =
+            ((h - 1) as f64 / span_x.max(MIN_SPAN_M)).min((w - 1) as f64 / span_y.max(MIN_SPAN_M));
+        let centre = (origin[0] + span_x / 2.0, origin[1] + span_y / 2.0);
+        Some(Self {
+            w,
+            h,
+            cols,
+            rows,
+            cell,
+            origin,
+            scale,
+            centre,
+        })
+    }
+
+    fn dot(&self, x: f64, y: f64) -> (isize, isize) {
+        (
+            (self.w as f64 / 2.0 - (y - self.centre.1) * self.scale).round() as isize,
+            (self.h as f64 / 2.0 - (x - self.centre.0) * self.scale).round() as isize,
+        )
+    }
+
+    /// Floor first, then walls over it.
+    fn paint_cells(&self, cells: &str) -> Pixels {
+        let cells = cells.as_bytes();
+        let mut px = Pixels::new(self.w, self.h);
+        for (kind, colour) in [(b'.', FREE), (b'#', WALL)] {
+            for j in 0..self.rows {
+                for i in 0..self.cols {
+                    if cells[j * self.cols + i] != kind {
+                        continue;
+                    }
+                    let x0 = self.origin[0] + i as f64 * self.cell;
+                    let y0 = self.origin[1] + j as f64 * self.cell;
+                    px.fill(
+                        self.dot(x0, y0),
+                        self.dot(x0 + self.cell, y0 + self.cell),
+                        colour,
+                    );
+                }
+            }
+        }
+        px
+    }
+
+    /// A heading ray of a fixed panel length, so it reads at every zoom, and a 3×3 body.
+    fn robot(&self, px: &mut Pixels, x: f64, y: f64, yaw: f64) {
+        let reach = 4.0 / self.scale;
+        px.line(
+            self.dot(x, y),
+            self.dot(x + reach * yaw.cos(), y + reach * yaw.sin()),
+            ROBOT,
+        );
+        let (cx, cy) = self.dot(x, y);
+        px.fill((cx - 1, cy - 1), (cx + 1, cy + 1), ROBOT);
+    }
 }
 
 /// An RGB raster for [`draw_map`], `None` where nothing was drawn.
@@ -451,6 +575,47 @@ mod tests {
         );
         // Drawn in half blocks, like the 3D view — not braille.
         assert!((0..10).any(|y| (0..20).any(|x| buf[(x, y)].symbol() == "▀")));
+    }
+
+    /// Navigation's map: the plan, the goal, the frontier and the scan each in their own colour,
+    /// and the scan drawn around the status's pose rather than the grid's.
+    #[test]
+    fn the_nav_map_draws_plan_goal_frontier_and_scan() {
+        let grid = proto::NavGridResult {
+            res_m: 0.1,
+            origin: [0.0, 0.0],
+            width: 10,
+            height: 10,
+            cells: ".".repeat(100),
+            frontier: vec![[0.95, 0.05]],
+            path: vec![[0.2, 0.5], [0.8, 0.5]],
+            goal: Some([0.8, 0.5]),
+            pose: None,
+        };
+        let pose = proto::NavPose {
+            x: 0.2,
+            y: 0.5,
+            yaw: 0.0,
+        };
+        // Three sectors, centred at -120°, 0° and +120°: the one straight ahead hits at 0.5 m.
+        let scan = [-1.0, 0.5, -1.0];
+        let area = Rect::new(0, 0, 20, 10);
+        let mut buf = Buffer::empty(area);
+        draw_nav(&grid, Some(pose), &scan, area, &mut buf);
+        let rgb = |c: [u8; 3]| Color::Rgb(c[0], c[1], c[2]);
+        let anywhere = |c: [u8; 3]| {
+            (0..10).any(|y| (0..20).any(|x| buf[(x, y)].fg == rgb(c) || buf[(x, y)].bg == rgb(c)))
+        };
+        for (what, c) in [
+            ("plan", PATH),
+            ("goal", GOAL),
+            ("frontier", FRONTIER),
+            ("scan", SCAN),
+            ("robot", ROBOT),
+            ("floor", FREE),
+        ] {
+            assert!(anywhere(c), "no {what}");
+        }
     }
 
     fn painted(map: &PathMap, w: u16, h: u16) -> Vec<String> {

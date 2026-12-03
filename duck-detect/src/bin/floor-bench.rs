@@ -1,44 +1,53 @@
-//! Does Navette's floor segmentation model run on this board's NPU, how fast, and does it still
-//! find the floor?
+//! Does Navette's floor segmentation model run on this board, how fast, and does it still find the
+//! floor — on the NPU, or on the CPU the way the Reachy Mini's CM4 runs it?
 //!
 //! ```text
-//! floor-bench --model floor_mmse.rknn --frames /var/tmp/frames --save /var/tmp/floor-masks
+//! floor-bench --model floor_mmse.rknn --frames /var/tmp/frames --save /var/tmp/out/mmse
+//! floor-bench --model floor.onnx --threads 2 --frames /var/tmp/frames --save /var/tmp/out/cpu
 //! ```
 //!
-//! The model is Navette's (`SteveNguyen/reachy-mini-floor-seg-dev`, `v10c_crossdoor`), converted by
-//! `scripts/floor_seg_to_rknn.py`: 320×192 RGB uint8 in (the ImageNet normalisation is baked into
-//! the `.rknn`), three logit planes out. Planes 0-1 are not-floor / floor, read with a softmax over
-//! those two; plane 2 is "under" — floor with something low above it — read with a sigmoid.
-//! Drivable = floor > 0.7 and under <= 0.5, Navette's cutoffs.
+//! The model is Navette's (`SteveNguyen/reachy-mini-floor-seg-dev`, `v10c_crossdoor`): 320×192 RGB
+//! in, three logit planes out. Planes 0-1 are not-floor / floor, read with a softmax over those two;
+//! plane 2 is "under" — floor with something low above it — read with a sigmoid. Drivable = floor >
+//! 0.7 and under <= 0.5, Navette's cutoffs. A `.rknn` (from `scripts/floor_seg_to_rknn.py`, INT8 or
+//! fp16) runs on the NPU with the ImageNet normalisation baked in; a `.onnx` runs on the CPU through
+//! ONNX Runtime with the normalisation done here — the model as the CM4 runs it.
 //!
 //! Same three questions as `duck-bench`, in the same order: does it run, does it still see the
-//! floor (the mean drivable fraction, and `--save` writes every frame's mask over its picture to look
-//! at), and what does it cost — inference, the resize and the decode timed apart, and this
-//! process's CPU.
+//! floor (the mean drivable fraction; `--save` keeps every frame's input, floor probability and
+//! mask so backends can be compared pixel for pixel), and what does it cost — inference, the resize
+//! and the decode timed apart, and this process's CPU.
 //!
-//! The resize here is the CPU's, from a decoded JPEG. On the robot it would be `mediad`'s UYVY
+//! The resize here is the CPU's, from a decoded image. On the robot it would be `mediad`'s UYVY
 //! sampler or the RGA, so its time is reported on its own line rather than folded into the
 //! model's.
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use duck_detect::bench::{cpu_seconds, jpegs, percentile, soc_temperature};
-use duck_detect::rknn::Model;
+use duck_detect::bench::{cpu_seconds, images, percentile, soc_temperature};
+use duck_detect::floor::{MEAN, STD, decode};
+use duck_detect::{onnx, rknn};
 use image::imageops::FilterType;
 
 #[derive(Parser)]
-#[command(about = "Run Navette's floor model on this board's NPU and report what it costs")]
+#[command(about = "Run Navette's floor model on this board (NPU or CPU) and report what it costs")]
 struct Args {
-    /// The `.rknn`, as `scripts/floor_seg_to_rknn.py` writes it (INT8 or fp16).
+    /// `.rknn` for the NPU, `.onnx` for the CPU.
     #[arg(long)]
     model: PathBuf,
 
-    /// A directory of JPEGs — a capture session works.
+    /// A directory of JPEG or PNG frames — a capture session, or `/frame` snapshots.
     #[arg(long)]
     frames: PathBuf,
+
+    /// CPU only: ONNX Runtime's intra-op threads. Navette runs 2 on the CM4 (1 → 86 ms, 2 → 60,
+    /// 3 → 56, 4 → 62 there), leaving the other cores to the rest.
+    #[arg(long, default_value_t = 2)]
+    threads: usize,
 
     /// Runs before measuring, so the first-call costs are not the answer.
     #[arg(long, default_value_t = 5)]
@@ -62,7 +71,9 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     under_threshold: f32,
 
-    /// Write each frame's drivable mask over its picture (green) here, as PNG, on the first pass.
+    /// Keep, per frame, the model's input (`<frame>_input.png`, 320×192), the floor probability
+    /// (`_floor.png`, 0..255) and the drivable mask (`_mask.png`), plus `frames.csv` and
+    /// `summary.txt`. First pass only.
     #[arg(long)]
     save: Option<PathBuf>,
 
@@ -71,22 +82,48 @@ struct Args {
     verbose: bool,
 }
 
-/// Logits (3 planes of `pixels`, channel-major) -> drivable mask. Navette's `seg_probs` and
-/// `drive_mask`, folded: floor = softmax over planes 0-1, taking plane 1; under = sigmoid(plane 2).
-/// The comparisons are done on logits, which is the same test without an `exp` per pixel:
-/// `softmax > t` is `z1 - z0 > ln(t / (1 - t))`, and `sigmoid(u) <= t` is `u <= ln(t / (1 - t))`.
-fn drivable(logits: &[f32], pixels: usize, floor_t: f32, under_t: f32, mask: &mut Vec<bool>) {
-    let logit = |p: f32| (p / (1.0 - p)).ln();
-    let (floor_l, under_l) = (logit(floor_t), logit(under_t));
-    let (z0, rest) = logits.split_at(pixels);
-    let (z1, z2) = rest.split_at(pixels);
-    mask.clear();
-    mask.extend(
-        z0.iter()
-            .zip(z1)
-            .zip(&z2[..pixels])
-            .map(|((&a, &b), &u)| b - a > floor_l && (u <= under_l || u.is_nan())),
-    );
+/// The two places the model can run, behind one call.
+enum Backend {
+    Npu(rknn::Model),
+    Cpu(onnx::Model),
+}
+
+impl Backend {
+    fn open(path: &Path, threads: usize) -> Result<Self> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rknn") => Ok(Self::Npu(rknn::Model::open(path)?)),
+            Some("onnx") => Ok(Self::Cpu(onnx::Model::open_with(path, threads, MEAN, STD)?)),
+            _ => bail!(
+                "{}: expected a .rknn (NPU) or a .onnx (CPU)",
+                path.display()
+            ),
+        }
+    }
+
+    /// `[height, width, channels]`.
+    fn input(&self) -> (usize, usize, usize) {
+        match self {
+            Self::Npu(m) => m.input,
+            Self::Cpu(m) => m.input,
+        }
+    }
+
+    fn infer(&mut self, frame: &[u8], out: &mut Vec<f32>) -> Result<()> {
+        match self {
+            Self::Npu(m) => m.infer(frame, out),
+            Self::Cpu(m) => m.infer(frame, out),
+        }
+    }
+
+    fn describe(&self, threads: usize) -> String {
+        match self {
+            Self::Npu(m) => format!(
+                "NPU · runtime api {} · driver {}",
+                m.api_version, m.driver_version
+            ),
+            Self::Cpu(_) => format!("CPU · ONNX Runtime · {threads} threads"),
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -97,37 +134,29 @@ fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let paths = jpegs(&args.frames)?;
-    let mut model = Model::open(&args.model)?;
-    let (height, width, channels) = model.input;
+    let paths = images(&args.frames)?;
+    let mut model = Backend::open(&args.model, args.threads)?;
+    let (height, width, channels) = model.input();
     let pixels = width * height;
-    println!(
-        "runtime api {} · driver {}\nmodel {}×{}×{}, {} outputs\n{} frames, {} passes\n",
-        model.api_version,
-        model.driver_version,
+    let header = format!(
+        "{}\nmodel {} · {}×{}×{}\n{} frames, {} passes",
+        model.describe(args.threads),
+        args.model.display(),
         width,
         height,
         channels,
-        model.output_len,
         paths.len(),
         args.passes
     );
+    println!("{header}\n");
     if channels != 3 {
         bail!("expected an RGB model, got {channels} channels");
-    }
-    // Three planes the size of the input: the 3-channel floor + under model. A 2-channel model
-    // (floor only) would need the under test dropped; not handled until there is one to run.
-    if model.output_len != 3 * pixels {
-        bail!(
-            "expected 3 × {height} × {width} logits, got {} — not the floor + under model",
-            model.output_len
-        );
     }
     if let Some(dir) = &args.save {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
 
-    // Decoded once, up front: JPEG decoding is not what is being measured.
+    // Decoded once, up front: image decoding is not what is being measured.
     let mut frames = Vec::new();
     for path in &paths {
         let image = image::open(path)
@@ -143,16 +172,38 @@ fn main() -> Result<()> {
     };
 
     let mut raw = Vec::new();
+    let mut floor = Vec::new();
     let mut mask = Vec::new();
     for _ in 0..args.warmup {
         let small = shrink(&frames[0].1);
         model.infer(small.as_raw(), &mut raw)?;
     }
+    // Three planes the size of the input: the floor + under model. A 2-channel (floor only) model
+    // would need the under test dropped; not handled until there is one to run.
+    if raw.len() != 3 * pixels {
+        bail!(
+            "expected 3 × {height} × {width} logits, got {} — not the floor + under model",
+            raw.len()
+        );
+    }
+
+    let mut csv = match &args.save {
+        Some(dir) => {
+            let mut f = std::fs::File::create(dir.join("frames.csv"))?;
+            writeln!(f, "frame,infer_ms,drivable")?;
+            Some(f)
+        }
+        None => None,
+    };
 
     let mut infer_t: Vec<Duration> = Vec::new();
     let mut resize_t: Vec<Duration> = Vec::new();
     let mut decode_t: Vec<Duration> = Vec::new();
     let mut drivable_sum = 0.0f64;
+    // CPU seconds spent inside the model call alone. `/proc` counts in 10 ms ticks, so one call's
+    // difference is noise, but summed over hundreds of calls it is the answer: how much of a core
+    // the NPU path burns waiting (does `rknn_run` busy-wait?) and how much the CPU path computes.
+    let mut infer_cpu = 0.0f64;
     let cpu_before = cpu_seconds()?;
     let wall_before = Instant::now();
     let period = (args.hz > 0.0).then(|| Duration::from_secs_f64(1.0 / args.hz));
@@ -169,15 +220,18 @@ fn main() -> Result<()> {
             }
             let t0 = Instant::now();
             let small = shrink(image);
+            let c1 = cpu_seconds()?;
             let t1 = Instant::now();
             model.infer(small.as_raw(), &mut raw)?;
             let t2 = Instant::now();
-            drivable(
+            infer_cpu += cpu_seconds()? - c1;
+            let fraction = decode(
                 &raw,
                 pixels,
                 args.floor_threshold,
                 args.under_threshold,
                 &mut mask,
+                Some(&mut floor),
             );
             let t3 = Instant::now();
             resize_t.push(t1 - t0);
@@ -185,27 +239,32 @@ fn main() -> Result<()> {
             decode_t.push(t3 - t2);
 
             if pass == 0 {
-                let fraction = mask.iter().filter(|&&m| m).count() as f64 / pixels as f64;
+                let fraction = fraction as f64;
                 drivable_sum += fraction;
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
                 if args.verbose {
                     println!(
-                        "  {}: {:.1} % drivable ({:.1} ms)",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        "  {name}: {:.1} % drivable ({:.1} ms)",
                         100.0 * fraction,
                         (t2 - t1).as_secs_f64() * 1e3
                     );
                 }
-                if let Some(dir) = &args.save {
-                    let mut out = small.clone();
-                    for (pixel, &m) in out.pixels_mut().zip(&mask) {
-                        if m {
-                            pixel[0] = (pixel[0] as f32 * 0.45) as u8;
-                            pixel[1] = (pixel[1] as f32 * 0.45 + 0.55 * 220.0) as u8;
-                            pixel[2] = (pixel[2] as f32 * 0.45) as u8;
-                        }
-                    }
-                    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    out.save(dir.join(format!("{name}.png")))?;
+                if let (Some(dir), Some(csv)) = (&args.save, csv.as_mut()) {
+                    writeln!(
+                        csv,
+                        "{name},{:.2},{fraction:.4}",
+                        (t2 - t1).as_secs_f64() * 1e3
+                    )?;
+                    small.save(dir.join(format!("{name}_input.png")))?;
+                    let (w, h) = (width as u32, height as u32);
+                    let prob: Vec<u8> = floor.iter().map(|p| (p * 255.0).round() as u8).collect();
+                    image::GrayImage::from_raw(w, h, prob)
+                        .context("floor image")?
+                        .save(dir.join(format!("{name}_floor.png")))?;
+                    let bits: Vec<u8> = mask.iter().map(|&m| if m { 255 } else { 0 }).collect();
+                    image::GrayImage::from_raw(w, h, bits)
+                        .context("mask image")?
+                        .save(dir.join(format!("{name}_mask.png")))?;
                 }
             }
         }
@@ -215,28 +274,28 @@ fn main() -> Result<()> {
     let cpu = cpu_seconds()? - cpu_before;
     let n = infer_t.len();
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    let line = |label: &str, v: &mut Vec<Duration>| {
+    let mut report = String::new();
+    let mut line = |label: &str, v: &mut Vec<Duration>| {
         v.sort();
-        println!(
-            "{label:<10} p50 {:.1} ms · p95 {:.1} ms · max {:.1} ms",
+        report.push_str(&format!(
+            "{label:<10} p50 {:.1} ms · p95 {:.1} ms · max {:.1} ms\n",
             ms(percentile(v, 0.50)),
             ms(percentile(v, 0.95)),
             ms(*v.last().unwrap())
-        );
+        ));
     };
-    println!();
     line("inference", &mut infer_t);
     line("decode", &mut decode_t);
     line("resize", &mut resize_t);
-    println!(
-        "           (inference: rknn_run + dequantise; resize: CPU, here only — see the module doc)"
+    report.push_str(
+        "           (inference: the model call, dequantise included; resize: CPU, bench only)\n",
     );
     match period {
-        Some(_) => println!("paced at   {:.1} Hz", args.hz),
-        None => println!(
-            "throughput {:.1} fps flat out — watch the temperature",
+        Some(_) => report.push_str(&format!("paced at   {:.1} Hz\n", args.hz)),
+        None => report.push_str(&format!(
+            "throughput {:.1} fps flat out — watch the temperature\n",
             n as f64 / wall.as_secs_f64()
-        ),
+        )),
     }
     let cpu_per_frame = 1e3 * cpu / n as f64;
     let rate = if args.hz > 0.0 {
@@ -244,46 +303,33 @@ fn main() -> Result<()> {
     } else {
         1000.0 / cpu_per_frame
     };
-    println!(
-        "cpu        {:.1} ms per frame, resize included — {:.0}% of one core at {:.1} Hz",
+    report.push_str(&format!(
+        "cpu        {:.1} ms per frame, resize included — {:.0}% of one core at {:.1} Hz\n",
         cpu_per_frame,
         0.1 * cpu_per_frame * rate,
         rate
-    );
+    ));
+    let infer_cpu_ms = 1e3 * infer_cpu / n as f64;
+    report.push_str(&format!(
+        "cpu infer  {:.1} ms per frame in the model call alone — {:.0}% of one core at {:.1} Hz\n",
+        infer_cpu_ms,
+        0.1 * infer_cpu_ms * rate,
+        rate
+    ));
     if let Some(temperature) = soc_temperature() {
-        println!("soc temp   {temperature:.0} °C at the end of the run");
+        report.push_str(&format!(
+            "soc temp   {temperature:.0} °C at the end of the run\n"
+        ));
     }
-    println!(
-        "drivable   {:.1} % of pixels, mean over {} frames",
+    report.push_str(&format!(
+        "drivable   {:.1} % of pixels, mean over {} frames\n",
         100.0 * drivable_sum / frames.len() as f64,
         frames.len()
-    );
+    ));
+    print!("{report}");
     if let Some(dir) = &args.save {
-        println!("masks      {}", dir.display());
+        std::fs::write(dir.join("summary.txt"), format!("{header}\n\n{report}"))?;
+        println!("saved      {}", dir.display());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::drivable;
-
-    /// The logit-space test agrees with Navette's probability-space one on either side of each
-    /// cutoff.
-    #[test]
-    fn drivable_matches_the_probability_cutoffs() {
-        let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
-        // Four pixels: z1 - z0 just above / below logit(0.7) ≈ 0.847, under just below / above 0.
-        let z0 = [0.0, 0.0, 0.0, 0.0];
-        let z1 = [0.86, 0.83, 3.0, 3.0];
-        let z2 = [-5.0, -5.0, -0.01, 0.01];
-        let logits: Vec<f32> = z0.iter().chain(&z1).chain(&z2).copied().collect();
-        let mut mask = Vec::new();
-        drivable(&logits, 4, 0.7, 0.5, &mut mask);
-        let expected: Vec<bool> = (0..4)
-            .map(|i| sig(z1[i] - z0[i]) > 0.7 && sig(z2[i]) <= 0.5)
-            .collect();
-        assert_eq!(mask, expected);
-        assert_eq!(mask, [true, false, true, false]);
-    }
 }

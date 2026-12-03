@@ -711,6 +711,17 @@ mode = "walk"
 # Unset is the model's own, 0.45: a distant duck scores up to ~0.66 as a person, real people 0.6-0.9.
 # threshold = 0.45
 
+[floor_seg]
+# Navette's floor segmentation: which pixels of the camera are floor the duck can walk on, for the
+# console's overlay (toggle "floor") and for navd. Off by default. The set lives in
+# /opt/robot/detector/floor/current/ (floor_seg.rknn, fp16, on the NPU; floor_seg.onnx on the CPU),
+# not yet published on the Hub: copy it there by hand (docs/project/floor-seg-npu.md).
+# enabled = true
+# model = "/home/microduck/floor_seg.rknn"
+# hz = 5.0
+# floor_threshold = 0.7
+# under_threshold = 0.5
+
 [head_imu]
 # The IMU in the robot's head, served as `head_imu.stream`: gyro, acceleration and an
 # orientation. Unset, the board decides:
@@ -747,6 +758,42 @@ mode = "walk"
 # How long before its timestamp a depth frame was captured. Wrong, and walls smear while the head
 # turns.
 # tof_latency_ms = 10.0
+
+[nav]
+# navd: Navette's navigation on the walkable floor the camera sees ([floor_seg]'s model, run by
+# mediad on navd's request). It turns each look into a scan and a map, and in explore or goto asks
+# the legs for an ordinary robot.move — standing aside whenever the pad drives or the duck on its
+# own is on. `robotctl` / the console switch it with nav.mode; docs/design/navd-design.md is the
+# design. Read when navd starts: `sudo systemctl restart navd` after an edit.
+#
+# What navd does when it starts: "off" (nothing, no floor model running), "watch" (maps and plans,
+# never moves) or "explore".
+# mode = "off"
+# Floor looks per second asked of mediad. Unset is [floor_seg] hz.
+# floor_hz = 5.0
+# Fastest forward speed and turn sent to the legs, m/s and rad/s. The pad's full stick is 0.4 m/s.
+# v_max = 0.15
+# w_max = 0.6
+# The circle around the camera's foot point that contains the duck, and the clearance kept beyond
+# it, metres.
+# radius_m = 0.15
+# margin_m = 0.05
+# How the gait stops: braking, m/s², and the lag from a stop command to braking, s. With stale_s,
+# they set the stopping distance the collision monitor plans for.
+# decel = 0.5
+# lag_s = 0.3
+# A command older than this since its frame was captured is not sent, s: the duck stops.
+# stale_s = 0.6
+# Radius around the duck the camera cannot see at its walking head pose, m.
+# blind_m = 0.4
+# Floor farther than this is not used, m: far pixels of a low camera each cover a lot of floor.
+# max_range_m = 2.0
+# Side of the square map, m, centred where navigation was switched on.
+# map_size_m = 24.0
+# robot.move messages per second while driving. Must outrun [safety] deadman_ms.
+# cmd_hz = 10.0
+# The head turned further off the trunk's heading than this, degrees, navd maps but does not walk.
+# max_head_yaw_deg = 10.0
 
 [chorale]
 # Several ducks singing one piece in four parts, found over Bluetooth with no shared clock: the

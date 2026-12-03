@@ -1,5 +1,5 @@
 //! What the on-board benches measure with: this process's CPU, the SoC's temperature, latency
-//! percentiles, and a directory of JPEGs to feed them. Shared by `duck-bench` and `floor-bench`, so
+//! percentiles, and a directory of images to feed them. Shared by `duck-bench` and `floor-bench`, so
 //! the two report numbers that mean the same thing.
 
 use std::path::{Path, PathBuf};
@@ -64,20 +64,23 @@ pub fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
     sorted[index]
 }
 
-/// The `.jpg` / `.jpeg` files of a directory, sorted; an error if there are none.
-pub fn jpegs(directory: &Path) -> Result<Vec<PathBuf>> {
+/// The `.jpg` / `.jpeg` / `.png` files of a directory, sorted; an error if there are none. PNG
+/// because that is what `mediad`'s `/frame` route serves.
+pub fn images(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(directory)
         .with_context(|| format!("cannot read {}", directory.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| {
             path.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+                ext.eq_ignore_ascii_case("jpg")
+                    || ext.eq_ignore_ascii_case("jpeg")
+                    || ext.eq_ignore_ascii_case("png")
             })
         })
         .collect();
     found.sort();
     if found.is_empty() {
-        bail!("no jpegs in {}", directory.display());
+        bail!("no jpeg or png images in {}", directory.display());
     }
     Ok(found)
 }

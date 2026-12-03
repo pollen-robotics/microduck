@@ -52,6 +52,7 @@ mod imu_view;
 mod led;
 mod map;
 mod monitor;
+mod nav;
 mod path_map;
 mod setup_code;
 mod show;
@@ -129,6 +130,10 @@ struct Cli {
     #[arg(long, global = true, default_value = proto::socket::MAP)]
     map_socket: PathBuf,
 
+    /// Path to `navd`'s socket, which `nav` and `monitor` read navigation from.
+    #[arg(long, global = true, default_value = proto::socket::NAV)]
+    nav_socket: PathBuf,
+
     #[command(subcommand)]
     namespace: Namespace,
 }
@@ -187,6 +192,13 @@ enum Namespace {
     Map {
         #[command(subcommand)]
         command: Option<map::MapCommand>,
+    },
+
+    /// Navette's navigation: what it is doing, its map, a goal, its mode. Served by `navd`, a
+    /// second navigation stack beside `mapd`/`autod` that walks on the camera's walkable floor.
+    Nav {
+        #[command(subcommand)]
+        command: Option<nav::NavCommand>,
     },
 
     /// Play this robot's quack. The loudest way to tell ducks apart: every robot's voice
@@ -6033,11 +6045,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Namespace::Monitor { hz, json } => {
             return monitor::run(
-                &cli.robot_socket,
-                &cli.pad_socket,
-                &cli.tof_socket,
-                &cli.media_socket,
-                &cli.map_socket,
+                &monitor::Sockets {
+                    robot: &cli.robot_socket,
+                    pad: &cli.pad_socket,
+                    tof: &cli.tof_socket,
+                    media: &cli.media_socket,
+                    map: &cli.map_socket,
+                    nav: &cli.nav_socket,
+                },
                 hz,
                 json,
             );
@@ -6128,6 +6143,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Namespace::Map { command } => {
             return map::run(&cli.map_socket, command);
+        }
+        Namespace::Nav { command } => {
+            return nav::run(&cli.nav_socket, command);
         }
         Namespace::Led { command } => {
             return led::run(Path::new(led::LEDS_DIR), command);

@@ -549,6 +549,13 @@ pub struct Hub {
     pub objects: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::ObjectsSeen>>,
     #[cfg(any(target_os = "linux", feature = "gstreamer"))]
     pub catalog: std::sync::OnceLock<crate::detect::Catalog>,
+    /// The floor model's looks ([`crate::floor`]): every console as `media.floor`, every
+    /// `media.floorSubscribe` as `media.floorSeen`. Unlike the others it runs whether or not
+    /// anybody listens, while `[floor_seg] enabled` is on — the overlay detectors' rule.
+    pub floor: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::FloorSeen>>,
+    /// Whether the floor model is running: its rate, or why not. Set once by `main` at startup;
+    /// what a `media.floorSubscribe` is answered from.
+    pub floor_running: std::sync::OnceLock<std::result::Result<f64, String>>,
 }
 
 impl Default for Hub {
@@ -561,6 +568,8 @@ impl Default for Hub {
             objects: tokio::sync::broadcast::channel(4).0,
             #[cfg(any(target_os = "linux", feature = "gstreamer"))]
             catalog: std::sync::OnceLock::new(),
+            floor: tokio::sync::broadcast::channel(4).0,
+            floor_running: std::sync::OnceLock::new(),
         }
     }
 }

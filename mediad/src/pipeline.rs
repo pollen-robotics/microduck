@@ -261,6 +261,10 @@ pub struct Frame {
     /// robot state. Observation time, not a scheduling clock: it is never used to pace capture,
     /// so an NTP step cannot reach the pipeline through it.
     pub captured_at: SystemTime,
+    /// The same moment on `CLOCK_MONOTONIC`, nanoseconds — the clock `robot.state`'s `t_ns` is on,
+    /// so a consumer can pair the frame with the head pose and gravity of that instant
+    /// (`media.floorSeen`, for `navd`). Wall time cannot do that: an NTP step moves it.
+    pub captured_t_ns: u64,
     /// Tightly packed as the caps describe it, in `format`.
     pub data: Vec<u8>,
 }
@@ -1162,6 +1166,7 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                     // Taken here rather than at delivery: this is the moment the buffer existed,
                     // and it costs one clock read on a frame someone already asked for.
                     captured_at: SystemTime::now(),
+                    captured_t_ns: duck_ipc_proto::clock::monotonic_ns(),
                     data: map.as_slice().to_vec(),
                 });
 
@@ -2821,6 +2826,7 @@ mod tests {
             height: 2,
             format: CAPTURE_FORMAT,
             captured_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(tag as u64),
+            captured_t_ns: tag as u64,
             data: vec![tag; 16],
         }
     }

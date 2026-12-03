@@ -719,7 +719,20 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// half-installed update: an older `mediad` refuses the new keys by name, and `robotctl
 /// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
 /// `mediad`, and `peak_yuv` is now the halo's colour.
-pub const API_VERSION: u32 = 72;
+///
+/// # v73 — the floor, and `navd`
+///
+/// Navette's floor segmentation, and a navigation stack built on it beside `mapd`/`autod`
+/// (`docs/project/floor-seg-npu.md`):
+///
+/// - [`method::MEDIA_FLOOR`]: the console's floor overlay, while `[floor_seg] enabled` is on.
+///   Additive: a page that does not know it ignores an unknown notification.
+/// - [`method::MEDIA_FLOOR_SUBSCRIBE`]: the floor on `mediad`'s local socket, one
+///   [`FloorSeen`] per look, for `navd`. An older `mediad` refuses the method by name.
+/// - A new service, `navd`, on [`socket::NAV`]: [`method::NAV_STATUS`], [`method::NAV_STREAM`],
+///   [`method::NAV_GRID`], [`method::NAV_GOAL`] and [`method::NAV_MODE`]. A robot without it
+///   answers nothing on the socket, and a client says so.
+pub const API_VERSION: u32 = 73;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -809,6 +822,9 @@ pub mod socket {
     /// `mapd`'s map and pose — every [`super::method`] in the `map.*` namespace. Under `/run/mapd/`
     /// for the same reason as the depth stream's.
     pub const MAP: &str = "/run/mapd/map.sock";
+
+    /// `navd`'s navigation — every [`super::method`] in the `nav.*` namespace. (v73)
+    pub const NAV: &str = "/run/navd/nav.sock";
 
     /// `mediad`'s on-demand raw-frame endpoint. It is local-only: a raw camera frame is for a
     /// recorder or perception process on the robot, not a multi-megabyte WebRTC control reply.
@@ -1434,6 +1450,38 @@ pub mod method {
     pub const MAP_GRID: &str = "map.grid";
     /// Forget the map and start a new one from where the robot stands.
     pub const MAP_WIPE: &str = "map.wipe";
+
+    // ── the floor, and nav.* (v73) ───────────────────────────────────────────
+    //
+    // `mediad` runs Navette's floor segmentation model (`[floor_seg]`); `navd` turns the walkable
+    // floor into a virtual laser scan, a map and motion with `navette-core`, on [`super::socket::NAV`].
+    // A second, separate navigation stack beside `mapd`/`autod`: the two are compared, not merged.
+
+    /// `mediad` → console peer: one look of the floor overlay, [`super::FloorOverlay`]. A
+    /// notification on the control channel, like `media.detections`, sent while `[floor_seg]
+    /// enabled` is on.
+    pub const MEDIA_FLOOR: &str = "media.floor";
+    /// Run the floor model on the camera, on `mediad`'s local socket: answered with `null`, then
+    /// one [`MEDIA_FLOOR_SEEN`] per look until the connection closes. Local-only and not a `Call`,
+    /// like [`MEDIA_DETECT`]; its client is `navd`. Params are [`super::FloorSubscribeParams`].
+    pub const MEDIA_FLOOR_SUBSCRIBE: &str = "media.floorSubscribe";
+    /// `mediad` → subscriber: one look, [`super::FloorSeen`].
+    pub const MEDIA_FLOOR_SEEN: &str = "media.floorSeen";
+
+    /// What navigation is doing: its mode, the robot's pose in its map, what it asks the legs for.
+    pub const NAV_STATUS: &str = "nav.status";
+    /// Subscribe: answered with the status, then [`NAV_STATE`] notifications at a few hertz until
+    /// the connection closes.
+    pub const NAV_STREAM: &str = "nav.stream";
+    /// One update, pushed after [`NAV_STREAM`]: [`super::NavStatusResult`].
+    pub const NAV_STATE: &str = "nav.state";
+    /// Navigation's occupancy grid, with its frontier, plan and goal.
+    pub const NAV_GRID: &str = "nav.grid";
+    /// Walk to a point of navigation's map, or forget the goal. Answered with the status, as [`NAV_STATUS`].
+    pub const NAV_GOAL: &str = "nav.goal";
+    /// Switch navigation off, to watching (map and scan, no motion), exploring, or going to a goal. Answered
+    /// with the status, as [`NAV_STATUS`].
+    pub const NAV_MODE: &str = "nav.mode";
 }
 
 /// JSON-RPC error codes.
@@ -1702,6 +1750,12 @@ pub enum Call {
     MapStream,
     MapGrid(MapGridParams),
     MapWipe,
+    /// Answered by `navd`; see [`method::NAV_STATUS`]. (v73)
+    NavStatus,
+    NavStream,
+    NavGrid,
+    NavGoal(NavGoalParams),
+    NavMode(NavModeParams),
 }
 
 /// The service that owns the answer to a call.
@@ -1726,6 +1780,8 @@ pub enum Service {
     Nfc,
     /// `mapd` — the map and the pose in it.
     Map,
+    /// `navd` — floor-segmentation navigation (Navette). (v73)
+    Nav,
 }
 
 /// How long answering a call holds a connection, and therefore which connection carries it.
@@ -1860,6 +1916,11 @@ impl Call {
             Call::MapStream => method::MAP_STREAM,
             Call::MapGrid(_) => method::MAP_GRID,
             Call::MapWipe => method::MAP_WIPE,
+            Call::NavStatus => method::NAV_STATUS,
+            Call::NavStream => method::NAV_STREAM,
+            Call::NavGrid => method::NAV_GRID,
+            Call::NavGoal(_) => method::NAV_GOAL,
+            Call::NavMode(_) => method::NAV_MODE,
         }
     }
 
@@ -2107,6 +2168,12 @@ impl Call {
             // on demand, a few milliseconds for a house. A wipe deletes a file.
             Call::MapStatus | Call::MapGrid(_) | Call::MapWipe => (Map, Prompt),
             Call::MapStream => (Map, Stream),
+            // ── navd ────────────────────────────────────────────────────────
+            //
+            // Lookups of what the navigator holds, and two switches that take effect on its next
+            // step: all milliseconds.
+            Call::NavStatus | Call::NavGrid | Call::NavGoal(_) | Call::NavMode(_) => (Nav, Prompt),
+            Call::NavStream => (Nav, Stream),
 
             // ── answered by no service ──────────────────────────────────────
             //
@@ -2238,10 +2305,15 @@ impl Call {
             | Call::MapStatus
             | Call::MapStream
             | Call::MapWipe
+            | Call::NavStatus
+            | Call::NavStream
+            | Call::NavGrid
             | Call::PhotoList
             | Call::PhotoTake
             | Call::ChoraleSubscribe => Value::Object(serde_json::Map::new()),
             Call::MapGrid(p) => encode(p),
+            Call::NavGoal(p) => encode(p),
+            Call::NavMode(p) => encode(p),
         }
     }
 
@@ -2390,6 +2462,11 @@ impl Call {
                 Call::MapGrid(decode(params.or(Some(&empty)))?)
             }
             method::MAP_WIPE => Call::MapWipe,
+            method::NAV_STATUS => Call::NavStatus,
+            method::NAV_STREAM => Call::NavStream,
+            method::NAV_GRID => Call::NavGrid,
+            method::NAV_GOAL => Call::NavGoal(decode(params)?),
+            method::NAV_MODE => Call::NavMode(decode(params)?),
             other => {
                 return Err(Error::new(
                     code::METHOD_NOT_FOUND,
@@ -2633,6 +2710,15 @@ pub mod test_support {
             Call::MapStream,
             Call::MapGrid(MapGridParams { res_m: Some(0.05) }),
             Call::MapWipe,
+            Call::NavStatus,
+            Call::NavStream,
+            Call::NavGrid,
+            Call::NavGoal(NavGoalParams {
+                goal: Some([1.5, -0.5]),
+            }),
+            Call::NavMode(NavModeParams {
+                mode: NavMode::Explore,
+            }),
         ]
     }
 }
@@ -6805,6 +6891,175 @@ pub struct MapWipeResult {
     pub keyframes: u32,
 }
 
+// ── the floor, and navigation (v73) ──────────────────────────────────────────
+
+/// The params of [`method::MEDIA_FLOOR`]: one look of the floor overlay, for a console to draw.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloorOverlay {
+    /// The mask's size, pixels. It covers the whole upright picture, stretched: pixel `(x, y)` of
+    /// the mask is at `(x / width, y / height)` of the picture.
+    pub width: u32,
+    pub height: u32,
+    /// The walkable mask as alternating run lengths, row-major, starting with a run of *not*
+    /// walkable (zero when the first pixel is walkable). They add up to `width × height`.
+    pub runs: Vec<u32>,
+    /// Share of the picture that is walkable, 0..1.
+    pub walkable: f32,
+    /// Inference and decode for this look, milliseconds.
+    pub took_ms: f64,
+}
+
+/// [`method::MEDIA_FLOOR_SUBSCRIBE`]'s params.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FloorSubscribeParams {
+    /// Looks per second. Absent is `[floor_seg] hz`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hz: Option<f64>,
+}
+
+/// The camera's intrinsics in a floor mask's own pixels: the upright picture's, scaled to the
+/// mask — so `(u, v)` of the mask unprojects with these and nothing else.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloorIntrinsics {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    /// `k1 k2 p1 p2 k3`, OpenCV's order — unitless, so unchanged by the scaling. Empty for none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub distortion: Vec<f64>,
+}
+
+/// One look of [`method::MEDIA_FLOOR_SEEN`]: the walkable floor, and when the frame was taken.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloorSeen {
+    /// `CLOCK_MONOTONIC` when the frame was captured, nanoseconds — [`RobotState::t_ns`]'s clock,
+    /// so a consumer pairs the mask with the head pose and gravity of that instant.
+    pub t_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    /// As [`FloorOverlay::runs`].
+    pub runs: Vec<u32>,
+    pub walkable: f32,
+    pub took_ms: f64,
+    /// The camera, in the mask's pixels. Absent when `mediad` does not know its geometry (a test
+    /// pattern), in which case nothing can be projected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intrinsics: Option<FloorIntrinsics>,
+}
+
+/// A pose in navigation's map: metres, metres, radians — the odometry frame from where `navd` was
+/// started (or last reset), x ahead, y left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavPose {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+}
+
+/// What navigation is set to do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavMode {
+    /// Nothing: no floor subscription, no map, no motion.
+    #[default]
+    Off,
+    /// Map and scan from the floor, and say what it *would* ask the legs for — never move.
+    Watch,
+    /// Frontier exploration, walking.
+    Explore,
+    /// Walk to the goal set with [`Call::NavGoal`], then stand.
+    Goto,
+}
+
+/// [`Call::NavMode`]'s params.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NavModeParams {
+    pub mode: NavMode,
+}
+
+/// [`Call::NavGoal`]'s params.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NavGoalParams {
+    /// Where to go, in navigation's map, `[x, y]` metres. Absent forgets the goal. Setting one
+    /// switches the mode to [`NavMode::Goto`] unless navigation is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<[f64; 2]>,
+}
+
+/// What navigation is doing: [`Call::NavStatus`]'s answer, and each [`method::NAV_STATE`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavStatusResult {
+    /// `CLOCK_MONOTONIC` of the step this describes, nanoseconds.
+    pub t_ns: u64,
+    pub mode: NavMode,
+    /// Navette's behaviour state, lowercased (`drive`, `spin`, `look`, `blocked`, `done`, …). A
+    /// client shows a word it does not know as it is: the list is Navette's.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<NavPose>,
+    /// What it sends the legs — `[v, w]`, m/s and rad/s — after the collision monitor. Zero while
+    /// watching: what it *would* send is `request`.
+    pub command: [f64; 2],
+    /// What the behaviour asked for, before the collision monitor.
+    pub request: [f64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<[f64; 2]>,
+    /// Navette's goal state: `none`, `going`, `arrived`, `unreachable`, …
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub goal_state: String,
+    /// Exploration has nothing left to see.
+    #[serde(default, skip_serializing_if = "not")]
+    pub finished: bool,
+    /// Forward motion is stopped only by floor the camera has never seen, below the picture.
+    #[serde(default, skip_serializing_if = "not")]
+    pub blind_stop: bool,
+    /// The newest scan, a range per sector going counter-clockwise from straight behind, metres;
+    /// `-1` where the sector saw nothing. Sector `k` is centred on `(k + 0.5) · 360 / n − 180`
+    /// degrees, 0 ahead and positive to the left.
+    pub scan: Vec<f32>,
+    /// Age of the newest floor look when this step ran, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_age_ms: Option<u64>,
+    /// Floor looks per second over the last few seconds.
+    pub floor_hz: f64,
+    /// Why it is not navigating although asked to: no floor looks (`[floor_seg]`, the model),
+    /// `robotd` unreachable, the duck on its own switched on, the robot not walking. Absent while
+    /// it works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Answer to [`Call::NavGrid`]: the navigator's occupancy grid, in [`NavPose`]'s frame.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavGridResult {
+    pub res_m: f64,
+    /// Coordinates of the low corner of cell (0, 0).
+    pub origin: [f64; 2],
+    pub width: u32,
+    pub height: u32,
+    /// One character per cell, row-major from the lowest y: `?` unknown, `.` free, `#` occupied
+    /// — [`MapGridResult::cells`]'s alphabet, so one renderer draws both.
+    pub cells: String,
+    /// Frontier cells' centres, `[x, y]`.
+    pub frontier: Vec<[f64; 2]>,
+    /// The planned path, start to end, `[x, y]`.
+    pub path: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<NavPose>,
+}
+
 /// Answer to [`Call::TofStream`].
 ///
 /// Describes the sensor rather than merely accepting, for the same reason
@@ -7811,6 +8066,7 @@ mod tests {
                             | Call::TofStream
                             | Call::HeadImuStream
                             | Call::MapStream
+                            | Call::NavStream
                     ),
                     "{} is on the Stream lane but is not a subscription",
                     call.method()
@@ -7941,7 +8197,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            91,
+            96,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }

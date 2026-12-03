@@ -3504,6 +3504,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "navd"
+version = "0.23.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "duck-ipc-proto",
+ "kinematics",
+ "libc",
+ "navette-core",
+ "robotd-params",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "navette-core"
+version = "0.1.0"
+source = "git+https://github.com/pollen-robotics/Navette?rev=f31ab521c222241142cd6eb370f94533b998e55e#f31ab521c222241142cd6eb370f94533b998e55e"
+
+[[package]]
 name = "nb"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

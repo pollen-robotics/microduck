@@ -16,7 +16,8 @@
 //! The socket is group-readable like the other observation sockets: whoever may watch
 //! `robot.state` may ask for a picture.
 //!
-//! It also serves `media.laser` ([`crate::laser`]) and `media.ball` ([`crate::ball`]): each a
+//! It also serves `media.laser` ([`crate::laser`]), `media.ball` ([`crate::ball`]), `media.detect`
+//! ([`crate::detect`]) and `media.floorSubscribe` ([`crate::floor`]): each a
 //! subscription rather than a request, so the connection that asks for one leaves the five-second
 //! bound every other request lives under and stays open for as long as the subscriber does.
 
@@ -139,7 +140,8 @@ pub async fn serve(
     }
 }
 
-/// A connection that asked for `media.laser`, `media.ball` or `media.detect`, handed back out of [`handle`] so
+/// A connection that asked for `media.laser`, `media.ball`, `media.detect` or
+/// `media.floorSubscribe`, handed back out of [`handle`] so
 /// the subscription can outlive the bound a request is served under.
 pub(crate) struct Subscription {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -153,6 +155,9 @@ pub(crate) enum Detector {
     Laser(proto::LaserDetectParams),
     Ball(proto::BallDetectParams),
     Objects(proto::DetectParams),
+    /// `media.floorSubscribe`: not a detector of its own but a reader of the floor model that
+    /// always runs ([`crate::floor`]).
+    Floor(proto::FloorSubscribeParams),
 }
 
 impl Subscription {
@@ -161,6 +166,7 @@ impl Subscription {
             Detector::Laser(_) => proto::method::MEDIA_LASER,
             Detector::Ball(_) => proto::method::MEDIA_BALL,
             Detector::Objects(_) => proto::method::MEDIA_DETECT,
+            Detector::Floor(_) => proto::method::MEDIA_FLOOR_SUBSCRIBE,
         }
     }
 }
@@ -195,6 +201,14 @@ async fn subscribe(
     frames: Frames,
     laser: &crate::laser::Hub,
 ) -> Result<()> {
+    // Before the geometry check: the floor is worth having without it (the console draws the mask
+    // all the same), and its looks say themselves when they carry no intrinsics.
+    let detector = match detector {
+        Detector::Floor(params) => {
+            return crate::floor::serve(reader, write, id, params, laser).await;
+        }
+        other => other,
+    };
     let Some(geometry) = laser.geometry.get().cloned() else {
         write_response(
             &mut write,
@@ -219,6 +233,7 @@ async fn subscribe(
         Detector::Ball(params) => {
             crate::ball::serve(reader, write, frames, geometry, params, laser.balls.clone()).await
         }
+        Detector::Floor(_) => unreachable!("served above, before the geometry check"),
         Detector::Objects(params) => {
             // Set by `main` before this endpoint starts; unset would be a mediad bug, and the
             // subscriber hears it as no detector running rather than a hang.
@@ -307,6 +322,8 @@ async fn handle(stream: UnixStream, frames: Frames, rotate: u32) -> Result<Optio
             Some(detector_params(&request).map(Detector::Ball))
         } else if request.method == proto::method::MEDIA_DETECT {
             Some(detector_params(&request).map(Detector::Objects))
+        } else if request.method == proto::method::MEDIA_FLOOR_SUBSCRIBE {
+            Some(detector_params(&request).map(Detector::Floor))
         } else {
             None
         };
@@ -433,6 +450,7 @@ mod tests {
                 height: 1,
                 format: "UYVY",
                 captured_at: UNIX_EPOCH,
+                captured_t_ns: 0,
                 data: vec![128, 16, 128, 235],
             },
         );
@@ -585,6 +603,21 @@ mod tests {
         );
     }
 
+    /// `media.floorSubscribe` is routed here, and a parameter it does not know is refused by name
+    /// rather than ignored — an `hz` misspelt is a subscriber that would otherwise get every look.
+    #[tokio::test]
+    async fn a_floor_subscription_with_an_unknown_param_is_refused() {
+        let response = reply(
+            Frames::default(),
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"media.floorSubscribe\",\"params\":{\"rate\":2}}\n",
+        )
+        .await;
+        assert_eq!(response.id, Some(proto::Id::Number(4)));
+        let error = response.error.unwrap();
+        assert_eq!(error.code, proto::code::INVALID_PARAMS);
+        assert!(error.message.contains("rate"), "{}", error.message);
+    }
+
     #[tokio::test]
     async fn an_oversized_request_is_rejected_before_it_is_parsed() {
         let request = format!("{}\n", "x".repeat(MAX_REQUEST_BYTES + 1));
@@ -634,6 +667,7 @@ mod tests {
                 height: 1,
                 format: "UYVY",
                 captured_at: UNIX_EPOCH + Duration::from_secs(1),
+                captured_t_ns: 0,
                 data: vec![128, 32, 128, 64],
             },
         );

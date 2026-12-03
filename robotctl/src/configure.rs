@@ -118,9 +118,11 @@ impl Apply {
 fn apply_for(key: &str) -> Option<Apply> {
     let (section, name) = key.split_once('.')?;
     Some(match section {
-        "media" | "duck_detector" | "person_detector" => Apply::Restart("mediad"),
+        "media" | "duck_detector" | "person_detector" | "floor_seg" => Apply::Restart("mediad"),
         // `mapd` reads `[map]` once, at startup; restarting it saves the map on the way down.
         "map" => Apply::Restart("mapd"),
+        // `navd` reads `[nav]` once, when it starts.
+        "nav" => Apply::Restart("navd"),
         // `updaterd` reads the board before every check, for the hardware revision a release is
         // checked against (`robotd_params::board::Board::declared`). Nothing else reads it yet.
         "board" => Apply::Live("updaterd"),

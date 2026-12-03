@@ -77,5 +77,10 @@ pub mod frame;
 /// and tested anywhere; the subscription that feeds it frames is gated with [`pipeline`].
 pub mod laser;
 
+/// Navette's floor segmentation: the walkable floor, for the console's overlay and for `navd`. The
+/// projection arithmetic and the subscription are portable; the model's thread is gated with
+/// [`pipeline`].
+pub mod floor;
+
 /// Finding the purple ball for `robotd`'s autonomous soccer — the laser detector's sibling.
 pub mod ball;

@@ -591,6 +591,21 @@ fn main() -> ExitCode {
             })
             .collect();
 
+        // **The floor model**, from `[floor_seg]`: one thread for the daemon's life while it is
+        // enabled, its looks on `laser_hub.floor` — every console's `media.floor`, and every
+        // `media.floorSubscribe` on the frame socket (`navd`). Never fatal, as the detectors are
+        // not: a missing model is a warning and a reason a subscriber is told.
+        mediad::floor::start(
+            &params.floor_seg,
+            frames.clone(),
+            std::sync::Arc::clone(&laser_hub),
+            if args.flip_in_pipeline {
+                uyvy::Turn::None
+            } else {
+                turn
+            },
+        );
+
         // What every peer is told about the picture. The geometry is the *encoded* frame — the
         // pipeline does not rotate, so it is the capture geometry — and the rotation is the mount.
         // The camera's geometry, for a consumer that has to turn pixels into directions. Read
@@ -785,6 +800,30 @@ fn main() -> ExitCode {
                             Ok(seen) => {
                                 if to_peer
                                     .send(mediad::detect::objects_notification(&seen))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+
+            // The floor, at the model's rate while `[floor_seg]` is on. Sent to every console: the
+            // page decides whether to draw it, and a mask is a few kB of runs.
+            {
+                let mut floor = laser_hub.floor.subscribe();
+                let to_peer = channel.outbound.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match floor.recv().await {
+                            Ok(seen) => {
+                                if to_peer
+                                    .send(mediad::floor::overlay_notification(&seen))
                                     .await
                                     .is_err()
                                 {

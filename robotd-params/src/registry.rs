@@ -452,6 +452,32 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalFloat,
         "Confidence a detection needs; unset = the model's own",
     ),
+    // ── [floor_seg] ───────────────────────────────────────────────────────────
+    feature(
+        "floor_seg.enabled",
+        Kind::Bool,
+        "Find the walkable floor all the time, for the console's overlay and navd (mediad; needs a restart)",
+    ),
+    entry(
+        "floor_seg.model",
+        Kind::OptionalPath,
+        "Floor model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
+    ),
+    entry(
+        "floor_seg.hz",
+        Kind::OptionalFloat,
+        "Looks per second; unset = 5",
+    ),
+    entry(
+        "floor_seg.floor_threshold",
+        Kind::OptionalFloat,
+        "Floor probability a pixel needs; unset = 0.7",
+    ),
+    entry(
+        "floor_seg.under_threshold",
+        Kind::OptionalFloat,
+        "Above this 'something low overhead' probability floor is not walkable; unset = 0.5",
+    ),
     // ── [chorale] ────────────────────────────────────────────────────────────
     feature(
         "chorale.accept",
@@ -997,6 +1023,73 @@ pub const REGISTRY: &[Entry] = &[
         "map.tof_latency_ms",
         Kind::Float,
         "How long before its stamp a depth frame was captured, ms — wrong smears walls",
+    ),
+    // ── [nav] ────────────────────────────────────────────────────────────────
+    entry(
+        "nav.mode",
+        Kind::Choice(crate::NAV_START_MODE_LABELS),
+        "What navd does when it starts: off, watch (plan, never move) or explore",
+    ),
+    entry(
+        "nav.floor_hz",
+        Kind::OptionalFloat,
+        "Floor looks per second navd asks of mediad; unset = [floor_seg] hz",
+    ),
+    entry(
+        "nav.v_max",
+        Kind::Float,
+        "Fastest forward speed navd sends, m/s",
+    ),
+    entry("nav.w_max", Kind::Float, "Fastest turn navd sends, rad/s"),
+    entry(
+        "nav.radius_m",
+        Kind::Float,
+        "Circle around the camera's foot that contains the duck, m",
+    ),
+    entry(
+        "nav.margin_m",
+        Kind::Float,
+        "Clearance navd keeps beyond the duck's circle, m",
+    ),
+    entry(
+        "nav.decel",
+        Kind::Float,
+        "How hard the gait brakes from a stop, m/s²",
+    ),
+    entry(
+        "nav.lag_s",
+        Kind::Float,
+        "From a stop command to the gait braking, s",
+    ),
+    entry(
+        "nav.stale_s",
+        Kind::Float,
+        "A command older than this since its frame is not sent, s",
+    ),
+    entry(
+        "nav.blind_m",
+        Kind::Float,
+        "Radius around the duck the camera cannot see, m",
+    ),
+    entry(
+        "nav.max_range_m",
+        Kind::Float,
+        "Floor farther than this is not used, m",
+    ),
+    entry(
+        "nav.map_size_m",
+        Kind::Float,
+        "Side of navd's square map, m",
+    ),
+    entry(
+        "nav.cmd_hz",
+        Kind::Float,
+        "robot.move messages per second while navd drives",
+    ),
+    entry(
+        "nav.max_head_yaw_deg",
+        Kind::Float,
+        "Head turned further off the trunk than this, navd does not drive, degrees",
     ),
     // ── [audio] ──────────────────────────────────────────────────────────────
     feature(
@@ -1785,6 +1878,7 @@ mod tests {
                 "safety.limp_fall",
                 "duck_detector.enabled",
                 "person_detector.enabled",
+                "floor_seg.enabled",
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",

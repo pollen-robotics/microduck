@@ -54,7 +54,10 @@ impl TryFrom<proto::Service> for Upstream {
             // Not sockets `btd` holds. Unreachable in practice, because `permits` refuses every
             // call these answer — and an error rather than a panic so that staying true is not
             // something this file has to be careful about.
-            proto::Service::Pad | proto::Service::Tof | proto::Service::Map => Err(()),
+            proto::Service::Pad
+            | proto::Service::Tof
+            | proto::Service::Map
+            | proto::Service::Nav => Err(()),
         }
     }
 }
@@ -575,6 +578,9 @@ fn permits(call: &proto::Call) -> bool {
         // which is minutes through a 20-byte pipe. A phone asking where its duck is will be a
         // reason to forward `map.status` — not yet one anybody has.
         MapStatus | MapStream | MapGrid(_) | MapWipe => false,
+        // Navigation is `navd`'s, refused for the same reasons: the grid does not fit the pipe,
+        // and clicking a goal wants the map a console draws.
+        NavStatus | NavStream | NavGrid | NavGoal(_) | NavMode(_) => false,
     }
 }
 

@@ -242,6 +242,9 @@ fn permits(call: &proto::Call) -> bool {
         // The map and the pose in it: what a remote viewer draws the duck on. A wipe is the
         // owner's to ask for, from wherever they drive the robot.
         MapStatus | MapStream | MapGrid(_) | MapWipe => true,
+        // Navigation, for the same viewer: watch its map, click a goal, switch it on or off. It
+        // moves the robot no more than `robot.move`, which this transport already carries.
+        NavStatus | NavStream | NavGrid | NavGoal(_) | NavMode(_) => true,
 
         // Writing a tag needs a person at the robot's head to touch one, and BLE is the transport
         // that is in the room by construction; `btd` carries it. Nothing remote wants it yet.
@@ -542,6 +545,9 @@ mod tests {
                     | proto::Call::PadInput
                     | proto::Call::MapStream
                     | proto::Call::MapGrid(_)
+                    | proto::Call::NavStream
+                    | proto::Call::NavGrid
+                    | proto::Call::NavGoal(_)
             );
             if wanted {
                 assert!(

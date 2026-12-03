@@ -22,6 +22,7 @@
 //! failure mode this crate is most exposed to.
 
 pub mod bench;
+pub mod floor;
 pub mod onnx;
 pub mod rknn;
 

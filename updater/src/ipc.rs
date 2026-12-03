@@ -992,6 +992,19 @@ impl Server {
                 ),
             ),
 
+            // And for navigation: `navd` owns it.
+            Call::NavStatus
+            | Call::NavStream
+            | Call::NavGrid
+            | Call::NavGoal(_)
+            | Call::NavMode(_) => Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    "nav.* is served by navd, on /run/navd/nav.sock",
+                ),
+            ),
+
             // Same story one namespace over: `tofd` owns the sensor and answers for it.
             Call::TofStream | Call::HeadImuStream => Response::err(
                 Some(id),

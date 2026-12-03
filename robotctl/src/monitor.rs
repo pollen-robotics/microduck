@@ -28,10 +28,10 @@ use ratatui::layout::{Alignment, Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Cell, Paragraph, RenderDirection, Row, Sparkline, Table, TableState,
+    Block, Cell, Paragraph, RenderDirection, Row, Sparkline, Table, TableState, Wrap,
 };
 
-use crate::{Client, Failure, camera, duck, exit, frame, imu_view, path_map};
+use crate::{Client, Failure, camera, duck, exit, frame, imu_view, nav, path_map};
 
 /// Tracking error at the edge of a deviation bar, radians.
 ///
@@ -313,9 +313,26 @@ enum Update {
     MapGrid(Box<proto::MapGridResult>),
     /// `mapd` is not answering. Not fatal: mapping is optional, and off by default.
     MapLost(String),
+    /// `navd`'s status: its mode, state, pose, command, the floor it sees and its newest scan.
+    Nav(Box<proto::NavStatusResult>),
+    /// `navd`'s map, with its frontier, plan and goal.
+    NavGrid(Box<proto::NavGridResult>),
+    /// `navd` is not answering. Not fatal: it runs only on a Navette build, as `mapd` is optional.
+    NavLost(String),
     /// The connected pad's battery, as `padd` last read it, or `None` when there is no fresh
     /// reading — no pad, a pad that is not a Nintendo one, or a `padd` that stopped asking.
     PadBattery(Option<proto::pad_battery::Reading>),
+}
+
+/// Where each daemon the monitor reads from listens.
+#[derive(Clone, Copy)]
+pub struct Sockets<'a> {
+    pub robot: &'a Path,
+    pub pad: &'a Path,
+    pub tof: &'a Path,
+    pub media: &'a Path,
+    pub map: &'a Path,
+    pub nav: &'a Path,
 }
 
 /// Subscribe to `robot.state` and render it until interrupted.
@@ -323,15 +340,15 @@ enum Update {
 /// Never returns `Ok` on its own: `q`/`Ctrl-C` is the exit in the live view, Ctrl-C alone in
 /// the piped one. A closed socket is an error either way — that is what `robotd` restarting
 /// mid-update looks like, and it is worth seeing rather than hanging through.
-pub fn run(
-    robot_socket: &Path,
-    pad_socket: &Path,
-    tof_socket: &Path,
-    media_socket: &Path,
-    map_socket: &Path,
-    hz: u32,
-    json: bool,
-) -> Result<(), Failure> {
+pub fn run(sockets: &Sockets<'_>, hz: u32, json: bool) -> Result<(), Failure> {
+    let Sockets {
+        robot: robot_socket,
+        pad: pad_socket,
+        tof: tof_socket,
+        media: media_socket,
+        map: map_socket,
+        nav: nav_socket,
+    } = *sockets;
     let subscribe = || {
         proto::Request::call(
             proto::Id::Number(SUBSCRIBE_ID),
@@ -372,6 +389,7 @@ pub fn run(
     let tx_for_tof = tx.clone();
     let health_tx = tx.clone();
     let map_tx = tx.clone();
+    let nav_tx = tx.clone();
     let battery_tx = tx.clone();
     let pad_socket = pad_socket.to_path_buf();
 
@@ -415,6 +433,11 @@ pub fn run(
     // A fifth: `mapd`, polled like the health. Its absence draws the odometry track instead.
     let map_socket = map_socket.to_path_buf();
     thread::spawn(move || poll_map(&map_socket, &map_tx));
+
+    // A sixth: `navd`, the other navigation stack, polled the same way. `n` puts its map in the
+    // map panel; it is there on its own when `mapd` has none.
+    let nav_socket = nav_socket.to_path_buf();
+    thread::spawn(move || poll_nav(&nav_socket, &nav_tx));
 
     // The camera has no reader thread yet, and deliberately: `media.frame` is a *request*, and one
     // is only made while the block is open. `live` owns the toggle, so it owns the thread.
@@ -772,6 +795,62 @@ fn ask_map(socket: &Path, tx: &mpsc::Sender<Update>) -> Result<(), String> {
     }
 }
 
+/// How often `navd` is asked what it is doing, and how often its grid is fetched while it maps.
+/// The grid changes every look while navigation runs, so it is fetched on a clock rather than on
+/// a version; while navigation is off it is asked for rarely, since nothing grows it.
+const NAV_POLL: Duration = Duration::from_millis(500);
+const NAV_GRID_REFRESH: Duration = Duration::from_secs(1);
+const NAV_GRID_IDLE_REFRESH: Duration = Duration::from_secs(10);
+
+fn poll_nav(socket: &Path, tx: &mpsc::Sender<Update>) {
+    loop {
+        if let Err(why) = ask_nav(socket, tx)
+            && tx.send(Update::NavLost(why)).is_err()
+        {
+            return; // the UI is gone
+        }
+        thread::sleep(PAD_RETRY);
+    }
+}
+
+/// One connection to `navd`, polled until something ends it.
+fn ask_nav(socket: &Path, tx: &mpsc::Sender<Update>) -> Result<(), String> {
+    let mut client = Client::connect_to("navd", socket).map_err(|e| e.message)?;
+    let mut fetched_at: Option<Instant> = None;
+    loop {
+        let status: proto::NavStatusResult = client
+            .call(&proto::Call::NavStatus)
+            .map_err(|e| e.message)
+            .and_then(|r| {
+                r.result_as()
+                    .map_err(|e| format!("navd answered unreadably: {e}"))
+            })?;
+        let every = if status.mode == proto::NavMode::Off {
+            NAV_GRID_IDLE_REFRESH
+        } else {
+            NAV_GRID_REFRESH
+        };
+        let stale = fetched_at.is_none_or(|t| t.elapsed() >= every);
+        if tx.send(Update::Nav(Box::new(status))).is_err() {
+            return Ok(()); // the UI is gone
+        }
+        if stale {
+            let grid: proto::NavGridResult = client
+                .call(&proto::Call::NavGrid)
+                .map_err(|e| e.message)
+                .and_then(|r| {
+                    r.result_as()
+                        .map_err(|e| format!("navd answered unreadably: {e}"))
+                })?;
+            fetched_at = Some(Instant::now());
+            if tx.send(Update::NavGrid(Box::new(grid))).is_err() {
+                return Ok(());
+            }
+        }
+        thread::sleep(NAV_POLL);
+    }
+}
+
 fn poll_health(socket: &Path, tx: &mpsc::Sender<Update>) {
     loop {
         if let Err(why) = ask_health(socket, tx)
@@ -1101,6 +1180,11 @@ fn live(
                     // The map (or the odometry path) over the whole terminal, and back.
                     KeyCode::Char('m') => {
                         view.fullscreen_map = !view.fullscreen_map;
+                        fresh = true;
+                    }
+                    // Which navigation stack the map panel shows: `mapd`'s or `navd`'s.
+                    KeyCode::Char('n') => {
+                        view.show_nav = !view.show_nav;
                         fresh = true;
                     }
                     KeyCode::Char('[') | KeyCode::Left => {
@@ -1555,6 +1639,13 @@ struct View {
     /// differs from the map's after a reboot or a loop closure. Restarted when the robot is lost,
     /// so a relocalization does not draw a line across the room.
     map_track: path_map::PathMap,
+    /// `navd`'s last status and map, and why it is not answering when it is not.
+    nav_status: Option<proto::NavStatusResult>,
+    nav_grid: Option<proto::NavGridResult>,
+    nav_lost: Option<String>,
+    /// The map panel shows `navd`'s map rather than `mapd`'s (`n`). Without it, `navd`'s is shown
+    /// only when `mapd` has none.
+    show_nav: bool,
 }
 
 impl View {
@@ -1592,6 +1683,10 @@ impl View {
             map_grid: None,
             map_lost: None,
             map_track: path_map::PathMap::new(),
+            nav_status: None,
+            nav_grid: None,
+            nav_lost: None,
+            show_nav: false,
         }
     }
 
@@ -1723,6 +1818,22 @@ impl View {
                 // restarting under an update does not unmap the house.
                 self.map_lost = Some(why);
                 self.map_status = None;
+                Ok(self.show_duck || self.fullscreen_map)
+            }
+            Update::Nav(status) => {
+                self.nav_status = Some(*status);
+                self.nav_lost = None;
+                Ok(self.show_duck || self.fullscreen_map)
+            }
+            Update::NavGrid(grid) => {
+                self.nav_grid = Some(*grid).filter(|g| g.width > 0);
+                Ok(self.show_duck || self.fullscreen_map)
+            }
+            Update::NavLost(why) => {
+                // The map is kept, as `mapd`'s is; the status goes, because a mode and a command
+                // from a daemon that is not there are not what the robot is doing.
+                self.nav_lost = Some(why);
+                self.nav_status = None;
                 Ok(self.show_duck || self.fullscreen_map)
             }
             Update::HealthLost(why) => {
@@ -1978,11 +2089,18 @@ impl View {
     /// The map when `mapd` has one, otherwise the odometry track: boot-forward is up, the
     /// origin is `+`, the robot is `●` with a heading ray. See [`path_map`].
     fn render_path(&self, frame: &mut ratatui::Frame, area: ratatui::layout::Rect) {
-        let hint = if self.fullscreen_map {
-            " m back "
-        } else {
-            " m fills the screen "
-        };
+        if self.nav_shown() {
+            self.render_nav(frame, area);
+            return;
+        }
+        let hint = format!(
+            " {} · n navd ",
+            if self.fullscreen_map {
+                "m back"
+            } else {
+                "m fills the screen"
+            }
+        );
         if let Some(grid) = &self.map_grid {
             let block = Block::bordered()
                 .title(format!(" map · {} ", self.map_caption()))
@@ -2013,6 +2131,118 @@ impl View {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         self.path.draw(inner, frame.buffer_mut());
+    }
+
+    /// Whether the map panel shows `navd`'s map: asked for with `n`, or the only map there is.
+    fn nav_shown(&self) -> bool {
+        self.show_nav || (self.map_grid.is_none() && self.nav_grid.is_some())
+    }
+
+    /// `navd`'s map — grid, frontier, plan, goal, the newest scan around the robot — with its
+    /// status on the panel's last row.
+    fn render_nav(&self, frame: &mut ratatui::Frame, area: ratatui::layout::Rect) {
+        let hint = format!(
+            " {} · n mapd ",
+            if self.fullscreen_map {
+                "m back"
+            } else {
+                "m fills the screen"
+            }
+        );
+        let mut block = Block::bordered()
+            .title(format!(" navd · {} ", self.nav_caption()))
+            .title_bottom(Line::from(hint).dim().left_aligned());
+        if let Some(grid) = &self.nav_grid {
+            block = block.title_bottom(
+                Line::from(format!(
+                    " {:.1} × {:.1} m ",
+                    f64::from(grid.width) * grid.res_m,
+                    f64::from(grid.height) * grid.res_m
+                ))
+                .dim()
+                .right_aligned(),
+            );
+        }
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        // The status line takes the last row when there is room for a map above it too.
+        let (map, line) = if inner.height >= 5 {
+            let [map, line] =
+                Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).areas::<2>(inner);
+            (map, Some(line))
+        } else {
+            (inner, None)
+        };
+        match &self.nav_grid {
+            Some(grid) => {
+                let (pose, scan) = self
+                    .nav_status
+                    .as_ref()
+                    .map_or((None, &[][..]), |s| (s.pose, &s.scan[..]));
+                path_map::draw_nav(grid, pose, scan, map, frame.buffer_mut());
+            }
+            None => {
+                let what = match &self.nav_lost {
+                    Some(why) => format!("no navd: {why}"),
+                    None => "nothing mapped yet".to_owned(),
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(what).dim()).wrap(Wrap { trim: true }),
+                    map,
+                );
+            }
+        }
+        if let (Some(line), Some(text)) = (line, self.nav_line()) {
+            frame.render_widget(Paragraph::new(text), line);
+        }
+    }
+
+    /// `navd`'s mode and behaviour state, for the panel's title.
+    fn nav_caption(&self) -> String {
+        match &self.nav_status {
+            Some(s) if s.state.is_empty() => nav::mode_name(s.mode).to_owned(),
+            Some(s) => format!("{} · {}", nav::mode_name(s.mode), s.state),
+            None if self.nav_lost.is_some() => "not running".to_owned(),
+            None => "navd…".to_owned(),
+        }
+    }
+
+    /// One row of what navigation is doing: the command (what it *would* send, while watching),
+    /// the goal's state, the floor's rate and age, and — loudest — why it is not navigating.
+    fn nav_line(&self) -> Option<Line<'static>> {
+        let s = self.nav_status.as_ref()?;
+        let mut spans = Vec::new();
+        let (label, [v, w]) = if s.mode == proto::NavMode::Watch {
+            ("would ", s.request)
+        } else {
+            ("", s.command)
+        };
+        spans.push(Span::raw(format!(" {label}v {v:+.2} w {w:+.2}")));
+        if s.goal.is_some() || !s.goal_state.is_empty() {
+            let goal = if s.goal_state.is_empty() {
+                "set"
+            } else {
+                &s.goal_state
+            };
+            spans.push(Span::raw(format!(" · goal {goal}")).fg(Color::Rgb(255, 150, 30)));
+        }
+        let age = s
+            .floor_age_ms
+            .map_or_else(|| "none".to_owned(), |ms| format!("{ms} ms"));
+        spans.push(Span::raw(format!(" · floor {:.1} Hz {age}", s.floor_hz)).dim());
+        if s.finished {
+            spans.push(Span::raw(" · explored").fg(Color::Green));
+        }
+        if s.blind_stop {
+            spans.push(Span::raw(" · blind stop").fg(Color::Yellow));
+        }
+        if let Some(why) = &s.why {
+            spans.push(Span::styled(
+                format!(" · {why}"),
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+        }
+        Some(Line::from(spans))
     }
 
     /// What the map is doing, in a few words for the panel's title.
@@ -3935,6 +4165,53 @@ mod tests {
         );
         view.scroll_by(scroll as isize);
         render_to(&mut view, width, height)
+    }
+
+    /// With no `mapd` map, `navd`'s fills the map panel on its own, with its status on the last
+    /// row and `why` on it; `n` goes back to `mapd`'s, which says quietly that there is none.
+    #[test]
+    fn the_map_panel_shows_navd_when_it_is_the_only_map() {
+        let mut view = View::new(20, None);
+        view.fullscreen_map = true;
+        let status = proto::NavStatusResult {
+            mode: proto::NavMode::Watch,
+            state: "explore".into(),
+            request: [0.12, -0.4],
+            floor_hz: 4.5,
+            floor_age_ms: Some(90),
+            pose: Some(proto::NavPose::default()),
+            why: Some("the robot is not walking".into()),
+            ..Default::default()
+        };
+        assert!(view.absorb(Update::Nav(Box::new(status))).is_ok());
+        assert!(
+            view.absorb(Update::NavGrid(Box::new(proto::NavGridResult {
+                res_m: 0.1,
+                origin: [-1.0, -1.0],
+                width: 20,
+                height: 20,
+                cells: ".".repeat(400),
+                ..Default::default()
+            })))
+            .is_ok()
+        );
+        let screen = render_to(&mut view, 100, 30);
+        assert!(screen.contains("navd · watch · explore"), "{screen}");
+        assert!(screen.contains("would v +0.12 w -0.40"), "{screen}");
+        assert!(screen.contains("floor 4.5 Hz 90 ms"), "{screen}");
+        assert!(screen.contains("the robot is not walking"), "{screen}");
+
+        // Asked for explicitly with no navd at all: said in a word, not an error.
+        let mut view = View::new(20, None);
+        view.fullscreen_map = true;
+        view.show_nav = true;
+        assert!(
+            view.absorb(Update::NavLost("connection refused".into()))
+                .is_ok()
+        );
+        let screen = render_to(&mut view, 100, 30);
+        assert!(screen.contains("navd · not running"), "{screen}");
+        assert!(screen.contains("no navd: connection refused"), "{screen}");
     }
 
     fn render_to(view: &mut View, width: u16, height: u16) -> String {

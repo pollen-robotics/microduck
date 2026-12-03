@@ -1,0 +1,54 @@
+# Navigation on the floor the camera sees: Navette on mediad's floor segmentation
+# (docs/design/navd-design.md).
+#
+# A client of robotd and mediad like any other, and its own process for the reason mapd is: a
+# planner bug or a slow plan must never reach the control loop. It drives only through an ordinary
+# robot.move, which robotd's deadman stops within half a second of this process dying. Nothing
+# depends on this unit; the robot walks without it.
+[Unit]
+Description=Robot floor navigation (Navette)
+Documentation=file:///opt/robot/daemon/current/docs/architecture.md
+After=local-fs.target
+# No ordering on robotd or mediad: both feeds reconnect on their own, which is also what carries
+# navigation through an update restarting them.
+
+[Service]
+Type=exec
+ExecStart=/opt/robot/daemon/current/bin/navd
+User=navd
+Group=navd
+# robot — to subscribe to robot.state and the floor, to send robot.move, and to hand the nav
+# socket to the same group
+SupplementaryGroups=robot
+Restart=always
+RestartSec=5s
+# Background work: a plan is milliseconds of one core a few times a second, and it must lose
+# every argument about the CPU to the control loop.
+Nice=10
+RuntimeDirectory=navd
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+
+Environment=RUST_LOG=info
+StandardOutput=journal
+StandardError=journal
+# Long enough to send the legs a stop on the way out.
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target

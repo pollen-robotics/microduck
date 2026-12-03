@@ -1,0 +1,786 @@
+//! Navette's floor segmentation on the camera: which pixels of the picture are floor the duck can
+//! walk on.
+//!
+//! One model, one thread, for the life of the daemon while `[floor_seg] enabled` is on — the overlay
+//! detectors' rule ([`crate::detect::spawn_first`]), and for their reasons: a look is 38 ms of NPU
+//! (fp16 `.rknn`) or ~87 ms of CPU (`.onnx`), blocking work that has no business on the runtime
+//! serving WebRTC, and paced at `[floor_seg] hz` because a board run flat out throttles. Each look
+//! is published once, on [`crate::laser::Hub::floor`], and read two ways:
+//!
+//! - **every console** gets it as `media.floor` ([`overlay_notification`]), the mask runs-encoded
+//!   — a few runs a row, ~1–3 kB at 5 Hz — for the page to draw or not;
+//! - **a local subscriber** — `navd` — asks `media.floorSubscribe` on `mediad`'s socket and gets
+//!   one `media.floorSeen` per look ([`serve`]) with what it needs to project the mask onto the
+//!   floor: the capture's `CLOCK_MONOTONIC` time and the camera's intrinsics in mask pixels
+//!   ([`mask_intrinsics`]). Each subscriber may ask for fewer looks than the model makes, never
+//!   more: there is one model, and the subscriber shares it.
+//!
+//! The model is not loaded per subscriber, unlike `media.detect`'s: the console wants the overlay
+//! whether or not `navd` runs, and a second copy of the model for a second reader would be a second
+//! 38 ms of NPU for the same answer.
+//!
+//! What the model is, its input and its decode are `duck_detect::floor`'s;
+//! `docs/project/floor-seg-npu.md` has the numbers on a DVT.
+
+use anyhow::Result;
+use duck_ipc_proto as proto;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use uyvy::Turn;
+
+use crate::laser::{Geometry, Hub};
+
+/// The camera's intrinsics in a floor mask's own pixels.
+///
+/// `geometry` is the delivered frame's (`width × height`, as the camera took it) with the turn that
+/// makes it upright; the mask covers the whole *upright* picture, stretched to `mask_w × mask_h`.
+/// So: turn the intrinsics upright — a quarter turn swaps the axes, and every turn but none moves
+/// the principal point and changes the signs of the tangential terms — then scale each axis on its
+/// own, pixel centres to pixel centres (the stretch samples symmetrically inside each mask pixel's
+/// footprint, so mask pixel `m` is centred on upright `(m + ½) / s − ½`).
+pub fn mask_intrinsics(
+    geometry: &Geometry,
+    width: usize,
+    height: usize,
+    mask_w: usize,
+    mask_h: usize,
+) -> proto::FloorIntrinsics {
+    let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
+    let Geometry {
+        fx,
+        fy,
+        cx,
+        cy,
+        ref distortion,
+        turn,
+    } = *geometry;
+    // Upright pixel from delivered pixel, as `Geometry::upright_px` has it, applied to the
+    // principal point; the focal lengths follow their axes. The tangential terms are the only part
+    // of OpenCV's model that is not symmetric under a rotation of the normalised plane: with
+    // upright `(x', y')` the rotated `(x, y)`, the model keeps its form with `(p1, p2)` rotated
+    // the opposite way. Radial terms depend on `r` alone and are unchanged.
+    let mut distortion = distortion.clone();
+    let (p1, p2) = match distortion.as_slice() {
+        [_, _, p1, p2, ..] => (*p1, *p2),
+        _ => (0.0, 0.0),
+    };
+    let (ufx, ufy, ucx, ucy, (up1, up2)) = match turn {
+        Turn::None => (fx, fy, cx, cy, (p1, p2)),
+        Turn::Right => (fy, fx, h - cy, cx, (p2, -p1)),
+        Turn::Half => (fx, fy, w - cx, h - cy, (-p1, -p2)),
+        Turn::Left => (fy, fx, cy, w - cx, (-p2, p1)),
+    };
+    if distortion.len() >= 4 {
+        distortion[2] = up1;
+        distortion[3] = up2;
+    }
+    let (upright_w, upright_h) = turn.upright(width, height);
+    let sx = mask_w as f64 / upright_w.max(1) as f64;
+    let sy = mask_h as f64 / upright_h.max(1) as f64;
+    proto::FloorIntrinsics {
+        fx: ufx * sx,
+        fy: ufy * sy,
+        cx: (ucx + 0.5) * sx - 0.5,
+        cy: (ucy + 0.5) * sy - 0.5,
+        distortion,
+    }
+}
+
+/// One look as the console reads it: `media.floor`, [`proto::FloorOverlay`].
+pub fn overlay_notification(seen: &proto::FloorSeen) -> String {
+    // Serialised from a borrowed copy of the overlay's fields, so the runs are not cloned once per
+    // console.
+    #[derive(serde::Serialize)]
+    struct Overlay<'a> {
+        width: u32,
+        height: u32,
+        runs: &'a [u32],
+        walkable: f32,
+        took_ms: f64,
+    }
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": proto::method::MEDIA_FLOOR,
+        "params": Overlay {
+            width: seen.width,
+            height: seen.height,
+            runs: &seen.runs,
+            walkable: seen.walkable,
+            took_ms: seen.took_ms,
+        },
+    })
+    .to_string()
+}
+
+/// One look as a subscriber reads it: `media.floorSeen`, [`proto::FloorSeen`].
+pub fn seen_notification(seen: &proto::FloorSeen) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": proto::method::MEDIA_FLOOR_SEEN,
+        "params": seen,
+    })
+    .to_string()
+}
+
+/// Which looks a subscriber gets: every one at the model's rate, or one every `1 / hz` for a
+/// subscriber that asked for fewer.
+///
+/// Paced on the looks' own capture times rather than on when they arrive, and with half a model
+/// period of slack: looks at 5 Hz are 200 ms apart give or take the capture's jitter, and a
+/// subscriber asking for 5 Hz who got 2.5 because one gap came out at 199 ms would be a bug.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    min_gap_ns: u64,
+    last: Option<u64>,
+}
+
+impl Pace {
+    /// The pace for a subscriber asking `asked` of a model running at `rate`, and the rate it will
+    /// actually get.
+    fn new(asked: Option<f64>, rate: f64) -> (Self, f64) {
+        let rate = rate.max(0.1);
+        let hz = asked.map_or(rate, |asked| asked.min(rate));
+        let gap = (1.0 / hz - 0.5 / rate).max(0.0);
+        (
+            Self {
+                min_gap_ns: (gap * 1e9) as u64,
+                last: None,
+            },
+            hz,
+        )
+    }
+
+    fn admit(&mut self, t_ns: u64) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| t_ns.saturating_sub(last) >= self.min_gap_ns);
+        if due {
+            self.last = Some(t_ns);
+        }
+        due
+    }
+}
+
+async fn respond<W: AsyncWrite + Unpin>(write: &mut W, response: proto::Response) -> Result<()> {
+    let mut line = serde_json::to_vec(&response)?;
+    line.push(b'\n');
+    write.write_all(&line).await?;
+    write.flush().await?;
+    Ok(())
+}
+
+/// The local subscription `media.floorSubscribe`: answer `null`, then one `media.floorSeen` per
+/// look — or per `1 / hz` — until the subscriber hangs up.
+///
+/// Refused with the reason when the model is not running (`[floor_seg]` off, or no model would
+/// load), so `navd` can say *why* it has no floor rather than waiting for looks that never come;
+/// and refused for an `hz` that is not a positive number. A subscriber asking more than the model
+/// makes gets the model's rate, logged.
+///
+/// Subscribed to the looks *before* the answer is written, so the first look after `null` is never
+/// missed. A subscriber slower than the model loses the oldest looks, not the newest
+/// (`broadcast`'s lag): a floor from a second ago is worth less than the current one.
+pub async fn serve<R, W>(
+    mut reader: R,
+    mut write: W,
+    id: Option<proto::Id>,
+    params: proto::FloorSubscribeParams,
+    hub: &Hub,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let rate = match hub.floor_running.get() {
+        Some(Ok(rate)) => *rate,
+        Some(Err(why)) => {
+            let message = format!("the floor model is not running: {why}");
+            respond(
+                &mut write,
+                proto::Response::err(id, proto::Error::new(proto::code::INTERNAL_ERROR, message)),
+            )
+            .await?;
+            return Ok(());
+        }
+        None => {
+            respond(
+                &mut write,
+                proto::Response::err(
+                    id,
+                    proto::Error::new(
+                        proto::code::INTERNAL_ERROR,
+                        "the floor model has not started yet — mediad is still starting",
+                    ),
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    if let Some(hz) = params.hz
+        && !(hz.is_finite() && hz > 0.0)
+    {
+        respond(
+            &mut write,
+            proto::Response::err(
+                id,
+                proto::Error::new(
+                    proto::code::INVALID_PARAMS,
+                    format!("hz must be a positive number of looks per second, got {hz}"),
+                ),
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+    let (mut pace, hz) = Pace::new(params.hz, rate);
+    if params.hz.is_some_and(|asked| asked > rate) {
+        tracing::info!(
+            asked = params.hz,
+            rate,
+            "floor: a subscriber asked for more looks than the model makes; it gets the model's"
+        );
+    }
+    let mut looks = hub.floor.subscribe();
+    respond(&mut write, proto::Response::ok(id, &())).await?;
+    tracing::info!(hz, "floor: subscribed");
+
+    let mut scratch = [0u8; 256];
+    loop {
+        tokio::select! {
+            look = looks.recv() => match look {
+                Ok(seen) => {
+                    if !pace.admit(seen.t_ns) {
+                        continue;
+                    }
+                    let mut line = seen_notification(&seen);
+                    line.push('\n');
+                    write.write_all(line.as_bytes()).await?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            // Anything the subscriber sends is ignored; end of stream is it hanging up.
+            read = reader.read(&mut scratch) => {
+                if read? == 0 {
+                    tracing::info!("floor: subscriber gone");
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Start the floor model when `[floor_seg]` asks for it, and say on the hub whether it runs.
+///
+/// Never fails: a model that was asked for and will not load is a warning, and the rest of
+/// `mediad` carries on without it — the detectors' rule. `turn` is the sampler's: none when the
+/// pipeline already flipped the frames.
+#[cfg(any(target_os = "linux", feature = "gstreamer"))]
+pub fn start(
+    params: &robotd_params::FloorSegParams,
+    frames: crate::pipeline::Frames,
+    hub: std::sync::Arc<Hub>,
+    turn: Turn,
+) {
+    let models = params.models();
+    if models.is_empty() {
+        tracing::info!("floor segmentation off ([floor_seg] enabled = false, or no model)");
+        let _ = hub
+            .floor_running
+            .set(Err("[floor_seg] enabled = false on this robot".to_owned()));
+        return;
+    }
+    let hz = params.hz().max(0.1);
+    let mut refused = Vec::new();
+    for path in &models {
+        match runtime::Backend::open(path) {
+            Ok(backend) => {
+                let looker = runtime::Looker {
+                    backend,
+                    frames,
+                    hub: std::sync::Arc::clone(&hub),
+                    turn,
+                    hz,
+                    floor_threshold: params.floor_threshold(),
+                    under_threshold: params.under_threshold(),
+                };
+                match looker.spawn() {
+                    Ok(()) => {
+                        let _ = hub.floor_running.set(Ok(hz));
+                    }
+                    Err(error) => {
+                        let why = format!("{error:#}");
+                        tracing::warn!(error = %why, "the floor model will not start");
+                        let _ = hub.floor_running.set(Err(why));
+                    }
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    model = %path.display(),
+                    error = %format!("{error:#}"),
+                    "that floor model will not load; trying the next"
+                );
+                refused.push(format!("{}: {error:#}", path.display()));
+            }
+        }
+    }
+    let why = format!(
+        "no floor model would load ({}). The set lives in {}; for the NPU: sudo \
+         /usr/local/sbin/robot-setup-npu",
+        refused.join("; "),
+        robotd_params::FloorSegParams::dir().display()
+    );
+    tracing::warn!(error = %why, "floor segmentation will not start; carrying on without it");
+    let _ = hub.floor_running.set(Err(why));
+}
+
+#[cfg(any(target_os = "linux", feature = "gstreamer"))]
+mod runtime {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+    use duck_detect::floor::{INPUT, MEAN, STD, decode, runs};
+    use duck_ipc_proto as proto;
+    use uyvy::{Turn, stretch_from_uyvy};
+
+    use crate::laser::Hub;
+
+    /// How often to say what the floor model is doing, in looks: ten seconds at 5 Hz. At info, for
+    /// the detectors' reason ([`crate::detect`]'s `REPORT_LOOKS`): "is it alive?" should not need a
+    /// browser.
+    const REPORT_LOOKS: u64 = 50;
+
+    /// ONNX Runtime's threads for the CPU fallback: two, as the detectors' and as Navette on the
+    /// CM4 — the other cores are `robotd`'s and GStreamer's.
+    const CPU_THREADS: usize = 2;
+
+    /// Which runtime is doing the work, by the model's extension, as `floor-bench` opens it.
+    pub(super) enum Backend {
+        Npu(duck_detect::rknn::Model),
+        Cpu(duck_detect::onnx::Model),
+    }
+
+    impl Backend {
+        pub(super) fn open(path: &Path) -> Result<Self> {
+            let backend = match path.extension().and_then(|e| e.to_str()) {
+                // The `.rknn` carries its normalisation (`scripts/floor_seg_to_rknn.py`).
+                Some("rknn") => {
+                    let model = duck_detect::rknn::Model::open(path)?;
+                    tracing::info!(
+                        model = %path.display(),
+                        api = %model.api_version,
+                        driver = %model.driver_version,
+                        "floor model on the npu"
+                    );
+                    Self::Npu(model)
+                }
+                Some("onnx") => {
+                    let model = duck_detect::onnx::Model::open_with(path, CPU_THREADS, MEAN, STD)?;
+                    tracing::info!(
+                        model = %path.display(),
+                        threads = CPU_THREADS,
+                        "floor model on the cpu"
+                    );
+                    Self::Cpu(model)
+                }
+                _ => bail!(
+                    "{}: expected a .rknn (NPU) or a .onnx (CPU)",
+                    path.display()
+                ),
+            };
+            let (height, width, channels) = backend.input();
+            let (want_w, want_h) = INPUT;
+            if (width, height, channels) != (want_w, want_h, 3) {
+                bail!(
+                    "{}: wants {width}×{height}×{channels}, not Navette's floor model's \
+                     {want_w}×{want_h}×3",
+                    path.display()
+                );
+            }
+            Ok(backend)
+        }
+
+        /// `(height, width, channels)`.
+        fn input(&self) -> (usize, usize, usize) {
+            match self {
+                Self::Npu(model) => model.input,
+                Self::Cpu(model) => model.input,
+            }
+        }
+
+        fn infer(&mut self, frame: &[u8], out: &mut Vec<f32>) -> Result<()> {
+            match self {
+                Self::Npu(model) => model.infer(frame, out),
+                Self::Cpu(model) => model.infer(frame, out),
+            }
+        }
+    }
+
+    pub(super) struct Looker {
+        pub backend: Backend,
+        pub frames: crate::pipeline::Frames,
+        pub hub: Arc<Hub>,
+        pub turn: Turn,
+        pub hz: f64,
+        pub floor_threshold: f32,
+        pub under_threshold: f32,
+    }
+
+    impl Looker {
+        pub(super) fn spawn(self) -> Result<()> {
+            std::thread::Builder::new()
+                .name("floor".into())
+                .spawn(move || self.run())
+                .context("cannot start the floor thread")?;
+            Ok(())
+        }
+
+        fn run(mut self) {
+            let (mask_w, mask_h) = INPUT;
+            let pixels = mask_w * mask_h;
+            let period = Duration::from_secs_f64(1.0 / self.hz);
+            let (mut rgb, mut raw, mut mask) = (Vec::new(), Vec::new(), Vec::new());
+            let mut next = Instant::now();
+            let mut last_error: Option<String> = None;
+            // Since the last report, as the detectors count.
+            let (mut ticks, mut looks, mut starved) = (0u64, 0u64, 0u64);
+            let (mut took_ms, mut walkable) = (0.0f64, 0.0f32);
+            tracing::info!(hz = self.hz, "floor segmentation running");
+
+            loop {
+                let now = Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                }
+                // From the deadline, so a slow look eats its own slot — but never queued behind a
+                // stall: a camera that went quiet for a second does not owe five looks.
+                next = (next + period).max(Instant::now());
+
+                ticks += 1;
+                if ticks >= REPORT_LOOKS {
+                    tracing::info!(
+                        looks,
+                        starved,
+                        took_ms = format!("{took_ms:.1}"),
+                        walkable = format!("{walkable:.2}"),
+                        "floor"
+                    );
+                    (ticks, looks, starved) = (0, 0, 0);
+                }
+
+                // The stretch reads the frame where it lies rather than copying 1.8 MiB first;
+                // what leaves the closure is the 184 kB the model reads.
+                let turn = self.turn;
+                let looked = self.frames.inspect_next(|frame| {
+                    if frame.format != crate::pipeline::CAPTURE_FORMAT {
+                        return None;
+                    }
+                    let (w, h) = (frame.width as usize, frame.height as usize);
+                    stretch_from_uyvy(&frame.data, w, h, mask_w, mask_h, turn, &mut rgb);
+                    Some((frame.captured_t_ns, w, h))
+                });
+                let (t_ns, width, height) = match looked {
+                    Some(Some(look)) => look,
+                    Some(None) => {
+                        tracing::warn!(
+                            "the tee is not carrying {} any more; the floor model only knows that \
+                             one",
+                            crate::pipeline::CAPTURE_FORMAT
+                        );
+                        return;
+                    }
+                    None => {
+                        starved += 1;
+                        continue;
+                    }
+                };
+
+                let started = Instant::now();
+                let result = self.backend.infer(&rgb, &mut raw).and_then(|()| {
+                    if raw.len() != 3 * pixels {
+                        bail!(
+                            "expected 3 × {mask_h} × {mask_w} logits, got {} — not the floor + \
+                             under model",
+                            raw.len()
+                        );
+                    }
+                    Ok(decode(
+                        &raw,
+                        pixels,
+                        self.floor_threshold,
+                        self.under_threshold,
+                        &mut mask,
+                        None,
+                    ))
+                });
+                match result {
+                    Ok(fraction) => {
+                        took_ms = started.elapsed().as_secs_f64() * 1e3;
+                        walkable = fraction;
+                        looks += 1;
+                        last_error = None;
+                        let intrinsics = self.hub.geometry.get().map(|geometry| {
+                            super::mask_intrinsics(geometry, width, height, mask_w, mask_h)
+                        });
+                        // Nobody listening is the ordinary state of a robot with no console open
+                        // and no `navd`, and not a reason to stop.
+                        let _ = self.hub.floor.send(Arc::new(proto::FloorSeen {
+                            t_ns,
+                            width: mask_w as u32,
+                            height: mask_h as u32,
+                            runs: runs(&mask),
+                            walkable: fraction,
+                            took_ms,
+                            intrinsics,
+                        }));
+                    }
+                    Err(error) => {
+                        // Once per distinct message, as the detectors log it.
+                        let text = format!("{error:#}");
+                        if last_error.as_deref() != Some(text.as_str()) {
+                            tracing::error!(error = %text, "floor inference failed");
+                            last_error = Some(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    fn geometry(turn: Turn) -> Geometry {
+        Geometry {
+            fx: 900.0,
+            fy: 910.0,
+            cx: 650.0,
+            cy: 350.0,
+            distortion: vec![-0.2, 0.05, 0.002, -0.001, 0.01],
+            turn,
+        }
+    }
+
+    /// The DVT's case by hand: an upright 1280×720 camera, stretched to 320×192.
+    #[test]
+    fn an_upright_camera_scales_each_axis_on_its_own() {
+        let k = mask_intrinsics(&geometry(Turn::None), 1280, 720, 320, 192);
+        let (sx, sy) = (320.0 / 1280.0, 192.0 / 720.0);
+        assert!((k.fx - 900.0 * sx).abs() < 1e-9);
+        assert!((k.fy - 910.0 * sy).abs() < 1e-9);
+        assert!((k.cx - ((650.0 + 0.5) * sx - 0.5)).abs() < 1e-9);
+        assert!((k.cy - ((350.0 + 0.5) * sy - 0.5)).abs() < 1e-9);
+        assert_eq!(k.distortion, geometry(Turn::None).distortion);
+    }
+
+    /// **The test that matters**: a mask pixel unprojected with the mask's intrinsics is the ray
+    /// of the upright pixel it was sampled from — for every mount, distortion included. A wrong
+    /// case here puts `navd`'s floor in the wrong place with no error anywhere.
+    #[test]
+    fn a_mask_pixel_unprojects_to_the_ray_of_the_picture_it_came_from() {
+        let (w, h) = (1280usize, 720usize);
+        let (mw, mh) = (320usize, 192usize);
+        for turn in [Turn::None, Turn::Right, Turn::Half, Turn::Left] {
+            let camera = geometry(turn);
+            let k = mask_intrinsics(&camera, w, h, mw, mh);
+            // The mask's own camera: already upright.
+            let mask_camera = Geometry {
+                fx: k.fx,
+                fy: k.fy,
+                cx: k.cx,
+                cy: k.cy,
+                distortion: k.distortion.clone(),
+                turn: Turn::None,
+            };
+            let (uw, uh) = turn.upright(w, h);
+            if matches!(turn, Turn::Right | Turn::Left) {
+                assert!(
+                    (k.fx - 910.0 * mw as f64 / uw as f64).abs() < 1e-9,
+                    "{turn:?}: a quarter turn swaps the axes"
+                );
+            }
+            for (mu, mv) in [(0.0, 0.0), (37.0, 150.0), (319.0, 191.0), (160.0, 96.0)] {
+                // The upright pixel at this mask pixel's centre.
+                let ux = (mu + 0.5) * uw as f64 / mw as f64 - 0.5;
+                let uy = (mv + 0.5) * uh as f64 / mh as f64 - 0.5;
+                let [ax, ay] = camera.ray_upright(ux, uy, w, h);
+                let [bx, by] = mask_camera.ray(mu, mv);
+                assert!(
+                    (ax - bx).abs() < 1e-6 && (ay - by).abs() < 1e-6,
+                    "{turn:?} ({mu},{mv}): {ax},{ay} vs {bx},{by}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_subscriber_gets_at_most_what_it_asked_for() {
+        const MS: u64 = 1_000_000;
+        // At the model's rate: every look, jitter and all.
+        let (mut pace, hz) = Pace::new(None, 5.0);
+        assert_eq!(hz, 5.0);
+        let at = [0, 199, 401, 598, 800];
+        assert!(at.iter().all(|t| pace.admit(t * MS)));
+        // Half of it: every other look.
+        let (mut pace, hz) = Pace::new(Some(2.5), 5.0);
+        assert_eq!(hz, 2.5);
+        let got: Vec<bool> = at.iter().map(|t| pace.admit(t * MS)).collect();
+        assert_eq!(got, [true, false, true, false, true]);
+        // More than the model makes: the model's rate.
+        let (mut pace, hz) = Pace::new(Some(30.0), 5.0);
+        assert_eq!(hz, 5.0);
+        assert!(at.iter().all(|t| pace.admit(t * MS)));
+    }
+
+    fn look(t_ns: u64) -> proto::FloorSeen {
+        proto::FloorSeen {
+            t_ns,
+            width: 4,
+            height: 2,
+            runs: vec![0, 3, 5],
+            walkable: 0.375,
+            took_ms: 40.0,
+            intrinsics: Some(proto::FloorIntrinsics {
+                fx: 1.0,
+                fy: 1.0,
+                cx: 2.0,
+                cy: 1.0,
+                distortion: Vec::new(),
+            }),
+        }
+    }
+
+    /// The console's line: `media.floor`, no id, and the overlay's fields and no others.
+    #[test]
+    fn the_overlay_is_a_media_floor_notification() {
+        let line = overlay_notification(&look(7));
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["method"], proto::method::MEDIA_FLOOR);
+        assert!(parsed.get("id").is_none());
+        let overlay: proto::FloorOverlay =
+            serde_json::from_value(parsed["params"].clone()).unwrap();
+        assert_eq!(
+            overlay,
+            proto::FloorOverlay {
+                width: 4,
+                height: 2,
+                runs: vec![0, 3, 5],
+                walkable: 0.375,
+                took_ms: 40.0,
+            }
+        );
+        assert!(parsed["params"].get("intrinsics").is_none());
+        assert!(parsed["params"].get("t_ns").is_none());
+    }
+
+    async fn subscribe(
+        hub: Arc<Hub>,
+        request: &str,
+    ) -> (
+        BufReader<tokio::net::UnixStream>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let params: proto::Request = serde_json::from_str(request).unwrap();
+        let params = params
+            .params
+            .map(|p| serde_json::from_value(p).unwrap())
+            .unwrap_or_default();
+        let task = tokio::spawn(async move {
+            let (read, write) = server.into_split();
+            serve(read, write, Some(proto::Id::Number(1)), params, &hub).await
+        });
+        (BufReader::new(client), task)
+    }
+
+    async fn line(reader: &mut BufReader<tokio::net::UnixStream>) -> serde_json::Value {
+        let mut text = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut text),
+        )
+        .await
+        .expect("a line in time")
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// `null`, then one `media.floorSeen` per look at the subscriber's own rate, until it hangs up.
+    #[tokio::test]
+    async fn a_subscription_is_answered_then_streams_looks() {
+        let hub = Arc::new(Hub::default());
+        hub.floor_running.set(Ok(5.0)).unwrap();
+        let (mut client, task) = subscribe(
+            hub.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe","params":{"hz":2.5}}"#,
+        )
+        .await;
+        let answer = line(&mut client).await;
+        assert_eq!(answer["id"], 1);
+        assert!(answer["result"].is_null() && answer.get("error").is_none());
+
+        // 200 ms apart at 5 Hz; a 2.5 Hz subscriber gets the first and the third.
+        for t in [1_000_000_000u64, 1_200_000_000, 1_400_000_000] {
+            hub.floor.send(Arc::new(look(t))).unwrap();
+        }
+        let first = line(&mut client).await;
+        assert_eq!(first["method"], proto::method::MEDIA_FLOOR_SEEN);
+        assert!(first.get("id").is_none());
+        let seen: proto::FloorSeen = serde_json::from_value(first["params"].clone()).unwrap();
+        assert_eq!(seen, look(1_000_000_000));
+        let second = line(&mut client).await;
+        assert_eq!(second["params"]["t_ns"], 1_400_000_000u64);
+
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("hanging up ends the subscription")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A model that is not running is a refusal that says why — not an answer followed by silence.
+    #[tokio::test]
+    async fn a_subscription_without_a_model_is_refused_with_the_reason() {
+        let hub = Arc::new(Hub::default());
+        hub.floor_running
+            .set(Err("[floor_seg] enabled = false on this robot".into()))
+            .unwrap();
+        let (mut client, task) = subscribe(
+            hub,
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe"}"#,
+        )
+        .await;
+        let answer = line(&mut client).await;
+        assert_eq!(answer["error"]["code"], proto::code::INTERNAL_ERROR);
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("enabled = false")
+        );
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rate_that_is_not_positive_is_refused() {
+        let hub = Arc::new(Hub::default());
+        hub.floor_running.set(Ok(5.0)).unwrap();
+        let (mut client, task) = subscribe(
+            hub,
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe","params":{"hz":0}}"#,
+        )
+        .await;
+        let answer = line(&mut client).await;
+        assert_eq!(answer["error"]["code"], proto::code::INVALID_PARAMS);
+        task.await.unwrap().unwrap();
+    }
+}
