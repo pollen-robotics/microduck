@@ -85,7 +85,9 @@ impl Lens {
     }
 
     /// The viewing ray through pixel `(u, v)`, camera frame, `z = 1`; NaN where the lens model
-    /// does not describe that pixel (see [`Lens::fold`]).
+    /// does not describe that pixel (see [`Lens::fold`]). The tests' single-pixel form of
+    /// [`Lens::mask_rays`].
+    #[cfg(test)]
     pub fn ray(&self, u: f64, v: f64) -> Vec3 {
         self.ray_within(u, v, self.fold())
     }
