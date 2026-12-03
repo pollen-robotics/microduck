@@ -182,6 +182,10 @@
   #ball .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
   #ball text { fill: #d500f9; font: 600 11px ui-monospace, monospace; }
   #ball text.miss { fill: #ffab00; stroke: none; }
+  /* What moved: dashed cyan boxes, the biggest first and solid — the one a watcher turns to. */
+  #motion rect { fill: none; stroke: #18ffff; stroke-width: 2; stroke-dasharray: 5 3; vector-effect: non-scaling-stroke; }
+  #motion rect.first { stroke-dasharray: none; }
+  #motion text { fill: #18ffff; font: 600 11px ui-monospace, monospace; }
   .stats { margin-top: .5rem; font: 12px/1.4 ui-monospace, monospace; gap: .75rem; }
   .stats b { font-weight: 600; opacity: .55; font-size: 11px; text-transform: uppercase; }
 
@@ -251,12 +255,14 @@
       <svg id="laser" preserveAspectRatio="none" aria-hidden="true"></svg>
       <!-- And the ball, while the robot plays soccer by itself. -->
       <svg id="ball" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <svg id="motion" preserveAspectRatio="none" aria-hidden="true"></svg>
     </div>
     <div class="row stats">
       <span><b>bitrate</b> <span id="bitrate">–</span></span>
       <span><b>seen</b> <span id="detections">–</span></span>
       <span><b>laser</b> <span id="laserdot">–</span></span>
       <span><b>ball</b> <span id="ballseen">–</span></span>
+      <span><b>motion</b> <span id="moved">–</span></span>
       <span><b>fps</b> <span id="fps">–</span></span>
       <span><b>loss</b> <span id="loss">–</span></span>
       <span><b>rtt</b> <span id="rtt">–</span></span>
@@ -1337,6 +1343,8 @@ function onControl(data) {
     if (msg.method === "media.laserDot") { onLaserDot(msg.params); return; }
     // The ball detector, likewise, while autonomous soccer is on.
     if (msg.method === "media.ballSeen") { onBallSeen(msg.params); return; }
+    // The motion detector, while `autod` or `robotctl motion-watch` is looking for motion.
+    if (msg.method === "media.moved") { onMoved(msg.params); return; }
     log("in", "control ←", data.slice(0, 400));
     return;
   }
@@ -1916,6 +1924,47 @@ function onBallSeen(ball) {
   const peak = ball.peak_yuv ? ` · peak Y${ball.peak_yuv[0]} U${ball.peak_yuv[1]} V${ball.peak_yuv[2]}` : "";
   const what = ball.seen ? `ball n=${ball.cells}` : ball.rejected ? `${ball.rejected} n=${ball.cells}` : "none";
   $("ballseen").textContent = `${what}${peak} (${ball.hz.toFixed(0)} Hz, ${ball.took_ms.toFixed(1)} ms)`;
+}
+
+// ── what moved ─────────────────────────────────────────────────────────────────
+//
+// For tuning `media.motion`: each region that changed between two looks, the biggest solid, and in
+// the stats row how much of the picture changed and how far the picture itself slid — the
+// camera's own motion, already taken out. A look with too much changed reports no region: that is
+// the camera moving, or the light.
+let motionStale = null;
+
+function clearMotion(reason) {
+  $("motion").replaceChildren();
+  $("moved").textContent = reason;
+}
+
+function onMoved(seen) {
+  clearTimeout(motionStale);
+  motionStale = setTimeout(() => clearMotion("–"), LASER_TIMEOUT_MS);
+
+  const svg = $("motion");
+  svg.replaceChildren();
+  if (seen.frame) {
+    const [w, h] = seen.frame;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    (seen.moved || []).forEach((m, i) => {
+      const [x0, y0, x1, y1] = m.box_px;
+      svg.appendChild(svgEl("rect", { x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) },
+        i === 0 ? "first" : null));
+      const text = svgEl("text", { x: x0, y: y0 > 16 ? y0 - 4 : y1 + 14 });
+      text.textContent = `moved n=${m.cells}`;
+      svg.appendChild(text);
+    });
+  }
+
+  const changed = `${(100 * (seen.changed || 0)).toFixed(1)}%`;
+  const [sx, sy] = seen.shift_px || [0, 0];
+  // A large `changed` with nothing reported is the camera moving, or the light: past the
+  // subscriber's `max_changed`, which this page does not know.
+  const what = seen.seen ? `${seen.moved.length} moved` : "nothing";
+  $("moved").textContent =
+    `${what} · changed ${changed} · slid ${sx.toFixed(0)},${sy.toFixed(0)} px (${seen.hz.toFixed(0)} Hz, ${seen.took_ms.toFixed(1)} ms)`;
 }
 
 function aim(event) {

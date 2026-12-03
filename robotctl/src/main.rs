@@ -52,6 +52,7 @@ mod imu_view;
 mod led;
 mod map;
 mod monitor;
+mod motion_watch;
 mod offer;
 mod path_map;
 mod setup_code;
@@ -347,6 +348,30 @@ enum Namespace {
         /// holding it straight ahead. The look-around yawns, which opens the beak.
         #[arg(long)]
         free_head: bool,
+    },
+
+    /// The duck sits and turns its head to whatever moves — `media.motion` alone, on the bench.
+    ///
+    /// Subscribes to mediad's motion looks, keeps the ones taken while the head was still, and
+    /// aims the biggest moving region with `robot.look`; back to straight ahead after three quiet
+    /// seconds. The console draws the same regions over the picture (cyan boxes). Refused while
+    /// the duck is on its own; Ctrl-C stands it back up if this sat it.
+    MotionWatch {
+        /// Watch standing instead of sitting down first.
+        #[arg(long)]
+        standing: bool,
+        /// How far out along the ray to aim, m.
+        #[arg(long, default_value_t = 1.5)]
+        dist_m: f64,
+        /// Looks per second.
+        #[arg(long, default_value_t = 5.0)]
+        hz: f64,
+        /// A cell changed when its brightness moved this much, 0–255.
+        #[arg(long, default_value_t = 24)]
+        min_change: u8,
+        /// A region is at least this many changed cells.
+        #[arg(long, default_value_t = 6)]
+        min_cells: u32,
     },
 
     /// Follow a laser dot: the head looks at it and the robot walks to it.
@@ -6229,6 +6254,26 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 hold_head: !free_head,
             };
             return offer::run(&cli.robot_socket, &cli.tof_socket, options);
+        }
+        Namespace::MotionWatch {
+            standing,
+            dist_m,
+            hz,
+            min_change,
+            min_cells,
+        } => {
+            let options = motion_watch::Options {
+                dist_m,
+                standing,
+                params: proto::MotionDetectParams {
+                    search_hz: hz,
+                    track_hz: hz,
+                    min_change,
+                    min_cells,
+                    ..proto::MotionDetectParams::default()
+                },
+            };
+            return motion_watch::run(&cli.robot_socket, &cli.media_socket, options);
         }
         Namespace::LaserTrack { state } => {
             return run_laser_track(&cli.robot_socket, state.as_deref());
