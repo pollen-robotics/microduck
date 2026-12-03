@@ -1047,6 +1047,23 @@ Note that `robotctl monitor`'s ToF grid is stricter than the theremin — it mar
 outside 5/9 as `x`, *could not measure*. A grid full of `x` does not mean the sensor is
 broken; it means it is being pessimistic about numbers it does have.
 
+### Watch for motion (bench test)
+
+```
+robotctl autonomous off
+robotctl motion-watch            # --standing to watch without sitting down
+```
+
+The duck sits and turns its head to whatever moves, using only `media.motion` — the motion
+detector `autod` uses ([autonomous.md §4](../design/autonomous.md)), without the rest of `autod`.
+It keeps a look only if the head was still across it, aims the biggest moving region `--dist-m`
+(1.5) out along its ray, and goes back to straight ahead after 3 s with nothing moving. The live
+line shows each look (regions, cells, where it aims, how much of the picture changed, rate and
+scan time) and counts of looks, looks that saw motion, looks aimed, and looks skipped because the
+head was moving. `--hz`, `--min-change` and `--min-cells` tune the detector. The console draws the
+same regions over the picture as cyan boxes, for anyone watching the stream. Ctrl-C stands the
+duck back up if the command sat it.
+
 ### Give the duck something (prototype)
 
 ```

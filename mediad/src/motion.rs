@@ -250,6 +250,7 @@ pub async fn serve<R>(
     frames: crate::pipeline::Frames,
     geometry: Geometry,
     params: MotionDetectParams,
+    watchers: tokio::sync::broadcast::Sender<std::sync::Arc<MotionSeen>>,
 ) -> anyhow::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -263,8 +264,6 @@ where
         notification,
     };
     let mut motion = Motion::default();
-    // Nobody else watches motion: the console has no overlay for it.
-    let watchers = tokio::sync::broadcast::channel(1).0;
     crate::laser::serve_looks(
         reader,
         write,

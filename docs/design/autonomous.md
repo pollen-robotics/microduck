@@ -207,6 +207,8 @@ looks. `attention.rs` keeps one track per thing seen and picks one focus each ti
   Motion in the direction of a person or duck seen in the last 2 s is that one moving. Anything
   else is a motion track, worth 0.8, forgotten after 1.5 s. The head snaps to it (a faster head
   rate than a calm look), and it is never held: a person found there takes the gaze at once.
+  `robotctl motion-watch` runs this detector alone on a seated duck, and the console draws its
+  regions ([cheatsheet](../robot/cheatsheet.md)).
 
 The focus pulls the head through `HeadFk::look_at`. It takes all of the head while the duck stands
 about (Chill, LookAround), 60 % on a walk but only for something ahead (the walk needs its eyes on

@@ -223,7 +223,15 @@ async fn subscribe(
             crate::ball::serve(reader, write, frames, geometry, params, laser.balls.clone()).await
         }
         Detector::Motion(params) => {
-            crate::motion::serve(reader, write, frames, geometry, params).await
+            crate::motion::serve(
+                reader,
+                write,
+                frames,
+                geometry,
+                params,
+                laser.motions.clone(),
+            )
+            .await
         }
         Detector::Objects(params) => {
             // Set by `main` before this endpoint starts; unset would be a mediad bug, and the
