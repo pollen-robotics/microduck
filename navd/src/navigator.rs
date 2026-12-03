@@ -498,6 +498,74 @@ pub mod tests {
         }
     }
 
+    /// Replays a recording of `robot.subscribe` and `media.floorSubscribe` lines (`state.jsonl`,
+    /// `floor.jsonl` in `$NAVD_REPLAY`) through the core, and writes what it saw to
+    /// `$NAVD_REPLAY/replay.json`: each look's camera foot pose and free ranges, and the final grid.
+    /// A debugging tool for a real robot's data, so ignored by default.
+    #[test]
+    #[ignore]
+    fn replay_a_recording() {
+        let Ok(dir) = std::env::var("NAVD_REPLAY") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let lines = |f: &str| {
+            std::fs::read_to_string(dir.join(f))
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<proto::Request>(l).ok())
+                .collect::<Vec<_>>()
+        };
+        let samples: Vec<Sample> = lines("state.jsonl")
+            .iter()
+            .filter_map(|r| r.as_state())
+            .map(|s| Sample::of(&s))
+            .collect();
+        let mut core = Core::new(&NavParams::default()).unwrap();
+        let mut looks = Vec::new();
+        for r in lines("floor.jsonl") {
+            let Some(params) = r.params.clone() else {
+                continue;
+            };
+            let Ok(look) = serde_json::from_value::<proto::FloorSeen>(params) else {
+                continue;
+            };
+            let Some(at) = samples
+                .iter()
+                .min_by_key(|s| s.t_ns.abs_diff(look.t_ns))
+                .cloned()
+            else {
+                continue;
+            };
+            let att = geometry::attitude(
+                &core.fk,
+                at.head,
+                at.gravity,
+                at.trunk_height_m.unwrap_or(core.trunk_rest_m),
+            )
+            .unwrap();
+            let Ok(Some(s)) = core.step(&look, &at, 0.0) else {
+                continue;
+            };
+            let trunk = core.to_nav(at.pose);
+            let (sn, c) = trunk[2].sin_cos();
+            looks.push(serde_json::json!({
+                "t_ns": look.t_ns,
+                "dt_ms": (at.t_ns as f64 - look.t_ns as f64) / 1e6,
+                "head": at.head,
+                "trunk": trunk,
+                "foot": [trunk[0] + c * att.foot[0] - sn * att.foot[1],
+                         trunk[1] + sn * att.foot[0] + c * att.foot[1],
+                         trunk[2] + att.heading],
+                "cam_h": att.cam_h,
+                "up_c": att.up_c,
+                "scan": s.scan,
+            }));
+        }
+        let out = serde_json::json!({"looks": looks, "grid": core.grid()});
+        std::fs::write(dir.join("replay.json"), out.to_string()).unwrap();
+    }
+
     /// Open floor ahead: the explorer drives forward, the scan reads free range ahead, and the map
     /// fills in with floor — the loop end to end, with the duck's own kinematics.
     #[test]

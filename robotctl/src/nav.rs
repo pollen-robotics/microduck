@@ -158,7 +158,7 @@ fn render_status(s: &proto::NavStatusResult) -> String {
     }
     match nearest_in_scan(&s.scan) {
         Some((r, deg)) => out.push_str(&format!(
-            "scan        {} sectors, nearest {r:.2} m at {deg:+.0}°\n",
+            "scan        {} sectors, least free {r:.2} m at {deg:+.0}°\n",
             s.scan.len()
         )),
         None if s.scan.is_empty() => out.push_str("scan        none yet\n"),

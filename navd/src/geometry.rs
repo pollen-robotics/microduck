@@ -29,6 +29,10 @@ use navette_core::geometry::Vec3;
 /// hundredth of a pixel in 20, at the image corners too, and this runs once per intrinsics.
 const UNDISTORT_ITERATIONS: usize = 20;
 
+/// How far, in mask pixels, an undistorted ray may reproject from its pixel and still be that
+/// pixel's ray.
+const MAX_REPROJECTION_PX: f64 = 0.25;
+
 /// A gravity shorter than this (in g) is not a measurement to level anything by: an IMU that has
 /// not converged, or a daemon that predates the field and sends zeros.
 const MIN_GRAVITY: f64 = 0.5;
@@ -68,9 +72,8 @@ impl Lens {
         })
     }
 
-    /// Normalised distorted coordinates of an undistorted direction `(x, y, 1)` — the forward
-    /// model, for tests and for checking the inverse.
-    #[cfg(test)]
+    /// Normalised distorted coordinates of an undistorted direction `(x, y, 1)`: the forward
+    /// model, which checks the inverse.
     pub fn distort(&self, x: f64, y: f64) -> [f64; 2] {
         let [k1, k2, p1, p2, k3] = self.d;
         let r2 = x * x + y * y;
@@ -81,8 +84,35 @@ impl Lens {
         ]
     }
 
-    /// The viewing ray through pixel `(u, v)`, camera frame, `z = 1`.
+    /// The viewing ray through pixel `(u, v)`, camera frame, `z = 1`; NaN where the lens model
+    /// does not describe that pixel (see [`Lens::fold`]).
     pub fn ray(&self, u: f64, v: f64) -> Vec3 {
+        self.ray_within(u, v, self.fold())
+    }
+
+    /// The undistorted radius (`tan` of the angle off the optical axis) past which the radial
+    /// polynomial folds back on itself — where a wider ray would land *nearer* the centre of the
+    /// picture. A calibration fitted inside the picture says nothing beyond it, and a strong
+    /// barrel lens reaches it inside the picture's corners: the DVT's (k1 = −0.37) folds at 58°,
+    /// with its corners further out. Infinite for a lens that never folds within 80°.
+    pub fn fold(&self) -> f64 {
+        let [k1, k2, _, _, k3] = self.d;
+        let distorted = |r: f64| {
+            let r2 = r * r;
+            r * (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        let (step, end) = (1e-3, 80f64.to_radians().tan());
+        let mut r = step;
+        while r < end {
+            if distorted(r + step) <= distorted(r) {
+                return r;
+            }
+            r += step;
+        }
+        f64::INFINITY
+    }
+
+    fn ray_within(&self, u: f64, v: f64, fold: f64) -> Vec3 {
         let [k1, k2, p1, p2, k3] = self.d;
         let x0 = (u - self.cx) / self.fx;
         let y0 = (v - self.cy) / self.fy;
@@ -95,16 +125,26 @@ impl Lens {
             x = (x0 - dx) * icdist;
             y = (y0 - dy) * icdist;
         }
+        // Past the fold, or where the iteration did not land back on the pixel, the answer is not
+        // a direction: in the DVT's top corners it is a ray that points at the floor half a metre
+        // away, and every look then put phantom obstacles all around the duck. No ray, which
+        // Navette reads as "this pixel sees nothing".
+        let [xd, yd] = self.distort(x, y);
+        let off = ((xd - x0) * self.fx).hypot((yd - y0) * self.fy);
+        if !(x.hypot(y) < fold && off < MAX_REPROJECTION_PX) {
+            return [f64::NAN; 3];
+        }
         [x, y, 1.0]
     }
 
     /// One ray per pixel of a `width × height` mask, row-major, through each pixel's centre moved
     /// down by `dv` pixels (0: the centre, 0.5: the lower edge).
     pub fn mask_rays(&self, width: usize, height: usize, dv: f64) -> Vec<Vec3> {
+        let fold = self.fold();
         let mut rays = Vec::with_capacity(width * height);
         for v in 0..height {
             for u in 0..width {
-                rays.push(self.ray(u as f64, v as f64 + dv));
+                rays.push(self.ray_within(u as f64, v as f64 + dv, fold));
             }
         }
         rays
@@ -215,6 +255,50 @@ mod tests {
                 "({x}, {y}) came back as {r:?}"
             );
         }
+    }
+
+    /// The DVT's lens folds inside the picture's corners. Its top corners look at walls and
+    /// ceiling: no ray from there may land on the floor near the duck, as one did when the
+    /// undistortion's diverged answer was taken for a direction. The centre and the middle of the
+    /// edges keep their rays.
+    #[test]
+    fn the_dvt_corners_past_the_fold_have_no_ray() {
+        let l = Lens::of(&FloorIntrinsics {
+            fx: 695.6216231288809 / 4.0,
+            fy: 696.0209167299262 * 192.0 / 720.0,
+            cx: (627.4740538073111 + 0.5) / 4.0 - 0.5,
+            cy: (363.60566030048255 + 0.5) * 192.0 / 720.0 - 0.5,
+            distortion: vec![-0.368607, 0.135502, 0.000127, 0.000872, -0.022368],
+        })
+        .unwrap();
+        let fold = l.fold();
+        assert!(
+            (fold - 58f64.to_radians().tan()).abs() < 0.05,
+            "fold at {fold}"
+        );
+        for (u, v) in [(0.0, 0.0), (319.0, 0.0), (0.0, 191.0), (319.0, 191.0)] {
+            assert!(l.ray(u, v)[0].is_nan(), "corner ({u}, {v}) kept a ray");
+        }
+        for (u, v) in [
+            (160.0, 96.0),
+            (0.0, 96.0),
+            (310.0, 96.0),
+            (160.0, 0.0),
+            (160.0, 191.0),
+        ] {
+            let r = l.ray(u, v);
+            assert!(r[0].is_finite(), "({u}, {v}) lost its ray");
+            let [xd, yd] = l.distort(r[0], r[1]);
+            assert!((l.fx * xd + l.cx - u).abs() < 0.25 && (l.fy * yd + l.cy - v).abs() < 0.25);
+        }
+        // Level camera 0.23 m up, pitched down 15°: nothing in the top rows reaches the floor.
+        let rays = l.mask_rays(320, 192, 0.5);
+        let up = navette_core::geometry::up_from_pitch(15.0);
+        let pts = rays_to_floor(&rays[..320 * 24], &up, 0.23);
+        assert!(
+            pts.iter().all(|p| !p[0].is_finite()),
+            "a top-row ray hit the floor"
+        );
     }
 
     #[test]
