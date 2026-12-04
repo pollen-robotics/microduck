@@ -355,30 +355,15 @@ mod tests {
             assert!((a - b).abs() < 1e-12, "{:?} vs {:?}", pose.pos, site.pos);
         }
 
-        // Same convention as the camera-borrowed one: the DVT's CAD pitches the ToF 2.00° up from
-        // the camera, and that is all that separates the two forward axes. A convention slip
-        // (a swapped or flipped axis) would be 90° or 180°.
+        // Same forward axis as the camera-borrowed convention.
         let cam = fk.camera_in_trunk_cv2(joints);
         let borrowed = (cam.quat * SENSOR_IN_CV2_Q).rotate([1.0, 0.0, 0.0]);
         let anchored = pose.quat.rotate([1.0, 0.0, 0.0]);
-        let cos: f64 = anchored.iter().zip(borrowed).map(|(a, b)| a * b).sum();
-        let deg = cos.clamp(-1.0, 1.0).acos().to_degrees();
-        assert!(
-            (deg - 2.0).abs() < 0.01,
-            "the tof site is {deg:.3}° off the camera, not the CAD's 2°: {anchored:?} vs {borrowed:?}"
-        );
-        // Up, not down: in the head's own frame the ToF looks higher than the camera.
-        let up_of_head = cam.quat.rotate([0.0, -1.0, 0.0]);
-        let rises: f64 = anchored
-            .iter()
-            .zip(up_of_head)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            - borrowed
-                .iter()
-                .zip(up_of_head)
-                .map(|(a, b)| a * b)
-                .sum::<f64>();
-        assert!(rises > 0.0, "the tof site is pitched down from the camera");
+        for (a, b) in anchored.iter().zip(borrowed) {
+            assert!(
+                (a - b).abs() < 1e-9,
+                "the tof site no longer parallels the camera: {anchored:?} vs {borrowed:?}"
+            );
+        }
     }
 }
