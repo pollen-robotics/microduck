@@ -3,11 +3,17 @@
 //! A bench test of `media.motion` alone, without the rest of `autod`: no wandering, no people,
 //! no ball. It subscribes to the motion looks on `mediad`'s local socket, keeps the looks taken
 //! while the head was still (a look taken on the move sees the room slide — the detector takes
-//! the slide out, but a still head is the honest test), and aims the biggest region with
-//! `robot.look`. The console draws the same regions over the picture, so what the duck turns to
+//! the slide out, but a still head is the honest test), and turns the head to the biggest region.
+//! The console draws the same regions over the picture, so what the duck turns to
 //! and what the detector saw can be compared side by side.
 //!
 //! Built only from what robotd and mediad already serve, like `object-offer`.
+//!
+//! The head is steered with `robot.head` the whole run, never left alone: robotd's idle
+//! look-around starts when nobody has steered the head for `[idle] after_s`, and a glance moves the
+//! camera under a look. The gaze is solved here with [`HeadFk::look_at`], as `autod` does, because
+//! `robot.look` is a request (it answers with the joints) and robotd drops it sent as a
+//! notification.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -41,8 +47,10 @@ const CAPTURE_LAG: Duration = Duration::from_millis(40);
 const HOLD: Duration = Duration::from_millis(1500);
 /// Without motion for this long, the head goes back to straight ahead.
 const IDLE: Duration = Duration::from_secs(3);
-/// How often the gaze is resent while held — robotd's idle look-around waits for two quiet seconds.
+/// How often the head is resent — robotd's idle look-around waits for `[idle] after_s` without one.
 const RESEND: Duration = Duration::from_millis(100);
+/// The head's smoothing toward a new gaze: the snap `autod` gives a motion track.
+const HEAD_ALPHA: f64 = 0.35;
 /// How much of the way to a new region one look takes the gaze: two looks agreeing is a turn,
 /// one stray look is a glance.
 const BLEND: f64 = 0.6;
@@ -127,6 +135,7 @@ pub fn run(robot_socket: &Path, media_socket: &Path, options: Options) -> Result
         println!("sitting down…");
         let deadline = Instant::now() + Duration::from_secs(6);
         while !seated(&policy) && Instant::now() < deadline && !interrupted() {
+            send_head(&mut control, proto::HeadParams::default())?;
             drain(
                 &rx,
                 Duration::from_millis(50),
@@ -211,20 +220,21 @@ pub fn run(robot_socket: &Path, media_socket: &Path, options: Options) -> Result
             last_sent = Instant::now();
             let quiet = last_seen.map_or(Duration::MAX, |at| at.elapsed());
             if let Some(t) = target.filter(|_| quiet < IDLE) {
-                control.send(&proto::Request::notify(&proto::Call::RobotLook(
-                    proto::LookParams {
-                        x: t[0],
-                        y: t[1],
-                        z: t[2],
-                        neck_pitch: 0.0,
+                let [neck_pitch, head_pitch, head_yaw, head_roll] = fk.look_at(t, 0.0).joints;
+                send_head(
+                    &mut control,
+                    proto::HeadParams {
+                        neck_pitch,
+                        head_pitch,
+                        head_yaw,
+                        head_roll,
+                        alpha: Some(HEAD_ALPHA),
                     },
-                )))?;
+                )?;
             } else {
                 // Straight ahead, held: the idle look-around would move the head and spoil looks.
                 target = None;
-                control.send(&proto::Request::notify(&proto::Call::RobotHead(
-                    proto::HeadParams::default(),
-                )))?;
+                send_head(&mut control, proto::HeadParams::default())?;
             }
         }
 
@@ -311,8 +321,12 @@ fn still_head(
     still.then(|| *span.last().unwrap_or(&first))
 }
 
-/// A point `dist_m` out along the camera ray `[x, y, 1]`, in the trunk frame — what `robot.look`
-/// takes. No gravity levelling: the look is asked in the trunk frame too.
+fn send_head(control: &mut Client, head: proto::HeadParams) -> Result<(), Failure> {
+    control.send(&proto::Request::notify(&proto::Call::RobotHead(head)))
+}
+
+/// A point `dist_m` out along the camera ray `[x, y, 1]`, in the trunk frame — what
+/// [`HeadFk::look_at`] takes. No gravity levelling: the gaze is solved in the trunk frame too.
 fn aim(fk: &HeadFk, head: [f64; 4], ray: [f64; 2], dist_m: f64) -> [f64; 3] {
     let cam = fk.camera_in_trunk_cv2(head);
     let v = cam.quat.rotate([ray[0], ray[1], 1.0]);
@@ -484,6 +498,24 @@ mod tests {
         let p = aim(&HeadFk::alpha(), [0.0; 4], [0.4, 0.0], 1.5);
         let centre = aim(&HeadFk::alpha(), [0.0; 4], [0.0, 0.0], 1.5);
         assert!(p[1] < centre[1] - 0.3, "{p:?} vs {centre:?}");
+    }
+
+    #[test]
+    fn the_solved_head_puts_the_region_in_the_middle_of_the_picture() {
+        let fk = HeadFk::alpha();
+        let head = [0.0, 0.1, -0.2, 0.0];
+        let target = aim(&fk, head, [0.3, -0.1], 1.5);
+        let joints = fk.look_at(target, 0.0).joints;
+        let cam = fk.camera_in_trunk_cv2(joints);
+        let to = [
+            target[0] - cam.pos[0],
+            target[1] - cam.pos[1],
+            target[2] - cam.pos[2],
+        ];
+        let n = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+        let axis = cam.quat.rotate([0.0, 0.0, 1.0]);
+        let cos = (axis[0] * to[0] + axis[1] * to[1] + axis[2] * to[2]) / n;
+        assert!(cos > 0.999, "off by {:.1}°", cos.acos().to_degrees());
     }
 
     #[test]

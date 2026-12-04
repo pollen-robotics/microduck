@@ -353,7 +353,7 @@ enum Namespace {
     /// The duck sits and turns its head to whatever moves — `media.motion` alone, on the bench.
     ///
     /// Subscribes to mediad's motion looks, keeps the ones taken while the head was still, and
-    /// aims the biggest moving region with `robot.look`; back to straight ahead after three quiet
+    /// turns the head to the biggest moving region; back to straight ahead after three quiet
     /// seconds. The console draws the same regions over the picture (cyan boxes). Refused while
     /// the duck is on its own; Ctrl-C stands it back up if this sat it.
     MotionWatch {
