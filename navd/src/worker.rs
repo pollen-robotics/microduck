@@ -116,7 +116,9 @@ pub fn run(hub: Arc<Hub>, core: Arc<Mutex<Option<Core>>>, params: NavParams) {
             Ok(None) => {}
             Ok(Some(st)) => {
                 let drives = matches!(mode, proto::NavMode::Explore | proto::NavMode::Goto);
-                let why = if let Some(deg) = st.head_off_deg {
+                // Only where it stops something: in `watch` nothing walks, and a head looking
+                // around maps exactly as well (the map takes the camera's heading).
+                let why = if let Some(deg) = st.head_off_deg.filter(|_| drives) {
                     Some(format!(
                         "the head looks {deg:.0}° off the trunk's heading (more than [nav] \
                          max_head_yaw_deg) — mapping, not walking"

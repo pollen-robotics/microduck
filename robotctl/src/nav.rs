@@ -33,6 +33,24 @@ pub enum NavCommand {
     /// Switch navigation off, to watching (map and scan, no motion), exploring, or going to the
     /// goal.
     Mode { mode: ModeArg },
+    /// Record what navigation is fed, for checking it offline: `robot.state` at 50 Hz,
+    /// `head_imu.stream`, and the floor looks with their capture times, into `robot.jsonl`,
+    /// `head_imu.jsonl` and `floor.jsonl` under DIR. Each line is `{"rx_ns": .., "msg": ..}`, the
+    /// message as the daemon sent it and when it arrived here (`CLOCK_MONOTONIC`). Moves nothing;
+    /// the floor subscription runs the model on the NPU while it records. Masks only, no
+    /// pictures — but a run still shows where it was taken, so it stays off shared places.
+    Record {
+        dir: std::path::PathBuf,
+        /// How long, seconds. Ctrl-C also ends it, losing at most the last line.
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+    },
+}
+
+/// The sockets `nav record` reads besides `navd`'s.
+pub struct Feeds<'a> {
+    pub robot: &'a Path,
+    pub media: &'a Path,
 }
 
 /// [`proto::NavMode`], as a command-line word.
@@ -55,10 +73,14 @@ impl From<ModeArg> for proto::NavMode {
     }
 }
 
-pub fn run(socket: &Path, command: Option<NavCommand>) -> Result<(), Failure> {
+pub fn run(socket: &Path, feeds: Feeds, command: Option<NavCommand>) -> Result<(), Failure> {
+    if let Some(NavCommand::Record { dir, seconds }) = &command {
+        return record(feeds, dir, std::time::Duration::from_secs(*seconds));
+    }
     let mut client = Client::connect_to("navd", socket)?;
     let call = match command.unwrap_or(NavCommand::Status) {
         NavCommand::Status => None,
+        NavCommand::Record { .. } => unreachable!("answered above"),
         NavCommand::Show => {
             let g: proto::NavGridResult = decode(&result_of(client.call(&proto::Call::NavGrid)?)?)?;
             if g.width == 0 {
@@ -86,6 +108,123 @@ pub fn run(socket: &Path, command: Option<NavCommand>) -> Result<(), Failure> {
     let s: proto::NavStatusResult = decode(&result_of(client.call(&proto::Call::NavStatus)?)?)?;
     print!("{}", render_status(&s));
     Ok(())
+}
+
+/// `nav record`: one thread per subscription, each writing its own file, until the time is up.
+///
+/// Raw lines, not parsed and re-serialised: the point is to see what the daemons sent, and a
+/// field this build does not know is still recorded.
+fn record(feeds: Feeds, dir: &Path, seconds: std::time::Duration) -> Result<(), Failure> {
+    use crate::exit;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Failure::new(exit::FAILED, format!("{}: {e}", dir.display())))?;
+    let streams: [(&str, &Path, proto::Request); 3] = [
+        (
+            "robot",
+            feeds.robot,
+            proto::Request::call(
+                proto::Id::Number(1),
+                &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(50) }),
+            ),
+        ),
+        (
+            "head_imu",
+            feeds.robot,
+            proto::Request::call(proto::Id::Number(1), &proto::Call::HeadImuStream),
+        ),
+        (
+            "floor",
+            feeds.media,
+            // Not a `Call`: `media.floorSubscribe` is local-only.
+            proto::Request {
+                jsonrpc: proto::JSONRPC_VERSION.to_owned(),
+                id: Some(proto::Id::Number(1)),
+                method: proto::method::MEDIA_FLOOR_SUBSCRIBE.to_owned(),
+                params: serde_json::to_value(proto::FloorSubscribeParams { hz: None }).ok(),
+            },
+        ),
+    ];
+    let until = std::time::Instant::now() + seconds;
+    let mut threads = Vec::new();
+    for (name, socket, request) in streams {
+        let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
+            Failure::new(
+                exit::UNREACHABLE,
+                format!("{name}: {}: {e}", socket.display()),
+            )
+        })?;
+        let path = dir.join(format!("{name}.jsonl"));
+        let file = std::fs::File::create(&path)
+            .map_err(|e| Failure::new(exit::FAILED, format!("{}: {e}", path.display())))?;
+        threads.push(std::thread::spawn(move || {
+            one_stream(stream, request, file, until)
+        }));
+    }
+    println!(
+        "recording {} s into {} — robot.jsonl, head_imu.jsonl, floor.jsonl",
+        seconds.as_secs(),
+        dir.display()
+    );
+    let mut failed = None;
+    for (thread, name) in threads.into_iter().zip(["robot", "head_imu", "floor"]) {
+        match thread.join() {
+            Ok(Ok(lines)) => println!("{name:9} {lines} lines"),
+            Ok(Err(e)) => {
+                println!("{name:9} failed: {e}");
+                failed = Some(e);
+            }
+            Err(_) => failed = Some(format!("{name}: the recording thread panicked")),
+        }
+    }
+    match failed {
+        Some(e) => Err(Failure::new(exit::FAILED, e)),
+        None => Ok(()),
+    }
+}
+
+/// Send `request` and copy every line that comes back, stamped on arrival, until `until`.
+fn one_stream(
+    stream: std::os::unix::net::UnixStream,
+    request: proto::Request,
+    file: std::fs::File,
+    until: std::time::Instant,
+) -> Result<u64, String> {
+    use std::io::{BufRead, Write};
+    // Short, so the deadline is noticed on a stream that has gone quiet.
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+        .map_err(|e| e.to_string())?;
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut line = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    writer.write_all(&line).map_err(|e| e.to_string())?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut out = std::io::BufWriter::new(file);
+    let mut raw = String::new();
+    let mut lines = 0u64;
+    while std::time::Instant::now() < until {
+        match reader.read_line(&mut raw) {
+            Ok(0) => return Err("the daemon closed the stream".to_owned()),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // A partial line stays in `raw` and is completed by the next read.
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        let rx_ns = proto::clock::monotonic_ns();
+        writeln!(out, "{{\"rx_ns\":{rx_ns},\"msg\":{}}}", raw.trim_end())
+            .map_err(|e| e.to_string())?;
+        raw.clear();
+        lines += 1;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(lines)
 }
 
 /// A mode as the word the protocol spells it.
@@ -349,5 +488,40 @@ mod tests {
         assert!(text.contains("4.8 looks/s, newest 120 ms old"), "{text}");
         assert!(text.contains("NOT NAVIGATING no floor looks"), "{text}");
         assert!(text.contains("pose        not yet"), "{text}");
+    }
+
+    /// The request goes out, every line comes back stamped and intact — one split across two
+    /// reads included — and the deadline ends a stream that has gone quiet.
+    #[test]
+    fn a_recorded_stream_is_the_daemon_s_lines_stamped() {
+        use std::io::{BufRead, Write};
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dir = std::env::temp_dir().join(format!("nav-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("robot.jsonl");
+        let file = std::fs::File::create(&path).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
+        let request = proto::Request::call(proto::Id::Number(1), &proto::Call::HeadImuStream);
+        let worker = std::thread::spawn(move || one_stream(ours, request, file, until));
+
+        let mut asked = String::new();
+        std::io::BufReader::new(theirs.try_clone().unwrap())
+            .read_line(&mut asked)
+            .unwrap();
+        assert!(asked.contains("head_imu.stream"), "{asked}");
+        theirs.write_all(b"{\"a\":1}\n{\"b\":").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        theirs.write_all(b"2}\n").unwrap();
+
+        assert_eq!(worker.join().unwrap(), Ok(2));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["msg"], serde_json::json!({"a": 1}));
+        assert_eq!(lines[1]["msg"], serde_json::json!({"b": 2}));
+        assert!(lines[1]["rx_ns"].as_u64() >= lines[0]["rx_ns"].as_u64());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

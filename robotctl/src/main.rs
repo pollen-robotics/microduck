@@ -6145,7 +6145,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
             return map::run(&cli.map_socket, command);
         }
         Namespace::Nav { command } => {
-            return nav::run(&cli.nav_socket, command);
+            return nav::run(
+                &cli.nav_socket,
+                nav::Feeds {
+                    robot: &cli.robot_socket,
+                    media: &cli.media_socket,
+                },
+                command,
+            );
         }
         Namespace::Led { command } => {
             return led::run(Path::new(led::LEDS_DIR), command);
