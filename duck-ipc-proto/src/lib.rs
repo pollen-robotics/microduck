@@ -5614,13 +5614,10 @@ pub struct PoseState {
 pub struct FramesState {
     pub camera: PoseState,
     pub tof: PoseState,
-    /// The head IMU in the trunk frame. The `head_imu.stream` samples are in the IMU's own
-    /// tilted axes; this pose (sensor→trunk, from the same head FK) is how a consumer rotates
-    /// them into the trunk/camera frame. Absent from a daemon predating it. (v24)
-    ///
-    /// **The mount is the `zero3` HAT's BMI088.** The kinematic model has no `beta` face board
-    /// yet, so on a `beta` this pose does not describe its LSM6DSV16X until the model gains that
-    /// mount.
+    /// The head IMU in the trunk frame: the face board's LSM6DSV16X, from the same head FK.
+    /// Rotating a `head_imu.stream` vector by it puts the sample in the trunk frame. Its axes are
+    /// the head's — x forward, y left, z up with the head level — the axes `robotd` gives the
+    /// samples in, and parallel to the camera's site. Absent from a daemon predating it. (v24)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_imu: Option<PoseState>,
 }
@@ -6884,10 +6881,9 @@ pub struct HeadImuStreamResult {
 ///
 /// Which chip and which daemon is the board's: on `zero3` the BMI088 on the HAT, read by `tofd`
 /// (it owns that I²C bus) with a Madgwick fusion; on `beta` the face board's LSM6DSV16X, read by
-/// `robotd`, its quaternion fused on the chip (SFLP game vector). All values are in the IMU's own
-/// axes, which are tilted relative to the head/camera — the mount is not axis-aligned. To place a
-/// sample in the trunk/camera frame, rotate it by [`FramesState::head_imu`] (the sensor→trunk
-/// pose the kinematics compute for this tick). This is the head IMU, distinct from the body IMU
+/// `robotd`, its quaternion fused on the chip (SFLP game vector). On `beta` the values are in the
+/// head's axes (x forward, y left, z up with the head level; `robotd` applies the chip's mount);
+/// to place a sample in the trunk frame, rotate it by [`FramesState::head_imu`]. This is the head IMU, distinct from the body IMU
 /// that [`RobotState::imu`] carries on the motor bus. Units: rad/s, m/s², unitless quaternion.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
