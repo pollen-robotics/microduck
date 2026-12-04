@@ -718,7 +718,7 @@ mode = "walk"
 # not yet published on the Hub: copy it there by hand (docs/project/floor-seg-npu.md).
 # enabled = true
 # model = "/home/microduck/floor_seg.rknn"
-# hz = 5.0
+# hz = 10.0
 # floor_threshold = 0.7
 # under_threshold = 0.5
 
@@ -770,7 +770,7 @@ mode = "walk"
 # never moves) or "explore".
 # mode = "off"
 # Floor looks per second asked of mediad. Unset is [floor_seg] hz.
-# floor_hz = 5.0
+# floor_hz = 10.0
 # Fastest forward speed and turn sent to the legs, m/s and rad/s. The pad's full stick is 0.4 m/s.
 # v_max = 0.15
 # w_max = 0.6

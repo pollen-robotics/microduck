@@ -1140,8 +1140,9 @@ pub struct FloorSegParams {
     /// The model, and therefore what runs it: `.rknn` on the NPU, `.onnx` on the CPU. Absent is the
     /// installed set, NPU first — see [`FloorSegParams::models_for`].
     pub model: Option<PathBuf>,
-    /// Looks per second. Absent is 5: Navette's loop ran at ~8 Hz on the Reachy Mini, and a duck
-    /// walks slower than its base drove.
+    /// Looks per second. Absent is 10: Navette's loop ran at ~8 Hz on the Reachy Mini, one look a
+    /// step, and the console's overlay holds each mask until the next. At ~45 ms a look the NPU is
+    /// busy about half the time.
     pub hz: Option<f64>,
     /// Floor probability a pixel needs to be floor. Absent is 0.7, Navette's.
     pub floor_threshold: Option<f32>,
@@ -1151,7 +1152,7 @@ pub struct FloorSegParams {
 }
 
 /// `[floor_seg] hz` unset.
-pub const FLOOR_SEG_HZ: f64 = 5.0;
+pub const FLOOR_SEG_HZ: f64 = 10.0;
 /// `[floor_seg] floor_threshold` unset.
 pub const FLOOR_SEG_FLOOR_THRESHOLD: f32 = 0.7;
 /// `[floor_seg] under_threshold` unset.

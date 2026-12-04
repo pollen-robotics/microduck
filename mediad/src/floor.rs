@@ -8,7 +8,7 @@
 //! is published once, on [`crate::laser::Hub::floor`], and read two ways:
 //!
 //! - **every console** gets it as `media.floor` ([`overlay_notification`]), the mask runs-encoded
-//!   — a few runs a row, ~1–3 kB at 5 Hz — for the page to draw or not;
+//!   — a few runs a row, ~1–3 kB at 10 Hz — for the page to draw or not;
 //! - **a local subscriber** — `navd` — asks `media.floorSubscribe` on `mediad`'s socket and gets
 //!   one `media.floorSeen` per look ([`serve`]) with what it needs to project the mask onto the
 //!   floor: the capture's `CLOCK_MONOTONIC` time and the camera's intrinsics in mask pixels
@@ -352,10 +352,10 @@ mod runtime {
 
     use crate::laser::Hub;
 
-    /// How often to say what the floor model is doing, in looks: ten seconds at 5 Hz. At info, for
+    /// How often to say what the floor model is doing, in looks: ten seconds at 10 Hz. At info, for
     /// the detectors' reason ([`crate::detect`]'s `REPORT_LOOKS`): "is it alive?" should not need a
     /// browser.
-    const REPORT_LOOKS: u64 = 50;
+    const REPORT_LOOKS: u64 = 100;
 
     /// ONNX Runtime's threads for the CPU fallback: two, as the detectors' and as Navette on the
     /// CM4 — the other cores are `robotd`'s and GStreamer's.

@@ -1422,7 +1422,7 @@ function onControl(data) {
     if (msg.method === "media.laserDot") { onLaserDot(msg.params); return; }
     // The ball detector, likewise, while autonomous soccer is on.
     if (msg.method === "media.ballSeen") { onBallSeen(msg.params); return; }
-    // The walkable floor, up to 5 Hz while `[floor_seg]` is on. Not logged either.
+    // The walkable floor, up to 10 Hz while `[floor_seg]` is on. Not logged either.
     if (msg.method === "media.floor") { onFloor(msg.params); return; }
     // navd's state, a few times a second after `nav.stream`.
     if (msg.method === "nav.state") { onNavState(msg.params); return; }

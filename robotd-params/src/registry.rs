@@ -466,7 +466,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "floor_seg.hz",
         Kind::OptionalFloat,
-        "Looks per second; unset = 5",
+        "Looks per second; unset = 10",
     ),
     entry(
         "floor_seg.floor_threshold",

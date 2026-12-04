@@ -164,8 +164,8 @@ pub fn run(hub: Arc<Hub>, core: Arc<Mutex<Option<Core>>>, params: NavParams) {
                 s.step.want = None;
             }
         }
-        // Each distinct reason once, and its end: a look every 200 ms would otherwise say the same
-        // thing five times a second.
+        // Each distinct reason once, and its end: a look every 100 ms would otherwise say the same
+        // thing ten times a second.
         if s.step.why != said {
             match &s.step.why {
                 Some(why) => tracing::warn!(why = %why, "not navigating on this look"),
