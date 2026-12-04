@@ -6767,7 +6767,7 @@ mod mapping {
     pub fn model() -> proto::ModelResult {
         let model = kinematics::Model::alpha();
         proto::ModelResult {
-            asset: "alpha".to_owned(),
+            asset: "dvt".to_owned(),
             trunk_height_m: model.trunk_height_m(),
             joint_names: proto::JOINT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
             head_joints: HEAD.iter().map(|s| (*s).to_owned()).collect(),
