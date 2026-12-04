@@ -33,7 +33,7 @@ pub enum NavCommand {
     /// Switch navigation off, to watching (map and scan, no motion), exploring, or going to the
     /// goal.
     Mode { mode: ModeArg },
-    /// Record what navigation is fed, for checking it offline: `robot.state` at 50 Hz,
+    /// Record what navigation is fed, for checking it offline: `robot.state` at its full rate,
     /// `head_imu.stream`, and the floor looks with their capture times, into `robot.jsonl`,
     /// `head_imu.jsonl` and `floor.jsonl` under DIR. Each line is `{"rx_ns": .., "msg": ..}`, the
     /// message as the daemon sent it and when it arrived here (`CLOCK_MONOTONIC`). Moves nothing;
@@ -124,7 +124,9 @@ fn record(feeds: Feeds, dir: &Path, seconds: std::time::Duration) -> Result<(), 
             feeds.robot,
             proto::Request::call(
                 proto::Id::Number(1),
-                &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(50) }),
+                // No `hz`: every tick. robotd's decimation drops about a third of a 50 Hz
+                // request to timing jitter, and these are measurements.
+                &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: None }),
             ),
         ),
         (
