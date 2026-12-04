@@ -153,11 +153,14 @@ states come over:
 | Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap |
 | Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
+| Approach | walks over to a person and stops at their feet, looking up (company, below) |
 
 Across all states:
 
 - **Energy, from 0 to 1.** Walking and zoomies burn it; chilling, naps and petting refill it. It
   weights the next state, the walking speed and how chatty the duck is.
+- **Company, from 0 to 1.** Somebody around fills it, time alone drains it. A lonely duck calls
+  out and goes looking; one short of company walks over to people (below).
 - **Novelty grid.** Dwell time is kept per 0.5 m cell of the odometry frame and decays over about
   15 minutes. Wander goals and turn headings lean toward space the duck has not been in.
 - **Quack bursts.** One to four `chirp`s, with the mouth and a head toss.
@@ -220,6 +223,23 @@ second, and a faster head shows each change as a twitch. A person seen after two
 nobody is greeted with one chirp — meeting somebody, not finding them again. A person more than 0.9 rad off the nose, while the duck stands about, gets the whole
 duck turned to face them, on the spot. Standing about is held for as long as somebody holds the
 duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-look.
+
+**Company, and going over to somebody.** Company is the first drive beside energy, 0 to 1. It fills
+over 20 s while a person has been seen in the last 2 s — looked at or not, since attention looks
+away on purpose — and drains over 10 min alone. Below 0.3 the duck is lonely: every 40–90 s, if
+nobody has been seen for 30 s and it is standing about or wandering, it calls out (head up, a burst
+of two or three chirps, `lonely — calling out` in the journal), and its standing pool leans toward
+Wander, which is going looking. Below 0.6 it goes over to people: a person the focus has stayed on
+for 1.5 s, 0.8–3.5 m off, with energy above 0.25 and not past an edge, starts Approach. Approach
+walks toward where the focus puts them, with Wander's pivot-then-walk, its obstacle gate and its
+edge stops, at 80 % of the walking speed and slowing over the last half metre. The head looks
+their way but stays low, because it carries the ToF that has to watch the floor. It arrives 0.5 m
+from their feet, or with their legs within the ToF's reaction distance and them within 0.9 m, or on
+losing sight of them that close (the camera frames only legs there). It then coos and stands
+looking up at them, which is the engaged hold above, and company gains 0.3. It gives up after 3 s
+without a person in any look (attention's memory of a track is not a person there), heading for an
+edge, 8 s without getting 10 cm closer, or 25 s in all. Either way, the next approach waits a
+minute.
 
 **The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
 playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
@@ -457,8 +477,9 @@ at the first fix, when the map's frame is known to be the same one.
 - **A wiped map leaves the saved novelty grid behind**, in a frame that no longer exists. It fades
   like any other memory; nothing yet notices the wipe.
 - **The social and musical ideas.** See the holding pen; they land as inputs and states of this
-  brain, not as modes beside it. Attention (§4) is the first of them. It only looks; it does not
-  yet go to anybody, remember faces, or read where a sound came from.
+  brain, not as modes beside it. Attention and company (§4) are the first of them. The duck
+  looks at people and goes over to them; it does not yet remember faces, greet the first person of
+  the day, or read where a sound came from.
 - **A real arbitration layer in `robotd`.** That would let the app or a remote peer preempt as
   well (`architecture.md` §6). §3 is two cooperating clients, which is all that two local clients
   need.
