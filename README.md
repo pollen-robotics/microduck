@@ -58,7 +58,7 @@ recipe, and the export to ONNX that this repo loads.
 </td>
 </tr>
 <tr>
-<td><b>It picks things up.</b> Beak to the floor, one button.</td>
+<td><b>It picks things up.</b> With its beak: beak to the floor, one button (B on the gamepad).</td>
 <td><b>It gets back up.</b> Knock it over and it stands itself up.</td>
 </tr>
 </table>
