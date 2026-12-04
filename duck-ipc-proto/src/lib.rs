@@ -3747,11 +3747,12 @@ pub struct ObjectsSeen {
 
 /// [`method::MEDIA_MOTION`]'s params. (v73)
 ///
-/// The picture is judged on a coarse grid, about 80 cells across whatever the resolution, one
-/// brightness sample per cell compared with the same place one look earlier — after sliding the
-/// earlier look by the whole picture's own shift and taking out the whole picture's change of
-/// brightness, so a head drifting or the exposure settling is not motion. A few thousand bytes a
-/// look: cheap enough to run beside everything else on the board's CPU.
+/// The picture is judged on a coarse grid, about 80 cells across whatever the resolution, each
+/// cell its mean brightness, compared with the cells around the same place one look earlier —
+/// after sliding the earlier look by the whole picture's own shift and taking out the whole
+/// picture's change of brightness, so a head drifting or the exposure settling is not motion.
+/// `mediad/src/motion.rs` says how a slide of less than a cell is told from motion. One pass over
+/// the frame's luma a look: cheap enough to run beside everything else on the board's CPU.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MotionDetectParams {

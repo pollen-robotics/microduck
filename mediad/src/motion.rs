@@ -5,12 +5,24 @@
 //! grid about [`COLUMNS`] cells across, read in place from the tee's `UYVY` frame: a few thousand
 //! bytes a look, against the ball's tens of thousands.
 //!
+//! **A cell is its average, not a pixel.** Each is the mean of every pixel in it, built from four
+//! half-cells. One pixel per cell, as this started, made a fine texture (a radiator's grille) or a
+//! sharp edge (a chair leg) flip between bright and dark with sensor noise and with any shift under
+//! a pixel, and the room lit up with motion while nothing moved.
+//!
 //! **The camera moves.** It rides on a head that drifts even at rest, so the earlier look is first
 //! slid by the whole picture's own shift — the one of the ±[`SLIDE`] cells each way that matches
 //! best — and the whole picture's change of brightness is taken out, so the exposure settling is
-//! not motion either. What still differs by `min_change` is a changed cell, and changed cells are
-//! grouped into regions as the ball's are. A look where more than `max_changed` of the picture
-//! changed was taken on the move, or the light changed: it reports nothing, and says how much.
+//! not motion either. The slide is whole cells, and a head settling moves the picture by less than
+//! one: every edge shifts partway into the next cell, and a leg thinner than a cell can go from
+//! straddling two cells to filling one. So a cell has changed only when its brightness lies more
+//! than `min_change` outside the range of the earlier look's cells within one cell of it, taken at
+//! every half-cell offset — an edge that slid partway is between its neighbours, a thin leg is
+//! whole in one of the half-offset cells, something new is neither — or the earlier cell lies
+//! outside the same range in the new look, which is what catches something that left. Changed
+//! cells are grouped into regions as the ball's are. A look where more than `max_changed` of the
+//! picture changed was taken on the move, or the light changed: it reports nothing, and says how
+//! much.
 //! Judging whether the *robot* was still across the two looks is the subscriber's, which knows
 //! the head and the legs.
 
@@ -27,7 +39,7 @@ pub const SLIDE: isize = 2;
 /// At most this many regions are reported.
 const REGIONS: usize = 3;
 
-/// One look's brightness, a byte per cell.
+/// One look's brightness, a byte per cell, and the half-cells it was built from.
 #[derive(Debug, Clone)]
 struct Grid {
     w: usize,
@@ -36,11 +48,14 @@ struct Grid {
     cell: usize,
     frame: [usize; 2],
     luma: Vec<u8>,
+    /// Every cell at every half-cell offset, `(2w − 1) × (2h − 1)`, each the mean of four
+    /// half-cells: `luma` is the ones at even offsets.
+    offsets: Vec<u8>,
 }
 
 impl Grid {
-    /// A `UYVY` frame, `width × height`, tightly packed: the first luma of each cell's top-left
-    /// macropixel. `None` for a frame too small or too short.
+    /// A `UYVY` frame, `width × height`, tightly packed: each cell the mean luma of every pixel in
+    /// it. `None` for a frame too small or too short.
     fn of(data: &[u8], width: usize, height: usize) -> Option<Self> {
         let stride = width * 2;
         let cell = ((width / COLUMNS).max(2)) & !1;
@@ -49,20 +64,47 @@ impl Grid {
         {
             return None;
         }
-        let mut luma = Vec::with_capacity(w * h);
-        for cy in 0..h {
-            let row = cy * cell * stride;
-            for cx in 0..w {
-                // U Y0 V Y1
-                luma.push(data[row + cx * cell * 2 + 1]);
+        let half = cell / 2;
+        let (hw, hh) = (2 * w, 2 * h);
+        let mut halves = Vec::with_capacity(hw * hh);
+        let mut sums = vec![0u32; hw];
+        for hy in 0..hh {
+            sums.fill(0);
+            for y in hy * half..(hy + 1) * half {
+                // U Y0 V Y1: every pixel's luma is the second byte of its pair.
+                let row = &data[y * stride..y * stride + hw * half * 2];
+                for (sum, pixels) in sums.iter_mut().zip(row.chunks_exact(half * 2)) {
+                    *sum += pixels
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[_, luma]| u32::from(luma))
+                        .sum::<u32>();
+                }
+            }
+            let count = (half * half) as u32;
+            halves.extend(sums.iter().map(|s| (s / count) as u16));
+        }
+        let (ow, oh) = (hw - 1, hh - 1);
+        let mut offsets = Vec::with_capacity(ow * oh);
+        for hy in 0..oh {
+            for hx in 0..ow {
+                let i = hy * hw + hx;
+                let four = halves[i] + halves[i + 1] + halves[i + hw] + halves[i + hw + 1];
+                offsets.push(((four + 2) / 4) as u8);
             }
         }
+        let luma = (0..h)
+            .flat_map(|y| (0..w).map(move |x| 2 * y * ow + 2 * x))
+            .map(|i| offsets[i])
+            .collect();
         Some(Self {
             w,
             h,
             cell,
             frame: [width, height],
             luma,
+            offsets,
         })
     }
 }
@@ -162,9 +204,14 @@ fn compare(then: &Grid, now: &Grid, p: &MotionDetectParams) -> Found {
     let offset = *diffs.select_nth_unstable(mid).1;
     let mut mask = vec![false; now.w * now.h];
     let mut changed = 0usize;
+    let tolerance = i16::from(p.min_change);
     for (i, j) in overlap(now, shift) {
-        let d = i16::from(now.luma[i]) - i16::from(then.luma[j]) - offset;
-        if d.unsigned_abs() >= u16::from(p.min_change) {
+        // Both in the earlier look's brightness.
+        let here = i16::from(now.luma[i]) - offset;
+        let there = i16::from(then.luma[j]);
+        let outside = |v: i16, (lo, hi): (i16, i16)| v < lo - tolerance || v > hi + tolerance;
+        // New here, or gone from here.
+        if outside(here, range(then, j, 0)) || outside(there, range(now, i, offset)) {
             mask[i] = true;
             changed += 1;
         }
@@ -185,6 +232,22 @@ fn compare(then: &Grid, now: &Grid, p: &MotionDetectParams) -> Found {
         changed,
         cell: now.cell,
     }
+}
+
+/// The darkest and brightest of the cells within one cell of cell `i`, at every half-cell offset —
+/// 25 of them, each four half-cells — less `offset`.
+fn range(g: &Grid, i: usize, offset: i16) -> (i16, i16) {
+    let (x, y) = (2 * (i % g.w), 2 * (i / g.w));
+    let ow = 2 * g.w - 1;
+    let (mut lo, mut hi) = (u8::MAX, u8::MIN);
+    for hy in y.saturating_sub(2)..=(y + 2).min(2 * g.h - 2) {
+        let row = &g.offsets[hy * ow..(hy + 1) * ow];
+        for &v in &row[x.saturating_sub(2)..=(x + 2).min(ow - 1)] {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    (i16::from(lo) - offset, i16::from(hi) - offset)
 }
 
 /// [`Motion::look`]'s answer, as the wire carries it.
@@ -315,6 +378,84 @@ mod tests {
 
     fn p() -> MotionDetectParams {
         MotionDetectParams::default()
+    }
+
+    /// What the board's camera actually looks at: a fine grille (a radiator's, 6 px a bar), sharp
+    /// dark legs, a bright window, and every pixel's own noise drawn from `seed` — shifted by
+    /// `(dx, dy)` pixels, with a dark square at `(sx, sy)`, `side` across.
+    fn office(dx: isize, dy: isize, seed: u64, square: Option<(usize, usize, usize)>) -> Vec<u8> {
+        let mut data = vec![0u8; W * H * 2];
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut noise = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 13) as i16 - 6
+        };
+        for y in 0..H {
+            for x in 0..W {
+                let (wx, wy) = (x as isize - dx, y as isize - dy);
+                let mut l: i16 = 150;
+                if (900..1150).contains(&wx) && (150..400).contains(&wy) {
+                    // The grille.
+                    l = if (wx / 3) % 2 == 0 { 230 } else { 60 };
+                } else if (300..700).contains(&wx) && (50..250).contains(&wy) {
+                    l = 245;
+                } else if (400..640).contains(&wy)
+                    && [120isize, 260, 410, 640, 780]
+                        .iter()
+                        .any(|&lx| (lx..lx + 10).contains(&wx))
+                {
+                    l = 25;
+                }
+                if let Some((sx, sy, side)) = square
+                    && (sx..sx + side).contains(&x)
+                    && (sy..sy + side).contains(&y)
+                {
+                    l = 20;
+                }
+                let l = (l + noise()).clamp(0, 255) as u8;
+                data[y * W * 2 + x * 2 + 1] = l;
+                data[y * W * 2 + x * 2] = 128;
+            }
+        }
+        data
+    }
+
+    /// A cluttered room, nothing moving, the sensor's noise different each look: still.
+    #[test]
+    fn noise_on_a_cluttered_room_is_not_motion() {
+        let mut m = Motion::default();
+        m.look(&office(0, 0, 1, None), W, H, &p());
+        for seed in 2..6 {
+            let f = m.look(&office(0, 0, seed, None), W, H, &p());
+            assert!(f.regions.is_empty(), "{f:?}");
+        }
+    }
+
+    /// The head settling by less than a cell slides every edge and the grille partway into the
+    /// next cell. That is not motion — what the robot's first test lit up all over the room.
+    #[test]
+    fn a_cluttered_room_sliding_under_a_cell_is_still() {
+        for (dx, dy) in [(5, 0), (0, 7), (-8, 3), (11, -5), (3, 3)] {
+            let mut m = Motion::default();
+            m.look(&office(0, 0, 1, None), W, H, &p());
+            let f = m.look(&office(dx, dy, 2, None), W, H, &p());
+            assert!(f.regions.is_empty(), "slid ({dx}, {dy}): {f:?}");
+        }
+    }
+
+    /// And something that moves there is still found, on the grille or off it, arriving or leaving.
+    #[test]
+    fn motion_in_a_cluttered_room_is_found() {
+        for square in [(1000, 200, 96), (500, 450, 96)] {
+            let mut m = Motion::default();
+            m.look(&office(0, 0, 1, None), W, H, &p());
+            let f = m.look(&office(4, 2, 2, Some(square)), W, H, &p());
+            assert!(!f.regions.is_empty(), "arriving at {square:?}: {f:?}");
+            let f = m.look(&office(0, 0, 3, None), W, H, &p());
+            assert!(!f.regions.is_empty(), "leaving {square:?}: {f:?}");
+        }
     }
 
     /// Nothing moved, nothing found — the first look included.

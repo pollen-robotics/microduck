@@ -198,10 +198,11 @@ looks. `attention.rs` keeps one track per thing seen and picks one focus each ti
   Two people get looked at in turn.
 - **Something moved.** A person or duck that has moved 0.25 m in a second is worth more again. And
   what no detector knows — a cat, a hand, a rolling toy — comes from `media.motion`: `mediad`
-  compares a coarse brightness grid (about 80 cells across) with the previous look, after sliding
-  out the whole picture's own shift and its change of brightness, and reports the regions that
-  still changed, as rays. It is a few thousand bytes a look at 5 Hz, a fraction of a millisecond
-  on the board. `autod` keeps a look only if the robot was still across the two frames compared:
+  compares a coarse grid of mean brightness (about 80 cells across) with the previous look, after
+  sliding out the whole picture's own shift and its change of brightness, and reports the regions
+  that still changed, as rays. A cell counts as changed only if no cell near it in the other look,
+  at any half-cell offset, is as bright, so an edge or a grille the head nudged by a few pixels is
+  not motion. One pass over the frame's luma at 5 Hz, half a millisecond a look on a laptop. `autod` keeps a look only if the robot was still across the two frames compared:
   head joints within 0.03 rad, body within 1 cm and 0.02 rad. That is why the duck notices motion
   while it stands about and not while it walks or glances, which is when an animal does too.
   Motion in the direction of a person or duck seen in the last 2 s is that one moving. Anything
