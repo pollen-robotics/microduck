@@ -1057,7 +1057,8 @@ robotctl motion-watch            # --standing to watch without sitting down
 The duck sits and turns its head to whatever moves, using only `media.motion` — the motion
 detector `autod` uses ([autonomous.md §4](../design/autonomous.md)), without the rest of `autod`.
 It keeps a look only if the head was still across it, aims the biggest moving region `--dist-m`
-(1.5) out along its ray, and goes back to straight ahead after 3 s with nothing moving. The live
+(1.5) out along its ray, and goes back to straight ahead after 3 s with nothing moving. It steers
+the head the whole run, so the idle look-around stays out of it. The live
 line shows each look (regions, cells, where it aims, how much of the picture changed, rate and
 scan time) and counts of looks, looks that saw motion, looks aimed, and looks skipped because the
 head was moving. `--hz`, `--min-change` and `--min-cells` tune the detector. The console draws the
