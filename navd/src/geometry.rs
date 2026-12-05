@@ -8,12 +8,8 @@
 //! - **the rays** — [`FloorIntrinsics`], which `mediad` sends with every mask already scaled to the
 //!   mask's pixels. Undistorted with the Brown–Conrady model OpenCV calibrates (`k1 k2 p1 p2 k3`),
 //!   by the fixed-point iteration `cv2.undistortPoints` uses, once per intrinsics.
-//! - **up** — the trunk's measured gravity (`robot.state.safety.gravity`), rotated into the camera
-//!   by the head chain's forward kinematics at the measured head joints
-//!   ([`HeadFk::camera_in_trunk_cv2`]).
-//! - **the height** — the trunk's height above the floor (contact odometry's z), plus the camera's
-//!   position in the trunk measured along that same up: `kinematics::tof::Reprojector` puts the
-//!   ToF sensor above the floor exactly this way, and a trunk leaning forward lowers the head.
+//! - **up** and **the height** — Navette's runtime: from the head IMU and the camera's pose in the
+//!   trunk (`crate::duck`), as on every robot it runs on.
 //!
 //! Frames, once: the camera frame is OpenCV's (x right, y down, z along the optical axis), as
 //! `FramesState::camera` and Navette both speak it. A mask pixel's centre is at integer `(u, v)`
@@ -21,7 +17,6 @@
 //! `mask_rays(dv=0.5)`, so "the lowest pixel of an obstacle is where it touches the floor" holds.
 
 use duck_ipc_proto::FloorIntrinsics;
-use kinematics::head::HeadFk;
 use navette_core::geometry::Vec3;
 
 /// Fixed-point iterations of the undistortion. OpenCV's default is 5; Navette asks for 50 because
@@ -32,10 +27,6 @@ const UNDISTORT_ITERATIONS: usize = 20;
 /// How far, in mask pixels, an undistorted ray may reproject from its pixel and still be that
 /// pixel's ray.
 const MAX_REPROJECTION_PX: f64 = 0.25;
-
-/// A gravity shorter than this (in g) is not a measurement to level anything by: an IMU that has
-/// not converged, or a daemon that predates the field and sends zeros.
-const MIN_GRAVITY: f64 = 0.5;
 
 /// A camera intrinsics model, in a mask's own pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,58 +144,10 @@ impl Lens {
     }
 }
 
-/// Where the camera is and which way it looks, relative to the floor.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Attitude {
-    /// World up in the camera frame, unit length.
-    pub up_c: Vec3,
-    /// Camera height above the floor, metres.
-    pub cam_h: f64,
-    /// The optical axis's heading in the trunk frame, radians, 0 straight ahead, positive left:
-    /// what Navette adds to the trunk's heading to get the scan's.
-    pub heading: f64,
-    /// The camera's horizontal position in the trunk frame, `[forward, left]`, metres: where its
-    /// scan is measured from.
-    pub foot: [f64; 2],
-}
-
-/// The camera's attitude at measured head joints `[neck_pitch, head_pitch, head_yaw, head_roll]`,
-/// trunk gravity (trunk frame, any length, upright ≈ `[0, 0, -1]`) and trunk height above the
-/// floor. `None` when there is no usable "up" or the camera is not above the floor.
-pub fn attitude(
-    fk: &HeadFk,
-    head: [f64; 4],
-    gravity: [f64; 3],
-    trunk_height_m: f64,
-) -> Option<Attitude> {
-    let n = (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
-    if !(n.is_finite() && n >= MIN_GRAVITY) {
-        return None;
-    }
-    let up_trunk = [-gravity[0] / n, -gravity[1] / n, -gravity[2] / n];
-    let cam = fk.camera_in_trunk_cv2(head);
-    // The pose's quaternion takes camera-frame vectors into the trunk; its conjugate the other way.
-    let up_c = cam.quat.conjugate().rotate(up_trunk);
-    let cam_h = trunk_height_m
-        + up_trunk[0] * cam.pos[0]
-        + up_trunk[1] * cam.pos[1]
-        + up_trunk[2] * cam.pos[2];
-    let axis = cam.quat.rotate([0.0, 0.0, 1.0]);
-    let heading = axis[1].atan2(axis[0]);
-    let ok = cam_h.is_finite() && cam_h > 0.0 && heading.is_finite();
-    ok.then_some(Attitude {
-        up_c,
-        cam_h,
-        heading,
-        foot: [cam.pos[0], cam.pos[1]],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use navette_core::geometry::{rays_to_floor, up_from_pitch};
-    use navette_core::scan::{FreeSpace, ScanParams};
 
     fn lens(d: [f64; 5]) -> Lens {
         Lens {
@@ -315,81 +258,5 @@ mod tests {
         assert_eq!(Lens::of(&k).unwrap().d, [0.1, 0.0, 0.0, 0.0, 0.0]);
         k.fx = 0.0;
         assert!(Lens::of(&k).is_none());
-    }
-
-    /// Up is where gravity says, in the camera: an upright robot with its head pitched down has
-    /// "up" pointing towards the top of the picture (−y) and back towards the camera (−z); a trunk
-    /// leaning forward lowers the camera; no gravity is no attitude.
-    #[test]
-    fn up_and_height_follow_the_head_and_the_trunk() {
-        let fk = HeadFk::alpha();
-        let level = attitude(&fk, [0.0; 4], [0.0, 0.0, -1.0], 0.2).unwrap();
-        let down = attitude(&fk, [0.0, 0.4, 0.0, 0.0], [0.0, 0.0, -1.0], 0.2).unwrap();
-        assert!(
-            level.up_c[1] < -0.9,
-            "level head: up is −y, {:?}",
-            level.up_c
-        );
-        assert!(
-            down.up_c[2] < level.up_c[2] - 0.2,
-            "pitched down, the optical axis points away from up: {:?} vs {:?}",
-            down.up_c,
-            level.up_c
-        );
-        let n = down.up_c.iter().map(|c| c * c).sum::<f64>().sqrt();
-        assert!((n - 1.0).abs() < 1e-9);
-        let cam = fk.camera_in_trunk_cv2([0.0; 4]);
-        assert!((level.cam_h - (0.2 + cam.pos[2])).abs() < 1e-9);
-        assert!(
-            level.heading.abs() < 0.05,
-            "the camera looks ahead: {}",
-            level.heading
-        );
-        let lean = 0.2f64;
-        let leaning = attitude(&fk, [0.0; 4], [lean.sin(), 0.0, -lean.cos()], 0.2).unwrap();
-        assert!(
-            leaning.cam_h < level.cam_h,
-            "the trunk leaning forward lowers a camera ahead of and above its origin"
-        );
-        assert!(attitude(&fk, [0.0; 4], [0.0; 3], 0.2).is_none());
-        let yawed = attitude(&fk, [0.0, 0.0, 0.5, 0.0], [0.0, 0.0, -1.0], 0.2).unwrap();
-        assert!(yawed.heading > 0.3, "head yawed left: {}", yawed.heading);
-    }
-
-    /// The whole chain, through Navette: the duck's own head kinematics looking down, a mask
-    /// synthesised from a wall across the floor at 0.8 m ahead of the camera, and the scan finds the
-    /// wall there, straight ahead. A wrong sign anywhere — rays, up, height — puts it elsewhere or
-    /// nowhere.
-    #[test]
-    fn a_wall_ahead_is_found_where_it_is() {
-        let fk = HeadFk::alpha();
-        let att = attitude(&fk, [0.0, 0.5, 0.0, 0.0], [0.0, 0.0, -1.0], 0.2).unwrap();
-        let (w, h) = (160usize, 96usize);
-        let l = Lens {
-            fx: 90.0,
-            fy: 90.0,
-            cx: 79.5,
-            cy: 47.5,
-            d: [0.0; 5],
-        };
-        let rays = l.mask_rays(w, h, 0.0);
-        let low = l.mask_rays(w, h, 0.5);
-        let wall = 0.8;
-        // Floor where the pixel's centre ray meets the floor before the wall.
-        let pts = rays_to_floor(&rays, &att.up_c, att.cam_h);
-        let floor: Vec<bool> = pts
-            .iter()
-            .map(|p| p[0].is_finite() && p[0] < wall)
-            .collect();
-        assert!(floor.iter().any(|&f| f) && floor.iter().any(|&f| !f));
-        let mut fs = FreeSpace::new(rays, low, (h, w), ScanParams::default()).unwrap();
-        let scan = fs.scan(&floor, &att.up_c, att.cam_h).unwrap();
-        let ahead = scan.bearing_deg.iter().position(|b| b.abs() < 1.5).unwrap();
-        assert!(scan.seen[ahead]);
-        assert!(
-            (scan.obstacle[ahead] - wall).abs() < 0.03,
-            "the wall at {wall} m reads {}",
-            scan.obstacle[ahead]
-        );
     }
 }

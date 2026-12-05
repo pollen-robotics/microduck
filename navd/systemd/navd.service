@@ -22,10 +22,12 @@ Group=navd
 SupplementaryGroups=robot
 Restart=always
 RestartSec=5s
-# Background work: a plan is milliseconds of one core a few times a second, and it must lose
-# every argument about the CPU to the control loop.
+# Background work: a step is milliseconds of one core ten times a second, and it must lose every
+# argument about the CPU to the control loop.
 Nice=10
 RuntimeDirectory=navd
+# Navette's run folders (its log and meta; the last ten are kept): /var/lib/navd/runs.
+StateDirectory=navd
 
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -36,7 +38,8 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
-RestrictAddressFamilies=AF_UNIX
+# AF_INET: the status page, on 127.0.0.1 only ([nav] page_port; ssh -L to reach it).
+RestrictAddressFamilies=AF_UNIX AF_INET
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

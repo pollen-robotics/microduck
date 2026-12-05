@@ -55,7 +55,7 @@ own the mechanism is the bug.
 | [`remote-access-design.md`](design/remote-access-design.md) | Reaching a duck from outside the LAN: the Hugging Face account, the device flow, and the bridge to a rendezvous service. |
 | [`boot-recovery-net.md`](design/boot-recovery-net.md) | Falling back to golden when the release that booted cannot start its daemons. |
 | [`mapping-design.md`](design/mapping-design.md) | `mapd` and `maploc`: the onboard map from the ToF and the legs, a stop as the unit of mapping, losing and finding itself, what is kept. |
-| [`navd-design.md`](design/navd-design.md) | `navd`: Navette's navigation on the camera's floor segmentation — the camera geometry, pairing looks with the robot, the modes, and standing aside for whoever else drives. |
+| [`navd-design.md`](design/navd-design.md) | `navd`: Navette's runtime on the duck — the adapter, the modes and the page, what the DVT taught it (survey, camera pitch, timing), and standing aside for whoever else drives. |
 | [`autonomous.md`](design/autonomous.md) | `autod`, the duck on its own: the brain, booting without a pad, the pad's takeover, and ToF obstacle avoidance. |
 | [`simulation.md`](design/simulation.md) | The twin: where the seam between daemon and body is, the body protocol, the fake radio, the containers, and what it is and is not a twin of. |
 

@@ -1,4 +1,4 @@
-//! `nav.*` on [`proto::socket::NAV`].
+//! `nav.*` on [`proto::socket::NAV`], answered from Navette's runtime ([`Session`]).
 //!
 //! A connection may ask any number of questions, one at a time, until it asks for
 //! [`proto::Call::NavStream`] — then it becomes a stream of [`proto::method::NAV_STATE`]
@@ -6,58 +6,156 @@
 //! shape exactly).
 
 use std::io::ErrorKind;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use duck_ipc_proto as proto;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::navigator::Core;
-use crate::shared::Hub;
+use crate::session::{Session, mode_of};
 
 /// How often a stream subscriber hears the status: a few times a second, about the look rate.
 const STREAM_PERIOD: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct Ctx {
-    pub hub: Arc<Hub>,
-    /// The navigator, while navigation is on.
-    pub core: Arc<Mutex<Option<Core>>>,
+    pub session: Arc<Session>,
+}
+
+fn pose(p: [f64; 3]) -> proto::NavPose {
+    proto::NavPose {
+        x: p[0],
+        y: p[1],
+        yaw: p[2],
+    }
 }
 
 impl Ctx {
     pub fn status(&self) -> proto::NavStatusResult {
-        self.hub.lock().status()
+        status(&self.session)
     }
 
     fn grid(&self) -> proto::NavGridResult {
-        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-        core.as_ref().map(Core::grid).unwrap_or_default()
+        grid(&self.session)
     }
 
-    pub fn set_mode(&self, mode: proto::NavMode) {
-        let mut s = self.hub.lock();
-        if s.mode != mode {
-            tracing::warn!(from = ?s.mode, to = ?mode, "nav.mode");
-            s.mode = mode;
-        }
-        drop(s);
-        self.hub.wake.notify_all();
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Session) -> T + Send + 'static,
+    ) -> T {
+        let s = self.session.clone();
+        tokio::task::spawn_blocking(move || f(&s))
+            .await
+            .expect("a nav.* switch panicked")
     }
+}
 
-    /// A goal switches navigation to going there, unless it is off: a goal is not a reason to
-    /// start moving a duck nobody switched on.
-    fn set_goal(&self, goal: Option<[f64; 2]>) {
-        let mut s = self.hub.lock();
-        tracing::warn!(?goal, "nav.goal");
-        s.goal = goal;
-        if goal.is_some() && s.mode != proto::NavMode::Off {
-            s.mode = proto::NavMode::Goto;
-        }
-        drop(s);
-        self.hub.wake.notify_all();
+/// `nav.status` from the runtime's status page snapshot (navette_runtime::runtime::StatusReply).
+pub fn status(session: &Session) -> proto::NavStatusResult {
+    let now = navd_now_ns();
+    let Some(h) = session.handle() else {
+        return proto::NavStatusResult {
+            t_ns: now,
+            mode: session.mode(),
+            state: if session.opening() { "opening" } else { "off" }.to_owned(),
+            goal: session.goal(),
+            why: session.why(),
+            ..Default::default()
+        };
+    };
+    let s = h.snapshot();
+    let (c, r) = (&s.ctrl, &s.run);
+    let scan = r
+        .scan
+        .as_ref()
+        .map(|sc| {
+            (0..sc.seen.len())
+                .map(|k| {
+                    let (o, f) = (sc.obstacle[k], sc.floor[k]);
+                    let free = if !sc.seen[k] || o.is_nan() || f.is_nan() {
+                        f64::NAN
+                    } else {
+                        o.min(f)
+                    };
+                    if free.is_finite() { free as f32 } else { -1.0 }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Most telling first: why the run stopped, then why it cannot drive, then a notice.
+    let why = [
+        c.reason.clone(),
+        c.base.as_ref().map(|b| b.fault.clone()).unwrap_or_default(),
+        session.why().unwrap_or_default(),
+        c.notice.clone(),
+    ]
+    .into_iter()
+    .find(|w| !w.is_empty());
+    proto::NavStatusResult {
+        t_ns: now,
+        mode: mode_of(&s),
+        state: r.nav_state.to_lowercase(),
+        pose: r.pose.map(pose),
+        command: [c.v, c.w],
+        request: [r.v_req, r.w_req],
+        goal: session.goal().or(r.goal.map(|g| [g[0], g[1]])),
+        goal_state: r.goal_state.clone(),
+        finished: false,
+        blind_stop: false,
+        scan,
+        scan_from: r.pose.map(pose),
+        floor_age_ms: None,
+        floor_hz: r.hz,
+        why,
     }
+}
+
+fn navd_now_ns() -> u64 {
+    (navette_runtime::clock::monotonic() * 1e9) as u64
+}
+
+/// `nav.grid` from the runtime's last preview view: `?` unknown, `.` free, `#` occupied, rows from
+/// the lowest y.
+pub fn grid(session: &Session) -> proto::NavGridResult {
+    let Some(h) = session.handle() else {
+        return proto::NavGridResult::default();
+    };
+    let s = h.snapshot();
+    let mut out = proto::NavGridResult {
+        frontier: s.run.frontier.clone(),
+        path: s.run.path.clone().unwrap_or_default(),
+        goal: session.goal(),
+        pose: s.run.pose.map(pose),
+        ..Default::default()
+    };
+    let Some(view) = h.view() else {
+        return out;
+    };
+    let Some(g) = view.grid.as_ref() else {
+        return out;
+    };
+    let n = g.n;
+    // The view's cell (i, j) covers x0 + i res, y0 + j res, at [i * n + j]; the wire's rows are y.
+    let mut cells = String::with_capacity(n * n);
+    for j in 0..n {
+        for i in 0..n {
+            let k = i * n + j;
+            cells.push(if g.obstacle[k] {
+                '#'
+            } else if g.free[k] {
+                '.'
+            } else {
+                '?'
+            });
+        }
+    }
+    out.res_m = g.res;
+    out.origin = [g.x0, g.y0];
+    out.width = n as u32;
+    out.height = n as u32;
+    out.cells = cells;
+    out
 }
 
 pub async fn connection(stream: UnixStream, ctx: Ctx) -> std::io::Result<()> {
@@ -95,11 +193,13 @@ pub async fn connection(stream: UnixStream, ctx: Ctx) -> std::io::Result<()> {
                 }
             }
             Ok(proto::Call::NavGoal(p)) => {
-                ctx.set_goal(p.goal);
+                // Refused switches are said in the status's `why`, as everything else that
+                // stops navigation is.
+                let _ = ctx.blocking(move |s| s.set_goal(p.goal)).await;
                 proto::Response::ok(id, &ctx.status())
             }
             Ok(proto::Call::NavMode(p)) => {
-                ctx.set_mode(p.mode);
+                let _ = ctx.blocking(move |s| s.set_mode(p.mode)).await;
                 proto::Response::ok(id, &ctx.status())
             }
             Ok(proto::Call::NavStream) => {
@@ -170,18 +270,28 @@ mod tests {
         serde_json::from_str(&back).unwrap()
     }
 
-    /// The socket end to end, minus robotd and mediad: switched on it waits for the floor and
-    /// says so; a goal switches it to goto; a stream answers with the status and then pushes
-    /// `nav.state`; switched off it says nothing is wrong, because nothing is asked of it.
+    /// The socket end to end without robotd or mediad: off says nothing is wrong; a goal while off
+    /// is remembered and switches nothing on; switching on without robotd says why and stays off;
+    /// a stream answers with the status and then pushes `nav.state`.
     #[tokio::test]
     async fn the_switches_and_the_stream_over_the_socket() {
         let dir = std::env::temp_dir().join(format!("navd-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("nav.sock");
         let _ = std::fs::remove_file(&socket);
+        let (cfg, duck, _) = crate::config::build(
+            &robotd_params::NavParams::default(),
+            &dir.join("no-robotd.sock"),
+            &dir.join("no-mediad.sock"),
+        )
+        .unwrap();
         let ctx = Ctx {
-            hub: Arc::new(Hub::default()),
-            core: Arc::new(Mutex::new(None)),
+            session: Session::with_open_timeout(
+                cfg,
+                duck,
+                dir.join("runs"),
+                Duration::from_millis(300),
+            ),
         };
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let serving = ctx.clone();
@@ -215,31 +325,23 @@ mod tests {
             mode: proto::NavMode::Watch,
         });
         let status: proto::NavStatusResult = call(&mut c, &on).await.result_as().unwrap();
-        assert_eq!(status.mode, proto::NavMode::Watch);
-        ctx.hub.lock().floor_down = Some("mediad is not answering".to_owned());
-        let status: proto::NavStatusResult = call(&mut c, &proto::Call::NavStatus)
-            .await
-            .result_as()
-            .unwrap();
-        assert!(status.why.unwrap().contains("mediad"));
-
-        let status: proto::NavStatusResult = call(&mut c, &goal).await.result_as().unwrap();
-        assert_eq!(status.mode, proto::NavMode::Goto, "on, a goal is a goto");
+        assert_eq!(status.mode, proto::NavMode::Off, "no robotd: not on");
+        assert!(
+            status.why.unwrap().contains("robot.state"),
+            "and it says why"
+        );
 
         let grid: proto::NavGridResult = call(&mut c, &proto::Call::NavGrid)
             .await
             .result_as()
             .unwrap();
-        assert_eq!(
-            grid.width, 0,
-            "no navigator yet: an empty grid, not an error"
-        );
+        assert_eq!(grid.width, 0, "no runtime: an empty grid, not an error");
 
         let ack: proto::NavStatusResult = call(&mut c, &proto::Call::NavStream)
             .await
             .result_as()
             .unwrap();
-        assert_eq!(ack.mode, proto::NavMode::Goto);
+        assert_eq!(ack.mode, proto::NavMode::Off);
         let mut raw = String::new();
         c.read_line(&mut raw).await.unwrap();
         let note: proto::Request = serde_json::from_str(&raw).unwrap();

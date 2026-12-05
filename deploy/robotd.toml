@@ -760,40 +760,54 @@ mode = "walk"
 # tof_latency_ms = 10.0
 
 [nav]
-# navd: Navette's navigation on the walkable floor the camera sees ([floor_seg]'s model, run by
-# mediad on navd's request). It turns each look into a scan and a map, and in explore or goto asks
-# the legs for an ordinary robot.move — standing aside whenever the pad drives or the duck on its
-# own is on. `robotctl` / the console switch it with nav.mode; docs/design/navd-design.md is the
-# design. Read when navd starts: `sudo systemctl restart navd` after an edit.
+# navd: Navette's runtime on the walkable floor the camera sees ([floor_seg]'s model, run by mediad
+# on navd's request) — the loop, the survey, the explorer and the map Navette runs on every robot,
+# with the duck's own Navette config built in (navd/navette.toml, where each number is argued).
+# A key set here overrides that config's; an unset one leaves it. `robotctl nav`, the console and
+# navd's page (127.0.0.1:page_port, `ssh -L 8090:localhost:8090 <duck>`) switch it.
+# docs/design/navd-design.md is the design. Read when navd starts: `sudo systemctl restart navd`.
 #
-# What navd does when it starts: "off" (nothing, no floor model running), "watch" (maps and plans,
-# never moves) or "explore".
+# What navd does when it starts: "off" (nothing, no floor model running), "watch" (Navette up,
+# mapping, never moving the legs) or "explore".
 # mode = "off"
+# The status page's port on 127.0.0.1; 0: no page.
+# page_port = 8090
+# A Navette config file instead of the built-in one (these keys still override it).
+# config = "/home/microduck/navette.toml"
+#
+# This duck's own: the camera looks this much further down than the kinematics say, degrees.
+# Measured against the head ToF facing a wall (Navette's tools/microduck/tof_check.py --fit); each
+# module sits a little differently. 0.7 degrees is ~6 cm at 1 m and ~20 cm at 1.5 m.
+# camera_pitch_deg = 0.0
+#
+# Map only standing still, and stop every 1.5 m to sweep the head left and right, turn round and
+# sweep again (Navette's [survey]): the walking camera shakes. On in the built-in config.
+# survey = true
+# With the survey, map while walking too: for a gait that holds the head steady.
+# map_moving = false
+#
+# Overrides of the built-in config's numbers (unset: its value).
 # Floor looks per second asked of mediad. Unset is [floor_seg] hz.
 # floor_hz = 10.0
-# Fastest forward speed and turn sent to the legs, m/s and rad/s. The pad's full stick is 0.4 m/s.
-# v_max = 0.15
+# Fastest forward speed and turn sent to the legs, m/s and rad/s (built in: 0.3 and 0.6).
+# v_max = 0.3
 # w_max = 0.6
-# The circle around the camera's foot point that contains the duck, and the clearance kept beyond
-# it, metres.
+# The circle around the trunk that contains the duck, and the clearance kept beyond it, metres.
 # radius_m = 0.15
 # margin_m = 0.05
-# How the gait stops: braking, m/s², and the lag from a stop command to braking, s. With stale_s,
-# they set the stopping distance the collision monitor plans for.
+# How the gait stops: braking, m/s², and the lag from a stop command to braking, s.
 # decel = 0.5
 # lag_s = 0.3
-# A command older than this since its frame was captured is not sent, s: the duck stops.
+# A look older than this at its step does not drive, s.
 # stale_s = 0.6
 # Radius around the duck the camera cannot see at its walking head pose, m.
 # blind_m = 0.4
-# Floor farther than this is not used, m: far pixels of a low camera each cover a lot of floor.
-# max_range_m = 2.0
-# Side of the square map, m, centred where navigation was switched on.
+# Side of the square map, m.
 # map_size_m = 24.0
 # robot.move messages per second while driving. Must outrun [safety] deadman_ms.
-# cmd_hz = 10.0
-# The head turned further off the trunk's heading than this, degrees, navd maps but does not walk.
-# max_head_yaw_deg = 10.0
+# cmd_hz = 20.0
+# robot.state is stamped this much earlier than the camera for the same motion, s.
+# state_lead_s = 0.021
 
 [chorale]
 # Several ducks singing one piece in four parts, found over Bluetooth with no shared clock: the

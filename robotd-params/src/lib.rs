@@ -2127,51 +2127,63 @@ impl Default for MapParams {
 
 /// `[nav]` — `navd`: Navette's navigation on the walkable floor `mediad` segments (`[floor_seg]`).
 ///
-/// `docs/design/navd-design.md` owns the mechanism. These are the robot-specific numbers the
-/// Navette runtime keeps in its robot file (`robots/reachy_poussah.toml` upstream), adapted to a
-/// walking duck: a camera about a quarter of a metre up, a slower gait, a body that does not roll
-/// on after a stop the way a balancing base does. Everything else is `navette-core`'s defaults.
+/// `docs/design/navd-design.md` owns the mechanism. `navd` runs Navette's runtime with the duck's
+/// own Navette config (`navd/navette.toml`, built in: where every number is argued); a key set
+/// here overrides that config's value, and an unset one leaves it. This duck's own numbers —
+/// `camera_pitch_deg` above all — belong here, not in the built-in file.
 ///
 /// Re-read only when `navd` starts (`sudo systemctl restart navd`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NavParams {
-    /// What `navd` does when it starts: `off`, `watch` (map and plan, never move) or `explore`.
-    /// `nav.mode` switches it at any time after. Not `goto`: a goal does not survive a restart.
+    /// What `navd` does when it starts: `off`, `watch` (map and plan, never move the legs) or
+    /// `explore`. `nav.mode` and the page switch it at any time after.
     pub mode: NavStartMode,
+    /// A Navette config file used instead of the built-in one (the keys below still override it).
+    pub config: Option<String>,
+    /// The status page's port on 127.0.0.1 (`ssh -L` to it); 0: no page.
+    pub page_port: u16,
+    /// The camera looks this much further down than the kinematics say, degrees. Per duck:
+    /// measured against the head ToF on a wall (Navette's `tools/microduck/tof_check.py --fit`).
+    pub camera_pitch_deg: Option<f64>,
+    /// `robot.state` is stamped this much earlier than the camera and the head IMU for the same
+    /// motion, seconds.
+    pub state_lead_s: Option<f64>,
+    /// Map only standing still, and stop now and then to sweep the head (Navette's `[survey]`).
+    pub survey: Option<bool>,
+    /// With the survey on, map while walking too — for a gait that holds the head steady.
+    pub map_moving: Option<bool>,
     /// Floor looks per second asked of `mediad`. Absent is `[floor_seg] hz`.
     pub floor_hz: Option<f64>,
-    /// Fastest forward speed sent to the legs, m/s — and the highest the collision monitor plans
-    /// stopping distances for. The pad's full stick is 0.4; a camera at 5 looks a second sees the
-    /// floor change every 3 cm at this speed.
-    pub v_max: f64,
-    /// Fastest turn sent to the legs, rad/s.
-    pub w_max: f64,
-    /// Radius of the circle around the camera's foot point that contains the duck, metres. The
-    /// camera sits a few centimetres ahead of the trunk, so this reaches back over the tail.
-    pub radius_m: f64,
-    /// Clearance the collision monitor and the planner keep beyond `radius_m`, metres.
-    pub margin_m: f64,
-    /// How hard the gait brakes from a stop command, m/s².
-    pub decel: f64,
-    /// From a stop command to the gait braking, seconds: the policy's own lag.
-    pub lag_s: f64,
-    /// A command older than this since its frame was captured is not sent: the duck stops. Also
-    /// part of the stopping distance the collision monitor plans for, with `lag_s`.
-    pub stale_s: f64,
-    /// Radius around the duck the camera cannot see at its walking head pose, metres: the planner's
-    /// blind disk.
-    pub blind_m: f64,
-    /// Floor farther than this is not used, metres. A low camera's far pixels each cover a lot of
-    /// floor, and an error of a degree in the pitch moves them by tens of centimetres.
-    pub max_range_m: f64,
-    /// Side of the square map, metres, centred where navigation was switched on.
-    pub map_size_m: f64,
-    /// `robot.move`s per second while driving. Must outrun `robotd`'s deadman.
-    pub cmd_hz: f64,
-    /// The head may look this far off the trunk's heading, degrees, and `navd` still drive: Navette
-    /// takes straight ahead in the picture for the direction the legs walk.
-    pub max_head_yaw_deg: f64,
+    /// Fastest forward speed sent to the legs, m/s: Navette's `safety.v_max` and
+    /// `controller.v_max`. The pad's full stick is 0.4.
+    pub v_max: Option<f64>,
+    /// Fastest turn sent to the legs, rad/s (`controller.w_max`).
+    pub w_max: Option<f64>,
+    /// Radius of the circle around the trunk that contains the duck, metres (`footprint.radius`).
+    pub radius_m: Option<f64>,
+    /// Clearance kept beyond `radius_m`, metres (`footprint.margin`).
+    pub margin_m: Option<f64>,
+    /// How hard the gait brakes from a stop command, m/s² (`safety.decel`).
+    pub decel: Option<f64>,
+    /// From a stop command to the gait braking, seconds (`safety.base_lag_s`).
+    pub lag_s: Option<f64>,
+    /// A look older than this at its step does not drive, seconds (`perception.stale_s`).
+    pub stale_s: Option<f64>,
+    /// Radius around the duck the camera cannot see at its walking head pose, metres
+    /// (`camera.blind_m`).
+    pub blind_m: Option<f64>,
+    /// No longer used (the navigator before Navette's runtime); accepted so a file that sets it
+    /// still loads.
+    pub max_range_m: Option<f64>,
+    /// Side of the square map, metres (`perception.map_size_m`).
+    pub map_size_m: Option<f64>,
+    /// `robot.move`s per second while driving (`controller.cmd_hz`). Must outrun `robotd`'s
+    /// deadman.
+    pub cmd_hz: Option<f64>,
+    /// No longer used (the navigator before Navette's runtime); accepted so a file that sets it
+    /// still loads.
+    pub max_head_yaw_deg: Option<f64>,
 }
 
 /// [`NavParams::mode`]: the modes `navd` may start in.
@@ -2187,23 +2199,32 @@ pub enum NavStartMode {
 /// Every start mode, in the order an editor cycles them — and the strings the file uses.
 pub const NAV_START_MODE_LABELS: &[&str] = &["off", "watch", "explore"];
 
+/// [`NavParams::page_port`]'s default.
+pub const NAV_PAGE_PORT: u16 = 8090;
+
 impl Default for NavParams {
     fn default() -> Self {
         Self {
             mode: NavStartMode::Off,
+            config: None,
+            page_port: NAV_PAGE_PORT,
+            camera_pitch_deg: None,
+            state_lead_s: None,
+            survey: None,
+            map_moving: None,
             floor_hz: None,
-            v_max: 0.15,
-            w_max: 0.6,
-            radius_m: 0.15,
-            margin_m: 0.05,
-            decel: 0.5,
-            lag_s: 0.3,
-            stale_s: 0.6,
-            blind_m: 0.4,
-            max_range_m: 2.0,
-            map_size_m: 24.0,
-            cmd_hz: 10.0,
-            max_head_yaw_deg: 10.0,
+            v_max: None,
+            w_max: None,
+            radius_m: None,
+            margin_m: None,
+            decel: None,
+            lag_s: None,
+            stale_s: None,
+            blind_m: None,
+            max_range_m: None,
+            map_size_m: None,
+            cmd_hz: None,
+            max_head_yaw_deg: None,
         }
     }
 }
@@ -2223,10 +2244,9 @@ impl NavParams {
             ("w_max", self.w_max),
             ("decel", self.decel),
             ("stale_s", self.stale_s),
-            ("max_range_m", self.max_range_m),
             ("map_size_m", self.map_size_m),
         ] {
-            if !(v.is_finite() && v > 0.0) {
+            if v.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
                 return Some((key, "must be above 0"));
             }
         }
@@ -2235,13 +2255,22 @@ impl NavParams {
             ("margin_m", self.margin_m),
             ("lag_s", self.lag_s),
             ("blind_m", self.blind_m),
-            ("max_head_yaw_deg", self.max_head_yaw_deg),
+            ("state_lead_s", self.state_lead_s),
         ] {
-            if !(v.is_finite() && v >= 0.0) {
+            if v.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
                 return Some((key, "must be zero or positive"));
             }
         }
-        if !(self.cmd_hz.is_finite() && (2.0..=50.0).contains(&self.cmd_hz)) {
+        if self
+            .camera_pitch_deg
+            .is_some_and(|d| !(d.is_finite() && d.abs() <= 10.0))
+        {
+            return Some(("camera_pitch_deg", "must be between -10 and 10"));
+        }
+        if self
+            .cmd_hz
+            .is_some_and(|hz| !(hz.is_finite() && (2.0..=50.0).contains(&hz)))
+        {
             return Some(("cmd_hz", "must be between 2 and 50"));
         }
         None
@@ -2259,17 +2288,22 @@ mod nav_tests {
     fn the_defaults_pass_and_a_zero_speed_does_not() {
         assert_eq!(NavParams::default().check(), None);
         let p = NavParams {
-            v_max: 0.0,
+            v_max: Some(0.0),
             ..NavParams::default()
         };
         assert_eq!(p.check().map(|(k, _)| k), Some("v_max"));
         let p = NavParams {
-            cmd_hz: 1.0,
+            cmd_hz: Some(1.0),
             ..NavParams::default()
         };
         assert_eq!(p.check().map(|(k, _)| k), Some("cmd_hz"));
         let parsed: Params = toml::from_str("[nav]\nmode = \"watch\"\n").unwrap();
         assert_eq!(parsed.nav.mode, NavStartMode::Watch);
+        let parsed: Params =
+            toml::from_str("[nav]\ncamera_pitch_deg = 0.81\nmap_moving = true\n").unwrap();
+        assert_eq!(parsed.nav.camera_pitch_deg, Some(0.81));
+        assert_eq!(parsed.nav.map_moving, Some(true));
+        assert_eq!(parsed.nav.v_max, None, "unset: the Navette config's");
     }
 }
 

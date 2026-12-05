@@ -1,10 +1,10 @@
-# Navigation on the floor the camera sees: Navette, on top of `mediad`'s floor segmentation.
+# Navigation on the floor the camera sees: Navette's runtime, on top of `mediad`'s floor segmentation.
 #
-# A client of `robotd` and `mediad` like any other — it subscribes to `robot.state` and to the
-# floor masks, and asks the legs for an ordinary `robot.move` — so it is its own process: a planner
-# bug or a slow plan must never reach the control loop. The algorithm is `navette-core`; this
-# crate is its sockets, its geometry and its thread. A second navigation stack beside
-# `mapd`/`autod`: the two are compared, not merged (`docs/design/navd-design.md`).
+# A client of `robotd` and `mediad` like any other — it subscribes to `robot.state`, the head IMU and
+# the floor masks, and asks the legs for an ordinary `robot.move` — so it is its own process: a
+# planner bug or a slow plan must never reach the control loop. The navigation is Navette's own
+# runtime (`navette-runtime`); this crate is the duck under it, its socket and its page. A second
+# navigation stack beside `mapd`/`autod`: the two are compared, not merged (`docs/design/navd-design.md`).
 [package]
 name = "navd"
 version.workspace = true
@@ -16,14 +16,16 @@ license.workspace = true
 anyhow = "1"
 clap = { workspace = true, features = ["derive"] }
 duck-ipc-proto = { path = "../duck-ipc-proto" }
-kinematics = { path = "../kinematics" }
 libc = "0.2"
-# Pure Rust, no dependencies. Pinned to a commit: the core's outputs are regression-tested against
-# its Python prototype, and a moved branch would change what the duck does without a change here.
-navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "f31ab521c222241142cd6eb370f94533b998e55e" }
+# Navette's runtime and core, pure Rust. Pinned to a commit: a moved branch would change what the
+# duck does without a change here. No `xfeat` (its ONNX runtime is the SLAM's, off on the duck).
+navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "c27385be1c2e08983bf73a464c0a58098b863067" }
+navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "c27385be1c2e08983bf73a464c0a58098b863067", default-features = false }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
+toml = "0.8"
 robotd-params = { path = "../robotd-params" }
 serde = { workspace = true }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time", "io-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

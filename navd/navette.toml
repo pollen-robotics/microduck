@@ -1,0 +1,144 @@
+# navd's Navette config: the duck's numbers for Navette's runtime (crate navette-runtime), built into navd.
+# `[nav]` in robotd.toml overrides the keys it names (robotd-params NavParams, each mapped in navd/src/config.rs)
+# and `[nav] config` replaces this file; this duck's own numbers (camera_pitch_deg) go there, not here.
+# Lengths in m, times in s, speeds in m/s and rad/s. Every table is required (navette_runtime::config).
+#
+# Where the numbers come from: the first navd (Navette's core alone) and runs of Navette's Python runtime on the
+# DVT from a laptop (2026-12-04, Navette branch microduck-python), where this file started as robots/microduck.toml.
+#
+# Known limit of this runtime on this robot: the duck waddles. Walking, its camera pitches and rolls +-7 deg at
+# ~1.5 Hz with head gyro spikes of 5-7 rad/s, and a frame taken mid-step puts the floor at the wrong distance
+# (1 deg of pitch at 0.24 m height is tens of cm at 1-2 m). The runtime maps every frame; its tilt trust
+# (perception.up_g_s, the core's TiltTrust) only shortens the range it trusts. So [survey]: frames go into the map
+# only standing still, and the duck stops now and then to sweep its head slowly.
+
+[robot]
+name = "microduck"
+adapter = "navd"
+
+[footprint]
+# The circle around the trunk that contains the duck, beak to tail; the camera sits 6.5 cm ahead of the trunk,
+# under half of it (the Camera contract's limit).
+radius = 0.15
+margin = 0.05
+
+[safety]
+# The gait's stop: navd's values (a stop command to the gait braking ~0.3 s, 0.5 m/s^2), not measured here. At
+# 0.3 m/s the collision monitor plans ~0.36 m of stopping distance (0.3 x (stale_s + base_lag_s) + v^2 / 2 decel).
+v_max = 0.3
+decel = 0.5
+base_lag_s = 0.3
+unseen_m = 0.35
+reverse_max = 0.0
+step = 0.02
+n_speeds = 20
+
+[perception]
+# A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms, plus up to
+# one 10 Hz period. 0.6 s leaves room (the laptop runs had an ssh tunnel on top); check the run's lat_ms.
+stale_s = 0.6
+# The head IMU at 60 Hz, drained every ~67 ms.
+imu_max_age_s = 0.15
+up_g_s = 1.0
+# The floor model flickers at the picture's bottom: a near sector counts when near in 2 of the last 3 looks (the
+# Reachy Mini's measured setting).
+near_k = 2
+near_n = 3
+# Odometry at each frame's capture (the adapter dates robot.state on the camera's clock).
+pose_at_capture = true
+map_size_m = 24.0
+
+[camera]
+# The trunk frame's origin above the floor, standing (contact odometry's z on the DVT: 0.119 m). The camera is
+# then ~0.24 m up with the head at rest.
+body_z = 0.119
+# The closest floor the camera sees with the head at rest: ~0.3 m; the planner's blind disk.
+blind_m = 0.4
+
+[explore]
+# Two speeds the gait really walks, both under the cap.
+v_set = [0.15, 0.3]
+near_known = true
+spin_flip_deg = 45.0
+spin_lead_s = 0.5
+spin_accel = 0.5
+spin_w_min = 0.3
+blocked_s = 3.0
+blocked_progress = true
+progress_m = 0.05
+progress_deg = 17.0
+recover_replan = false
+recover_hold_s = 0.0
+# A turn in place is walking for the duck: no full looks.
+look360_m = 0.0
+look_again_m = 1.2
+
+[behaviour]
+default = "explore"
+forward_v = 0.1
+# Legs stop where they stand: not the balancing base's 4 frames and 0.10 m.
+resume_n = 2
+resume_margin = 0.05
+
+[teleop]
+timeout_s = 0.5
+
+[controller]
+v_max = 0.3
+w_max = 0.6
+cmd_hz = 20.0          # robotd's twist dead-man
+start_timeout_s = 10.0
+
+[page]
+# navd serves the page on 127.0.0.1 at [nav] page_port (this key is not read); `ssh -L 8090:localhost:8090`.
+port = 8090
+# A run started from the page halts when the page has been silent this long; one started with nav.mode (robotctl,
+# the console) is kept alive by navd itself.
+timeout_s = 2.0
+# 10 previews a second: every look. The page polls at least this often. A preview costs the duck a few ms.
+preview_s = 0.1
+
+[glance]
+# Unused: the duck's head turns (the survey) but does not glance down (the adapter's head: glances = False).
+n_frames = 2
+settle_s = 0.3
+cooldown_s = 5.0
+moved_m = 0.1
+turned_deg = 20.0
+retries = 2
+
+[survey]
+# Map only standing still (runtime.survey): the walking camera shakes. Still = no command sent and the legs'
+# odometry under 2 cm/s and 3 deg/s for still_s (the gait settles in well under a second once the twist is zero).
+# A survey at START and every 1.5 m driven (the legs' odometry holds well over that): map ahead for settle_s, sweep
+# the head 90 deg each side at 60 deg/s, turn 180 deg in place, wait to be still, and sweep again: with the camera's
+# wide view, all around. ~20 s a stop. Turning alone starts none (each one sees all around). At 10 looks/s, 6 deg
+# between two frames; each frame's head pose is measured (robot.state at its capture), so the sweep's speed costs
+# no accuracy until the picture blurs.
+enabled = true
+still_s = 1.0
+still_v = 0.02
+still_w = 0.05
+every_m = 1.5
+every_deg = 0.0
+yaw_deg = 90.0
+yaw_rate_dps = 60.0
+settle_s = 0.5
+turn_deg = 180.0
+turn_w = 0.6
+map_moving = false
+
+[adapter]
+# navd's own: its sockets come from its command line (robotd's and mediad's, on the duck).
+# Floor looks per second asked of mediad; 0 = its [floor_seg] hz (10 on the navette build). [nav] floor_hz.
+floor_hz = 0
+# The camera looks this much further down than the kinematics say (deg): per duck, so 0 here and [nav]
+# camera_pitch_deg on each duck (the DVT cream-dvt-antoine: 0.81, from Navette's tools/microduck/tof_check.py --fit).
+camera_pitch_deg = 0.0
+# robot.state is stamped this much earlier than the camera and the head IMU for the same motion (measured: 21 ms
+# standing, 22 walking).
+state_lead_s = 0.021
+# The head's navigation pose, [neck_pitch, head_pitch, head_yaw, head_roll] in rad (robot.head): held through the
+# run, turned by the survey. All zero: the head's rest. Remove it to leave the head alone (no head: the survey then
+# maps straight ahead only).
+head_nav = [0.0, 0.0, 0.0, 0.0]

@@ -1,26 +1,22 @@
-//! `navd`: navigation on the floor the camera sees.
+//! `navd`: navigation on the floor the camera sees — Navette's runtime, on the duck.
 //!
-//! Subscribes to `robot.state` and, while navigation is on, to `mediad`'s floor masks; turns each
-//! look into a virtual laser scan, a map and a command with Navette (`navette-core`); sends the
-//! command as an ordinary `robot.move` when asked to explore or to go somewhere; and answers
-//! `nav.*` on its socket. The design lives in `docs/design/navd-design.md`.
-//!
-//! Four threads and the socket: the state feed, the floor feed, the navigator (`worker`) and the
-//! legs (`drive`), sharing one [`shared::Hub`].
+//! The runtime (`navette-runtime`: the loop, the survey, the controller and its dead-man, the
+//! explorer, the map) is Navette's own, the same that runs on its other robots; `navd` is the duck
+//! under it ([`duck`]: the floor looks, the head IMU, the legs, the head) and the ways in: `nav.*`
+//! on its socket ([`server`]) and Navette's status page on 127.0.0.1 ([`page`]). The design lives
+//! in `docs/design/navd-design.md`.
 
-mod drive;
-mod feeds;
+mod config;
+mod duck;
 mod geometry;
 mod mask;
-mod navigator;
+mod page;
 mod server;
-mod shared;
-mod worker;
+mod session;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -31,9 +27,6 @@ use tokio::net::UnixListener;
 /// switch navigation on: the same people who may drive the robot with `robot.move`.
 const SOCKET_MODE: u32 = 0o660;
 const GROUP: &str = "robot";
-
-/// How long the way out waits for the drive thread's stop.
-const STOP_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "Navigation on the floor the camera sees (Navette)")]
@@ -47,6 +40,9 @@ struct Args {
     robot_socket: PathBuf,
     #[arg(long, default_value = proto::socket::MEDIA)]
     media_socket: PathBuf,
+    /// Where each run's folder goes (Navette's run log and meta; the last few are kept).
+    #[arg(long, default_value = "/var/lib/navd/runs")]
+    runs: PathBuf,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -82,52 +78,50 @@ async fn run(args: Args) -> Result<()> {
         }
     };
     let nav = params.nav.clone();
-    // Refused here too, in case the file was never loaded by a `robotd` that would have refused it.
     if let Some((key, reason)) = nav.check() {
         anyhow::bail!("[nav] {key} {reason}");
     }
-    navigator::Core::new(&nav).map_err(|e| anyhow::anyhow!("Navette refused [nav]: {e}"))?;
-    let mode = match nav.mode {
-        robotd_params::NavStartMode::Off => proto::NavMode::Off,
-        robotd_params::NavStartMode::Watch => proto::NavMode::Watch,
-        robotd_params::NavStartMode::Explore => proto::NavMode::Explore,
-    };
-    tracing::info!(?mode, nav = ?nav, "starting");
+    let (cfg, mut duck, overrides) = config::build(&nav, &args.robot_socket, &args.media_socket)?;
+    if duck.floor_hz.is_none() {
+        duck.floor_hz = Some(params.floor_seg.hz());
+    }
+    tracing::info!(
+        config = %cfg.path,
+        overrides = %overrides.join(", "),
+        camera_pitch_deg = duck.camera_pitch_deg,
+        survey = cfg.survey.enabled,
+        map_moving = cfg.survey.map_moving,
+        "Navette config"
+    );
     if !params.floor_seg.enabled {
         // Not a refusal: `media.floorSubscribe` runs the model on demand. Said because the
         // console's overlay will not show what navd sees.
         tracing::info!("[floor_seg] enabled is off — the console shows no floor overlay");
     }
+    let _ = std::fs::create_dir_all(&args.runs);
+    let session = session::Session::new(cfg, duck, args.runs.clone());
 
-    let hub = Arc::new(shared::Hub::default());
-    hub.lock().mode = mode;
-    let core_slot = Arc::new(Mutex::new(None));
-
-    feeds::spawn_robot(args.robot_socket.clone(), hub.clone());
-    feeds::spawn_floor(
-        args.media_socket.clone(),
-        nav.floor_hz.or(Some(params.floor_seg.hz())),
-        hub.clone(),
-    );
-    {
-        let (hub, core_slot, nav) = (hub.clone(), core_slot.clone(), nav.clone());
-        std::thread::Builder::new()
-            .name("navigator".to_owned())
-            .spawn(move || worker::run(hub, core_slot, nav))
-            .context("spawning the navigator")?;
-    }
-    let driver = {
-        let (hub, nav, socket) = (hub.clone(), nav.clone(), args.robot_socket.clone());
-        std::thread::Builder::new()
-            .name("drive".to_owned())
-            .spawn(move || drive::run(hub, nav, socket))
-            .context("spawning the drive thread")?
+    let start = match nav.mode {
+        robotd_params::NavStartMode::Off => None,
+        robotd_params::NavStartMode::Watch => Some(proto::NavMode::Watch),
+        robotd_params::NavStartMode::Explore => Some(proto::NavMode::Explore),
     };
+    if let Some(mode) = start {
+        let s = session.clone();
+        // Not before the socket is up: opening the duck waits for robotd and mediad.
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = s.set_mode(mode) {
+                tracing::warn!(error = %e, ?mode, "[nav] mode at start");
+            }
+        });
+    }
+    if nav.page_port != 0 {
+        page::spawn(session.clone(), nav.page_port);
+    }
 
     let listener = bind(&args.socket)?;
     let ctx = server::Ctx {
-        hub: hub.clone(),
-        core: core_slot,
+        session: session.clone(),
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -152,14 +146,9 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
-    // Stop the legs on the way out, if they were ours: the deadman would, half a second later.
+    // Stop the legs on the way out, if they were ours (the runtime's stop), and the head back.
     tracing::info!("stopping");
-    hub.lock().shutdown = true;
-    hub.wake.notify_all();
-    let deadline = Instant::now() + STOP_WAIT;
-    while !driver.is_finished() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tokio::task::spawn_blocking(move || session.shutdown()).await?;
     Ok(())
 }
 
