@@ -57,6 +57,7 @@ own the mechanism is the bug.
 | [`mapping-design.md`](design/mapping-design.md) | `mapd` and `maploc`: the onboard map from the ToF and the legs, a stop as the unit of mapping, losing and finding itself, what is kept. |
 | [`autonomous.md`](design/autonomous.md) | `autod`, the duck on its own: the brain, booting without a pad, the pad's takeover, and ToF obstacle avoidance. |
 | [`simulation.md`](design/simulation.md) | The twin: where the seam between daemon and body is, the body protocol, the fake radio, the containers, and what it is and is not a twin of. |
+| [`research/emergent-behaviour.md`](design/research/emergent-behaviour.md) | Background research, not a design: what the literature says about learned, surprising behaviour for a pet robot, and a staged path for `autod`. Per-topic notes are in [`research/emergent-behaviour-notes/`](design/research/emergent-behaviour-notes/). Nothing here is built; [`autonomous.md`](design/autonomous.md) owns what `autod` does. |
 
 ## `project/` — you are running the project
 
