@@ -3,7 +3,7 @@
 # A client of `robotd` and `mediad` like any other — it subscribes to `robot.state`, the head IMU and
 # the floor masks, and asks the legs for an ordinary `robot.move` — so it is its own process: a
 # planner bug or a slow plan must never reach the control loop. The navigation is Navette's own
-# runtime (`navette-runtime`); this crate is the duck under it, its socket and its page. A second
+# runtime (`navette-runtime`); this crate is the duck under it and its socket. A second
 # navigation stack beside `mapd`/`autod`: the two are compared, not merged (`docs/design/navd-design.md`).
 [package]
 name = "navd"
@@ -21,7 +21,6 @@ libc = "0.2"
 # duck does without a change here. No `xfeat` (its ONNX runtime is the SLAM's, off on the duck).
 navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "c27385be1c2e08983bf73a464c0a58098b863067" }
 navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "c27385be1c2e08983bf73a464c0a58098b863067", default-features = false }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
 toml = "0.8"
 robotd-params = { path = "../robotd-params" }
 serde = { workspace = true }

@@ -3535,7 +3535,6 @@ name = "navd"
 version = "0.23.2"
 dependencies = [
  "anyhow",
- "axum",
  "clap",
  "duck-ipc-proto",
  "libc",

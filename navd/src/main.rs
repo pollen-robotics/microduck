@@ -2,15 +2,14 @@
 //!
 //! The runtime (`navette-runtime`: the loop, the survey, the controller and its dead-man, the
 //! explorer, the map) is Navette's own, the same that runs on its other robots; `navd` is the duck
-//! under it ([`duck`]: the floor looks, the head IMU, the legs, the head) and the ways in: `nav.*`
-//! on its socket ([`server`]) and Navette's status page on 127.0.0.1 ([`page`]). The design lives
-//! in `docs/design/navd-design.md`.
+//! under it ([`duck`]: the floor looks, the head IMU, the legs, the head) and `nav.*` on its socket
+//! ([`server`]), which the console and `robotctl nav` speak. The design lives in
+//! `docs/design/navd-design.md`.
 
 mod config;
 mod duck;
 mod geometry;
 mod mask;
-mod page;
 mod server;
 mod session;
 
@@ -114,9 +113,6 @@ async fn run(args: Args) -> Result<()> {
                 tracing::warn!(error = %e, ?mode, "[nav] mode at start");
             }
         });
-    }
-    if nav.page_port != 0 {
-        page::spawn(session.clone(), nav.page_port);
     }
 
     let listener = bind(&args.socket)?;

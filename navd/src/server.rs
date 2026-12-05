@@ -65,6 +65,7 @@ pub fn status(session: &Session) -> proto::NavStatusResult {
         };
     };
     let s = h.snapshot();
+    let view = h.view();
     let (c, r) = (&s.ctrl, &s.run);
     let scan = r
         .scan
@@ -101,11 +102,11 @@ pub fn status(session: &Session) -> proto::NavStatusResult {
         request: [r.v_req, r.w_req],
         goal: session.goal().or(r.goal.map(|g| [g[0], g[1]])),
         goal_state: r.goal_state.clone(),
-        finished: false,
-        blind_stop: false,
+        finished: view.as_ref().is_some_and(|v| v.out.finished),
+        blind_stop: view.as_ref().is_some_and(|v| v.out.blind_stop),
         scan,
         scan_from: r.pose.map(pose),
-        floor_age_ms: None,
+        floor_age_ms: session.floor_age_ms(),
         floor_hz: r.hz,
         why,
     }

@@ -28,15 +28,11 @@ compared on the same robot, not merged.
   - the **base** is the legs (`robot.move`; odometry from `robot.state`);
   - the **head** is held at the navigation pose and turned by the survey.
 - **`navd/src/session.rs`** — the mode, and the runtime's life (§2).
-- **`navd/src/server.rs`** — `nav.*` on `/run/navd/nav.sock`, from the runtime's status: what
-  `robotctl nav` and the console read.
-- **`navd/src/page.rs`** — Navette's status page on `127.0.0.1:[nav] page_port` (8090):
-  - START, STOP and the mode;
-  - the floor mask and the map, live;
-  - the status line, as on Navette's other robots.
-
-  It listens on the loopback only. Reach it with
-  `ssh -N -L 8090:localhost:8090 microduck@<duck>`, then open `http://localhost:8090`.
+- **`navd/src/server.rs`** — `nav.*` on `/run/navd/nav.sock`, from the runtime's status. This is
+  the way in: the console's navigation panel (through `mediad`, like everything else on it) and
+  `robotctl nav` switch the mode, set a goal, and draw the map, the scan and the plan. The
+  console's floor overlay on the video is the mask navd is fed. Navette's own status page is not
+  served on the duck.
 - **`navd/src/config.rs`** — the Navette config: the built-in file (or `[nav] config`), with `[nav]`'s
   keys written over it.
 
@@ -56,15 +52,13 @@ the DVT, on 2026-12-04.
   - `goto` walks to `nav.goal`'s point, in the runtime's odometry frame.
 
 The runtime stays up from the first non-`off` mode until `off`, so the map carries over between
-`watch`, runs, and runs started from the page. The mode is read back from the runtime, not
-remembered, so the page's START and STOP, a halt, and the pad taking over all show in `nav.status`
-as they happen.
+`watch` and runs. The mode is read back from the runtime, not remembered, so a halt, the pad taking
+over and a run that ended all show in `nav.status` as they happen.
 
-**The dead-man.** Navette halts a run when its page has been quiet for `[page] timeout_s` (2 s).
-- **Started from the page:** the page's polling feeds the dead-man, so closing the tab stops the
-  duck.
-- **Started with `nav.mode`** (`robotctl`, the console): navd feeds the dead-man itself until the
-  run goes IDLE. The pad, `nav.mode off`, the page's STOP and `robotctl nav` all stop it.
+**No page dead-man.** Navette halts a run when its page goes quiet; the console has no heartbeat,
+so navd's config turns that off (`[page] timeout_s = 0`). The duck's stops are the pad,
+`nav.mode off` (console, `robotctl nav mode off`) and `robotd`'s deadman if navd dies — as for the
+first navd.
 
 ## 3. What the duck taught Navette
 
@@ -90,10 +84,11 @@ the adapter.
   - Measure it facing a wall with Navette's `tools/microduck/tof_check.py --fit`, which compares the
     camera's floor geometry with the head ToF.
   - With it set, the camera agrees with the ToF within about 1 cm from 0.5 m to 1.5 m.
-- **The head ToF reports axial distance**: each zone's distance along the sensor's axis, not along
-  the zone's beam. The chip converts it on board.
-  - The DVT's wall tests show it, and so does ST's answer on the VL53L5CX/L8CX.
-  - `kinematics/src/tof.rs` reads it as slant range: not fixed here.
+- **The head ToF's range convention is open.** The DVT's wall tests (2026-12-04) fit a distance
+  along the sensor's axis better than one along each zone's beam, which is how
+  `kinematics/src/tof.rs` reads it; ST's forum answers on the VL53L5CX/L8CX say the same. Not
+  settled: more measurements first, and nothing in navd depends on it (the ToF only checked the
+  camera's pitch).
 - **Timing.**
   - The looks' capture stamps and the head IMU's agree within ±5 ms.
   - `robot.state` is stamped about 21 ms earlier than both for the same motion

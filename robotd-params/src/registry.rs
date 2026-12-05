@@ -1036,11 +1036,6 @@ pub const REGISTRY: &[Entry] = &[
         "A Navette config used instead of navd's built-in one",
     ),
     entry(
-        "nav.page_port",
-        Kind::Integer,
-        "Port of navd's page on 127.0.0.1 (ssh -L to it); 0 = no page",
-    ),
-    entry(
         "nav.camera_pitch_deg",
         Kind::OptionalFloat,
         "This duck's camera looks this much further down than the kinematics say, degrees",

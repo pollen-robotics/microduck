@@ -2141,8 +2141,6 @@ pub struct NavParams {
     pub mode: NavStartMode,
     /// A Navette config file used instead of the built-in one (the keys below still override it).
     pub config: Option<String>,
-    /// The status page's port on 127.0.0.1 (`ssh -L` to it); 0: no page.
-    pub page_port: u16,
     /// The camera looks this much further down than the kinematics say, degrees. Per duck:
     /// measured against the head ToF on a wall (Navette's `tools/microduck/tof_check.py --fit`).
     pub camera_pitch_deg: Option<f64>,
@@ -2199,15 +2197,11 @@ pub enum NavStartMode {
 /// Every start mode, in the order an editor cycles them — and the strings the file uses.
 pub const NAV_START_MODE_LABELS: &[&str] = &["off", "watch", "explore"];
 
-/// [`NavParams::page_port`]'s default.
-pub const NAV_PAGE_PORT: u16 = 8090;
-
 impl Default for NavParams {
     fn default() -> Self {
         Self {
             mode: NavStartMode::Off,
             config: None,
-            page_port: NAV_PAGE_PORT,
             camera_pitch_deg: None,
             state_lead_s: None,
             survey: None,

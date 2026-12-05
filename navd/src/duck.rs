@@ -870,7 +870,11 @@ impl std::fmt::Display for OpenError {
 
 /// Subscribe, wait for the first state, look and IMU sample, and hand the runtime its robot. The
 /// legs only move after a START; the head is held at `head_nav` from here on.
-pub fn open(cfg: &DuckCfg, timeout: Duration) -> Result<Robot, OpenError> {
+/// Also returns the newest floor look's capture time (`CLOCK_MONOTONIC` ns), for `nav.status`.
+pub fn open(
+    cfg: &DuckCfg,
+    timeout: Duration,
+) -> Result<(Robot, Arc<std::sync::atomic::AtomicU64>), OpenError> {
     let states = Arc::new(States::new(cfg.state_lead_s, cfg.camera_pitch_deg));
     let mut feeds = Vec::new();
     {
@@ -896,8 +900,14 @@ pub fn open(cfg: &DuckCfg, timeout: Duration) -> Result<Robot, OpenError> {
     ));
     let first = Arc::new(Mutex::new(None::<proto::FloorSeen>));
     let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_look = Arc::new(std::sync::atomic::AtomicU64::new(0));
     {
-        let (looks, first, dropped) = (looks.clone(), first.clone(), dropped.clone());
+        let (looks, first, dropped, last_look) = (
+            looks.clone(),
+            first.clone(),
+            dropped.clone(),
+            last_look.clone(),
+        );
         feeds.push(Feed::spawn(
             "floor",
             cfg.media_socket.clone(),
@@ -910,6 +920,7 @@ pub fn open(cfg: &DuckCfg, timeout: Duration) -> Result<Robot, OpenError> {
                 let Ok(seen) = serde_json::from_value::<proto::FloorSeen>(p) else {
                     return;
                 };
+                last_look.store(seen.t_ns, Ordering::Relaxed);
                 {
                     let mut f = lock(&first);
                     if f.is_none() {
@@ -1036,7 +1047,7 @@ pub fn open(cfg: &DuckCfg, timeout: Duration) -> Result<Robot, OpenError> {
         "R_cam_imu": p.imu_to_camera(),
     });
     tracing::info!(mask = %format!("{w}x{h}"), policy = %p.policy, "robot.state, floor and head IMU flowing");
-    Ok(Robot {
+    let robot = Robot {
         camera: Box::new(camera),
         imu: Box::new(DuckImu { samples }),
         base: Some(Arc::new(base)),
@@ -1047,7 +1058,8 @@ pub fn open(cfg: &DuckCfg, timeout: Duration) -> Result<Robot, OpenError> {
             meta,
             dropped,
         }),
-    })
+    };
+    Ok((robot, last_look))
 }
 
 #[cfg(test)]
@@ -1257,7 +1269,7 @@ pub(crate) mod tests {
     fn the_camera_and_the_imu_from_the_daemons() {
         let dir = std::env::temp_dir().join(format!("navd-duck-{}", std::process::id()));
         let (cfg, _, _) = duck(&dir, 1.0);
-        let mut robot = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         assert_eq!(robot.camera.mask_shape(), (6, 8));
         assert_eq!(robot.camera.rays().len(), 48);
         let frame = loop {
@@ -1301,7 +1313,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("navd-legs-{}", std::process::id()));
         let (cfg, policy, t) = duck(&dir, 0.0);
         *lock(&policy) = "held".to_owned();
-        let mut robot = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         let base = robot.base.clone().unwrap();
         let e = base.start().unwrap_err();
         assert!(e.to_string().contains("not walking"), "{e}");

@@ -90,13 +90,12 @@ cmd_hz = 20.0          # robotd's twist dead-man
 start_timeout_s = 10.0
 
 [page]
-# navd serves the page on 127.0.0.1 at [nav] page_port (this key is not read); `ssh -L 8090:localhost:8090`.
+# navd serves no page of Navette's: the console's navigation panel is the duck's (nav.*), so port is not read.
+# timeout_s 0: no page dead-man, as the console has no heartbeat (the pad, nav.mode off and robotd's deadman
+# stop the duck). preview_s: how often the map view nav.grid reads is refreshed.
 port = 8090
-# A run started from the page halts when the page has been silent this long; one started with nav.mode (robotctl,
-# the console) is kept alive by navd itself.
-timeout_s = 2.0
-# 10 previews a second: every look. The page polls at least this often. A preview costs the duck a few ms.
-preview_s = 0.1
+timeout_s = 0.0
+preview_s = 0.2
 
 [glance]
 # Unused: the duck's head turns (the survey) but does not glance down (the adapter's head: glances = False).

@@ -763,15 +763,13 @@ mode = "walk"
 # navd: Navette's runtime on the walkable floor the camera sees ([floor_seg]'s model, run by mediad
 # on navd's request) — the loop, the survey, the explorer and the map Navette runs on every robot,
 # with the duck's own Navette config built in (navd/navette.toml, where each number is argued).
-# A key set here overrides that config's; an unset one leaves it. `robotctl nav`, the console and
-# navd's page (127.0.0.1:page_port, `ssh -L 8090:localhost:8090 <duck>`) switch it.
+# A key set here overrides that config's; an unset one leaves it. The console's navigation panel
+# and `robotctl nav` switch it and show its map.
 # docs/design/navd-design.md is the design. Read when navd starts: `sudo systemctl restart navd`.
 #
 # What navd does when it starts: "off" (nothing, no floor model running), "watch" (Navette up,
 # mapping, never moving the legs) or "explore".
 # mode = "off"
-# The status page's port on 127.0.0.1; 0: no page.
-# page_port = 8090
 # A Navette config file instead of the built-in one (these keys still override it).
 # config = "/home/microduck/navette.toml"
 #

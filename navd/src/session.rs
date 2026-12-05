@@ -3,18 +3,18 @@
 //! `off` has no runtime: no feeds, no floor subscription (the floor model costs the NPU nothing),
 //! the head left alone. Any other mode opens the duck ([`crate::duck::open`]) and spawns Navette's
 //! runtime on it; the runtime then stays up until `off`, so its map carries over between `watch`,
-//! `explore` and `goto`, and between runs started from the page.
+//! `explore` and `goto`.
 //!
 //! - `watch`: the runtime up and IDLE — it maps and plans, the legs get nothing.
-//! - `explore` / `goto`: a run, START in that mode. A run started with `nav.mode` (robotctl, the
-//!   console) is kept alive by navd's own heartbeat; one started from the page halts when the page
-//!   goes quiet (`[page] timeout_s`), as Navette's page dead-man is meant to.
+//! - `explore` / `goto`: a run, START in that mode. Navette's page dead-man is off (`[page]
+//!   timeout_s = 0` in navd's config): the console has no heartbeat, and the pad, `nav.mode off`
+//!   and `robotd`'s deadman are the duck's stops, as they were for the first navd.
 //!
-//! The mode is read back from the runtime, not remembered: the page's START and STOP, a halt, the
-//! pad taking over all show in `nav.status` as they happen.
+//! The mode is read back from the runtime, not remembered: a halt, the pad taking over, a run that
+//! ended all show in `nav.status` as they happen.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::duck::{self, DuckCfg, lock};
 
 /// How long opening the duck may wait for its first state, look and IMU sample.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-/// The heartbeat of a run started with `nav.mode`, and the check that the runtime is still up.
+/// How often navd checks that the runtime is still up.
 const HEARTBEAT: Duration = Duration::from_millis(500);
 /// How long a STOP may take before a START in another mode.
 const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -42,8 +42,6 @@ pub struct Session {
     /// Serialises switches: opening the duck takes seconds, and status answers must not wait.
     switching: Mutex<()>,
     inner: Mutex<Inner>,
-    /// The run was started with `nav.mode`: navd keeps the page dead-man fed.
-    socket_driven: AtomicBool,
 }
 
 #[derive(Default)]
@@ -53,6 +51,8 @@ struct Inner {
     /// Why the last attempt to switch on failed, or why the runtime ended on its own.
     why: Option<String>,
     goal: Option<[f64; 2]>,
+    /// The newest floor look's capture, `CLOCK_MONOTONIC` ns (0: none yet).
+    last_look_ns: Option<Arc<AtomicU64>>,
 }
 
 impl Session {
@@ -73,7 +73,6 @@ impl Session {
             runs,
             switching: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
-            socket_driven: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&s);
         std::thread::Builder::new()
@@ -93,7 +92,7 @@ impl Session {
         lock(&self.inner).handle.clone()
     }
 
-    /// The runtime that ended on its own is put away and said; a run navd started is kept alive.
+    /// The runtime that ended on its own is put away and said.
     fn tick(&self) {
         let Some(h) = self.handle() else {
             return;
@@ -108,13 +107,6 @@ impl Session {
                 };
                 tracing::warn!(why = %why, "navigation off");
                 inner.why = Some(why);
-            }
-            return;
-        }
-        if self.socket_driven.load(Ordering::Relaxed) {
-            let s = h.poll();
-            if s.ctrl.state == CtrlState::Idle {
-                self.socket_driven.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -139,6 +131,16 @@ impl Session {
         lock(&self.inner).goal
     }
 
+    /// Age of the newest floor look, ms; None while off or before the first.
+    pub fn floor_age_ms(&self) -> Option<u64> {
+        let t = lock(&self.inner)
+            .last_look_ns
+            .as_ref()?
+            .load(Ordering::Relaxed);
+        let now = (navette_runtime::clock::monotonic() * 1e9) as u64;
+        (t > 0).then(|| now.saturating_sub(t) / 1_000_000)
+    }
+
     pub fn opening(&self) -> bool {
         lock(&self.inner).opening
     }
@@ -157,7 +159,6 @@ impl Session {
 
     fn switch(&self, mode: proto::NavMode) -> Result<(), String> {
         if mode == proto::NavMode::Off {
-            self.socket_driven.store(false, Ordering::Relaxed);
             let h = lock(&self.inner).handle.take();
             if let Some(h) = h {
                 h.shutdown().map_err(|e| e.to_string())?;
@@ -170,7 +171,6 @@ impl Session {
         match mode {
             proto::NavMode::Off => unreachable!(),
             proto::NavMode::Watch => {
-                self.socket_driven.store(false, Ordering::Relaxed);
                 stop_and_wait(&h);
                 Ok(())
             }
@@ -204,12 +204,10 @@ impl Session {
         }
         if s.ctrl.state != CtrlState::Idle {
             if s.run.behaviour == mode {
-                self.socket_driven.store(true, Ordering::Relaxed);
                 return Ok(());
             }
             stop_and_wait(h);
         }
-        self.socket_driven.store(true, Ordering::Relaxed);
         let r = h.control(Control::Start {
             mode: Some(mode.to_owned()),
         });
@@ -217,7 +215,6 @@ impl Session {
             lock(&self.inner).why = None;
             Ok(())
         } else {
-            self.socket_driven.store(false, Ordering::Relaxed);
             Err(r.status)
         }
     }
@@ -231,14 +228,17 @@ impl Session {
         let r = self.open();
         let mut inner = lock(&self.inner);
         inner.opening = false;
-        let h = Arc::new(r?);
+        let (h, last_look) = r?;
+        let h = Arc::new(h);
         inner.handle = Some(h.clone());
+        inner.last_look_ns = Some(last_look);
         inner.why = None;
         Ok(h)
     }
 
-    fn open(&self) -> Result<RuntimeHandle, String> {
-        let robot = duck::open(&self.duck, self.open_timeout).map_err(|e| e.to_string())?;
+    fn open(&self) -> Result<(RuntimeHandle, Arc<AtomicU64>), String> {
+        let (robot, last_look) =
+            duck::open(&self.duck, self.open_timeout).map_err(|e| e.to_string())?;
         prune_runs(&self.runs, KEEP_RUNS - 1);
         let mut options = Options::new(&self.runs);
         options.record = Record::Keyframes;
@@ -247,7 +247,7 @@ impl Session {
         ));
         let h = Runtime::spawn(robot, &self.cfg, options).map_err(|e| e.to_string())?;
         tracing::info!(out = %h.out_dir().display(), "navigation on: Navette's runtime is up");
-        Ok(h)
+        Ok((h, last_look))
     }
 
     /// A goal; set while navigation is on, it switches to `goto`.
@@ -258,11 +258,6 @@ impl Session {
             return self.set_mode(proto::NavMode::Goto);
         }
         Ok(())
-    }
-
-    /// A START from the page: that run is on the page's dead-man, not navd's heartbeat.
-    pub fn page_started(&self) {
-        self.socket_driven.store(false, Ordering::Relaxed);
     }
 
     /// Down, as on `off`: the way out of navd.
@@ -361,6 +356,11 @@ mod tests {
             "looks stepped: {}",
             h.snapshot().run.frames
         );
+        let age = s.floor_age_ms().expect("a look's age for the console");
+        assert!(age < 500, "{age} ms");
+        let st = crate::server::status(&s);
+        assert_eq!(st.mode, proto::NavMode::Watch);
+        assert!(st.floor_age_ms.is_some());
         let r = h.serve(&navette_runtime::page::Request {
             method: "GET",
             path: "/api/status",
@@ -409,7 +409,7 @@ mod tests {
             !crate::duck::tests::told(&told, "robot.move").is_empty(),
             "explore: the legs driven"
         );
-        std::thread::sleep(Duration::from_secs(3)); // past the page dead-man: navd's heartbeat holds it
+        std::thread::sleep(Duration::from_secs(3)); // no page dead-man: it keeps going
         assert_eq!(
             s.mode(),
             proto::NavMode::Explore,
