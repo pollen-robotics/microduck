@@ -90,7 +90,7 @@
 //! naming the arity rather than as an abort.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 // `bail!` belongs to the sensor-mode search, so it is gated with it rather than left to warn on a
@@ -100,6 +100,7 @@ use anyhow::bail;
 use duck_ipc_proto as proto;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_analytics::{AnalyticsMetaRefExt, AnalyticsODMtd, AnalyticsRelationMeta};
 use gstreamer_app as gst_app;
 use gstreamer_rtp as gst_rtp;
 use gstreamer_rtp::prelude::RTPHeaderExtensionExt;
@@ -396,7 +397,8 @@ pub struct Channel {
     pub outbound: mpsc::Sender<String>,
 }
 
-/// A detector run inside the pipeline: `tee ! queue ! videorate ! rgavideoconvert ! duckdetect`.
+/// A detector run inside the pipeline: `tee ! queue ! videorate ! rgavideoconvert ! rknninference !
+/// yolotensordec`.
 ///
 /// The 2D engine turns, scales and converts the camera's frame into the model's input in a
 /// dmabuf, and the NPU reads that dmabuf by fd, so no pixel crosses the CPU — which is what lets
@@ -459,7 +461,8 @@ pub fn start(
     cap_mpp_encoder_pending_frames();
 
     gst::init().context("gstreamer would not initialise")?;
-    gstduckgst::register_static().context("could not register duckdetect")?;
+    gstmicroduckvision::register_static()
+        .context("could not register rknninference/yolotensordec")?;
 
     // And the log functions have to be swapped *after* it, which is the fix for INFO and below
     // never arriving — see [`bridge_gstreamer_log`].
@@ -867,41 +870,67 @@ fn build_npu_branch(pipeline: &gst::Pipeline, tee: &gst::Element, branch: NpuBra
                 .build(),
         )
         .build()?;
-    let detect = make("duckdetect")?;
-    detect.set_property("model", model.display().to_string());
-    detect.set_property("threshold", threshold);
+    let infer = make("rknninference")?;
+    infer.set_property("model", model.display().to_string());
+    let decode = make("yolotensordec")?;
+    decode.set_property("label", label);
+    decode.set_property("threshold", threshold);
+    // A look's time, inference and decode: stamped going into the one, read coming out of the
+    // other. Same streaming thread, nothing queued between them, so one slot is enough.
+    let entered = Arc::new(Mutex::new(Instant::now()));
+    let stamp = Arc::clone(&entered);
+    infer
+        .static_pad("sink")
+        .context("rknninference has no sink pad")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            *stamp.lock().unwrap() = Instant::now();
+            gst::PadProbeReturn::Ok
+        });
     // The boxes come back in the model's input; the console and robotd want the upright picture.
     // One factor per axis: the RGA may have stretched it a little (`detect::npu_model`).
     let scale = [
         upright.0 as f32 / input.0 as f32,
         upright.1 as f32 / input.1 as f32,
     ];
-    detect
-        .downcast_ref::<gstduckgst::DuckDetect>()
-        .context("duckdetect is not this crate's element")?
-        .set_on_look(Box::new(move |look: gstduckgst::Look| {
-            let found = look
-                .found
-                .into_iter()
-                .map(|mut found| {
-                    let [x0, y0, x1, y1] = found.box_;
-                    found.box_ = [x0 * scale[0], y0 * scale[1], x1 * scale[0], y1 * scale[1]];
-                    found
+    decode
+        .static_pad("src")
+        .context("yolotensordec has no src pad")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let Some(buffer) = info.buffer() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let took_ms = entered.lock().unwrap().elapsed().as_secs_f64() * 1e3;
+            let found = buffer
+                .meta::<AnalyticsRelationMeta>()
+                .map(|meta| {
+                    meta.iter::<AnalyticsODMtd>()
+                        .filter_map(|mtd| mtd.location().ok())
+                        .map(|at| duck_detect::Detection {
+                            score: at.loc_conf_lvl,
+                            box_: [
+                                at.x as f32 * scale[0],
+                                at.y as f32 * scale[1],
+                                (at.x + at.w) as f32 * scale[0],
+                                (at.y + at.h) as f32 * scale[1],
+                            ],
+                        })
+                        .collect()
                 })
-                .collect();
+                .unwrap_or_default();
             publish(crate::detect::Sighting {
                 label,
                 width: upright.0,
                 height: upright.1,
                 found,
-                took_ms: look.took_ms,
+                took_ms,
             });
-        }));
+            gst::PadProbeReturn::Ok
+        });
     let sink = gst::ElementFactory::make("fakesink")
         .property("sync", false)
         .property("async", false)
         .build()?;
-    let chain = [&queue, &rate, &rga, &caps, &detect, &sink];
+    let chain = [&queue, &rate, &rga, &caps, &infer, &decode, &sink];
     pipeline.add_many(chain)?;
     gst::Element::link_many(chain).context("could not link the npu branch")?;
     link_tee_branch(tee, &queue)?;

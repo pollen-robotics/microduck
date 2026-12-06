@@ -162,11 +162,11 @@ for well under a millisecond — not a frame-path one.
 ## The detector on the NPU branch
 
 A detector whose model takes the picture's aspect runs inside the pipeline instead of on a thread
-over the raw tap (`pipeline::NpuBranch`, the `duckdetect` element in `duck-gst`):
+over the raw tap (`pipeline::NpuBranch`, the elements in `vision-gst`):
 
 ```text
-tee ─ queue(leaky,1) ─ videorate max-rate=hz ─ rgavideoconvert ─ RGB 320x180 (memory:DMABuf)
-    ─ duckdetect ─ fakesink
+tee ─ queue(leaky,1) ─ videorate max-rate=hz ─ rgavideoconvert ─ RGB 320x192 (memory:DMABuf)
+    ─ rknninference model=… ─ yolotensordec label=duck ─ fakesink
 ```
 
 The RGA turns, scales and converts; the NPU reads the RGA's dmabuf by fd
@@ -174,7 +174,18 @@ The RGA turns, scales and converts; the NPU reads the RGA's dmabuf by fd
 `videorate` drops frames before the RGA sees them. The RGA cannot pad, so the model either carries
 its letterbox as a `Pad` in the graph (`pad_onnx.py` in duck_detector) or takes a slightly
 stretched picture (below); `detect::npu_model` picks the branch for a non-square `.rknn` within 10%
-of the picture's aspect, and anything else stays on the thread. Looks publish through the same `Detector` as the thread's, so consumers do not change.
+of the picture's aspect, and anything else stays on the thread. Looks publish through the same
+`Detector` as the thread's, so consumers do not change.
+
+**The duck is an example, not the design.** `rknninference` runs any `.rknn` and attaches its
+outputs as a standard `GstTensorMeta`; `yolotensordec` turns a one-class YOLO head (stock or split)
+into standard `GstAnalyticsODMtd` boxes with a `label`. A YOLO retrained on something else, through
+duck_detector's recipe, needs another model and label and no code; another kind of model needs
+another decoder after the same inference element. mediad reads the boxes off the decoder's src pad.
+Splitting the element cost nothing measurable: 12.5% of a core at 10 Hz before and after, the same
+detections frame for frame on the labelled batch. The metas come from libgstanalytics (-bad), which
+mediad now links, so the OS image ships it (`packagegroup-microduck-media`): **a daemon release
+with this needs an OS image with that package**, and on one without it mediad does not start.
 
 Measured on the face board (mediad 0.23.2 sideloaded, no WebRTC viewer, 60 s per row):
 

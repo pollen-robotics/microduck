@@ -1,28 +1,28 @@
-//! `duckdetect`: an in-place, pass-through transform that runs the model on every buffer.
+//! `rknninference`: run an `.rknn` on every frame, and attach its outputs as a `GstTensorMeta`.
 //!
 //! Its input is the model's own input, already scaled: RGB, packed, `width`x`height` exactly as the
 //! `.rknn` declares. Negotiation enforces that, so an upstream `rgavideoconvert` scales to it. A
 //! dmabuf goes to the NPU by fd ([`duck_detect::rknn::Model::infer_fd`]); anything else is mapped
 //! and copied in, which is the fallback rather than the point.
 //!
-//! The rate is upstream's business (`videorate`): this looks at every frame it is given.
+//! The frame goes downstream untouched, with one tensor per model output: float32, the dims the
+//! runtime reports (NCHW), the output's name as its id. What they mean is the next element's
+//! business. The rate is upstream's (`videorate`): this looks at every frame it is given.
 
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use duck_detect::rknn::Model;
-use duck_detect::{Letterbox, SPLIT_STRIDES, decode, decode_split, square_side};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
-use gst_base::prelude::*;
+use gst_analytics::{Tensor, TensorDataType, TensorDimOrder, TensorMeta};
 use gst_base::subclass::prelude::*;
 use gstreamer as gst;
+use gstreamer_analytics as gst_analytics;
 use gstreamer_base as gst_base;
 use gstreamer_video as gst_video;
-
-use super::{Look, OnLook};
 
 const DMABUF: &str = "memory:DMABuf";
 
@@ -44,31 +44,11 @@ fn dmabuf_fd(memory: &gst::MemoryRef) -> Option<i32> {
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
-        "duckdetect",
+        "rknninference",
         gst::DebugColorFlags::empty(),
-        Some("Detector on the NPU"),
+        Some("An RKNN model on the NPU"),
     )
 });
-
-/// Same as `[duck_detector] threshold`'s default in `robotd_params`: INT8 scores are on their own
-/// scale, so this is tuned against the board, not the float model.
-const DEFAULT_THRESHOLD: f32 = 0.35;
-/// Boxes overlapping more than this are one duck.
-const IOU_LIMIT: f32 = 0.5;
-
-struct Settings {
-    model: Option<PathBuf>,
-    threshold: f32,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            model: None,
-            threshold: DEFAULT_THRESHOLD,
-        }
-    }
-}
 
 struct State {
     model: Model,
@@ -81,20 +61,19 @@ struct State {
 }
 
 #[derive(Default)]
-pub struct DuckDetect {
-    settings: Mutex<Settings>,
+pub struct RknnInference {
+    model: Mutex<Option<PathBuf>>,
     state: Mutex<Option<State>>,
-    pub(super) on_look: Mutex<Option<OnLook>>,
 }
 
 #[glib::object_subclass]
-impl ObjectSubclass for DuckDetect {
-    const NAME: &'static str = "DuckDetect";
-    type Type = super::DuckDetect;
+impl ObjectSubclass for RknnInference {
+    const NAME: &'static str = "RknnInference";
+    type Type = super::RknnInference;
     type ParentType = gst_base::BaseTransform;
 }
 
-impl ObjectImpl for DuckDetect {
+impl ObjectImpl for RknnInference {
     fn properties() -> &'static [glib::ParamSpec] {
         static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
             vec![
@@ -103,62 +82,47 @@ impl ObjectImpl for DuckDetect {
                     .blurb("The .rknn to run; its input size is the size this element takes")
                     .mutable_ready()
                     .build(),
-                glib::ParamSpecFloat::builder("threshold")
-                    .nick("Threshold")
-                    .blurb("Lowest score kept, on the quantised model's own scale")
-                    .minimum(0.0)
-                    .maximum(1.0)
-                    .default_value(DEFAULT_THRESHOLD)
-                    .mutable_playing()
-                    .build(),
             ]
         });
         PROPERTIES.as_ref()
     }
 
     fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
-        let mut settings = self.settings.lock().unwrap();
         match pspec.name() {
             "model" => {
-                settings.model = value
+                *self.model.lock().unwrap() = value
                     .get::<Option<String>>()
                     .expect("type checked upstream")
                     .map(PathBuf::from)
             }
-            "threshold" => settings.threshold = value.get().expect("type checked upstream"),
             _ => unimplemented!(),
         }
     }
 
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
-        let settings = self.settings.lock().unwrap();
         match pspec.name() {
-            "model" => settings
+            "model" => self
                 .model
+                .lock()
+                .unwrap()
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .to_value(),
-            "threshold" => settings.threshold.to_value(),
             _ => unimplemented!(),
         }
     }
-
-    fn constructed(&self) {
-        self.parent_constructed();
-        // It only reads the frames: they go downstream untouched.
-        self.obj().set_passthrough(true);
-    }
 }
 
-impl GstObjectImpl for DuckDetect {}
+impl GstObjectImpl for RknnInference {}
 
-impl ElementImpl for DuckDetect {
+impl ElementImpl for RknnInference {
     fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
         static META: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
             gst::subclass::ElementMetadata::new(
-                "Duck detector",
+                "RKNN inference",
                 "Filter/Analyzer/Video",
-                "Runs an RKNN detector on the NPU over RGB frames, reading dmabufs by fd",
+                "Runs an RKNN model on the NPU over RGB frames, reading dmabufs by fd, and attaches \
+                 its outputs as tensor metas",
                 "Pollen Robotics",
             )
         });
@@ -167,41 +131,38 @@ impl ElementImpl for DuckDetect {
 
     fn pad_templates() -> &'static [gst::PadTemplate] {
         static TEMPLATES: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
-            let caps = gst::Caps::builder("video/x-raw")
+            let mut caps = gst::Caps::builder("video/x-raw")
                 .features([DMABUF])
                 .field("format", "RGB")
                 .build();
-            let mut caps = caps;
             caps.merge(
                 gst::Caps::builder("video/x-raw")
                     .field("format", "RGB")
                     .build(),
             );
-            [gst::PadDirection::Src, gst::PadDirection::Sink]
-                .into_iter()
-                .map(|direction| {
-                    let name = if direction == gst::PadDirection::Src {
-                        "src"
-                    } else {
-                        "sink"
-                    };
-                    gst::PadTemplate::new(name, direction, gst::PadPresence::Always, &caps)
-                        .expect("static template")
-                })
-                .collect()
+            [
+                (gst::PadDirection::Src, "src"),
+                (gst::PadDirection::Sink, "sink"),
+            ]
+            .into_iter()
+            .map(|(direction, name)| {
+                gst::PadTemplate::new(name, direction, gst::PadPresence::Always, &caps)
+                    .expect("static template")
+            })
+            .collect()
         });
         TEMPLATES.as_ref()
     }
 }
 
-impl BaseTransformImpl for DuckDetect {
+impl BaseTransformImpl for RknnInference {
     const MODE: gst_base::subclass::BaseTransformMode =
         gst_base::subclass::BaseTransformMode::AlwaysInPlace;
     const PASSTHROUGH_ON_SAME_CAPS: bool = false;
-    const TRANSFORM_IP_ON_PASSTHROUGH: bool = true;
+    const TRANSFORM_IP_ON_PASSTHROUGH: bool = false;
 
     fn start(&self) -> Result<(), gst::ErrorMessage> {
-        let Some(path) = self.settings.lock().unwrap().model.clone() else {
+        let Some(path) = self.model.lock().unwrap().clone() else {
             return Err(gst::error_msg!(
                 gst::LibraryError::Settings,
                 ["no model: set the `model` property to a .rknn"]
@@ -222,13 +183,14 @@ impl BaseTransformImpl for DuckDetect {
         gst::info!(
             CAT,
             imp = self,
-            "{} on the npu: {width}x{height} in, runtime {} driver {}",
+            "{} on the npu: {width}x{height} in, outputs {:?}, runtime {} driver {}",
             path.display(),
+            model.outputs,
             model.api_version,
             model.driver_version
         );
         *self.state.lock().unwrap() = Some(State {
-            raw: Vec::with_capacity(model.output_len),
+            raw: Vec::new(),
             model,
             width: width as u32,
             height: height as u32,
@@ -292,11 +254,10 @@ impl BaseTransformImpl for DuckDetect {
         Ok(())
     }
 
-    fn transform_ip_passthrough(
+    fn transform_ip(
         &self,
-        buffer: &gst::Buffer,
+        buffer: &mut gst::BufferRef,
     ) -> Result<gst::FlowSuccess, gst::FlowError> {
-        let threshold = self.settings.lock().unwrap().threshold;
         let mut guard = self.state.lock().unwrap();
         let Some(state) = guard.as_mut() else {
             return Err(gst::FlowError::Flushing);
@@ -312,32 +273,27 @@ impl BaseTransformImpl for DuckDetect {
             .then(|| buffer.peek_memory(0))
             .and_then(|memory| dmabuf_fd(memory).map(|fd| (fd, memory.offset(), memory.size())));
         let zero_copy = dmabuf.is_some();
-        let result = match dmabuf {
-            Some((fd, offset, size)) => match buffer.map_readable() {
-                // The runtime wants the mapping too; for a dmabuf it is an mmap, not a copy.
-                // SAFETY: the fd and the mapping are this buffer's, which we hold readable for
-                // the call.
-                Ok(map) => unsafe {
-                    state.model.infer_fd(
-                        fd,
-                        offset,
-                        size,
-                        map.as_ptr() as *mut std::ffi::c_void,
-                        &mut state.raw,
-                    )
-                },
-                Err(_) => Err(anyhow::anyhow!("the buffer would not map")),
+        let result = match (dmabuf, buffer.map_readable()) {
+            (_, Err(_)) => Err(anyhow::anyhow!("the buffer would not map")),
+            // The runtime wants the mapping too; for a dmabuf it is an mmap, not a copy.
+            // SAFETY: the fd and the mapping are this buffer's, which we hold readable for the
+            // call.
+            (Some((fd, offset, size)), Ok(map)) => unsafe {
+                state.model.infer_fd(
+                    fd,
+                    offset,
+                    size,
+                    map.as_ptr() as *mut std::ffi::c_void,
+                    &mut state.raw,
+                )
             },
-            None => match buffer.map_readable() {
-                Ok(map) => match map.as_slice().get(..width * height * 3) {
-                    Some(frame) => state.model.infer(frame, &mut state.raw),
-                    None => Err(anyhow::anyhow!(
-                        "frame is {} bytes, the model wants {}",
-                        map.size(),
-                        width * height * 3
-                    )),
-                },
-                Err(_) => Err(anyhow::anyhow!("the buffer would not map")),
+            (None, Ok(map)) => match map.as_slice().get(..width * height * 3) {
+                Some(frame) => state.model.infer(frame, &mut state.raw),
+                None => Err(anyhow::anyhow!(
+                    "frame is {} bytes, the model wants {}",
+                    map.size(),
+                    width * height * 3
+                )),
             },
         };
         if !state.said_path {
@@ -359,44 +315,40 @@ impl BaseTransformImpl for DuckDetect {
                 gst::warning!(CAT, imp = self, "inference failed: {text}");
                 state.last_error = Some(text);
             }
-            // A bad frame is no reason to stop the stream, or to stop seeing the next one.
+            // A bad frame is no reason to stop the stream: it goes on, with no tensors.
             return Ok(gst::FlowSuccess::Ok);
         }
         state.last_error = None;
 
-        // The boxes are in what the model pads its input to; take them back into this frame.
-        let inner = match state.model.grids {
-            Some(grids) => (grids[0].1 * SPLIT_STRIDES[0], grids[0].0 * SPLIT_STRIDES[0]),
-            None => (square_side(state.raw.len()), square_side(state.raw.len())),
-        };
-        let fit = Letterbox {
-            scale: 1.0,
-            pad_x: (inner.0.saturating_sub(width) / 2) as f32,
-            pad_y: (inner.1.saturating_sub(height) / 2) as f32,
-        };
-        let found = match &state.model.grids {
-            Some(grids) => decode_split(&state.raw, grids, fit, threshold, IOU_LIMIT),
-            None => decode(&state.raw, fit, threshold, IOU_LIMIT),
-        };
-        let took_ms = started.elapsed().as_secs_f64() * 1e3;
+        let mut tensors = Vec::with_capacity(state.model.outputs.len());
+        let mut start = 0;
+        for output in &state.model.outputs {
+            let len: usize = output.dims.iter().product();
+            let floats = &state.raw[start..start + len];
+            start += len;
+            let mut data = gst::Buffer::with_size(len * 4).map_err(|_| gst::FlowError::Error)?;
+            {
+                let data = data.get_mut().expect("just allocated");
+                let mut map = data.map_writable().map_err(|_| gst::FlowError::Error)?;
+                for (bytes, value) in map.chunks_exact_mut(4).zip(floats) {
+                    bytes.copy_from_slice(&value.to_ne_bytes());
+                }
+            }
+            tensors.push(Tensor::new_simple(
+                glib::Quark::from_str(&output.name),
+                TensorDataType::Float32,
+                data,
+                TensorDimOrder::RowMajor,
+                &output.dims,
+            ));
+        }
+        TensorMeta::add(buffer).set(tensors.into());
         gst::debug!(
             CAT,
             imp = self,
-            "{} found in {took_ms:.1} ms (zero copy: {zero_copy}): {:?}",
-            found.len(),
-            found
+            "inference in {:.1} ms (zero copy: {zero_copy})",
+            started.elapsed().as_secs_f64() * 1e3
         );
-        let look = Look {
-            width: state.width,
-            height: state.height,
-            found,
-            took_ms,
-            zero_copy,
-        };
-        drop(guard);
-        if let Some(on_look) = self.on_look.lock().unwrap().as_ref() {
-            on_look(look);
-        }
         Ok(gst::FlowSuccess::Ok)
     }
 }

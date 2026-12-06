@@ -11,8 +11,8 @@
 //! * `rknn_query` answers with fixed-size structs whose layout is the ABI. They are reproduced
 //!   below field for field; a mismatch is silent nonsense rather than an error, which is why the
 //!   sizes are asserted at startup rather than trusted.
-//! * Two heads: the stock `[1, 5, N]` one, and Rockchip's six-tensor split head
-//!   ([`crate::decode_split`]), told apart by the output count.
+//! * Any model: every output is read, and described by [`Model::outputs`]. What the numbers mean
+//!   (a YOLO head, stock or split) is the decoder's business ([`crate::Head`]).
 //! * A quantised model's tensors are **int8 with a scale and a zero point**, and
 //!   `rknn_outputs_get` will dequantise for you if asked (`want_float`). Asked, here: the alternative
 //!   is carrying the scale into the decoder and getting it wrong once.
@@ -143,6 +143,14 @@ type RknnDestroyMemFn = unsafe extern "C" fn(*mut c_void, *mut RknnTensorMem) ->
 type RknnSetIoMemFn =
     unsafe extern "C" fn(*mut c_void, *mut RknnTensorMem, *mut RknnTensorAttr) -> c_int;
 
+/// One output tensor: its name in the model and its dimensions (NCHW, as the runtime reports
+/// them for float output). Its floats are `dims.iter().product()` long.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub name: String,
+    pub dims: Vec<usize>,
+}
+
 /// A loaded `librknnrt.so`, and the model running on it.
 pub struct Model {
     // Dropped last: every function pointer below belongs to this library, and unloading it while a
@@ -163,10 +171,8 @@ pub struct Model {
     /// What the model wants fed to it: `[height, width, channels]`, from the model itself rather
     /// than from a constant that can disagree with it.
     pub input: (usize, usize, usize),
-    /// How many floats come back, so the caller can size its own buffer once.
-    pub output_len: usize,
-    /// Each stride's `(h, w)` when the model has Rockchip's split head, `None` for the stock one.
-    pub grids: Option<[(usize, usize); 3]>,
+    /// Every output, in order: what [`Model::infer`] concatenates into its buffer.
+    pub outputs: Vec<Output>,
     pub api_version: String,
     pub driver_version: String,
 }
@@ -307,13 +313,10 @@ impl Model {
                 destroy(context);
                 bail!("rknn_query(IN_OUT_NUM) failed ({code})");
             }
-            // One output is the stock `[1, 5, N]` head; six are Rockchip's split head
-            // ([`crate::decode_split`]).
-            if counts.n_input != 1 || !matches!(counts.n_output, 1 | 6) {
+            if counts.n_input != 1 || counts.n_output == 0 {
                 destroy(context);
                 bail!(
-                    "expected one input and one or six outputs, got {} and {} — this decoder \
-                     knows the single-tensor YOLO head and Rockchip's split one",
+                    "expected one input and some outputs, got {} and {}",
                     counts.n_input,
                     counts.n_output
                 );
@@ -336,19 +339,16 @@ impl Model {
 
             let mut input = attr(RKNN_QUERY_INPUT_ATTR, 0)?;
             let outputs = (0..counts.n_output)
-                .map(|index| attr(RKNN_QUERY_OUTPUT_ATTR, index))
+                .map(|index| {
+                    attr(RKNN_QUERY_OUTPUT_ATTR, index).map(|o| Output {
+                        name: c_str(&o.name),
+                        dims: o.dims[..o.n_dims as usize]
+                            .iter()
+                            .map(|&d| d as usize)
+                            .collect(),
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
-            let grids = if outputs.len() == 6 {
-                match split_grids(&outputs) {
-                    Some(grids) => Some(grids),
-                    None => {
-                        destroy(context);
-                        bail!("six outputs, but not boxes/scores pairs per stride");
-                    }
-                }
-            } else {
-                None
-            };
 
             // NHWC as the model declares it, which is also what the RGA and a JPEG decoder produce
             // — the one layout that needs no transpose on the way in.
@@ -383,8 +383,7 @@ impl Model {
                 outputs_get,
                 outputs_release,
                 input: shape,
-                output_len: outputs.iter().map(|o| o.n_elems as usize).sum(),
-                grids,
+                outputs,
                 api_version: c_str(&version.api_version),
                 driver_version: c_str(&version.drv_version),
                 _library: library,
@@ -392,7 +391,7 @@ impl Model {
         }
     }
 
-    /// One frame in, the raw head out as floats.
+    /// One frame in, every output out as floats, one after the other.
     ///
     /// `frame` is `height × width × channels` of uint8 in the model's own layout — exactly what
     /// [`Model::input`] describes. The runtime does the normalisation the conversion baked in
@@ -472,7 +471,7 @@ impl Model {
     }
     /// Every output, as floats, one after the other in the model's order.
     fn run_and_read(&mut self, out: &mut Vec<f32>) -> Result<()> {
-        let count = if self.grids.is_some() { 6 } else { 1 };
+        let count = self.outputs.len() as c_uint;
         let mut outputs: Vec<RknnOutput> = (0..count)
             .map(|index| RknnOutput {
                 // **Dequantised by the runtime.** A quantised model's output is int8 with a scale
@@ -516,26 +515,6 @@ impl Drop for Model {
             self.context = std::ptr::null_mut();
         }
     }
-}
-
-/// The grids of a split head: outputs alternate `[1, 64, h, w]` boxes and `[1, 1, h, w]` scores,
-/// stride 8 first, each grid half the last.
-fn split_grids(outputs: &[RknnTensorAttr]) -> Option<[(usize, usize); 3]> {
-    let shape = |o: &RknnTensorAttr| match &o.dims[..o.n_dims as usize] {
-        [1, c, h, w] => Some((*c as usize, *h as usize, *w as usize)),
-        _ => None,
-    };
-    let mut grids = [(0, 0); 3];
-    for (k, pair) in outputs.chunks(2).enumerate() {
-        let (boxes, scores) = (shape(&pair[0])?, shape(&pair[1])?);
-        if boxes.0 != 64 || scores.0 != 1 || (boxes.1, boxes.2) != (scores.1, scores.2) {
-            return None;
-        }
-        grids[k] = (scores.1, scores.2);
-    }
-    let halves =
-        |a: (usize, usize), b: (usize, usize)| a.0.div_ceil(2) == b.0 && a.1.div_ceil(2) == b.1;
-    (halves(grids[0], grids[1]) && halves(grids[1], grids[2])).then_some(grids)
 }
 
 /// A NUL-terminated vendor string, without the noise.

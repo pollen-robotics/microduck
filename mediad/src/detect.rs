@@ -65,8 +65,8 @@ impl Detector {
         )
     }
 
-    /// A detector whose looks come from elsewhere — the pipeline's `duckdetect` branch
-    /// ([`crate::pipeline::NpuBranch`]) — and the function that publishes each one.
+    /// A detector whose looks come from elsewhere — the pipeline's NPU branch, `rknninference !
+    /// yolotensordec` ([`crate::pipeline::NpuBranch`]) — and the function that publishes each one.
     ///
     /// Same counters and the same heartbeat line as [`spawn`]'s thread, every
     /// [`REPORT_EVERY`] rather than every [`REPORT_LOOKS`]: at 20 Hz, 20 looks is one second.
@@ -247,11 +247,12 @@ pub fn spawn(
         channels == 3 && width == height,
         "this detector wants a square RGB model, got {width}×{height}×{channels}"
     );
-    // The thread reads the stock head; the split one only runs on the pipeline's NPU branch.
+    // The thread reads the stock head; anything else only runs on the pipeline's NPU branch.
     if let Backend::Npu(npu) = &backend {
+        let dims: Vec<&[usize]> = npu.outputs.iter().map(|o| o.dims.as_slice()).collect();
         anyhow::ensure!(
-            npu.grids.is_none(),
-            "{} has the split head, which only the npu branch decodes",
+            duck_detect::Head::of(&dims) == Ok(duck_detect::Head::Stock),
+            "{} is not the stock one-tensor head, which only the npu branch decodes",
             model.display()
         );
     }

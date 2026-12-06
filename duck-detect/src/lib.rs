@@ -134,6 +134,72 @@ pub fn decode(raw: &[f32], letterbox: Letterbox, threshold: f32, iou_limit: f32)
     suppress(found, iou_limit)
 }
 
+/// Which YOLO head a model ends in, read from its outputs' shapes. One class only, so far.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Head {
+    /// The stock export: one `[1, 5, N]` tensor, decoded by [`decode`].
+    Stock,
+    /// Rockchip's: six tensors, each stride's `(h, w)` grid. Decoded by [`decode_split`].
+    Split([(usize, usize); 3]),
+}
+
+impl Head {
+    /// From the outputs' dims, in the model's order. Anything else is an error that says what it
+    /// saw, because a model with another head decodes to nonsense rather than failing.
+    pub fn of(outputs: &[&[usize]]) -> Result<Self, String> {
+        match outputs {
+            [[1, 5, _]] => Ok(Self::Stock),
+            [[1, rows, _]] if *rows > 5 => Err(format!(
+                "a {}-class YOLO head: only one class is decoded so far",
+                rows - 4
+            )),
+            [_, _, _, _, _, _] => split_grids(outputs).map(Self::Split).ok_or_else(|| {
+                format!("six outputs {outputs:?}, but not one-class box/score pairs per stride")
+            }),
+            other => Err(format!("not a YOLO head this decodes: outputs {other:?}")),
+        }
+    }
+
+    /// The `(width, height)` the boxes are in: the model's input before any pad in its graph.
+    pub fn inner(&self, raw_len: usize) -> (usize, usize) {
+        match self {
+            Self::Stock => (square_side(raw_len), square_side(raw_len)),
+            Self::Split(grids) => (grids[0].1 * SPLIT_STRIDES[0], grids[0].0 * SPLIT_STRIDES[0]),
+        }
+    }
+
+    pub fn decode(
+        &self,
+        raw: &[f32],
+        letterbox: Letterbox,
+        threshold: f32,
+        iou_limit: f32,
+    ) -> Vec<Detection> {
+        match self {
+            Self::Stock => decode(raw, letterbox, threshold, iou_limit),
+            Self::Split(grids) => decode_split(raw, grids, letterbox, threshold, iou_limit),
+        }
+    }
+}
+
+/// A split head's grids: outputs alternate `[1, 64, h, w]` boxes and `[1, 1, h, w]` scores,
+/// stride 8 first, each grid half the last.
+fn split_grids(outputs: &[&[usize]]) -> Option<[(usize, usize); 3]> {
+    let mut grids = [(0, 0); 3];
+    for (k, pair) in outputs.chunks(2).enumerate() {
+        let ([1, 64, h, w], [1, 1, sh, sw]) = (pair[0], pair[1]) else {
+            return None;
+        };
+        if (h, w) != (sh, sw) {
+            return None;
+        }
+        grids[k] = (*h, *w);
+    }
+    let halves =
+        |a: (usize, usize), b: (usize, usize)| a.0.div_ceil(2) == b.0 && a.1.div_ceil(2) == b.1;
+    (halves(grids[0], grids[1]) && halves(grids[1], grids[2])).then_some(grids)
+}
+
 /// The strides of YOLO11's three scales, in the order the split head emits them.
 pub const SPLIT_STRIDES: [usize; 3] = [8, 16, 32];
 /// Bins per box side in the DFL: each side is a softmax over 0..16 grid cells.
@@ -410,6 +476,31 @@ mod tests {
         for (a, b) in from_pixels[0].box_.iter().zip(from_fractions[0].box_) {
             assert!((a - b).abs() < 1e-3, "{a} against {b}");
         }
+    }
+
+    /// The head is recognised from the shapes, and a multi-class one is refused by name.
+    #[test]
+    fn the_head_is_read_from_the_output_shapes() {
+        assert_eq!(Head::of(&[&[1, 5, 2100]]), Ok(Head::Stock));
+        let split: [&[usize]; 6] = [
+            &[1, 64, 24, 40],
+            &[1, 1, 24, 40],
+            &[1, 64, 12, 20],
+            &[1, 1, 12, 20],
+            &[1, 64, 6, 10],
+            &[1, 1, 6, 10],
+        ];
+        let head = Head::of(&split).unwrap();
+        assert_eq!(head, Head::Split([(24, 40), (12, 20), (6, 10)]));
+        assert_eq!(head.inner(0), (320, 192));
+        assert!(
+            Head::of(&[&[1, 84, 2100]])
+                .unwrap_err()
+                .contains("80-class")
+        );
+        let mut two_class = split;
+        two_class[1] = &[1, 2, 24, 40];
+        assert!(Head::of(&two_class).is_err());
     }
 
     /// The split head: planar NCHW logits, the right stride per scale, sides measured from the

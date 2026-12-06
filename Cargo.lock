@@ -1529,17 +1529,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "duck-gst"
-version = "0.23.2"
-dependencies = [
- "anyhow",
- "duck-detect",
- "gstreamer",
- "gstreamer-base",
- "gstreamer-video",
-]
-
-[[package]]
 name = "duck-ipc-proto"
 version = "0.23.2"
 dependencies = [
@@ -2274,6 +2263,30 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "gstreamer-analytics"
+version = "0.24.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f248177f6577bd58eecd1777316f224be44deac13dc0c41d785e0d7e9b58202"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-analytics-sys",
+ "libc",
+]
+
+[[package]]
+name = "gstreamer-analytics-sys"
+version = "0.24.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32159ce5fcfded8db26eaab2de637f99e06ea41fa19bc9e04a19a8c3093b959b"
+dependencies = [
+ "glib-sys",
+ "gstreamer-sys",
+ "libc",
+ "system-deps",
 ]
 
 [[package]]
@@ -3274,12 +3287,12 @@ dependencies = [
  "axum",
  "clap",
  "duck-detect",
- "duck-gst",
  "duck-ipc-proto",
  "eventsource-stream",
  "futures-util",
  "glib",
  "gstreamer",
+ "gstreamer-analytics",
  "gstreamer-app",
  "gstreamer-rtp",
  "gstreamer-video",
@@ -3299,6 +3312,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uyvy",
+ "vision-gst",
 ]
 
 [[package]]
@@ -6219,6 +6233,18 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vision-gst"
+version = "0.23.2"
+dependencies = [
+ "anyhow",
+ "duck-detect",
+ "gstreamer",
+ "gstreamer-analytics",
+ "gstreamer-base",
+ "gstreamer-video",
+]
 
 [[package]]
 name = "walkdir"
