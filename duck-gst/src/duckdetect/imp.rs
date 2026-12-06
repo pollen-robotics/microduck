@@ -289,8 +289,6 @@ impl BaseTransformImpl for DuckDetect {
                 info.width() * 3
             ));
         }
-        // A new negotiation is usually a new pool, whose fds may reuse old numbers.
-        state.model.forget_fds();
         Ok(())
     }
 
@@ -318,7 +316,7 @@ impl BaseTransformImpl for DuckDetect {
             Some((fd, offset, size)) => match buffer.map_readable() {
                 // The runtime wants the mapping too; for a dmabuf it is an mmap, not a copy.
                 // SAFETY: the fd and the mapping are this buffer's, which we hold readable for
-                // the call; `set_caps` forgets the wrappers when a new pool may reuse fds.
+                // the call.
                 Ok(map) => unsafe {
                     state.model.infer_fd(
                         fd,

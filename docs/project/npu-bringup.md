@@ -198,6 +198,10 @@ Two things worth knowing:
 - **`rknn_set_io_mem` wants the buffer's CPU mapping as well as its fd.** With a null `virt_addr`
   it fails with -4; with the mapping (an mmap for a dmabuf, not a copy) it works, and its
   detections match the copy path bit for bit.
+- **The wrapper is made per frame, never cached by fd.** `rgavideoconvert` allocates a fresh
+  dmabuf for every frame, and the next one usually gets the freed fd number back. Cached by fd, the
+  NPU kept reading two old buffers: 35 different frames gave 2 distinct results. Made per frame,
+  they give 27, frame by frame the copy path's.
 - **The padded model detects like the square one on the NPU**: 37 against 36 boxes at threshold
   0.2, 27 against 30 at 0.35, over the 35 labelled frames (49 boxes) of a held-out session; same
   boxes, shifted by the pad.

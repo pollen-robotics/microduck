@@ -132,6 +132,7 @@ gstreamer = [
     "dep:gstreamer-rtp",
     "dep:glib",
     "dep:duck-gst",
+    "duck-gst/gstreamer",
 ]
 
 # The same four crates, optional, everywhere that is not the robot's OS. A second target table

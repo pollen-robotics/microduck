@@ -15,6 +15,8 @@
 //! `mediad` links this crate and registers the elements with [`register_static`]; the `cdylib`
 //! is the same elements for `gst-launch-1.0` on a board.
 
+#![cfg(any(target_os = "linux", feature = "gstreamer"))]
+
 mod duckdetect;
 
 pub use duckdetect::{DuckDetect, Look, OnLook};

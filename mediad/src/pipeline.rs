@@ -422,6 +422,8 @@ pub type Started = (
     Frames,
     Option<StreamBranch>,
     Consumers,
+    // The `NpuBranch`es that could not be built, by label: their detectors belong on the thread.
+    Vec<&'static str>,
 );
 
 /// Build and start the pipeline. Returns it, plus a stream of control channels — one per peer —
@@ -770,14 +772,16 @@ pub fn start(
     }
     // A detector that cannot be built is a warning: the camera and the control channel are still
     // worth having.
+    let mut npu_failed = Vec::new();
     for branch in npu {
         let label = branch.label;
         if let Err(error) = build_npu_branch(&pipeline, &tee, branch) {
             tracing::warn!(
                 detector = label,
                 error = %format!("{error:#}"),
-                "no npu branch for this detector; it is off"
+                "no npu branch for this detector; it goes on the thread"
             );
+            npu_failed.push(label);
         }
     }
 
@@ -807,7 +811,14 @@ pub fn start(
         fps,
         "signalling server listening"
     );
-    Ok((pipeline, channels_rx, frames, stream_branch, consumers))
+    Ok((
+        pipeline,
+        channels_rx,
+        frames,
+        stream_branch,
+        consumers,
+        npu_failed,
+    ))
 }
 
 /// Build one [`NpuBranch`] and hang it off the tee.
@@ -860,6 +871,7 @@ fn build_npu_branch(pipeline: &gst::Pipeline, tee: &gst::Element, branch: NpuBra
     detect.set_property("model", model.display().to_string());
     detect.set_property("threshold", threshold);
     // The boxes come back in the model's input; the console and robotd want the upright picture.
+    // One factor for both axes: `detect::npu_model` only picks a model of the picture's aspect.
     let scale = upright.0 as f32 / input.0 as f32;
     detect
         .downcast_ref::<gstduckgst::DuckDetect>()
@@ -2864,7 +2876,7 @@ mod tests {
             fps: 15,
             rotation: Rotation::None,
         };
-        let (pipeline, _channels, frames, _stream, _peers) = start(
+        let (pipeline, _channels, frames, _stream, _peers, _npu_failed) = start(
             Source::Test,
             &producer,
             &settings,

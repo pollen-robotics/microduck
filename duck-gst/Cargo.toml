@@ -13,9 +13,27 @@ license.workspace = true
 name = "gstduckgst"
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+# Linux only, like mediad's pipeline: a Mac builds the workspace with no GStreamer installed
+# (CONTRIBUTING.md), and there this crate is empty unless mediad's `gstreamer` feature asks.
+[target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1"
 duck-detect = { path = "../duck-detect" }
 gstreamer = { version = "0.24", features = ["v1_22"] }
 gstreamer-base = { version = "0.24", features = ["v1_22"] }
 gstreamer-video = { version = "0.24", features = ["v1_22"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+anyhow = { version = "1", optional = true }
+duck-detect = { path = "../duck-detect", optional = true }
+gstreamer = { version = "0.24", features = ["v1_22"], optional = true }
+gstreamer-base = { version = "0.24", features = ["v1_22"], optional = true }
+gstreamer-video = { version = "0.24", features = ["v1_22"], optional = true }
+
+[features]
+gstreamer = [
+    "dep:anyhow",
+    "dep:duck-detect",
+    "dep:gstreamer",
+    "dep:gstreamer-base",
+    "dep:gstreamer-video",
+]

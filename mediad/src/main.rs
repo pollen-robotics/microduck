@@ -444,6 +444,9 @@ fn main() -> ExitCode {
         // Detectors whose model takes the RGA's output run inside the pipeline instead of on a
         // thread over the raw tap: `pipeline::NpuBranch`. Chosen here because the branch has to
         // exist before the pipeline starts.
+        //
+        // The frames on the tee are as the camera took them — unless the pipeline was asked to
+        // flip, in which case they are upright already and nothing must turn them again.
         let sampler_turn = if args.flip_in_pipeline {
             uyvy::Turn::None
         } else {
@@ -458,6 +461,10 @@ fn main() -> ExitCode {
             .iter()
             .filter_map(|kind| {
                 let section = params.detector(kind.name)?;
+                // `videorate` takes whole frames a second: a slower detector stays on the thread.
+                if section.hz() < 1.0 {
+                    return None;
+                }
                 let (model, input) = mediad::detect::npu_model(&section.models(kind), upright)?;
                 let (detector, publish) = mediad::detect::Detector::fed(kind.name);
                 npu_detectors.push((kind.name, detector));
@@ -474,7 +481,7 @@ fn main() -> ExitCode {
             })
             .collect();
 
-        let (_pipeline, mut channels, frames, stream_branch, peers) = match mediad::pipeline::start(
+        let (_pipeline, mut channels, frames, stream_branch, peers, npu_failed) = match mediad::pipeline::start(
             source.clone(),
             &producer,
             &settings,
@@ -583,6 +590,7 @@ fn main() -> ExitCode {
         // A detector that was asked for and cannot start is a warning, not a failure: the camera,
         // the console and the control channel are all still worth having, and "mediad refused to
         // boot because a model file moved" is a bad trade.
+        npu_detectors.retain(|(label, _)| !npu_failed.contains(label));
         let on_npu: Vec<&str> = npu_detectors.iter().map(|(label, _)| *label).collect();
         let mut detectors: Vec<mediad::detect::Detector> = robotd_params::DETECTORS
             .iter()
@@ -598,14 +606,6 @@ fn main() -> ExitCode {
                     );
                     return None;
                 }
-                // The frames on the tee are as the camera took them — unless the pipeline was
-                // asked to flip, in which case they are upright already and the sampler must not
-                // turn them again.
-                let sampler_turn = if args.flip_in_pipeline {
-                    uyvy::Turn::None
-                } else {
-                    turn
-                };
                 match mediad::detect::spawn_first(
                     kind.name,
                     &models,

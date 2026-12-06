@@ -141,10 +141,6 @@ type RknnDestroyMemFn = unsafe extern "C" fn(*mut c_void, *mut RknnTensorMem) ->
 type RknnSetIoMemFn =
     unsafe extern "C" fn(*mut c_void, *mut RknnTensorMem, *mut RknnTensorAttr) -> c_int;
 
-/// How many dmabufs [`Model::infer_fd`] keeps wrapped. A buffer pool recycles a handful; past
-/// this, the pool was replaced and every wrapper is dropped rather than trusted.
-const WRAPPED_FDS: usize = 8;
-
 /// A loaded `librknnrt.so`, and the model running on it.
 pub struct Model {
     // Dropped last: every function pointer below belongs to this library, and unloading it while a
@@ -162,8 +158,6 @@ pub struct Model {
     /// The input tensor as the model declares it, with the type and layout [`Model::infer_fd`]
     /// hands it: uint8 NHWC, normalised by the runtime.
     input_attr: Box<RknnTensorAttr>,
-    /// dmabufs already wrapped for the NPU, by fd and offset.
-    wrapped: Vec<((i32, usize), *mut RknnTensorMem)>,
     /// What the model wants fed to it: `[height, width, channels]`, from the model itself rather
     /// than from a constant that can disagree with it.
     pub input: (usize, usize, usize),
@@ -363,7 +357,6 @@ impl Model {
                 destroy_mem,
                 set_io_mem,
                 input_attr: Box::new(input),
-                wrapped: Vec::new(),
                 context,
                 destroy,
                 inputs_set,
@@ -416,8 +409,7 @@ impl Model {
     /// # Safety
     ///
     /// `fd` must be a live dmabuf and `virt` its mapping, both valid and unmodified until this
-    /// returns. The wrapper is cached by fd and offset, so a different buffer reusing the same fd
-    /// number needs [`Model::forget_fds`] first.
+    /// returns.
     pub unsafe fn infer_fd(
         &mut self,
         fd: i32,
@@ -437,41 +429,27 @@ impl Model {
             bail!("the model wants rows of {stride} pixels, the frame has {width}");
         }
 
-        let key = (fd, offset);
-        let mem = match self.wrapped.iter().find(|(k, _)| *k == key) {
-            Some((_, mem)) => *mem,
-            None => {
-                if self.wrapped.len() >= WRAPPED_FDS {
-                    self.forget_fds();
-                }
-                // SAFETY: the context is live; the runtime keeps its own reference to the dmabuf.
-                let mem = unsafe {
-                    (self.create_mem_from_fd)(self.context, fd, virt, wanted as u32, offset as i32)
-                };
-                if mem.is_null() {
-                    bail!("rknn_create_mem_from_fd refused fd {fd}");
-                }
-                self.wrapped.push((key, mem));
-                mem
-            }
+        // Wrapped per frame, not cached by fd: `rgavideoconvert` allocates a fresh dmabuf for every
+        // frame, the next one usually gets the freed fd number, and a cached wrapper would have the
+        // NPU read the old buffer.
+        // SAFETY: the caller's contract above; the wrapper is destroyed before this returns.
+        let mem = unsafe {
+            (self.create_mem_from_fd)(self.context, fd, virt, wanted as u32, offset as i32)
         };
+        if mem.is_null() {
+            bail!("rknn_create_mem_from_fd refused fd {fd}");
+        }
         // SAFETY: `mem` is a live wrapper from this context, and the attr is the model's own.
         let code = unsafe { (self.set_io_mem)(self.context, mem, &mut *self.input_attr) };
-        if code != 0 {
-            bail!("rknn_set_io_mem failed ({code})");
-        }
-        self.run_and_read(out)
+        let result = if code != 0 {
+            Err(anyhow!("rknn_set_io_mem failed ({code})"))
+        } else {
+            self.run_and_read(out)
+        };
+        // SAFETY: created above from this context, destroyed once.
+        unsafe { (self.destroy_mem)(self.context, mem) };
+        result
     }
-
-    /// Drop every dmabuf wrapper: the fds may now name other buffers (a new pool after
-    /// renegotiation), and a stale wrapper would have the NPU read the wrong memory.
-    pub fn forget_fds(&mut self) {
-        for (_, mem) in self.wrapped.drain(..) {
-            // SAFETY: each wrapper came from this context and is destroyed once.
-            unsafe { (self.destroy_mem)(self.context, mem) };
-        }
-    }
-
     fn run_and_read(&mut self, out: &mut Vec<f32>) -> Result<()> {
         let mut output = RknnOutput {
             // **Dequantised by the runtime.** A quantised model's output is int8 with a scale and
@@ -505,7 +483,6 @@ impl Model {
 
 impl Drop for Model {
     fn drop(&mut self) {
-        self.forget_fds();
         if !self.context.is_null() {
             // SAFETY: called once, on a context this type owns, before the library is unloaded.
             unsafe { (self.destroy)(self.context) };
