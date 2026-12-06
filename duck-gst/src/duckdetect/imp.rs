@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use duck_detect::rknn::Model;
-use duck_detect::{Letterbox, decode, square_side};
+use duck_detect::{Letterbox, SPLIT_STRIDES, decode, decode_split, square_side};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
@@ -364,14 +364,20 @@ impl BaseTransformImpl for DuckDetect {
         }
         state.last_error = None;
 
-        // The boxes are in the square the model pads to; take them back into this frame.
-        let side = square_side(state.raw.len()) as f32;
+        // The boxes are in what the model pads its input to; take them back into this frame.
+        let inner = match state.model.grids {
+            Some(grids) => (grids[0].1 * SPLIT_STRIDES[0], grids[0].0 * SPLIT_STRIDES[0]),
+            None => (square_side(state.raw.len()), square_side(state.raw.len())),
+        };
         let fit = Letterbox {
             scale: 1.0,
-            pad_x: ((side as usize).saturating_sub(width) / 2) as f32,
-            pad_y: ((side as usize).saturating_sub(height) / 2) as f32,
+            pad_x: (inner.0.saturating_sub(width) / 2) as f32,
+            pad_y: (inner.1.saturating_sub(height) / 2) as f32,
         };
-        let found = decode(&state.raw, fit, threshold, IOU_LIMIT);
+        let found = match &state.model.grids {
+            Some(grids) => decode_split(&state.raw, grids, fit, threshold, IOU_LIMIT),
+            None => decode(&state.raw, fit, threshold, IOU_LIMIT),
+        };
         let took_ms = started.elapsed().as_secs_f64() * 1e3;
         gst::debug!(
             CAT,

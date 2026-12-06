@@ -401,7 +401,7 @@ pub struct Channel {
 /// The 2D engine turns, scales and converts the camera's frame into the model's input in a
 /// dmabuf, and the NPU reads that dmabuf by fd, so no pixel crosses the CPU — which is what lets
 /// a detector run at 10-20 Hz rather than the 2 Hz [`crate::detect::spawn`]'s CPU letterbox
-/// affords. The model must take the picture's aspect ([`crate::detect::npu_model`]).
+/// affords. The model must take about the picture's aspect ([`crate::detect::npu_model`]).
 pub struct NpuBranch {
     pub label: &'static str,
     pub model: std::path::PathBuf,
@@ -871,8 +871,11 @@ fn build_npu_branch(pipeline: &gst::Pipeline, tee: &gst::Element, branch: NpuBra
     detect.set_property("model", model.display().to_string());
     detect.set_property("threshold", threshold);
     // The boxes come back in the model's input; the console and robotd want the upright picture.
-    // One factor for both axes: `detect::npu_model` only picks a model of the picture's aspect.
-    let scale = upright.0 as f32 / input.0 as f32;
+    // One factor per axis: the RGA may have stretched it a little (`detect::npu_model`).
+    let scale = [
+        upright.0 as f32 / input.0 as f32,
+        upright.1 as f32 / input.1 as f32,
+    ];
     detect
         .downcast_ref::<gstduckgst::DuckDetect>()
         .context("duckdetect is not this crate's element")?
@@ -881,7 +884,8 @@ fn build_npu_branch(pipeline: &gst::Pipeline, tee: &gst::Element, branch: NpuBra
                 .found
                 .into_iter()
                 .map(|mut found| {
-                    found.box_ = found.box_.map(|v| v * scale);
+                    let [x0, y0, x1, y1] = found.box_;
+                    found.box_ = [x0 * scale[0], y0 * scale[1], x1 * scale[0], y1 * scale[1]];
                     found
                 })
                 .collect();

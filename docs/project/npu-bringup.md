@@ -171,10 +171,10 @@ tee ─ queue(leaky,1) ─ videorate max-rate=hz ─ rgavideoconvert ─ RGB 320
 
 The RGA turns, scales and converts; the NPU reads the RGA's dmabuf by fd
 (`rknn_create_mem_from_fd` + `rknn_set_io_mem`, `Model::infer_fd`); no pixel crosses the CPU, and
-`videorate` drops frames before the RGA sees them. The RGA cannot pad, so the model carries its
-letterbox as a `Pad` in the graph (`pad_onnx.py` in duck_detector); `detect::npu_model` picks the
-branch for an `.rknn` whose input has the picture's aspect, and anything else stays on the thread.
-Looks publish through the same `Detector` as the thread's, so consumers do not change.
+`videorate` drops frames before the RGA sees them. The RGA cannot pad, so the model either carries
+its letterbox as a `Pad` in the graph (`pad_onnx.py` in duck_detector) or takes a slightly
+stretched picture (below); `detect::npu_model` picks the branch for a non-square `.rknn` within 10%
+of the picture's aspect, and anything else stays on the thread. Looks publish through the same `Detector` as the thread's, so consumers do not change.
 
 Measured on the face board (mediad 0.23.2 sideloaded, no WebRTC viewer, 60 s per row):
 
@@ -205,6 +205,35 @@ Two things worth knowing:
 - **The padded model detects like the square one on the NPU**: 37 against 36 boxes at threshold
   0.2, 27 against 30 at 0.35, over the 35 labelled frames (49 boxes) of a held-out session; same
   boxes, shifted by the pad.
+
+### Rockchip's split head: the CPU ops out of `rknn_run`
+
+Rockchip's own YOLO11 export (airockchip/ultralytics_yolo11) stops the graph before the DFL: per
+stride, `[1, 64, h, w]` box logits and `[1, 1, h, w]` sigmoid scores, six outputs.
+`rk_head_onnx.py` in duck_detector exports that; `duck_detect::decode_split` thresholds the scores
+and runs the softmax only on the cells that pass; `rknn::Model` reads either head, told apart by
+the output count. With no anchors in the graph the model also exports at 320x192, and the RGA
+stretches the 16:9 picture into it (6.7%) instead of a `Pad`, which costs 2.6 ms of CPU per look
+whatever its size. `detect::npu_model` takes a model within 10% of the picture's aspect, and the
+boxes are scaled back per axis.
+
+Per look on the face board, from the runtime's per-op profile (same weights, through the RGA):
+
+| | CPU ops | NPU ops |
+|---|---|---|
+| stock head, 320x180 padded to 320 | 14.2 ms | 18.8 ms |
+| split head, 320x180 padded to 320 | 5.8 ms | 16.4 ms |
+| split head, 320x192 stretched, no pad | 1.1 ms | 12.4 ms |
+
+mediad with the last, same measurement as the table above: off 5.3%, 2 Hz 7.0%, 10 Hz 12.5%,
+20 Hz 19.6%, 30 Hz 26.4% of a core with all 30 looks a second; about 0.7% of a core per Hz, and a
+look takes 10-12 ms.
+
+Detection, float, on the 93 labelled ducks in landscape frames: letterboxed 320x320 found 74%,
+letterboxed 320x192 75%, stretched 320x192 82%. On portrait frames stretching loses (75% against
+99%), but the branch only takes landscape. INT8 on the simulator kept every duck the float model
+found (34 of 34). Live, the robot looking at itself on a phone screen at 10 Hz: the split head found
+it in about 136 of 202 looks (score ~0.5); the stock head from the same weights in 0 of 212.
 
 ## What is still missing
 

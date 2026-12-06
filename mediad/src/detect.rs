@@ -116,22 +116,26 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 
 /// The model for the pipeline's NPU branch, if one of `models` can take the RGA's output.
 ///
-/// That is an `.rknn` whose input has the picture's exact aspect, its letterbox inside the graph
-/// (`pad_onnx.py` in duck_detector): the RGA scales but cannot pad, so a square model stays on
-/// [`spawn`]'s thread. `upright` is the picture the boxes are reported in. Opening the model is the
-/// only way to read its input, and costs a context for a moment.
+/// That is a non-square `.rknn` within [`STRETCH`] of the picture's aspect: the RGA scales but
+/// cannot pad, so a square model stays on [`spawn`]'s thread. Either the letterbox is inside the
+/// graph (`pad_onnx.py` in duck_detector, exact aspect), or the RGA stretches the picture a little
+/// (320x192 for 16:9, `rk_head_onnx.py`: on landscape frames it found as many ducks as the
+/// letterbox, and a pad costs 2.6 ms of CPU per look whatever its size, measured). `upright` is the
+/// picture the boxes are reported in. Opening the model is the only way to read its input, and
+/// costs a context for a moment.
 pub fn npu_model(models: &[PathBuf], upright: (u32, u32)) -> Option<(PathBuf, (u32, u32))> {
     let model = models
         .iter()
         .find(|path| path.extension().is_some_and(|ext| ext == "rknn"))?;
     let (height, width, channels) = duck_detect::rknn::Model::open(model).ok()?.input;
     let (width, height) = (width as u32, height as u32);
-    // The same aspect exactly, so the RGA scales without stretching and one factor maps the boxes
-    // back: a 320x192 model on a 16:9 camera would put every box 7% off in y.
-    let same_aspect =
-        u64::from(width) * u64::from(upright.1) == u64::from(height) * u64::from(upright.0);
-    (channels == 3 && width != height && same_aspect).then(|| (model.clone(), (width, height)))
+    let ratio = (width as f64 / height as f64) / (upright.0 as f64 / upright.1 as f64);
+    let near = (1.0 - STRETCH..=1.0 + STRETCH).contains(&ratio);
+    (channels == 3 && width != height && near).then(|| (model.clone(), (width, height)))
 }
+
+/// How far the RGA may stretch the picture into an NPU model: 320x192 from 16:9 is 6.7%.
+const STRETCH: f64 = 0.1;
 
 /// How often to say out loud what the detector is seeing. 20 looks is ten seconds at 2 Hz.
 ///
@@ -243,6 +247,14 @@ pub fn spawn(
         channels == 3 && width == height,
         "this detector wants a square RGB model, got {width}×{height}×{channels}"
     );
+    // The thread reads the stock head; the split one only runs on the pipeline's NPU branch.
+    if let Backend::Npu(npu) = &backend {
+        anyhow::ensure!(
+            npu.grids.is_none(),
+            "{} has the split head, which only the npu branch decodes",
+            model.display()
+        );
+    }
 
     let (sightings, _) = broadcast::channel(8);
     let detector = Detector {
