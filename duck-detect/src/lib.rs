@@ -166,7 +166,14 @@ fn box_unit(raw: &[f32], candidates: usize) -> f32 {
     if widest > 4.0 {
         return 1.0;
     }
-    ((candidates as f32) * 1024.0 / 21.0).sqrt().round()
+    square_side(raw.len()) as f32
+}
+
+/// The side of the square the model's boxes are in, from the length of its raw output — the same
+/// arithmetic as [`box_unit`]. For a model with its letterbox inside it (a 320x180 input padded to
+/// 320), this is the 320 its boxes still live in.
+pub fn square_side(raw_len: usize) -> usize {
+    (((raw_len / STRIDE) as f32) * 1024.0 / 21.0).sqrt().round() as usize
 }
 
 fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
@@ -183,6 +190,13 @@ fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_candidate_count_gives_the_square() {
+        // 2100 candidates of 5 rows: the 320 model, padded from 320x180 or not.
+        assert_eq!(square_side(2100 * 5), 320);
+        assert_eq!(square_side(8400 * 5), 640);
+    }
 
     /// A tall frame fits inside the square with grey left and right, and nothing stretches.
     ///
