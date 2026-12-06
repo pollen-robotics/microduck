@@ -896,27 +896,28 @@ fn build_npu_branch(pipeline: &gst::Pipeline, tee: &gst::Element, branch: NpuBra
         .static_pad("src")
         .context("yolotensordec has no src pad")?
         .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            let Some(buffer) = info.buffer() else {
+            // No relation meta means no look: the inference or the decode failed (each element
+            // warns once), and counting it would make a dead detector read as an empty room.
+            let Some(meta) = info
+                .buffer()
+                .and_then(|buffer| buffer.meta::<AnalyticsRelationMeta>())
+            else {
                 return gst::PadProbeReturn::Ok;
             };
             let took_ms = entered.lock().unwrap().elapsed().as_secs_f64() * 1e3;
-            let found = buffer
-                .meta::<AnalyticsRelationMeta>()
-                .map(|meta| {
-                    meta.iter::<AnalyticsODMtd>()
-                        .filter_map(|mtd| mtd.location().ok())
-                        .map(|at| duck_detect::Detection {
-                            score: at.loc_conf_lvl,
-                            box_: [
-                                at.x as f32 * scale[0],
-                                at.y as f32 * scale[1],
-                                (at.x + at.w) as f32 * scale[0],
-                                (at.y + at.h) as f32 * scale[1],
-                            ],
-                        })
-                        .collect()
+            let found = meta
+                .iter::<AnalyticsODMtd>()
+                .filter_map(|mtd| mtd.location().ok())
+                .map(|at| duck_detect::Detection {
+                    score: at.loc_conf_lvl,
+                    box_: [
+                        at.x as f32 * scale[0],
+                        at.y as f32 * scale[1],
+                        (at.x + at.w) as f32 * scale[0],
+                        (at.y + at.h) as f32 * scale[1],
+                    ],
                 })
-                .unwrap_or_default();
+                .collect();
             publish(crate::detect::Sighting {
                 label,
                 width: upright.0,

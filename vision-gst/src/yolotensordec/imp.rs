@@ -3,7 +3,8 @@
 //! Reads the `GstTensorMeta` an inference element attached (`rknninference`), recognises the head
 //! from the tensors' shapes ([`duck_detect::Head`]: the stock `[1, 5, N]` export or Rockchip's
 //! split one), and adds one `GstAnalyticsODMtd` per object, in this frame's pixels, labelled with
-//! `label`. A frame with no tensors passes with no detections.
+//! `label`. A frame with no tensors, or tensors it cannot read, passes with no detections and no
+//! relation meta, so a consumer can tell "nothing found" from "nothing decoded".
 //!
 //! Boxes come back in what the model padded its input to; a model with its letterbox in the graph
 //! (`pad_onnx.py`) is unpadded here, centred, as the pad was. Everything else (a frame the 2D engine
@@ -15,7 +16,9 @@ use duck_detect::{Head, Letterbox};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
-use gst_analytics::{AnalyticsRelationMeta, AnalyticsRelationMetaODExt, TensorMeta};
+use gst_analytics::{
+    AnalyticsRelationMeta, AnalyticsRelationMetaODExt, TensorDataType, TensorMeta,
+};
 use gst_base::subclass::prelude::*;
 use gstreamer as gst;
 use gstreamer_analytics as gst_analytics;
@@ -181,7 +184,21 @@ impl BaseTransformImpl for YoloTensorDec {
 
         let tensors = meta.as_slice();
         let dims: Vec<&[usize]> = tensors.iter().map(|t| t.dims()).collect();
-        let head = match Head::of(&dims) {
+        // Float32 and exactly its dims' worth, or the frame is skipped: another producer's int8
+        // or float16 tensors read as floats would slice past the end and panic the pipeline.
+        let unreadable = tensors.iter().find_map(|t| {
+            let wanted = t.dims().iter().product::<usize>() * 4;
+            (t.data_type() != TensorDataType::Float32 || t.data().size() != wanted).then(|| {
+                format!(
+                    "tensor {} is {:?}, {} bytes for dims {:?}: only float32 decodes",
+                    t.id().as_str(),
+                    t.data_type(),
+                    t.data().size(),
+                    t.dims()
+                )
+            })
+        });
+        let head = match unreadable.map_or_else(|| Head::of(&dims), Err) {
             Ok(head) => head,
             Err(text) => {
                 if state.last_error.as_deref() != Some(&text) {
