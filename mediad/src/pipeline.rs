@@ -165,7 +165,7 @@ impl Rotation {
     /// Everything that reads a raw frame depends on this being right: [`Frame`] carries the
     /// dimensions the buffer is in, and a consumer handed 1280x720 for a 720x1280 buffer reads
     /// the picture diagonally rather than failing.
-    fn output(self, width: u32, height: u32) -> (u32, u32) {
+    pub fn output(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::Cw90 | Self::Cw270 => (height, width),
             Self::None | Self::Cw180 => (width, height),
@@ -396,6 +396,25 @@ pub struct Channel {
     pub outbound: mpsc::Sender<String>,
 }
 
+/// A detector run inside the pipeline: `tee ! queue ! videorate ! rgavideoconvert ! duckdetect`.
+///
+/// The 2D engine turns, scales and converts the camera's frame into the model's input in a
+/// dmabuf, and the NPU reads that dmabuf by fd, so no pixel crosses the CPU — which is what lets
+/// a detector run at 10-20 Hz rather than the 2 Hz [`crate::detect::spawn`]'s CPU letterbox
+/// affords. The model must take the picture's aspect ([`crate::detect::npu_model`]).
+pub struct NpuBranch {
+    pub label: &'static str,
+    pub model: std::path::PathBuf,
+    /// The model's input, which the RGA scales to.
+    pub input: (u32, u32),
+    /// The upright picture the boxes are reported in: the tee's frame after `turn`.
+    pub upright: (u32, u32),
+    pub turn: uyvy::Turn,
+    pub hz: f64,
+    pub threshold: f32,
+    pub publish: crate::detect::Publish,
+}
+
 /// What [`start`] hands back, in the order it describes them.
 pub type Started = (
     gst::Pipeline,
@@ -415,6 +434,7 @@ pub fn start(
     producer: &crate::producer::Producer,
     settings: &Settings,
     relays: Arc<crate::turn::Relays>,
+    npu: Vec<NpuBranch>,
 ) -> Result<Started> {
     let &Settings {
         port,
@@ -437,6 +457,7 @@ pub fn start(
     cap_mpp_encoder_pending_frames();
 
     gst::init().context("gstreamer would not initialise")?;
+    gstduckgst::register_static().context("could not register duckdetect")?;
 
     // And the log functions have to be swapped *after* it, which is the fix for INFO and below
     // never arriving — see [`bridge_gstreamer_log`].
@@ -747,6 +768,18 @@ pub fn start(
         link_tee_branch(&tee, branch.head())
             .context("could not attach the H.264 branch to the tee")?;
     }
+    // A detector that cannot be built is a warning: the camera and the control channel are still
+    // worth having.
+    for branch in npu {
+        let label = branch.label;
+        if let Err(error) = build_npu_branch(&pipeline, &tee, branch) {
+            tracing::warn!(
+                detector = label,
+                error = %format!("{error:#}"),
+                "no npu branch for this detector; it is off"
+            );
+        }
+    }
 
     // **Watch the bus, or every media failure is silent.**
     //
@@ -775,6 +808,95 @@ pub fn start(
         "signalling server listening"
     );
     Ok((pipeline, channels_rx, frames, stream_branch, consumers))
+}
+
+/// Build one [`NpuBranch`] and hang it off the tee.
+fn build_npu_branch(pipeline: &gst::Pipeline, tee: &gst::Element, branch: NpuBranch) -> Result<()> {
+    let NpuBranch {
+        label,
+        model,
+        input,
+        upright,
+        turn,
+        hz,
+        threshold,
+        publish,
+    } = branch;
+    // Latest frame wins, as on the raw branch: a slow look costs frames, never the video.
+    let queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 1u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .property_from_str("leaky", "downstream")
+        .build()?;
+    // Drops before the RGA, so frames nobody looks at cost nothing.
+    let rate = gst::ElementFactory::make("videorate")
+        .property("drop-only", true)
+        .property("max-rate", (hz.ceil() as i32).max(1))
+        .build()?;
+    let rga = make("rgavideoconvert")?;
+    rga.set_property_from_str("output-memory", "dmabuf");
+    let direction = match turn {
+        uyvy::Turn::None => None,
+        uyvy::Turn::Right => Some("90r"),
+        uyvy::Turn::Half => Some("180"),
+        uyvy::Turn::Left => Some("90l"),
+    };
+    if let Some(direction) = direction {
+        rga.set_property_from_str("video-direction", direction);
+    }
+    let caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .features(["memory:DMABuf"])
+                .field("format", "RGB")
+                .field("width", input.0 as i32)
+                .field("height", input.1 as i32)
+                .build(),
+        )
+        .build()?;
+    let detect = make("duckdetect")?;
+    detect.set_property("model", model.display().to_string());
+    detect.set_property("threshold", threshold);
+    // The boxes come back in the model's input; the console and robotd want the upright picture.
+    let scale = upright.0 as f32 / input.0 as f32;
+    detect
+        .downcast_ref::<gstduckgst::DuckDetect>()
+        .context("duckdetect is not this crate's element")?
+        .set_on_look(Box::new(move |look: gstduckgst::Look| {
+            let found = look
+                .found
+                .into_iter()
+                .map(|mut found| {
+                    found.box_ = found.box_.map(|v| v * scale);
+                    found
+                })
+                .collect();
+            publish(crate::detect::Sighting {
+                label,
+                width: upright.0,
+                height: upright.1,
+                found,
+                took_ms: look.took_ms,
+            });
+        }));
+    let sink = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .property("async", false)
+        .build()?;
+    let chain = [&queue, &rate, &rga, &caps, &detect, &sink];
+    pipeline.add_many(chain)?;
+    gst::Element::link_many(chain).context("could not link the npu branch")?;
+    link_tee_branch(tee, &queue)?;
+    tracing::info!(
+        detector = label,
+        model = %model.display(),
+        input = ?input,
+        hz,
+        "detector on the npu branch: rga to npu by dmabuf"
+    );
+    Ok(())
 }
 
 /// Build the valved H.264 branch: `queue ! valve ! videorate ! videoscale ! videoconvert ! enc !
@@ -2747,6 +2869,7 @@ mod tests {
             &producer,
             &settings,
             crate::turn::Relays::empty(),
+            Vec::new(),
         )
         .expect("the pipeline starts on the test pattern");
 

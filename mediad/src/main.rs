@@ -441,11 +441,45 @@ fn main() -> ExitCode {
         // `get_frame` surface in `architecture.md` §5.3 is what the rest of it is for. The branch
         // runs from the start rather than being added later, because a tee inserted into a live
         // pipeline is a different and much harder problem than a tee that was always there.
+        // Detectors whose model takes the RGA's output run inside the pipeline instead of on a
+        // thread over the raw tap: `pipeline::NpuBranch`. Chosen here because the branch has to
+        // exist before the pipeline starts.
+        let sampler_turn = if args.flip_in_pipeline {
+            uyvy::Turn::None
+        } else {
+            turn
+        };
+        let (tee_width, tee_height) = rotation.output(width, height);
+        let (upright_width, upright_height) =
+            sampler_turn.upright(tee_width as usize, tee_height as usize);
+        let upright = (upright_width as u32, upright_height as u32);
+        let mut npu_detectors: Vec<(&'static str, mediad::detect::Detector)> = Vec::new();
+        let npu: Vec<mediad::pipeline::NpuBranch> = robotd_params::DETECTORS
+            .iter()
+            .filter_map(|kind| {
+                let section = params.detector(kind.name)?;
+                let (model, input) = mediad::detect::npu_model(&section.models(kind), upright)?;
+                let (detector, publish) = mediad::detect::Detector::fed(kind.name);
+                npu_detectors.push((kind.name, detector));
+                Some(mediad::pipeline::NpuBranch {
+                    label: kind.name,
+                    model,
+                    input,
+                    upright,
+                    turn: sampler_turn,
+                    hz: section.hz(),
+                    threshold: section.threshold(kind),
+                    publish,
+                })
+            })
+            .collect();
+
         let (_pipeline, mut channels, frames, stream_branch, peers) = match mediad::pipeline::start(
             source.clone(),
             &producer,
             &settings,
             std::sync::Arc::clone(&relays),
+            npu,
         ) {
             Ok(started) => started,
             Err(e) => {
@@ -549,8 +583,10 @@ fn main() -> ExitCode {
         // A detector that was asked for and cannot start is a warning, not a failure: the camera,
         // the console and the control channel are all still worth having, and "mediad refused to
         // boot because a model file moved" is a bad trade.
-        let detectors: Vec<mediad::detect::Detector> = robotd_params::DETECTORS
+        let on_npu: Vec<&str> = npu_detectors.iter().map(|(label, _)| *label).collect();
+        let mut detectors: Vec<mediad::detect::Detector> = robotd_params::DETECTORS
             .iter()
+            .filter(|kind| !on_npu.contains(&kind.name))
             .filter_map(|kind| {
                 let section = params.detector(kind.name)?;
                 let models = section.models(kind);
@@ -590,6 +626,7 @@ fn main() -> ExitCode {
                 }
             })
             .collect();
+        detectors.extend(npu_detectors.into_iter().map(|(_, detector)| detector));
 
         // What every peer is told about the picture. The geometry is the *encoded* frame — the
         // pipeline does not rotate, so it is the capture geometry — and the rotation is the mount.

@@ -116,6 +116,8 @@ gstreamer-rtp = { version = "0.24", features = ["v1_22"] }
 # bindings rather than a hand-written GType lookup.
 gstreamer-video = { version = "0.24", features = ["v1_22"] }
 glib = "0.21"
+# `duckdetect`, registered statically for the detector branch (`pipeline::NpuBranch`).
+duck-gst = { path = "../duck-gst" }
 
 # The pipeline on a machine that is not the robot. See the note at the top of this file.
 #
@@ -129,6 +131,7 @@ gstreamer = [
     "dep:gstreamer-webrtc",
     "dep:gstreamer-rtp",
     "dep:glib",
+    "dep:duck-gst",
 ]
 
 # The same four crates, optional, everywhere that is not the robot's OS. A second target table
@@ -141,6 +144,7 @@ gstreamer-webrtc = { version = "0.24", features = ["v1_22"], optional = true }
 gstreamer-rtp = { version = "0.24", features = ["v1_22"], optional = true }
 gstreamer-video = { version = "0.24", features = ["v1_22"], optional = true }
 glib = { version = "0.21", optional = true }
+duck-gst = { path = "../duck-gst", optional = true }
 
 [dev-dependencies]
 # `[media]` from a real file on disk, which is how `config::load`'s fall-back-to-defaults rule is

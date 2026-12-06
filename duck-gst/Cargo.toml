@@ -1,0 +1,21 @@
+[package]
+name = "duck-gst"
+description = "Microduck's GStreamer elements: the duck detector on the NPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# `rlib` for `mediad`, which registers the elements statically; `cdylib` so a board can load the
+# same elements into `gst-launch-1.0` (GST_PLUGIN_PATH) to measure a pipeline without the daemon.
+# GStreamer finds a plugin's entry point from its file name, so the library is `gstduckgst`.
+[lib]
+name = "gstduckgst"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+duck-detect = { path = "../duck-detect" }
+gstreamer = { version = "0.24", features = ["v1_22"] }
+gstreamer-base = { version = "0.24", features = ["v1_22"] }
+gstreamer-video = { version = "0.24", features = ["v1_22"] }

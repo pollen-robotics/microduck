@@ -144,6 +144,64 @@ and is not in the latency at all. Whether the remainder means `rknn_run` busy-wa
 wait to the CPU) is not yet known. At 2 Hz it is 4% of one core either way; before anyone quotes
 that as the price of perception, the two should be measured apart.
 
+**Measured apart (2026-12-06): most of it is the model's own CPU ops.** `rknn_run` takes 16 ms of
+the calling thread's CPU for a 27 ms look (`CLOCK_THREAD_CPUTIME_ID` around the call), and the
+runtime's per-op profile (`RKNN_FLAG_COLLECT_PERF_MASK`, `RKNN_QUERY_PERF_DETAIL`) says why: of
+yolo11n's 26–28 ms, 15–20 ms run on the NPU and 8–11 ms run on the CPU, inside the runtime. Duck
+v3 at 320×320:
+
+| op on the CPU | ms per look |
+|---|---|
+| `exSoftmax13` ×2 (the DFL head, and the attention block's softmax) | 6.5 |
+| `Transpose` ×3, `Reshape` ×10 | 1.4 |
+
+The letterbox and the copy into the runtime are small beside that. Making looks cheaper is a model
+export question — Rockchip's YOLO exports leave the DFL out of the graph and decode it on the CPU
+for well under a millisecond — not a frame-path one.
+
+## The detector on the NPU branch
+
+A detector whose model takes the picture's aspect runs inside the pipeline instead of on a thread
+over the raw tap (`pipeline::NpuBranch`, the `duckdetect` element in `duck-gst`):
+
+```text
+tee ─ queue(leaky,1) ─ videorate max-rate=hz ─ rgavideoconvert ─ RGB 320x180 (memory:DMABuf)
+    ─ duckdetect ─ fakesink
+```
+
+The RGA turns, scales and converts; the NPU reads the RGA's dmabuf by fd
+(`rknn_create_mem_from_fd` + `rknn_set_io_mem`, `Model::infer_fd`); no pixel crosses the CPU, and
+`videorate` drops frames before the RGA sees them. The RGA cannot pad, so the model carries its
+letterbox as a `Pad` in the graph (`pad_onnx.py` in duck_detector); `detect::npu_model` picks the
+branch for an `.rknn` whose input has the picture's aspect, and anything else stays on the thread.
+Looks publish through the same `Detector` as the thread's, so consumers do not change.
+
+Measured on the face board (mediad 0.23.2 sideloaded, no WebRTC viewer, 60 s per row):
+
+| | mediad, % of a core | SoC |
+|---|---|---|
+| detector off | 4.3 | 58 °C |
+| thread, v3 square, 2 Hz | 8.1 | 59 °C |
+| thread, v3 square, 10 Hz | 23.1 | 59 °C |
+| NPU branch, 2 Hz | 8.4 | 59 °C |
+| NPU branch, 10 Hz | 22.7 | 59 °C |
+| NPU branch, 20 Hz | 40.2 | 60 °C |
+| NPU branch, 30 Hz (25 looks/s reached) | 48.7 | 59 °C |
+
+So the branch reaches 20 looks a second where the thread was never run past 10, and it costs the
+same per look: about 1.8% of a core per Hz, for the reason above. Its `Pad` runs on the CPU too
+(3.1 ms), which takes back what the CPU letterbox cost. What it buys is the rate and a path with no
+copy, not CPU.
+
+Two things worth knowing:
+
+- **`rknn_set_io_mem` wants the buffer's CPU mapping as well as its fd.** With a null `virt_addr`
+  it fails with -4; with the mapping (an mmap for a dmabuf, not a copy) it works, and its
+  detections match the copy path bit for bit.
+- **The padded model detects like the square one on the NPU**: 37 against 36 boxes at threshold
+  0.2, 27 against 30 at 0.35, over the 35 labelled frames (49 boxes) of a held-out session; same
+  boxes, shifted by the pad.
+
 ## What is still missing
 
 `mediad` has a raw tee branch that exists precisely for this — `architecture.md` §5.3. Two ways
