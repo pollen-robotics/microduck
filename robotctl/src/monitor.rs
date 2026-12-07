@@ -1181,9 +1181,9 @@ struct PadView {
     /// socket latency is noise against a gap that matters.
     arrived: Option<Instant>,
     reports: u64,
-    /// Gaps between reports while the sticks were moving, newest first, microseconds: the
-    /// cadence is averaged over these, and a gap cut to whole milliseconds first overstates it.
-    gaps: VecDeque<u64>,
+    /// Gaps between reports while the sticks were moving, newest first, as measured: the cadence
+    /// is averaged over these, and a gap cut to whole milliseconds first overstates it.
+    gaps: VecDeque<Duration>,
     worst_ms: u64,
     over_notable: u64,
     over_deadman: u64,
@@ -1304,8 +1304,8 @@ impl PadView {
             return;
         }
 
-        let us = since_us as u64;
-        let ms = us / 1_000;
+        let gap = Duration::from_micros(since_us as u64);
+        let ms = gap.as_millis() as u64;
         if ms > proto::pad_link::IDLE_MS {
             self.quiet += 1;
             return;
@@ -1313,7 +1313,7 @@ impl PadView {
         if self.gaps.len() == GAP_SAMPLES {
             self.gaps.pop_back();
         }
-        self.gaps.push_front(us);
+        self.gaps.push_front(gap);
         self.worst_ms = self.worst_ms.max(ms);
         if ms > proto::pad_link::NOTABLE_MS {
             self.over_notable += 1;
@@ -1329,12 +1329,12 @@ impl PadView {
     /// which is every real session — the same trap `scripts/pad-link-test.sh` rates against driving
     /// time to avoid.
     fn cadence(&self) -> Option<f64> {
-        let window: Vec<u64> = self.gaps.iter().copied().take(CADENCE_WINDOW).collect();
+        let window: Vec<Duration> = self.gaps.iter().copied().take(CADENCE_WINDOW).collect();
         if window.is_empty() {
             return None;
         }
-        let mean_us = window.iter().sum::<u64>() as f64 / window.len() as f64;
-        (mean_us > 0.0).then(|| 1_000_000.0 / mean_us)
+        let mean = window.iter().sum::<Duration>().as_secs_f64() / window.len() as f64;
+        (mean > 0.0).then(|| 1.0 / mean)
     }
 
     /// How long since a report, and what that silence means.
@@ -3223,7 +3223,7 @@ impl View {
             .pad
             .gaps
             .iter()
-            .map(|us| (us / 1_000).max(floor))
+            .map(|gap| (gap.as_millis() as u64).max(floor))
             .collect();
         Sparkline::default()
             .data(gaps)
