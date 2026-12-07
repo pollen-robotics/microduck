@@ -53,8 +53,14 @@ pub fn boottime() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: a valid out-pointer; CLOCK_BOOTTIME exists on every kernel this runs on.
-    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    // CLOCK_BOOTTIME is Linux's. A host build (`cargo test`, `scripts/duck-sim`) takes the
+    // monotonic clock, which is as comparable within one boot as the deadline needs.
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    // SAFETY: a valid out-pointer; both clocks exist on every kernel this builds for.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
     ts.tv_sec as u64
 }
 

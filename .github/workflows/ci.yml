@@ -1,9 +1,10 @@
 # Checks on every push and pull request.
 #
-# Split into three parallel jobs deliberately, so the wait is the slowest one rather than the
+# Split into parallel jobs deliberately, so the wait is the slowest one rather than the
 # total: `check` is fast and catches most things, `board` catches the class of problem that only
 # appears off the dev machine (cross-linking, glibc floors, unix-socket and permission
-# semantics), and `coverage` needs its own instrumented build.
+# semantics), `coverage` needs its own instrumented build, and `macos` keeps the workspace
+# building on the other host `CONTRIBUTING.md` supports.
 name: ci
 
 # Documentation is excluded from all of it. Editing a markdown file used to cross-compile for
@@ -177,6 +178,23 @@ jobs:
           cargo run -p xtask -- package --version "$version" --bin-dir /tmp/bin --out /tmp/dist --zstd-level 1
           test -f /tmp/dist/manifest.json
           test -f "/tmp/dist/${version}.manifest.json"
+
+  # A Linux-only call outside a `cfg(target_os = "linux")` gate compiles here and nowhere else, so
+  # nothing caught it until someone ran `cargo test` on a Mac (#660). The suite runs too, because
+  # `CONTRIBUTING.md` promises the whole of it passes there.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
 
   board:
     # The target is aarch64; this is the only job that proves the binaries run there.
