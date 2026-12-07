@@ -215,8 +215,10 @@ impl BaseTransformImpl for YoloTensorDec {
                 .map_readable()
                 .map_err(|_| gst::FlowError::Error)?;
             state.raw.extend(
-                map.chunks_exact(4)
-                    .map(|b| f32::from_ne_bytes(b.try_into().expect("chunks of 4"))),
+                map.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_ne_bytes(*b)),
             );
         }
         state.last_error = None;

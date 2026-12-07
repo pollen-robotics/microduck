@@ -330,8 +330,8 @@ impl BaseTransformImpl for RknnInference {
             {
                 let data = data.get_mut().expect("just allocated");
                 let mut map = data.map_writable().map_err(|_| gst::FlowError::Error)?;
-                for (bytes, value) in map.chunks_exact_mut(4).zip(floats) {
-                    bytes.copy_from_slice(&value.to_ne_bytes());
+                for (bytes, value) in map.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+                    *bytes = value.to_ne_bytes();
                 }
             }
             tensors.push(Tensor::new_simple(
