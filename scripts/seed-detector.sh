@@ -57,7 +57,7 @@ fi
 # `robotctl detector update`, which needs no daemon release; bump this when fresh boards should get
 # a newer model, not to push one to boards that already have one.
 DETECTOR_REPO="${DETECTOR_REPO:-pollen-robotics/microduck-duck-detector}"
-DETECTOR_VERSION="${DETECTOR_VERSION:-v3}"
+DETECTOR_VERSION="${DETECTOR_VERSION:-npu-split-head}"
 DETECTOR_BASE_URL="${DETECTOR_BASE_URL:-https://huggingface.co/${DETECTOR_REPO}/resolve/${DETECTOR_VERSION}}"
 
 # Both, always. The `.rknn` is what the detector is for; the `.onnx` is the CPU fallback for a
