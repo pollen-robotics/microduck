@@ -246,6 +246,19 @@ letterboxed 320x192 75%, stretched 320x192 82%. On portrait frames stretching lo
 found (34 of 34). Live, the robot looking at itself on a phone screen at 10 Hz: the split head found
 it in about 136 of 202 looks (score ~0.5); the stock head from the same weights in 0 of 212.
 
+On the board, INT8, through both real pipelines, against the labels (2026-12-07; every labelled
+landscape frame, 149 frames and 93 ducks; same `duck-v2` weights; IoU ≥ 0.5; threshold 0.35):
+
+| | old: thread, CPU letterbox 320x320 | new: RGA 320x192, split head |
+|---|---|---|
+| held out (`2ducks2`, never trained on) | 25/49 found, 13 false | 34/49 found, 2 false |
+| trained on (`2ducks`) | 44/44, 1 false | 44/44, 3 false |
+| no duck (`empty`, 49 frames) | 0 false | 1 false |
+| all | 69/93, 14 false | 78/93, 6 false |
+
+Same direction at 0.25 and 0.5. Each matches its float numbers above, so INT8 costs neither
+anything here and the gain is the 320x192 input. One held-out session is still a small sample.
+
 ## What is still missing
 
 `mediad` has a raw tee branch that exists precisely for this — `architecture.md` §5.3. Two ways
