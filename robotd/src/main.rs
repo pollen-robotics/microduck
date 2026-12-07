@@ -1756,6 +1756,7 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
 /// Open and verify the bus, or explain why not.
 /// The body IMU's sensor→trunk mount on `board`: the power board stands on edge in a `zero3`
 /// and lies flat in a `beta`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the bus is opened on Linux only
 fn body_imu_mount(board: robotd_params::board::Board) -> [f64; 4] {
     use duck_control::imu::SflpDecoder;
     match board {
@@ -1767,6 +1768,7 @@ fn body_imu_mount(board: robotd_params::board::Board) -> [f64; 4] {
 }
 
 /// What `[bus]` asks the servos' impact guard to be: its six settings, or off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the bus is opened on Linux only
 fn impact_guard(bus: &params::Bus) -> duck_control::model::ImpactGuard {
     use duck_control::model::ImpactGuard;
     if !bus.impact_guard {
