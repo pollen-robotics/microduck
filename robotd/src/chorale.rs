@@ -129,9 +129,16 @@ const PIECE_WISTFUL: u8 = 1;
 const PIECE_DUCK_STRUT: u8 = 2;
 /// TEST ONLY — remove before release, with `Score::outer_wilds` and its asset.
 const PIECE_OUTER_WILDS: u8 = 3;
+/// TEST ONLY — remove before release, with `Score::rick_roll` and its asset.
+const PIECE_RICK_ROLL: u8 = 4;
 
 /// Every piece a conductor may pick from.
-const PIECES: [u8; 3] = [PIECE_WISTFUL, PIECE_DUCK_STRUT, PIECE_OUTER_WILDS];
+const PIECES: [u8; 4] = [
+    PIECE_WISTFUL,
+    PIECE_DUCK_STRUT,
+    PIECE_OUTER_WILDS,
+    PIECE_RICK_ROLL,
+];
 
 /// Whether this build can sing a piece — what `robot.chorale` validates a `--piece` pin
 /// against at the door.
@@ -156,6 +163,7 @@ fn piece(id: u8) -> Option<Score> {
         PIECE_WISTFUL => Some(Score::wistful()),
         PIECE_DUCK_STRUT => Some(Score::duck_strut()),
         PIECE_OUTER_WILDS => Some(Score::outer_wilds()),
+        PIECE_RICK_ROLL => Some(Score::rick_roll()),
         _ => None,
     }
 }
@@ -1515,7 +1523,12 @@ mod tests {
             beats < -4.0,
             "in the count-in, before the first note: {beats}"
         );
-        for score in [Score::wistful(), Score::duck_strut(), Score::outer_wilds()] {
+        for score in [
+            Score::wistful(),
+            Score::duck_strut(),
+            Score::outer_wilds(),
+            Score::rick_roll(),
+        ] {
             assert!(
                 count_in(&score) >= 5.0,
                 "{}: a follower needs a beat to see a change and four to lock",

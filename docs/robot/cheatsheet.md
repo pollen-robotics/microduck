@@ -992,8 +992,8 @@ The conductor picks the piece per performance, and after the last note and a bre
 straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
-refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
-not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
+refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds and 4 rick-roll
+(test assets, not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
 fallback — note it must be on **robotd**, not on the `robotctl` command line.
 
 To hear the arrangement without any ducks, one machine can render the whole ensemble:

@@ -495,6 +495,22 @@ impl Score {
         score
     }
 
+    /// TEST ONLY — an arrangement of the chorus of Rick Astley's "Never Gonna Give You Up", for
+    /// bench and living room. **Remove before anything ships**, for the same reason as
+    /// [`Score::outer_wilds`]: it is the copyrighted piece, not an original in its idiom.
+    ///
+    /// `scores/rick_roll.mid`: G major (the record's D-flat, up a tritone so the melody sits in
+    /// the soprano's D4..D5), 113 bpm, the chorus's ii-V-iii-vi loop. The "never gonna" pickup
+    /// is on beat 4 of the bar before, so "give" is the downbeat. Two bars of groove, the chorus
+    /// twice — the second time with the alto a third under the tune — and a held tonic.
+    pub fn rick_roll() -> Self {
+        let mut score = midi::parse(include_bytes!("../../scores/rick_roll.mid"))
+            .expect("the embedded MIDI score must parse")
+            .score;
+        score.name = "rick-roll".to_owned();
+        score
+    }
+
     /// The other piece: an upbeat one, through the MIDI front end.
     ///
     /// `scores/duck_strut.mid` is the source of truth and is deliberately a *MIDI file in the
@@ -989,6 +1005,31 @@ mod tests {
         // And the dynamics vary — velocity became level.
         let levels: Vec<f64> = score.notes.iter().map(|n| n.level).collect();
         assert!(levels.iter().any(|l| (*l - levels[0]).abs() > 0.05));
+    }
+
+    /// The test-only rick roll stays a quartet inside the duck ranges, and its melody keeps the
+    /// pickup: the first soprano note is a beat before a bar line, not on it.
+    #[test]
+    fn rick_roll_is_a_quartet_a_duck_can_sing() {
+        let score = Score::rick_roll();
+        assert_eq!(score.name, "rick-roll");
+        assert!((score.bpm - 113.0).abs() < 0.5, "{}", score.bpm);
+        assert_eq!(score.parts().len(), 4, "full SATB");
+        let bounds = [(45u8, 57u8), (52, 64), (57, 69), (62, 74)];
+        for note in &score.notes {
+            let (low, high) = bounds[note.part as usize];
+            assert!(
+                (low..=high).contains(&note.midi),
+                "{:?} sings {}, outside {low}..={high}",
+                note.part,
+                note.midi
+            );
+        }
+        let first = score.line(Part::Soprano).next().expect("sings").start_beat;
+        assert!(
+            ((first + 1.0) % 4.0).abs() < 1e-6,
+            "the pickup is on beat 4: {first}"
+        );
     }
 
     /// Joining a group that is already singing must not move anyone who is: the whole reason
