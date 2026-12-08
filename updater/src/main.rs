@@ -224,6 +224,10 @@ async fn main() -> ExitCode {
 
     duck_ipc_proto::log_startup_identity!("updaterd");
 
+    // Hub fetches — a private policy repo above all — go as the account the robot is signed in
+    // to, and anonymously when it is not.
+    updater::source::http::use_hub_credential(&args.token);
+
     match args.command {
         Some(Command::Install {
             ref from,
