@@ -136,27 +136,74 @@ pub fn grid(session: &Session) -> proto::NavGridResult {
     let Some(g) = view.grid.as_ref() else {
         return out;
     };
-    let n = g.n;
-    // The view's cell (i, j) covers x0 + i res, y0 + j res, at [i * n + j]; the wire's rows are y.
-    let mut cells = String::with_capacity(n * n);
-    for j in 0..n {
-        for i in 0..n {
-            let k = i * n + j;
-            cells.push(if g.obstacle[k] {
+    let (res, origin, width, height, cells) = crop(g.n, g.res, [g.x0, g.y0], &g.obstacle, &g.free);
+    out.res_m = res;
+    out.origin = origin;
+    out.width = width;
+    out.height = height;
+    out.cells = cells;
+    out
+}
+
+/// The most cells one `nav.grid` carries: one character each, so ~40 kB, under the 64 kB a
+/// WebRTC data-channel message can hold. The runtime's map is 24 m at 5 cm, 480 × 480 = 230 kB in
+/// one reply, which the console's channel never delivers — the map stayed "nothing mapped yet".
+const MAX_CELLS: usize = 40_000;
+
+/// The map as the wire carries it: only the part seen (with a cell of margin), and coarser by a
+/// whole factor when even that is more than [`MAX_CELLS`] — a coarse cell is `#` if any of its
+/// cells is, else `.` if any is free.
+///
+/// The view's cell (i, j) covers x0 + i res, y0 + j res, at [i * n + j]; the wire's rows are y.
+/// Returns (res, origin, width, height, cells); nothing seen is an empty map.
+fn crop(
+    n: usize,
+    res: f64,
+    origin: [f64; 2],
+    obstacle: &[bool],
+    free: &[bool],
+) -> (f64, [f64; 2], u32, u32, String) {
+    let known = |i: usize, j: usize| obstacle[i * n + j] || free[i * n + j];
+    let (mut i0, mut i1, mut j0, mut j1) = (usize::MAX, 0, usize::MAX, 0);
+    for i in 0..n {
+        for j in 0..n {
+            if known(i, j) {
+                (i0, i1, j0, j1) = (i0.min(i), i1.max(i), j0.min(j), j1.max(j));
+            }
+        }
+    }
+    if i0 == usize::MAX {
+        return (res, origin, 0, 0, String::new());
+    }
+    let (i0, j0) = (i0.saturating_sub(1), j0.saturating_sub(1));
+    let (i1, j1) = ((i1 + 1).min(n - 1), (j1 + 1).min(n - 1));
+    let (w, h) = (i1 - i0 + 1, j1 - j0 + 1);
+    let mut k = 1;
+    while w.div_ceil(k) * h.div_ceil(k) > MAX_CELLS {
+        k += 1;
+    }
+    let (cw, ch) = (w.div_ceil(k), h.div_ceil(k));
+    let mut cells = String::with_capacity(cw * ch);
+    for cj in 0..ch {
+        for ci in 0..cw {
+            let (mut any_obstacle, mut any_free) = (false, false);
+            for i in (i0 + ci * k)..(i0 + (ci + 1) * k).min(i1 + 1) {
+                for j in (j0 + cj * k)..(j0 + (cj + 1) * k).min(j1 + 1) {
+                    any_obstacle |= obstacle[i * n + j];
+                    any_free |= free[i * n + j];
+                }
+            }
+            cells.push(if any_obstacle {
                 '#'
-            } else if g.free[k] {
+            } else if any_free {
                 '.'
             } else {
                 '?'
             });
         }
     }
-    out.res_m = g.res;
-    out.origin = [g.x0, g.y0];
-    out.width = n as u32;
-    out.height = n as u32;
-    out.cells = cells;
-    out
+    let origin = [origin[0] + i0 as f64 * res, origin[1] + j0 as f64 * res];
+    (res * k as f64, origin, cw as u32, ch as u32, cells)
 }
 
 pub async fn connection(stream: UnixStream, ctx: Ctx) -> std::io::Result<()> {
@@ -348,5 +395,35 @@ mod tests {
         let note: proto::Request = serde_json::from_str(&raw).unwrap();
         assert_eq!(note.method, proto::method::NAV_STATE);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    /// A map 480 cells across is cropped to what was seen, and still fits one message when what
+    /// was seen is the whole of it.
+    #[test]
+    fn the_grid_is_cropped_to_what_was_seen_and_fits_a_message() {
+        let n = 480;
+        let (mut obstacle, mut free) = (vec![false; n * n], vec![false; n * n]);
+        free[240 * n + 250] = true; // x cell 240, y cell 250
+        obstacle[242 * n + 250] = true;
+        let (res, origin, w, h, cells) = crop(n, 0.05, [-12.0, -12.0], &obstacle, &free);
+        assert_eq!((res, w, h), (0.05, 5, 3));
+        assert!((origin[0] - (-12.0 + 239.0 * 0.05)).abs() < 1e-9);
+        assert!((origin[1] - (-12.0 + 249.0 * 0.05)).abs() < 1e-9);
+        // row y = 250 (the middle row): '?' margin, '.', '?', '#', '?' margin
+        assert_eq!(&cells[5..10], "?.?#?");
+
+        let (free, obstacle) = (vec![true; n * n], vec![false; n * n]);
+        let (res, _, w, h, cells) = crop(n, 0.05, [-12.0, -12.0], &obstacle, &free);
+        assert!((w * h) as usize <= MAX_CELLS, "{w} × {h}");
+        assert!((res - 0.15).abs() < 1e-9, "{res}");
+        assert_eq!(cells.len(), (w * h) as usize);
+
+        let none = vec![false; n * n];
+        assert_eq!(crop(n, 0.05, [0.0, 0.0], &none, &none).2, 0);
     }
 }

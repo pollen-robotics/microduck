@@ -1150,7 +1150,7 @@ pub(crate) mod tests {
     }
 
     /// A daemon: each connection's first request picks what it streams or records.
-    fn serve(path: PathBuf, policy: Arc<Mutex<String>>, told: Told) {
+    fn serve(path: PathBuf, policy: Arc<Mutex<String>>, told: Told, yaw_step: f64) {
         let listener = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
@@ -1172,7 +1172,7 @@ pub(crate) mod tests {
                     };
                     match req.method.as_str() {
                         "robot.subscribe" => loop {
-                            yaw += 0.002;
+                            yaw += yaw_step;
                             let s = state(now_ns(), &lock(&policy), yaw);
                             if line(&mut w, &proto::Request::notify_state(&s)).is_err() {
                                 return;
@@ -1238,11 +1238,31 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn duck(dir: &Path, pitch: f64) -> (DuckCfg, Arc<Mutex<String>>, Told) {
+        duck_turning(dir, pitch, 0.002)
+    }
+
+    /// [`duck`], its odometry turning `yaw_step` rad every 20 ms state: 0 is a duck standing still,
+    /// which is when Navette maps.
+    pub(crate) fn duck_turning(
+        dir: &Path,
+        pitch: f64,
+        yaw_step: f64,
+    ) -> (DuckCfg, Arc<Mutex<String>>, Told) {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).unwrap();
         let (policy, told): (_, Told) = (Arc::new(Mutex::new("stand".to_owned())), Arc::default());
-        serve(dir.join("robotd.sock"), policy.clone(), told.clone());
-        serve(dir.join("media.sock"), policy.clone(), told.clone());
+        serve(
+            dir.join("robotd.sock"),
+            policy.clone(),
+            told.clone(),
+            yaw_step,
+        );
+        serve(
+            dir.join("media.sock"),
+            policy.clone(),
+            told.clone(),
+            yaw_step,
+        );
         let cfg = DuckCfg {
             robot_socket: dir.join("robotd.sock"),
             media_socket: dir.join("media.sock"),

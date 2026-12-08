@@ -427,3 +427,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// **Watching a duck that stands still maps the floor, and the map reaches the console** — a
+    /// `nav.grid` with cells, small enough for one data-channel message.
+    #[test]
+    fn watching_a_still_duck_maps_and_the_map_fits_the_console() {
+        let dir = std::env::temp_dir().join(format!("navd-map-{}", std::process::id()));
+        let (duck_cfg, policy, _told) = crate::duck::tests::duck_turning(&dir, 0.81, 0.0);
+        *lock(&policy) = "walk".to_owned();
+        let nav = robotd_params::NavParams::default();
+        let (cfg, _, _) =
+            crate::config::build(&nav, &duck_cfg.robot_socket, &duck_cfg.media_socket).unwrap();
+        let s = Session::with_open_timeout(cfg, duck_cfg, dir.join("runs"), Duration::from_secs(3));
+        s.set_mode(proto::NavMode::Watch).unwrap();
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut g = crate::server::grid(&s);
+        while g.width == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+            g = crate::server::grid(&s);
+        }
+        s.set_mode(proto::NavMode::Off).unwrap();
+        assert!(g.width > 0, "nothing mapped");
+        assert!(
+            g.cells.chars().any(|c| c != '?'),
+            "a map with nothing known"
+        );
+        let wire = serde_json::to_string(&g).unwrap();
+        assert!(
+            wire.len() < 60_000,
+            "{} bytes: one data-channel message",
+            wire.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
