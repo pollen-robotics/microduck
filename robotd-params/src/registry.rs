@@ -414,22 +414,43 @@ pub const REGISTRY: &[Entry] = &[
     feature(
         "duck_detector.enabled",
         Kind::Bool,
-        "Look for other ducks in the camera (mediad runs it; needs a restart)",
+        "Look for other ducks all the time, for the console's overlay (mediad; needs a restart)",
     ),
     entry(
         "duck_detector.model",
         Kind::OptionalPath,
-        "Model to run; unset = the release's, .rknn on the NPU before .onnx on the CPU",
+        "Model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
     ),
     entry(
         "duck_detector.hz",
-        Kind::Float,
-        "Looks per second. 2 is a thermal limit, not a preference — flat out cooks the board",
+        Kind::OptionalFloat,
+        "Overlay looks per second; unset = 2, a thermal limit — flat out cooks the board",
     ),
     entry(
         "duck_detector.threshold",
-        Kind::Float,
-        "Confidence a detection needs, on this model's own scale (int8 scores are not 0..1)",
+        Kind::OptionalFloat,
+        "Confidence a detection needs; unset = the model's own",
+    ),
+    // ── [person_detector] ──────────────────────────────────────────────────────
+    feature(
+        "person_detector.enabled",
+        Kind::Bool,
+        "Look for people all the time, for the console's overlay (mediad; needs a restart)",
+    ),
+    entry(
+        "person_detector.model",
+        Kind::OptionalPath,
+        "Model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
+    ),
+    entry(
+        "person_detector.hz",
+        Kind::OptionalFloat,
+        "Overlay looks per second; unset = 2, a thermal limit — flat out cooks the board",
+    ),
+    entry(
+        "person_detector.threshold",
+        Kind::OptionalFloat,
+        "Confidence a detection needs; unset = the model's own",
     ),
     // ── [chorale] ────────────────────────────────────────────────────────────
     feature(
@@ -641,34 +662,39 @@ pub const REGISTRY: &[Entry] = &[
         "mediad's local socket (media.laser)",
     ),
     entry(
-        "laser.y_min",
+        "laser.core_y",
         Kind::Integer,
-        "Luma a dot pixel must reach, 0-255 — read peak Y in robotctl laser-track",
+        "Luma a dot's white core must reach, 0-255",
+    ),
+    entry(
+        "laser.core_min",
+        Kind::Integer,
+        "Fewest sampled pixels in a dot's core — fewer is a glint",
+    ),
+    entry(
+        "laser.core_max",
+        Kind::Integer,
+        "Most sampled pixels in a dot's core — more is a lamp",
     ),
     entry(
         "laser.v_min",
         Kind::Integer,
-        "Red chroma (V) a dot pixel must reach, 0-255, 128 = grey",
+        "Red chroma (V) a halo pixel must reach to count as red, 128 = grey",
     ),
     entry(
         "laser.u_max",
         Kind::Integer,
-        "Blue chroma (U) a dot pixel must stay below, 0-255, 128 = grey",
+        "Blue chroma (U) a halo pixel must stay under to count as red, 128 = grey",
     ),
     entry(
-        "laser.min_pixels",
-        Kind::Integer,
-        "Fewest sampled pixels that make a dot — raise if it chases noise",
+        "laser.min_red",
+        Kind::Float,
+        "Share of the halo that must be red, 0-1 — read red= in robotctl laser-track",
     ),
     entry(
-        "laser.max_pixels",
+        "laser.min_contrast",
         Kind::Integer,
-        "Most sampled pixels still a dot — lower if it chases red lamps",
-    ),
-    entry(
-        "laser.radius_px",
-        Kind::Integer,
-        "How far from the brightest hit is still the dot, pixels",
+        "How much redder the halo must be than beyond it — raise if it chases red things",
     ),
     entry(
         "laser.search_hz",
@@ -865,6 +891,85 @@ pub const REGISTRY: &[Entry] = &[
         "Fastest sideways speed while lining up, m/s",
     ),
     entry("soccer.vyaw_max", Kind::Float, "Fastest turn, rad/s"),
+    // ── [follow] ─────────────────────────────────────────────────────────────
+    feature(
+        "follow.enabled",
+        Kind::Bool,
+        "Follow a duck or a person: head on it, walking after it (switches live)",
+    ),
+    entry(
+        "follow.socket",
+        Kind::Text,
+        "mediad's local socket, where media.detect is served",
+    ),
+    entry(
+        "follow.target",
+        Kind::Choice(crate::FOLLOW_TARGET_LABELS),
+        "What to follow: any, duck or person — locked on one until it is gone",
+    ),
+    entry("follow.head", Kind::Bool, "Point the head at it"),
+    entry(
+        "follow.walk",
+        Kind::Bool,
+        "Walk after it — off, only the head follows",
+    ),
+    entry(
+        "follow.search_hz",
+        Kind::Float,
+        "Looks per second with nothing in sight",
+    ),
+    entry(
+        "follow.track_hz",
+        Kind::Float,
+        "Looks per second while following",
+    ),
+    entry(
+        "follow.memory_ms",
+        Kind::Integer,
+        "How long a target out of sight is still followed and kept, milliseconds",
+    ),
+    entry(
+        "follow.gate_m",
+        Kind::Float,
+        "How far the target may move between looks and still be the same one, metres",
+    ),
+    entry(
+        "follow.duck_stop_m",
+        Kind::Float,
+        "Distance kept from a duck, metres",
+    ),
+    entry(
+        "follow.person_stop_m",
+        Kind::Float,
+        "Distance kept from a person, metres",
+    ),
+    entry(
+        "follow.max_range_m",
+        Kind::Float,
+        "Ignore anything farther than this, metres",
+    ),
+    entry(
+        "follow.duck_veto",
+        Kind::Float,
+        "A person box this much covered by a duck box is the duck, 0–1",
+    ),
+    entry(
+        "follow.k_dist",
+        Kind::Float,
+        "Forward speed per metre of distance left, 1/s",
+    ),
+    entry(
+        "follow.k_yaw",
+        Kind::Float,
+        "Turn rate per radian of bearing, 1/s",
+    ),
+    entry("follow.vx_max", Kind::Float, "Fastest forward speed, m/s"),
+    entry("follow.vyaw_max", Kind::Float, "Fastest turn, rad/s"),
+    entry(
+        "follow.floor_offset_m",
+        Kind::Float,
+        "Raises the floor under the trunk, metres — for distances consistently off",
+    ),
     // ── [head_imu] ───────────────────────────────────────────────────────────
     feature(
         "head_imu.enabled",
@@ -1679,11 +1784,13 @@ mod tests {
                 "safety.battery_empty_shutdown",
                 "safety.limp_fall",
                 "duck_detector.enabled",
+                "person_detector.enabled",
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",
                 "theremin.enabled",
                 "laser.enabled",
+                "follow.enabled",
                 "head_imu.enabled",
                 "map.enabled",
                 "audio.enabled",

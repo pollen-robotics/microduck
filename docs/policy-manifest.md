@@ -56,8 +56,8 @@ a policy only on a claim that is present and wrong.
 | --- | --- | --- | --- |
 | `schema_version` | int | display | `2`. A superset of 1; nothing gates on it |
 | `model_api` | int | fetch | daemon API the policy needs; refused if newer than the daemon's |
-| `obs_len` | int | fetch | `61`; refused if it disagrees with the robot |
-| `action_len` | int | fetch | `14`; refused if it disagrees |
+| `obs_len` | int | fetch | `61`, or `65` for the mouth family; refused if it is neither |
+| `action_len` | int | fetch | `14`, or `15` for the mouth family; refused if it is neither — and the pair must be `61`/`14` or `65`/`15` |
 | `robot.model` | str | fetch | `microduck`; refused if another robot |
 | `robot.hw_rev`, `robot.servos`, `robot.control_hz` | | display | `1`, `xl330`, `50` |
 | `name` | str | skills | what a client asks for; defaults to the file's stem |
@@ -75,12 +75,29 @@ a policy only on a claim that is present and wrong.
 | `command.idle` | [3] | skills | the twist that means "stop doing the thing" |
 | `command.period_s`, `command.end_phase` | float | ground pick | the phase cycle |
 | `command.sit`, `command.stand`, `command.slot` | | display | the flag's values and where it rides |
-| `command.twist`, `command.head`, `command.body` | prose | display | what each block means to a person |
+| `mouth` | str | fetch | who writes the mouth servo: `robot` (default) or `policy`; refused if `policy` on a 14-action network, or anything else |
+| `command.twist`, `command.head`, `command.body`, `command.mouth` | prose | display | what each block means to a person; `mouth` only in the mouth family |
 | `training` | object | display | `task_id`, `repo`, `commit`, `branch`, `dirty`, `run`, `checkpoint`, `exported` |
 | `eval` | object | display | free-form: what was checked, in what sim, how it did |
 | `policies[]` | array | set | one entry per file, with `file` plus any per-policy field above |
 
-Recurrent LSTM exports require `model_api: 2`; existing feed-forward exports remain API 1.
+**Two families, told apart by shape.** `61`/`14` is every policy published before 2026-12: the
+mouth is not in it, and the robot drives the mouth itself. `65`/`15` is the mouth family: the
+mouth is a policy joint and its target is the last observation slot — closed (−5°) when nobody
+asks, and live in every slot, skills and the ground pick included. **The robot still drives the
+mouth servo unless the policy declares otherwise**: `mouth: "policy"` here, and `mouth = "policy"`
+in the ONNX metadata, which is the one `robotd` acts on. Without it the network observes the mouth
+and its mouth output is discarded ([`robotd-design.md`](design/robotd-design.md) §2.2). `robotd` reads the family off
+the network's own input and output widths, so the manifest's pair is a claim it checks, not a
+switch it reads; a mixed pair (`65`/`14`, `61`/`15`) is refused at fetch and at load. The layouts
+are [`robotd-design.md`](design/robotd-design.md) §2.2's.
+
+`model_api` follows the contract: the mouth family (`65`/`15`) declares **`model_api: 3`**, so a
+daemon from before it refuses the policy as "update the daemon first" rather than on a width;
+recurrent LSTM exports require `model_api: 2`; legacy feed-forward exports remain API 1. Since
+2026-12 the training export also names the observation layout in the ONNX metadata
+(`layout = "mouth-v1"`): `robotd` refuses a network whose name is not the one it knows for that
+shape, and judges a network without one by its width.
 See [recurrent policies](recurrent-policies.md) for the tensor contract, memory lifecycle
 and offline rehearsal.
 

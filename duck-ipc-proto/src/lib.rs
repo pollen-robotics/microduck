@@ -685,7 +685,42 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `deny_unknown_fields` on `SkillParams`, which names it — rather than seeing a seated skill
 /// silently stored as standing.
 ///
-/// # v70 — the owner's say over automatic OS updates
+/// # v70 — the chorale beacon carries its performance
+///
+/// [`ChoraleBeacon`] grew [`ChoraleBeacon::conductor`], [`ChoraleBeacon::round`] and
+/// [`ChoraleBeacon::timed`], and every singing duck — not only the conductor — now advertises one.
+/// The over-the-air layout changed with it, under a new tag (`0xC1`): **a duck on v69 or older does
+/// not hear a v70 duck, nor the reverse,** so every duck that should sing together needs this
+/// release. On the socket the new fields default when absent, so `btd` and `robotd` — which ship
+/// together — tolerate each other either way.
+///
+/// # v71 — more than one detector, and following what they see
+///
+/// The detector stops being only the duck's. `robotd_params::DETECTORS` names each one (`duck`,
+/// `person`) and the Hub repo it comes from, and every place that said "the duck detector" now
+/// takes a name:
+///
+/// - [`DetectorSelect`] on [`method::DETECTOR_CHECK`] and [`DetectorInstallParams::detector`] on
+///   [`method::DETECTOR_INSTALL`]: which detector. Absent is `duck`, so a v70 client asks what it
+///   always asked. A v71 client naming one to a v70 `updaterd` is refused for the unknown field.
+/// - [`method::MEDIA_DETECT`]: the laser's local subscription, for the neural detectors — one
+///   [`ObjectsSeen`] per look, each object labelled and carrying the camera rays of its box's
+///   centre and foot. Its client is `robotd`'s follower; an older `mediad` refuses the method.
+/// - `label` on each box of `media.detections`, the console's overlay: additive.
+/// - [`RobotState::follow`]: what the follower sees and does while it is on (`[follow]`). Absent
+///   otherwise.
+///
+/// # v72 — the laser dot is a core with a red halo
+///
+/// [`LaserDetectParams`] judges a dot by its saturated core and the red ring around it, not by
+/// its brightest red pixel (#633): `y_min`, `min_pixels`, `max_pixels` and `radius_px` are gone,
+/// and `core_y`, `core_min`, `core_max`, `min_red` and `min_contrast` are new. Local to the robot
+/// — `robotd` asks, `mediad` answers, and they ship together — so a mismatched pair can only be a
+/// half-installed update: an older `mediad` refuses the new keys by name, and `robotctl
+/// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
+/// `mediad`, and `peak_yuv` is now the halo's colour.
+///
+/// # v73 — the owner's say over automatic OS updates
 ///
 /// [`method::OS_SET`]: whether the robot installs the OS updates Pollen's fleet server sends it,
 /// and which early ring of those rollouts it joins ([`OsSetParams`]). [`OsStatus::auto_updates`]
@@ -693,20 +728,35 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
 /// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
 /// as "this robot has no switch", not as off.
-pub const API_VERSION: u32 = 70;
+pub const API_VERSION: u32 = 73;
 
-/// The observation width every policy this robot family runs is built against.
+/// The observation width of the original policy family, which leaves the mouth out.
 ///
 /// Here rather than only in `duck_control` because it is a **contract with whoever publishes a
 /// policy**, not an implementation detail: it is what a repo's manifest declares, what
 /// `updaterd` refuses a mismatched policy on before downloading it, and what `robotd` refuses it
 /// on at load. `duck_control::obs` is still where the observation is built, and a test there
-/// asserts the two agree.
+/// asserts the two agree. [`POLICY_SHAPES`] is the full list a robot accepts.
 pub const POLICY_OBS_LEN: usize = 61;
 
 /// The action count, on the same footing as [`POLICY_OBS_LEN`]: fifteen servos, fourteen of them
-/// driven by a policy.
+/// driven by a policy of the original family.
 pub const POLICY_ACTION_LEN: usize = 14;
+
+/// The observation width of the family that drives the mouth (2026-12): the joint blocks are 15
+/// wide, and a mouth command follows the 13-wide command block.
+pub const POLICY_MOUTH_OBS_LEN: usize = 65;
+
+/// The action count of that family: every servo, the mouth included.
+pub const POLICY_MOUTH_ACTION_LEN: usize = 15;
+
+/// Every `(obs_len, action_len)` a robot runs. The two go together: a 65-wide observation with 14
+/// actions is no family, and is refused like any other wrong shape. `robotd` tells the families
+/// apart by the network's own shape, so a robot can run one of each at once.
+pub const POLICY_SHAPES: [(usize, usize); 2] = [
+    (POLICY_OBS_LEN, POLICY_ACTION_LEN),
+    (POLICY_MOUTH_OBS_LEN, POLICY_MOUTH_ACTION_LEN),
+];
 
 /// The robot this daemon drives, as a policy manifest spells it. Refusing a policy published for
 /// something else is cheaper than discovering it in the way the robot moves.
@@ -887,6 +937,15 @@ pub mod method {
     /// was found.
     pub const MEDIA_BALL_SEEN: &str = "media.ballSeen";
 
+    /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
+    /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
+    /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s follower.
+    /// Params are [`super::DetectParams`]. (v71)
+    pub const MEDIA_DETECT: &str = "media.detect";
+    /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
+    /// anything was found.
+    pub const MEDIA_DETECTED: &str = "media.detected";
+
     pub const CHECK: &str = "update.check";
     pub const APPLY: &str = "update.apply";
     pub const ROLLBACK: &str = "update.rollback";
@@ -993,8 +1052,9 @@ pub mod method {
     /// `active: false` snaps the pose back to nominal — that is the prototype's B-button
     /// exit, which zeroes instantly rather than gliding.
     pub const ROBOT_POSE: &str = "robot.pose";
-    /// Mouth opening, 0 (closed) to 1 (open). Continuous; send as a notification. The mouth
-    /// is not part of any policy — this is the only thing that moves it.
+    /// Mouth opening, 0 (closed) to 1 (open). Continuous; send as a notification. Under a
+    /// policy of the original family the robot moves the mouth to it directly; under one that
+    /// drives the mouth it is that policy's mouth command (`docs/design/robotd-design.md` §2.2).
     pub const ROBOT_MOUTH: &str = "robot.mouth";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,
@@ -1175,9 +1235,10 @@ pub mod method {
     // The duck detector's set, served by `updaterd` for `policy.*`'s reason. The answers are
     // `policy.*`'s types: a set is a set, whatever is in it.
 
-    /// Is there a newer duck detector than the one installed?
+    /// Is there a newer detector than the one installed? Params [`super::DetectorSelect`].
     pub const DETECTOR_CHECK: &str = "detector.check";
-    /// Install a duck detector from the Hub, and restart `mediad` onto it.
+    /// Install a detector from the Hub, and restart `mediad` onto it. Params
+    /// [`super::DetectorInstallParams`].
     pub const DETECTOR_INSTALL: &str = "detector.install";
 
     // ── account.* ────────────────────────────────────────────────────────────
@@ -1566,9 +1627,9 @@ pub enum Call {
 
     // ── detector.* ───────────────────────────────────────────────────────────
     /// What detector is installed and what the Hub offers; see [`method::DETECTOR_CHECK`].
-    DetectorCheck,
+    DetectorCheck(DetectorSelect),
     /// Install a detector and restart `mediad` onto it; see [`method::DETECTOR_INSTALL`].
-    DetectorInstall(PolicyInstallParams),
+    DetectorInstall(DetectorInstallParams),
 
     // ── account.* ────────────────────────────────────────────────────────────
     /// Start a device-code login; see [`method::ACCOUNT_LOGIN`].
@@ -1778,7 +1839,7 @@ impl Call {
             Call::PolicyInstall(_) => method::POLICY_INSTALL,
             Call::PolicyFetch(_) => method::POLICY_FETCH,
             Call::PolicySearch(_) => method::POLICY_SEARCH,
-            Call::DetectorCheck => method::DETECTOR_CHECK,
+            Call::DetectorCheck(_) => method::DETECTOR_CHECK,
             Call::DetectorInstall(_) => method::DETECTOR_INSTALL,
             Call::AccountLogin(_) => method::ACCOUNT_LOGIN,
             Call::AccountStatus => method::ACCOUNT_STATUS,
@@ -1933,7 +1994,7 @@ impl Call {
             Call::PolicyCheck | Call::PolicyInstall(_) => (Updater, Prompt),
             // The same two, for the detector: one round trip, or a fourteen-megabyte download
             // and a `mediad` restart.
-            Call::DetectorCheck | Call::DetectorInstall(_) => (Updater, Prompt),
+            Call::DetectorCheck(_) | Call::DetectorInstall(_) => (Updater, Prompt),
             // `fetch` downloads one file and `search` is a single query; both are bounded and
             // neither streams.
             Call::PolicyFetch(_) | Call::PolicySearch(_) => (Updater, Prompt),
@@ -2129,6 +2190,7 @@ impl Call {
             Call::RobotSetMode(p) => encode(p),
             Call::RobotLoadPolicy(p) => encode(p),
             Call::PolicyInstall(p) => encode(p),
+            Call::DetectorCheck(p) => encode(p),
             Call::DetectorInstall(p) => encode(p),
             Call::PolicyFetch(p) => encode(p),
             Call::PolicySearch(p) => encode(p),
@@ -2182,7 +2244,6 @@ impl Call {
             | Call::RobotVolume
             | Call::RobotReloadPolicies
             | Call::PolicyCheck
-            | Call::DetectorCheck
             | Call::AccountStatus
             | Call::AccountLogout
             | Call::OsStatus
@@ -2285,8 +2346,15 @@ impl Call {
             method::POLICY_INSTALL => Call::PolicyInstall(decode(params)?),
             method::POLICY_FETCH => Call::PolicyFetch(decode(params)?),
             method::POLICY_SEARCH => Call::PolicySearch(decode(params)?),
-            method::DETECTOR_CHECK => Call::DetectorCheck,
-            method::DETECTOR_INSTALL => Call::DetectorInstall(decode(params)?),
+            // Both optional throughout, so an absent `params` is the v70 call: the duck.
+            method::DETECTOR_CHECK => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::DetectorCheck(decode(params.or(Some(&empty)))?)
+            }
+            method::DETECTOR_INSTALL => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::DetectorInstall(decode(params.or(Some(&empty)))?)
+            }
             method::ACCOUNT_LOGIN => Call::AccountLogin(decode(params)?),
             method::ACCOUNT_STATUS => Call::AccountStatus,
             method::ACCOUNT_LOGOUT => Call::AccountLogout,
@@ -2496,9 +2564,12 @@ pub mod test_support {
             Call::PolicySearch(PolicySearchParams {
                 query: "microduck".into(),
             }),
-            Call::DetectorCheck,
-            Call::DetectorInstall(PolicyInstallParams {
+            Call::DetectorCheck(DetectorSelect {
+                detector: Some("person".into()),
+            }),
+            Call::DetectorInstall(DetectorInstallParams {
                 version: Some("v2".into()),
+                detector: Some("person".into()),
             }),
             Call::AccountLogin(AccountLoginParams { force: false }),
             Call::AccountStatus,
@@ -3370,24 +3441,28 @@ pub struct LaserTrackState {
 /// [`method::MEDIA_LASER`]'s params: what counts as a laser dot, and how often to look.
 ///
 /// Thresholds are in the camera's own YUV (BT.601, 0–255; chroma 128 is grey). The stream runs
-/// at its normal auto-exposure — nothing here touches the sensor — so a dot's core saturates
-/// towards white and its *rim* is where the red is: bright and red both, which is what these
-/// gate on.
+/// at its normal auto-exposure — nothing here touches the sensor — so a dot is a **saturated core
+/// with a red halo**: the core clips to white, and the red is in a ring a few pixels wide around
+/// it, often darker than the floor. A dot is a small core whose halo is red on every side and
+/// redder than what surrounds it; `mediad/src/laser.rs` says why each of those is there.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LaserDetectParams {
-    /// Luma a dot pixel must reach.
-    pub y_min: u8,
-    /// Red chroma (Cr / V) a dot pixel must reach.
+    /// Luma a core pixel must reach — saturated, or nearly.
+    pub core_y: u8,
+    /// Fewest sampled pixels in a core: fewer is a glint, not a dot.
+    pub core_min: u32,
+    /// Most sampled pixels in a core: more is a lamp, a window or a white wall.
+    pub core_max: u32,
+    /// Red chroma (Cr / V) a halo pixel must reach to count as red.
     pub v_min: u8,
-    /// Blue chroma (Cb / U) a dot pixel must stay under — rejects bright whites and pinks.
+    /// Blue chroma (Cb / U) a halo pixel must stay at or under to count as red — not pink.
     pub u_max: u8,
-    /// Fewest pixels around the brightest hit for it to be a dot rather than noise.
-    pub min_pixels: u32,
-    /// Most pixels around the brightest hit for it to still be a dot rather than a red lamp.
-    pub max_pixels: u32,
-    /// How far around the brightest hit belongs to the same dot, pixels of the full frame.
-    pub radius_px: u32,
+    /// Share of the halo that must be red, 0–1.
+    pub min_red: f64,
+    /// How much redder the halo must be than the ring beyond it: median V against median V. A
+    /// glint on something red is red all round; a dot is red only near itself.
+    pub min_contrast: u8,
     /// Looks per second with no dot in sight.
     pub search_hz: f64,
     /// Looks per second while a dot is being seen, and for a second after.
@@ -3396,13 +3471,19 @@ pub struct LaserDetectParams {
 
 impl Default for LaserDetectParams {
     fn default() -> Self {
+        // Set from 125 frames on a face-board-v1 (#633): dots from 0.3 to about 1 m on a wood
+        // floor, the room without one, and decoys — red packaging, red and pink print, colour
+        // fringes on a white shelf edge. No decoy had red on all four sides of a core of three or
+        // more; every dot that was not a motion streak did, with a red share of at least 0.26 and
+        // a contrast of at least 13.
         Self {
-            y_min: 150,
-            v_min: 165,
-            u_max: 140,
-            min_pixels: 3,
-            max_pixels: 600,
-            radius_px: 24,
+            core_y: 245,
+            core_min: 3,
+            core_max: 400,
+            v_min: 160,
+            u_max: 135,
+            min_red: 0.2,
+            min_contrast: 8,
             // Measured on a face-board-v1: 3 Hz cost 3.4% of a core in mediad, and each look costs
             // the same, so 1 Hz is about a third of that — for half a second's wait, on average,
             // before a dot is first noticed. Tracking itself is unaffected.
@@ -3416,7 +3497,7 @@ impl Default for LaserDetectParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaserDot {
-    /// A dot passed every threshold. False is still a message: the tracker needs to hear it.
+    /// A dot passed every test. False is still a message: the tracker needs to hear it.
     pub seen: bool,
     /// The dot's direction as a cv2 camera ray `[x, y, 1]` (+x right, +y down, +z out of the
     /// lens) of the camera **upright** — the board's mount turn and the lens's intrinsics already
@@ -3430,18 +3511,24 @@ pub struct LaserDot {
     /// display can scale them without knowing the camera or its mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
-    /// Where a candidate that passed the colour thresholds but was then rejected by size sat, in
-    /// the upright picture's pixels — what an overlay draws to show a near miss.
+    /// Where the best rejected candidate sat, in the upright picture's pixels — what an overlay
+    /// draws to show a near miss. Absent when a dot passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_px: Option<[f64; 2]>,
-    /// Pixels counted in the dot (sampled, so a fraction of the real area), or 0.
+    /// Sampled pixels in the dot's core (or the candidate's), or 0.
     pub pixels: u32,
-    /// The best candidate's colour, `[Y, U, V]` — the brightest red-leaning pixel in the frame,
-    /// reported **whether or not it passed**. Point the laser, read this, set the thresholds a
-    /// little below it.
+    /// The halo's median colour, `[Y, U, V]`, of the dot or of the best candidate — reported
+    /// **whether or not it passed**, because it is what `v_min` and `u_max` are set against.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_yuv: Option<[u8; 3]>,
-    /// Why a candidate was rejected, when there was one and it was: `"too small"`, `"too big"`.
+    /// Share of the halo that was red, 0–1, of the dot or of the best candidate. Since v72.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub red: Option<f64>,
+    /// Median V of the halo minus median V of the ring beyond it. Since v72.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<i32>,
+    /// Why the best candidate was rejected, when there was one and it was: `"not red enough"`,
+    /// `"no contrast"`, `"red on n sides"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
     /// The rate this look was taken at, looks per second.
@@ -3604,6 +3691,108 @@ pub struct BallSeen {
     pub hz: f64,
     /// Scan time for this look, milliseconds.
     pub took_ms: f64,
+}
+
+/// [`method::MEDIA_DETECT`]'s params: which detectors, and how often to look. (v71)
+///
+/// What counts as a detection — each model's confidence threshold — is not here: it belongs to
+/// the model, and `mediad` reads it from that detector's own section (`[duck_detector]`,
+/// `[person_detector]`), the one place it is tuned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectParams {
+    /// Detector names, as `robotd_params::DETECTORS` has them. Every one runs on every look.
+    pub detectors: Vec<String>,
+    /// Looks per second with nothing in sight.
+    pub search_hz: f64,
+    /// Looks per second while something is seen, and for a second after.
+    pub track_hz: f64,
+}
+
+impl Default for DetectParams {
+    fn default() -> Self {
+        Self {
+            detectors: vec!["duck".to_owned()],
+            search_hz: 2.0,
+            track_hz: 8.0,
+        }
+    }
+}
+
+/// One thing a detector found, in [`ObjectsSeen`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenObject {
+    /// Which detector found it: `duck`, `person`.
+    pub label: String,
+    /// The model's confidence, against that detector's own threshold.
+    pub score: f32,
+    /// The box in the upright picture, pixels: `[x0, y0, x1, y1]`.
+    pub box_px: [f64; 4],
+    /// The box centre's direction as a cv2 ray `[x, y, 1]` of the camera upright — mount and
+    /// intrinsics undone, as [`LaserDot::ray`].
+    pub ray: [f64; 2],
+    /// The middle of the box's bottom edge, the same way: where a thing standing on the floor
+    /// touches it, so the ray a follower projects onto the floor for a distance.
+    pub foot_ray: [f64; 2],
+    /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
+    /// it is *nearer* than `foot_ray` lands, never farther.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+}
+
+/// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectsSeen {
+    /// Everything every requested detector found this look, best first within each.
+    pub objects: Vec<SeenObject>,
+    /// The upright picture's size, `[width, height]`.
+    pub frame: [u32; 2],
+    /// Requested detectors that are not running, each with why — a model not installed, a
+    /// name this `mediad` does not know. The first line to read when nothing is ever seen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Inference for this look, every detector together, milliseconds.
+    pub took_ms: f64,
+}
+
+/// What the follower sees and does, in [`RobotState::follow`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FollowState {
+    /// The camera side, as a line — `looking at 8 Hz`, or why it is not.
+    pub camera: String,
+    /// What is being followed: `duck` or `person`. Absent with nothing in sight or remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Where it is on the floor in the robot's heading frame (+x ahead, +y left), metres — the
+    /// last sighting, carried by odometry while it is remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// The distance to keep from it, metres — `[follow] duck_stop_m` or `person_stop_m`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_m: Option<f64>,
+    /// Its foot is below the picture, so `target_m` is an upper bound and the legs do not close in.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+    /// How long since it was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// How many of each label the newest look found, e.g. `{"duck": 1, "person": 0}`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub seen: std::collections::BTreeMap<String, u32>,
+    /// The twist asked for this tick, `[vx, vy, vyaw]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+    /// The head is following the target this tick.
+    #[serde(default, skip_serializing_if = "not")]
+    pub head: bool,
+    /// The legs are the follower's this tick — false while a client stick is deflected.
+    #[serde(default, skip_serializing_if = "not")]
+    pub walk: bool,
 }
 
 /// The one-shot skills, plus the sit↔stand toggle. See [`method::ROBOT_DO`].
@@ -3821,7 +4010,7 @@ pub struct PolicySlot {
     pub error: Option<String>,
 }
 
-/// Which set to install, for [`Call::PolicyInstall`] and [`Call::DetectorInstall`].
+/// Which set to install, for [`Call::PolicyInstall`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyInstallParams {
@@ -3829,6 +4018,27 @@ pub struct PolicyInstallParams {
     /// [`Call::PolicyCheck`] calls the newest, which is the ordinary case and saves a client
     /// having to make two calls to do the obvious thing.
     pub version: Option<String>,
+}
+
+/// Which detector, for [`Call::DetectorCheck`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectorSelect {
+    /// A name from `robotd_params::DETECTORS` — `duck`, `person`. Absent is `duck`, which is
+    /// what the call meant before there was more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
+}
+
+/// Which detector set to install, for [`Call::DetectorInstall`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectorInstallParams {
+    /// A revision in the detector's repo — a tag like `v2`. Absent means the newest version tag.
+    pub version: Option<String>,
+    /// Which detector, as [`DetectorSelect::detector`]. Absent is `duck`. (v71)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
 }
 
 /// Answer to [`Call::PolicyCheck`].
@@ -3858,8 +4068,12 @@ pub struct PolicyCheckResult {
 pub struct PolicyInstallResult {
     /// What is now live.
     pub installed: String,
-    /// What was live before, when it was something else. Absent on a first install.
+    /// What was live before, when it was something else. Absent when nothing changed — and on a
+    /// first install, which `first` says.
     pub previous: Option<String>,
+    /// Nothing was installed before this: a detector fetched for the first time. (v71)
+    #[serde(default, skip_serializing_if = "not")]
+    pub first: bool,
     /// Whether `robotd` picked the new set up. False means the files are in place and the robot
     /// is still running the old ones — a restart away from correct, and worth saying so rather
     /// than reporting a success the robot has not acted on.
@@ -5388,6 +5602,10 @@ pub struct RobotState {
     /// What soccer mode is doing, while it is on. Absent otherwise — see [`SoccerState`]. (v58)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soccer: Option<SoccerState>,
+    /// What the follower sees and does, while `[follow]` is on. Absent otherwise — see
+    /// [`FollowState`]. (v71)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FollowState>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
@@ -5471,13 +5689,10 @@ pub struct PoseState {
 pub struct FramesState {
     pub camera: PoseState,
     pub tof: PoseState,
-    /// The head IMU in the trunk frame. The `head_imu.stream` samples are in the IMU's own
-    /// tilted axes; this pose (sensor→trunk, from the same head FK) is how a consumer rotates
-    /// them into the trunk/camera frame. Absent from a daemon predating it. (v24)
-    ///
-    /// **The mount is the `zero3` HAT's BMI088.** The kinematic model has no `beta` face board
-    /// yet, so on a `beta` this pose does not describe its LSM6DSV16X until the model gains that
-    /// mount.
+    /// The head IMU in the trunk frame: the face board's LSM6DSV16X, from the same head FK.
+    /// Rotating a `head_imu.stream` vector by it puts the sample in the trunk frame. Its axes are
+    /// the head's — x forward, y left, z up with the head level — the axes `robotd` gives the
+    /// samples in, and parallel to the camera's site. Absent from a daemon predating it. (v24)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_imu: Option<PoseState>,
 }
@@ -6741,10 +6956,9 @@ pub struct HeadImuStreamResult {
 ///
 /// Which chip and which daemon is the board's: on `zero3` the BMI088 on the HAT, read by `tofd`
 /// (it owns that I²C bus) with a Madgwick fusion; on `beta` the face board's LSM6DSV16X, read by
-/// `robotd`, its quaternion fused on the chip (SFLP game vector). All values are in the IMU's own
-/// axes, which are tilted relative to the head/camera — the mount is not axis-aligned. To place a
-/// sample in the trunk/camera frame, rotate it by [`FramesState::head_imu`] (the sensor→trunk
-/// pose the kinematics compute for this tick). This is the head IMU, distinct from the body IMU
+/// `robotd`, its quaternion fused on the chip (SFLP game vector). On `beta` the values are in the
+/// head's axes (x forward, y left, z up with the head level; `robotd` applies the chip's mount);
+/// to place a sample in the trunk frame, rotate it by [`FramesState::head_imu`]. This is the head IMU, distinct from the body IMU
 /// that [`RobotState::imu`] carries on the motor bus. Units: rad/s, m/s², unitless quaternion.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -6869,8 +7083,29 @@ pub struct ChoraleBeacon {
     /// conductor's byte, everyone merged the two into one duck, and it dropped the conductor's
     /// beacons as its own reflection and could never join.
     pub id: u16,
+    /// Whose performance this is: the conducting duck's [`ChoraleBeacon::id`]. Equal to `id` on the
+    /// conductor's own beacon; meaningless on an idle one.
+    ///
+    /// **Every singing duck says which performance it is in**, not just the conductor. That is what
+    /// makes a chorale converge on a radio where discovery is slow and one-sided: a duck that has
+    /// not yet found the conductor still finds *somebody* singing, and learns from them what is
+    /// being sung, by whom, and where the beat is. Two performances in one room meet as soon as any
+    /// duck of one hears any duck of the other, and the lower conductor id is the one that stays.
+    #[serde(default)]
+    pub conductor: u16,
+    /// Which of the conductor's performances: bumped every time it starts a piece, wrapping.
+    ///
+    /// What tells "the conductor has moved on to the next piece" (or was restarted) from a duck still
+    /// relaying the last one — the beat counter going backwards could not, once followers relay it.
+    #[serde(default)]
+    pub round: u8,
+    /// Whether [`ChoraleBeacon::beat`] is a beat. Always on the conductor's beacon; on a follower's
+    /// only once its phase lock has settled, because a relayed beat is only as good as the lock
+    /// that produced it.
+    #[serde(default)]
+    pub timed: bool,
     /// Who is singing, in seating order — `(register, id)` per duck. Empty from a duck that is only
-    /// listening.
+    /// listening. A follower relays the roster it last had from its performance.
     ///
     /// **This is what stops two ducks singing each other's part.** Seating depends on join order
     /// (`sounds::chorale::seat`), so a duck that seats itself from whatever it happened to hear
@@ -6878,8 +7113,8 @@ pub struct ChoraleBeacon {
     /// keeps the roster and broadcasts it; everyone else replays `seat_all` over it. One source of
     /// truth, which is what a conductor is for.
     ///
-    /// There is room: the controller reports a 251-byte advertising budget and a full quartet's
-    /// roster is eight bytes.
+    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 22 at
+    /// most — or BlueZ switches the instance to extended PDUs, which a legacy scanner cannot see.
     pub roster: Vec<(u8, u16)>,
 }
 
@@ -6904,7 +7139,14 @@ impl ChoraleBeacon {
     /// The advertisement's service UUID already says "this is a duck", so this only has to separate
     /// *this* payload from the address field the other advertising instance carries — a scanner
     /// reading four bytes of IPv4 as a beacon would hear a beat in `192.168.1.42`.
-    pub const TAG: u8 = 0xC0;
+    ///
+    /// `0xC1` since the beacon grew a conductor, a round and the `timed` flag. The first layout was
+    /// `0xC0`; a duck running it reads this as somebody else's advertisement and ignores it, which
+    /// is the right failure for two ducks that cannot sing together.
+    pub const TAG: u8 = 0xC1;
+
+    /// The flag in the roster-count byte that carries [`ChoraleBeacon::timed`].
+    const TIMED: u8 = 0x80;
 
     /// Quantise a pitch centre into [`ChoraleBeacon::register`].
     pub fn quantise_register(pitch_center_hz: f64) -> u8 {
@@ -6931,13 +7173,16 @@ impl ChoraleBeacon {
     /// hardware, this and the roster guard in `robotd`'s chorale are the two places that cap it.
     pub const MAX_ROSTER: usize = 4;
 
-    /// The manufacturer-data payload: tag, the fixed fields, then the roster length and its
-    /// entries. Ids are big-endian u16 — see [`ChoraleBeacon::id`] for why they grew.
+    /// The manufacturer-data payload: tag, the fixed fields, then the roster length (with the
+    /// `timed` flag in its top bit) and its entries. Ids are big-endian u16 — see
+    /// [`ChoraleBeacon::id`] for why they grew.
     pub fn to_bytes(&self) -> Vec<u8> {
         let roster = &self.roster[..self.roster.len().min(Self::MAX_ROSTER)];
         let mut bytes = vec![Self::TAG, self.piece, self.beat, self.register];
         bytes.extend(self.id.to_be_bytes());
-        bytes.push(roster.len() as u8);
+        bytes.extend(self.conductor.to_be_bytes());
+        bytes.push(self.round);
+        bytes.push(roster.len() as u8 | if self.timed { Self::TIMED } else { 0 });
         for (register, id) in roster {
             bytes.push(*register);
             bytes.extend(id.to_be_bytes());
@@ -6960,13 +7205,17 @@ impl ChoraleBeacon {
             register,
             id_hi,
             id_lo,
+            conductor_hi,
+            conductor_lo,
+            round,
             count,
             rest @ ..,
         ] = bytes
         else {
             return None;
         };
-        let count = usize::from(*count);
+        let timed = count & Self::TIMED != 0;
+        let count = usize::from(count & !Self::TIMED);
         if count > Self::MAX_ROSTER || rest.len() != count * 3 {
             return None;
         }
@@ -6975,6 +7224,9 @@ impl ChoraleBeacon {
             beat: *beat,
             register: *register,
             id: u16::from_be_bytes([*id_hi, *id_lo]),
+            conductor: u16::from_be_bytes([*conductor_hi, *conductor_lo]),
+            round: *round,
+            timed,
             roster: rest
                 .as_chunks::<3>()
                 .0
@@ -8226,13 +8478,36 @@ mod tests {
             beat: 217,
             register: 56,
             id: 0x9F,
+            conductor: 0x02,
+            round: 201,
+            timed: true,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71)],
         };
         let bytes = beacon.to_bytes();
         assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(beacon.clone()));
         assert!(beacon.singing());
-        // A trio's beacon is a dozen bytes — nowhere near even a legacy advertisement's budget.
-        assert!(bytes.len() <= 20, "{} bytes: {bytes:?}", bytes.len());
+        // A full quartet stays a legacy advertisement: 22 bytes of payload, plus the AD header
+        // (length, type, company id) and room for BlueZ's flags field, inside 31.
+        let quartet = ChoraleBeacon {
+            roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71), (90, 0xFFFF)],
+            ..beacon.clone()
+        };
+        let quartet_bytes = quartet.to_bytes();
+        assert_eq!(ChoraleBeacon::from_bytes(&quartet_bytes), Some(quartet));
+        assert!(
+            quartet_bytes.len() + 4 + 3 <= 31,
+            "{} bytes: {quartet_bytes:?}",
+            quartet_bytes.len()
+        );
+        // The flag is not the count: an untimed relay round-trips as untimed.
+        let untimed = ChoraleBeacon {
+            timed: false,
+            ..beacon.clone()
+        };
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&untimed.to_bytes()),
+            Some(untimed)
+        );
 
         // Idle: willing, but nothing under way, and nobody seated. What a duck waiting for company
         // advertises.
@@ -8271,6 +8546,9 @@ mod tests {
             beat: 0,
             register: 56,
             id: 1,
+            conductor: 1,
+            round: 0,
+            timed: true,
             roster: vec![(56, 1), (140, 2)],
         };
         let bytes = good.to_bytes();
@@ -8281,8 +8559,9 @@ mod tests {
         long.push(0);
         assert_eq!(ChoraleBeacon::from_bytes(&long), None);
         let mut lying = bytes.clone();
-        // The count byte sits after tag, piece, beat, register and the two id bytes.
-        lying[6] = 4;
+        // The count byte sits after tag, piece, beat, register, the two id bytes, the two
+        // conductor bytes and the round.
+        lying[9] = 4;
         assert_eq!(ChoraleBeacon::from_bytes(&lying), None);
         // More ducks than there are parts is not a chorale.
         let crowd = ChoraleBeacon {
@@ -8309,6 +8588,12 @@ mod tests {
             );
         }
         assert_eq!(ChoraleBeacon::from_bytes(&[0x00, 1, 2, 3, 4, 0]), None);
+        // The first layout — tag `0xC0`, no conductor or round — is not this beacon. A duck on an
+        // older release is somebody else's advertisement, not a performance to join.
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&[0xC0, 1, 5, 56, 0x12, 0x34, 1, 56, 0x12, 0x34]),
+            None
+        );
     }
 
     /// The register byte has to be fine enough to cast from and wide enough for every duck, or two
@@ -8321,6 +8606,9 @@ mod tests {
                 beat: 0,
                 register: ChoraleBeacon::quantise_register(hz),
                 id: 0,
+                conductor: 0,
+                round: 0,
+                timed: false,
                 roster: Vec::new(),
             }
             .pitch_center_hz()
@@ -8379,6 +8667,29 @@ mod tests {
 
     /// Soccer mode is absent from `robot.mode` and `robot.state` while it is off, so an older
     /// client reads the frames it always did, and `{"active": true}` is manual soccer.
+    /// A v70 client's `detector.*` — no params at all, or only a version — still decodes, and
+    /// means the duck: naming a detector is the only new thing on the wire.
+    #[test]
+    fn detector_calls_without_a_name_are_the_duck() {
+        let check: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"detector.check"}"#).unwrap();
+        assert_eq!(
+            check.as_call().unwrap(),
+            Call::DetectorCheck(DetectorSelect::default())
+        );
+        let install: Request = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"detector.install","params":{"version":"v3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install.as_call().unwrap(),
+            Call::DetectorInstall(DetectorInstallParams {
+                version: Some("v3".into()),
+                detector: None,
+            })
+        );
+    }
+
     #[test]
     fn soccer_is_absent_until_switched_on() {
         let off = serde_json::to_string(&ModeResult {
@@ -8431,7 +8742,7 @@ mod tests {
     fn laser_detect_params_default_and_refuse_unknown_keys() {
         let empty: LaserDetectParams = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, LaserDetectParams::default());
-        assert!(serde_json::from_str::<LaserDetectParams>(r#"{"y_mn": 10}"#).is_err());
+        assert!(serde_json::from_str::<LaserDetectParams>(r#"{"core_mn": 10}"#).is_err());
     }
 
     #[test]
@@ -8619,6 +8930,7 @@ mod tests {
             theremin: None,
             laser: None,
             soccer: None,
+            follow: None,
             autonomous: false,
             chorale: None,
             t_ns: 0,

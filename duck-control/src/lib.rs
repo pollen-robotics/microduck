@@ -25,4 +25,4 @@ pub use model::{
     BATTERY_EMPTY_V, BATTERY_FULL_V, DEFAULT_POSITION, JOINT_IDS, JOINT_NAMES, NUM_JOINTS,
     REST_POSITION, battery_percent, goal_pwm_for,
 };
-pub use obs::{ACTION_LEN, Command, OBS_LEN, Observation};
+pub use obs::{ACTION_LEN, Action, Command, Family, OBS_LEN, Observation};

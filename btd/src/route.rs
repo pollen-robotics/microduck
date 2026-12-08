@@ -436,7 +436,7 @@ fn permits(call: &proto::Call) -> bool {
 
         // The detector's set, by the same argument: a read that reaches the network, and an
         // install whoever tapped it is standing next to.
-        DetectorCheck | DetectorInstall(_) => true,
+        DetectorCheck(_) | DetectorInstall(_) => true,
 
         // ── the account, which BLE is the right transport for ────────────────
         //
@@ -946,8 +946,8 @@ mod tests {
                 query: "microduck".to_owned(),
             }),
             proto::Call::PolicyInstall(proto::PolicyInstallParams::default()),
-            proto::Call::DetectorCheck,
-            proto::Call::DetectorInstall(proto::PolicyInstallParams::default()),
+            proto::Call::DetectorCheck(proto::DetectorSelect::default()),
+            proto::Call::DetectorInstall(proto::DetectorInstallParams::default()),
         ] {
             assert_eq!(
                 upstream_for(&call),

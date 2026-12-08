@@ -1420,16 +1420,15 @@ impl Engine {
         version: Option<&str>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
         let root = std::path::Path::new(crate::policy::POLICY_ROOT);
-        let (installed, previous) = crate::policy::install(root, version).await?;
-        let reloaded = match &previous {
-            // Nothing moved, so there is nothing for the robot to re-read and asking would only
-            // make it go home and rebuild for no reason.
-            None => true,
-            Some(_) => self.robot.reload_policies(ROBOT_QUERY_TIMEOUT).await,
-        };
+        let installed = crate::policy::install(root, version).await?;
+        // Nothing moved, so there is nothing for the robot to re-read and asking would only
+        // make it go home and rebuild for no reason.
+        let reloaded =
+            !installed.changed() || self.robot.reload_policies(ROBOT_QUERY_TIMEOUT).await;
         Ok(crate::proto::PolicyInstallResult {
-            installed,
-            previous,
+            installed: installed.version,
+            previous: installed.previous,
+            first: installed.first,
             reloaded,
         })
     }
@@ -1464,7 +1463,7 @@ impl Engine {
         }
     }
 
-    /// Install a duck detector from the Hub, and restart `mediad` onto it.
+    /// Install a detector from the Hub, and restart `mediad` onto it.
     ///
     /// `mediad` loads the model once, at startup, so a swapped set is invisible to it until it
     /// restarts — and unlike `robotd`'s policies there is no live reload to ask for, because the
@@ -1472,32 +1471,114 @@ impl Engine {
     /// again. The restart drops every video session, which is why `detector.install` is gated
     /// like `policy.install`. `reloaded` is whether the restart took; a `mediad` this board does
     /// not have (a bench) counts as taken, since there is nothing running the old one.
+    ///
+    /// A detector never installed before — every one but the duck's, which the release seeds — is
+    /// fetched from its row's repo in `robotd_params::DETECTORS`.
     pub async fn install_detector(
         &self,
+        kind: &robotd_params::DetectorKind,
         version: Option<&str>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
-        let root = std::path::Path::new(crate::policy::DETECTOR_ROOT);
-        let (installed, previous) = crate::policy::install_set(
-            root,
+        let files = kind.files();
+        let installed = crate::policy::install_set(
+            &kind.root(),
             version,
-            crate::policy::Contents::Fixed(&crate::policy::DETECTOR_FILES),
+            crate::policy::Contents::Fixed {
+                files: &files,
+                repo: kind.repo,
+            },
         )
         .await?;
-        let reloaded = match &previous {
-            None => true,
-            Some(_) => match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
+        let reloaded = if installed.changed() {
+            match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!(error = %e, "mediad did not restart onto the new detector");
                     false
                 }
-            },
+            }
+        } else {
+            true
         };
         Ok(crate::proto::PolicyInstallResult {
-            installed,
-            previous,
+            installed: installed.version,
+            previous: installed.previous,
+            first: installed.first,
             reloaded,
         })
+    }
+
+    /// Move every detector that is ours to the newest version its Hub repo publishes.
+    ///
+    /// Run by `updaterd` at every start — after each install of a release and each boot — so a
+    /// retrain reaches robots without anybody running `robotctl detector update`, and a detector
+    /// that was never installed (every one but the duck's, which the release and the image seed)
+    /// arrives on its own. Which sets may move is [`crate::policy::refresh_of`]: a fork or a
+    /// hand-loaded model is left where its owner put it.
+    ///
+    /// The downloads happen here; restarting `mediad` onto them is [`Self::restart_mediad_when_idle`],
+    /// for the caller to run without this engine's lock held. Returns whether anything changed,
+    /// and fails only when a detector that should have moved could not — so a caller retries
+    /// a Hub that was not reachable yet.
+    pub async fn refresh_detectors(&self) -> Result<bool, Error> {
+        let mut changed = false;
+        let mut failed = None;
+        for kind in robotd_params::DETECTORS {
+            let root = kind.root();
+            if let crate::policy::Refresh::Leave(why) = crate::policy::refresh_of(&root, kind.repo)
+            {
+                tracing::info!(detector = kind.name, why, "detector left where it is");
+                continue;
+            }
+            let files = kind.files();
+            let contents = crate::policy::Contents::Fixed {
+                files: &files,
+                repo: kind.repo,
+            };
+            match crate::policy::install_set(&root, None, contents).await {
+                Ok(installed) if installed.changed() => {
+                    tracing::warn!(
+                        detector = kind.name,
+                        version = %installed.version,
+                        previous = installed.previous.as_deref().unwrap_or("nothing"),
+                        "detector moved to the newest on the Hub"
+                    );
+                    changed = true;
+                }
+                Ok(installed) => {
+                    tracing::info!(detector = kind.name, version = %installed.version, "detector is the newest");
+                }
+                Err(e) => {
+                    tracing::warn!(detector = kind.name, error = %e, "detector not refreshed");
+                    failed = Some(e);
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(changed),
+        }
+    }
+
+    /// Restart `mediad` onto the detectors [`Self::refresh_detectors`] installed, once nobody is
+    /// watching the camera.
+    ///
+    /// `mediad` loads its models once, at startup, and a restart drops every video session — a
+    /// cost `robotctl detector update` asks before paying and an unattended refresh must not
+    /// impose. So it waits for the last viewer to leave, however long that is; the files are in
+    /// place meanwhile and any other restart picks them up first.
+    pub async fn restart_mediad_when_idle() {
+        loop {
+            match crate::proto::read_webrtc_peers() {
+                Some(peers) if peers > 0 => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                _ => break,
+            }
+        }
+        if let Err(e) = restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
+            tracing::warn!(error = %e, "mediad did not restart onto the refreshed detectors");
+        }
     }
 
     /// Fetch one policy from any Hub repo into this robot's library.
@@ -2695,7 +2776,7 @@ const SYSTEMCTL: &str = "systemctl";
 /// Where `hooks/postinstall` installs unit files, and so where the orphan check reads them.
 const UNIT_DIR: &str = "/etc/systemd/system";
 
-/// The daemon that loads the duck detector, restarted by [`Engine::install_detector`].
+/// The daemon that loads the detectors, restarted by [`Engine::install_detector`].
 const MEDIAD_UNIT: &str = "mediad";
 
 /// This process's own unit, which the reconciliation must recognise and never restart.

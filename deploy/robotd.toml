@@ -511,20 +511,22 @@ mode = "walk"
 # mediad's local socket.
 # socket = "/run/mediad/media.sock"
 
-# What a dot pixel is, in the camera's YUV (0-255, chroma 128 = grey). At normal exposure a dot is
-# a white core with a red rim, and these gate on the rim: bright, red, not blue. Point the laser,
-# read `peak` in `robotctl laser-track`, and set each a little on the safe side of it. If it
-# chases red objects, raise y_min and v_min; if it misses the dot, lower them.
-# y_min = 150
-# v_min = 165
-# u_max = 140
-
-# How big a dot is, in sampled pixels (every other row and column of the frame) around the
-# brightest hit, within radius_px of it. Fewer than min_pixels is noise; more than max_pixels is
-# a red lamp or a jumper, not a laser.
-# min_pixels = 3
-# max_pixels = 600
-# radius_px = 24
+# What a dot is. At normal exposure a laser dot is a white core — the sensor clipped — with a red
+# halo a few pixels wide around it, often darker than the floor. A dot is a core of core_min to
+# core_max sampled pixels (every other row and column) at luma core_y or more, whose halo is red
+# on all four sides, at least min_red of it red, and at least min_contrast redder (median V) than
+# the ring beyond it. A halo pixel is red at V >= v_min and U <= u_max (0-255, 128 = grey).
+#
+# `robotctl laser-track` prints, for the dot or the best near miss, the halo's colour, its red
+# share (red=) and its contrast (+N). If it chases something red, raise min_contrast or min_red;
+# if it misses a far dot, lower min_red or core_min; v_min/u_max are set against the halo colour.
+# core_y = 245
+# core_min = 3
+# core_max = 400
+# v_min = 160
+# u_max = 135
+# min_red = 0.2
+# min_contrast = 8
 
 # Looks per second, searching and tracking. Each look copies one frame (~1.8 MB) out of the camera
 # pipeline and scans a quarter of it — about 5 ms on a face-board-v1 — so the cost is the rate:
@@ -621,37 +623,93 @@ mode = "walk"
 # vy_max = 0.1
 # vyaw_max = 0.8
 
-[duck_detector]
-# Finding other Microducks in the head camera. Read by `mediad`, not `robotd` — the frames are on
-# `mediad`'s pipeline and perception belongs next to the sensor — but the switch lives here because
-# this is the file `robotctl configure` edits and a robot has one place for its settings.
+[follow]
+# Following another duck or a person: the head stays on it, and the legs walk after it to a distance
+# — 20 cm from a duck, 30 cm from a person. Off by default. **Everything here applies live**, `enabled`
+# included. While it is on, mediad runs the detectors it needs (no need to enable them below), and
+# `robotctl monitor --json` carries what it sees in its `follow` block.
 #
-# **Off by default.** A robot nobody has asked to look for ducks should not pay ~60 ms of work
-# every half second for it.
+# It locks on: once it has a target it keeps that one, matched look to look by where it stands on the
+# floor, and only takes another once it has been out of sight for `memory_ms`. Ducks following ducks
+# each take the nearest one ahead, so several form a line.
+#
+# The detectors come from the Hub, and `updaterd` keeps each on its newest version at every start.
+# enabled = true
+
+# What to follow: "any" (duck or person, whichever is found first), "duck", "person".
+# target = "any"
+
+# The head follows always; the legs only with `walk`, and only while the robot is walking.
+# head = true
+# walk = true
+
+# Distance kept, metres, from the trunk to the target's foot on the floor.
+# duck_stop_m = 0.20
+# person_stop_m = 0.30
+
+# Looks per second, with nothing in sight and while following. Each look runs every detector the
+# target needs (a person target runs the duck's too, to tell people from ducks) at ~25 ms each.
+# search_hz = 2.0
+# track_hz = 8.0
+
+# How long a target out of sight is still followed and kept locked, milliseconds; how far it may move
+# between looks and still be the same one, metres; and ignore anything farther than max_range_m.
+# memory_ms = 1500
+# gate_m = 0.5
+# max_range_m = 3.0
+
+# A "person" box this much covered by a duck box is the duck: COCO calls distant ducks people.
+# duck_veto = 0.5
+
+# Speed: forward per metre left, turn per radian of bearing, and their limits.
+# k_dist = 1.0
+# k_yaw = 1.5
+# vx_max = 0.2
+# vyaw_max = 0.8
+
+# Raises the floor under the trunk, metres — for distances in the `follow` block consistently off.
+# floor_offset_m = 0.0
+# socket = "/run/mediad/media.sock"
+
+[duck_detector]
+# Finding other Microducks in the head camera, all the time, for the console's overlay. Read by
+# `mediad`, not `robotd` — the frames are on `mediad`'s pipeline and perception belongs next to the
+# sensor — but the switch lives here because this is the file `robotctl configure` edits and a robot
+# has one place for its settings. `[follow]` does not need this on: it runs the detector itself.
+#
+# **Off by default.** A robot nobody has asked to look for ducks should not pay for it.
 # enabled = true
 
 # Which model, and therefore which processor: a `.rknn` runs on the NPU, an `.onnx` on the CPU.
-# Unset means the installed set — /opt/robot/detector/current/duck_detect.rknn for the NPU,
+# Unset means the installed set — /opt/robot/detector/duck/current/duck_detect.rknn for the NPU,
 # duck_detect.onnx for the CPU — NPU first, falling through to the CPU on a board whose NPU is
 # switched off in its device tree, which is how Armbian ships the Radxa Zero 3. `sudo sh
 # /opt/robot/daemon/current/scripts/setup-npu.sh` turns it on, and needs a reboot.
 #
 # That set comes from the Hub (pollen-robotics/microduck-duck-detector, trained in
 # pollen-robotics/duck_detector), the way the official policy set does: the release's postinstall
-# hook seeds it once, `robotctl duck-detector check` asks whether a newer one exists, and
-# `sudo robotctl duck-detector update` installs it and restarts mediad onto it. A retrain is a tag
+# hook seeds it once, `robotctl detector check` asks whether a newer one exists, and
+# `sudo robotctl detector update` installs it and restarts mediad onto it. A retrain is a tag
 # there, not a daemon release. This key is for a model of your own.
 # model = "/home/microduck/my_detector.rknn"
 
-# Looks per second. **2 is a thermal limit, not a preference**: flat out this reaches 95 °C on a
-# Radxa Zero 3 and the CPU throttles to 408 MHz, which is a robot that walks badly to see well.
+# Overlay looks per second; unset is 2. **2 is a thermal limit, not a preference**: flat out this
+# reaches 95 °C on a Radxa Zero 3 and the CPU throttles to 408 MHz.
 # hz = 2.0
 
-# Confidence a detection needs, on this model's own scale. The shipped model is quantised to INT8
-# and its scores are not probabilities — every real detection reads about 1.3, and nothing else
-# reads anything at all, because the output tensor shares one quantisation scale with the box
-# coordinates. So this is a yes/no threshold rather than a dial.
+# Confidence a detection needs; unset is the model's own (0.35). Applies to `[follow]` too.
 # threshold = 0.35
+
+[person_detector]
+# The same, for people: Ultralytics' COCO yolo11n cut to its person class
+# (pollen-robotics/microduck-person-detector). Not in the release: `updaterd` fetches it from the Hub
+# a minute after it starts. Off by default; `[follow]` runs it itself when it needs it.
+# enabled = true
+# model = "/home/microduck/my_person_detector.rknn"
+# hz = 2.0
+
+# Unset is the model's own, 0.45: a distant duck scores up to ~0.66 as a person, real people 0.6-0.9.
+# threshold = 0.45
 
 [head_imu]
 # The IMU in the robot's head, served as `head_imu.stream`: gyro, acceleration and an

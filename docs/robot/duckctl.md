@@ -193,6 +193,12 @@ A robot that has never been renamed calls itself `duck-` plus four characters de
 serial, so `duck-c51b`. Either half of a robot reported under two names at once — macOS shows
 `radxa-zero3 [duck-c51b]` — works as `--name`.
 
+That first name is the one on the robot's label, and it keeps working as `--name` after a rename:
+`scan` lists the robot as `First! … first name duck-7bf7`, and `--name duck-7bf7` reaches it. The
+robot needs a daemon newer than 0.23.1 for this. A Mac can take up to 10 seconds to hear it, so if
+`scan` shows no `first name` on a renamed robot, scan again; if it still shows none, use the name it
+advertises.
+
 A robot that scanned as `duck-c51b` and then, after one connection, only as `radxa-zero3` is on a
 release that gave its name to the advertisement but not to the adapter, and the client cached the
 adapter's. Update the robot. That does not clear what the client already cached, so clear it too:
@@ -250,6 +256,46 @@ The camera and the drive controls are on WebRTC and nothing else, so a robot wit
 has no console. Join it to one over the radio first — `duckctl wifi connect` below needs no network
 of its own.
 
+## Recording video and sound
+
+```bash
+duckctl record clip.mp4
+```
+
+Ctrl-C stops it, and the file is written. To stop after a set time:
+
+```bash
+duckctl record clip.mp4 --duration 30
+```
+
+`.mp4` plays anywhere, QuickTime included. `.mkv` is the same recording with Opus audio. While it
+runs, the recording is in `clip.mp4.part.mkv`, which plays as it stands if anything goes wrong
+before the end.
+
+It needs the setup code, like `open`, and GStreamer on this machine:
+
+```bash
+brew install gstreamer
+```
+
+On Linux, GStreamer's `-good`, `-bad` and `libav` plugins, and gst-plugins-rs's `webrtc` plugin
+for `webrtcsrc`, which not every distribution packages. `duckctl record` names whatever is missing
+before it looks for the robot.
+
+The sound is read over ssh, so it also needs the ssh access `duckctl ssh` needs. Without it,
+record the picture alone:
+
+```bash
+duckctl record clip.mp4 --no-audio
+```
+
+`--audio-device` picks another ALSA capture device than `default`, which is the face microphone
+on a beta board. If the sound is out of step with the picture, `--av-offset 120` moves it 120 ms
+later and `--av-offset -120` earlier.
+
+How the two tracks get there and are lined up:
+[`record.rs`](../../duckctl/src/record.rs)'s module comment.
+
 ## Always the same robot
 
 Put the name in the environment instead of on every command line:
@@ -292,11 +338,19 @@ terminal app, and a refusal stays refused until it is allowed in System Settings
 Security › Camera.
 
 `duckctl ssh` needs no code, since the address comes from the advertisement — so a robot already on
-a network is where to copy it from. The text under the QR works too, label serial and all. Given
-`--name` (or `DUCK_ROBOT`) that differs from the id in the code, `add` files it under both, and
-`duckctl name` files it under the new name; `setup-code list` shows what is held and `setup-code
-remove <name>` forgets one. The file is `~/.config/duckctl/setup-codes`, mode `0600`, and it is a
-credential: whoever copies it can talk to the robot.
+a network is where to copy it from. The text under the QR works too, label serial and all.
+
+The code is stored under the robot's first name, the one on its label. A renamed robot is still
+found by that name, and the code is filed under its new name the first time a scan sees it — on
+a daemon newer than 0.23.1. On an older robot, file the code under its new name yourself:
+
+```bash
+duckctl --name 'First!' setup-code add
+```
+
+`setup-code list` shows what is held and `setup-code remove <name>` forgets one. The file is
+`~/.config/duckctl/setup-codes`, mode `0600`, and it is a credential: whoever copies it can talk to
+the robot.
 
 A wrong key is a silence, not a refusal — the robot drops the link — so a stale code shows up as a
 failed handshake that names both causes: the wrong code, or a robot with no code at all.
@@ -455,6 +509,45 @@ ssh microduck@$(duckctl --name <robot-name> ip)
 ```bash
 journalctl -u robotd -f
 ```
+
+## Sending a report
+
+When a duck is not doing what it should and you want Pollen Robotics to look:
+
+```bash
+duckctl --name <robot-name> report -m "falls to the left when it walks"
+```
+
+```
+· reading its health
+· …
+· reading the robotd log
+· sending
+Sent. Quote this ID when you ask for help:
+MD-7K3Q9X
+```
+
+It reads the robot's health, services, software and wifi status, whether its Hugging Face account
+is signed in (never which account), its vet book, its policies, mode and gamepads, the log of
+every installed daemon, and `robotd`'s log from the boot before (what it said before a crash or a
+reboot), and sends them with your note to the microduck reports drop box
+([`pollen-robotics/microduck-reports`](https://huggingface.co/spaces/pollen-robotics/microduck-reports)),
+which keeps them private to the team. It is the same report the app's **Get help** sends, so the
+README there describes both. A part the robot cannot answer goes into the report as an error
+rather than stopping it.
+
+The ID is the only thing on stdout. To look before sending, or to keep a copy:
+
+```bash
+duckctl --name <robot-name> report --no-send > report.json
+```
+
+```bash
+duckctl --name <robot-name> report -m "…" --out report.json
+```
+
+The report holds the robot's name, serial, wifi network and IPv4 address. The wifi MAC, the IPv6
+address and the account name are left out.
 
 ## Updates
 
@@ -666,8 +759,8 @@ duckctl policy reload
 ```
 
 The robot goes to its home pose with torque on, loads, and drives again — a few seconds, and the
-timeout allows for it. A file that is not `obs[1,61] -> actions[1,14]` is refused before anything
-changes, and a load that fails anyway keeps the policy that was running.
+timeout allows for it. A file that is neither `obs[1,61] -> actions[1,14]` nor
+`obs[1,65] -> actions[1,15]` is refused before anything changes, and a load that fails anyway keeps the policy that was running.
 
 ### From the Hub
 

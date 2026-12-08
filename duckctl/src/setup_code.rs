@@ -20,7 +20,9 @@
 //! One line per name: the name, a space, the code. The handshake binds the robot's *first name*
 //! (the id in the code), but a scan reports the name the robot *advertises*, and those differ once
 //! the robot is renamed. So the first name always has a line, and so does any other name the robot
-//! was reached under: the `--name` given to `add`, and the new name after a `duckctl name`.
+//! was reached under: the `--name` given to `add`, the new name after a `duckctl name`, and the
+//! name a renamed robot advertises, once a scan has seen its extended twin pair that name with the
+//! first name ([`alias_renamed`]).
 
 use std::path::PathBuf;
 
@@ -103,6 +105,45 @@ pub fn lookup(contents: &str, reported: &str) -> Option<SetupCode> {
         .into_iter()
         .find(|(name, _)| crate::answers_to(reported, name))
         .map(|(_, code)| code)
+}
+
+/// The code whose id — the robot's first name, which the handshake binds — is `id`.
+pub fn by_id(contents: &str, id: &str) -> Option<SetupCode> {
+    entries(contents)
+        .into_iter()
+        .find(|(_, code)| code.id == id)
+        .map(|(_, code)| code)
+}
+
+/// `contents` with each held code also filed under the name its robot advertises, for every
+/// `(first name, advertised name)` a scan paired; `None` when that changes nothing.
+pub fn with_renamed<'a>(
+    contents: &str,
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let mut out = contents.to_owned();
+    let mut changed = false;
+    for (first, advertised) in pairs {
+        if first == advertised {
+            continue;
+        }
+        let Some(code) = by_id(&out, first) else {
+            continue;
+        };
+        if lookup(&out, advertised).as_ref() != Some(&code) {
+            out = with(&out, &code, &[advertised]);
+            changed = true;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// [`with_renamed`] on the file. Best effort, for [`alias`]'s reason.
+pub fn alias_renamed<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    let contents = read();
+    if let Some(updated) = with_renamed(&contents, pairs) {
+        let _ = write(&updated);
+    }
 }
 
 /// `contents` with `code` filed under each of `names`, replacing whatever those names held.
@@ -241,6 +282,19 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(lookup(&left, "duck-ccf2"), None);
         assert!(lookup(&left, "duck-0001").is_some());
+    }
+
+    #[test]
+    fn a_renamed_robot_gets_its_code_under_the_name_it_advertises() {
+        let code = SetupCode::parse(&format!("md1:duck-7bf7:{KEY}")).unwrap();
+        let file = with("", &code, &["duck-7bf7"]);
+        let renamed = with_renamed(&file, [("duck-7bf7", "First!")]).unwrap();
+        assert_eq!(lookup(&renamed, "First!"), Some(code.clone()));
+        assert_eq!(by_id(&renamed, "duck-7bf7"), Some(code));
+        // Nothing to do: already filed, never renamed, or a robot this laptop holds no code for.
+        assert_eq!(with_renamed(&renamed, [("duck-7bf7", "First!")]), None);
+        assert_eq!(with_renamed(&file, [("duck-7bf7", "duck-7bf7")]), None);
+        assert_eq!(with_renamed(&file, [("duck-0000", "Other")]), None);
     }
 
     #[test]

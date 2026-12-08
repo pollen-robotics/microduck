@@ -103,27 +103,63 @@ pub async fn serve(
         #[allow(unreachable_code)]
         Ok::<(), std::io::Error>(())
     };
-    let tunnels = async {
-        loop {
-            let (stream, peer) = ws.accept().await?;
-            let code = code.clone();
-            let token = tunnel.token.clone();
-            let origin = origin.clone();
-            tokio::spawn(async move {
-                if let Err(error) = serve_tunnel(stream, gateway, &code, &token, &origin).await {
-                    eprintln!("console connection from {peer} ended: {error}");
-                }
-            });
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), std::io::Error>(())
-    };
+    let tunnels = accept_tunnels(ws, gateway, code, tunnel.token.clone(), Some(origin));
     tokio::select! {
         result = pages => result?,
         result = tunnels => result?,
         _ = tokio::signal::ctrl_c() => eprintln!("console closed"),
     }
     Ok(())
+}
+
+/// A tunnel to the robot's signalling for a program on this machine rather than a browser.
+///
+/// `duckctl record` points GStreamer's `webrtcsrc` at it. The token in the path is the same
+/// credential the console's tunnel checks; what differs is the `Origin` rule, since no browser
+/// belongs here — so a request that carries one is refused, which keeps a page in another tab out
+/// even if it learned the token. Returns the `ws://` URL to give the program, and the future that
+/// serves it, which runs until dropped.
+pub async fn program_tunnel(
+    robot: IpAddr,
+    code: SetupCode,
+) -> Result<
+    (
+        String,
+        impl std::future::Future<Output = Result<(), std::io::Error>>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let gateway = SocketAddr::new(robot, GATEWAY_PORT);
+    let probe = connect(gateway, &code).await?;
+    drop(probe);
+    let ws = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let token = token()?;
+    let url = format!("ws://127.0.0.1:{}/{token}", ws.local_addr()?.port());
+    Ok((url, accept_tunnels(ws, gateway, code, token, None)))
+}
+
+/// Tunnel every admitted upgrade on `ws` to the gateway, until dropped. `origin` is the page's for
+/// the console, or `None` for a program — see [`admit`].
+async fn accept_tunnels(
+    ws: TcpListener,
+    gateway: SocketAddr,
+    code: SetupCode,
+    token: String,
+    origin: Option<String>,
+) -> Result<(), std::io::Error> {
+    loop {
+        let (stream, peer) = ws.accept().await?;
+        let code = code.clone();
+        let token = token.clone();
+        let origin = origin.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                serve_tunnel(stream, gateway, &code, &token, origin.as_deref()).await
+            {
+                eprintln!("signalling connection from {peer} ended: {error}");
+            }
+        });
+    }
 }
 
 /// 128 random bits, hex. The OS's generator, because this is an access credential.
@@ -211,14 +247,14 @@ async fn serve_tunnel(
     gateway: SocketAddr,
     code: &SetupCode,
     token: &str,
-    origin: &str,
+    origin: Option<&str>,
 ) -> Result<(), String> {
     let head = read_head(&mut local).await.map_err(|e| e.to_string())?;
     let Some(forward) = admit(&head, token, origin) else {
         let _ = local
             .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .await;
-        return Err("refused: not this console's page (wrong token or Origin)".into());
+        return Err("refused: wrong token, or an Origin that does not belong here".into());
     };
     let (remote, mut session) = connect(gateway, code).await?;
     let mut remote = remote;
@@ -233,18 +269,26 @@ async fn serve_tunnel(
         .map_err(|e| e.to_string())
 }
 
-/// The upgrade to forward, if `head` is this page's: path `/<token>` and `Origin` this page's.
-fn admit(head: &[u8], token: &str, origin: &str) -> Option<Vec<u8>> {
+/// The upgrade to forward, if `head` is admitted: path `/<token>`, and then for the console an
+/// `Origin` that is this page's, or for a program (`origin` is `None`) no `Origin` at all — a
+/// browser always sends one, and a program has no reason to.
+fn admit(head: &[u8], token: &str, origin: Option<&str>) -> Option<Vec<u8>> {
     let expected = format!("GET /{token} HTTP/1.1\r\n");
     if !head.starts_with(expected.as_bytes()) {
         return None;
     }
     let text = std::str::from_utf8(head).ok()?;
-    let origin_ok = text.lines().any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("origin") && value.trim() == origin
+    let sent: Vec<&str> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("origin").then_some(value.trim())
         })
-    });
+        .collect();
+    let origin_ok = match origin {
+        Some(origin) => sent.contains(&origin),
+        None => sent.is_empty(),
+    };
     if !origin_ok {
         return None;
     }
@@ -287,7 +331,7 @@ mod tests {
 
     #[test]
     fn the_pages_own_upgrade_is_admitted_and_its_token_stripped() {
-        let forward = admit(&upgrade("/abc123", Some(ORIGIN)), "abc123", ORIGIN).unwrap();
+        let forward = admit(&upgrade("/abc123", Some(ORIGIN)), "abc123", Some(ORIGIN)).unwrap();
         assert!(forward.starts_with(b"GET / HTTP/1.1\r\n"));
         assert!(!String::from_utf8(forward).unwrap().contains("abc123"));
     }
@@ -295,8 +339,8 @@ mod tests {
     /// A web page in another tab: it can guess the port, not the token.
     #[test]
     fn no_token_is_refused() {
-        assert!(admit(&upgrade("/", Some(ORIGIN)), "abc123", ORIGIN).is_none());
-        assert!(admit(&upgrade("/abc12", Some(ORIGIN)), "abc123", ORIGIN).is_none());
+        assert!(admit(&upgrade("/", Some(ORIGIN)), "abc123", Some(ORIGIN)).is_none());
+        assert!(admit(&upgrade("/abc12", Some(ORIGIN)), "abc123", Some(ORIGIN)).is_none());
     }
 
     /// A page from elsewhere that learned the token still carries its own Origin, which a browser
@@ -307,11 +351,21 @@ mod tests {
             admit(
                 &upgrade("/abc123", Some("https://evil.example")),
                 "abc123",
-                ORIGIN
+                Some(ORIGIN)
             )
             .is_none()
         );
-        assert!(admit(&upgrade("/abc123", None), "abc123", ORIGIN).is_none());
+        assert!(admit(&upgrade("/abc123", None), "abc123", Some(ORIGIN)).is_none());
+    }
+
+    /// A program's tunnel: the token alone admits it, and an `Origin` — a browser, wherever it is
+    /// from — is refused.
+    #[test]
+    fn a_program_is_admitted_without_an_origin_and_a_browser_is_not() {
+        let forward = admit(&upgrade("/abc123", None), "abc123", None).unwrap();
+        assert!(forward.starts_with(b"GET / HTTP/1.1\r\n"));
+        assert!(admit(&upgrade("/abc123", Some(ORIGIN)), "abc123", None).is_none());
+        assert!(admit(&upgrade("/", None), "abc123", None).is_none());
     }
 
     #[test]

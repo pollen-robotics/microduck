@@ -416,6 +416,9 @@ The API version bumps when the interface changes — e.g. a model starts consumi
 - Old models keep working on newer daemons (backward compatible), so nothing breaks on
   a daemon upgrade.
 
+History: `1` feed-forward 61 → 14; `2` adds recurrent (LSTM) state; `3` the mouth family,
+65 → 15 (the mouth a policy joint, its command the last observation).
+
 An unreachable `robotd` makes this *unknown* rather than incompatible, which is a
 reason to wait for a model but not for the daemon — see §5.4's `Compatibility` note.
 
@@ -1277,7 +1280,7 @@ robot all drive one updater:
 | `os.check` | no | asks the channel; `BUSY` while an update runs |
 | `os.apply {build?}` | yes | the channel's newest, or a named build (older ones allowed); answers once the download is under way |
 | `os.switch` | yes | reboots into the other slot, downloading nothing — the undo; only a slot RAUC last saw good |
-| `os.set {auto_updates?, ring?}` | yes | the owner's switch for automatic updates, and the early ring (`API_VERSION` 70; below) |
+| `os.set {auto_updates?, ring?}` | yes | the owner's switch for automatic updates, and the early ring (`API_VERSION` 73; below) |
 
 Why not a component of `update.*`: a component is a store of releases swapped
 by a symlink, with `golden`, units restarted on apply and a health gate run by

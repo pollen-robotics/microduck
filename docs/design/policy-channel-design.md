@@ -68,7 +68,8 @@ Origin drives behaviour and not only a label:
 artifact the engine installs is verified against a trusted key, and this is the first exception.
 The argument for it is that a policy is not a binary: `robotd` holds the only write handle to
 the bus behind joint clamps, a fall→limp reflex and an intent deadman
-([`robotd-design.md`](robotd-design.md) §2.4), and the `obs[1,61] → actions[1,14]` gate refuses
+([`robotd-design.md`](robotd-design.md) §2.4), and the shape gate (`obs[1,61] → actions[1,14]` or
+`obs[1,65] → actions[1,15]`, §2.2 there) refuses
 a wrong-shaped graph while the robot is standing still. That sandbox is the boundary, not the
 signature. A daemon binary has no such sandbox, which is why the component path's rule does not
 move.
@@ -276,9 +277,12 @@ updater design).
 Fetching rather than copying is the point: it is the arrangement `setup-board.sh` already uses
 for ONNX Runtime and `setup-gstreamer.sh` for the plugins, which are the other two things a board
 needs and a release has no business carrying. The duck detector followed the same road out of the
-release — `scripts/seed-detector.sh`, `/opt/robot/detector/current`, `robotctl duck-detector
+release — `scripts/seed-detector.sh`, `/opt/robot/detector/<name>/current`, `robotctl detector
 check/update`, a pin in `[workspace.metadata.detector]` — with a fixed file list in place of the
-manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). The pin lives in `[workspace.metadata.policies]`
+manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). Only the duck's is
+seeded, as a floor for a board that has never been online; `updaterd` then moves every detector
+(`robotd_params::DETECTORS`) to the newest version on the Hub at each start, unless it is a fork or
+a hand-loaded model (`Engine::refresh_detectors`). The pin lives in `[workspace.metadata.policies]`
 and as literals in the script, with a test asserting they agree — `setup-gstreamer.sh`'s trap,
 because a script that runs from inside a release cannot read the manifest.
 
@@ -708,7 +712,8 @@ dereferencing the symlinks that repository uses to give stable names to particul
 bump rather than a config change on every robot: swapping which run is "the walking policy" must
 not mean editing `robotd.toml`.
 
-**Only the 61-D family.** The prototype also ships a 51-D one — `3 gyro + 3 gravity + 42 joints +
+**Only the 61-D family and the 65-D mouth family** ([`robotd-design.md`](robotd-design.md) §2.2).
+The prototype also ships a 51-D one — `3 gyro + 3 gravity + 42 joints +
 3 command`, the legacy `[vx, vy, vtheta]` — and `robotd` refuses it at load naming both widths.
 That check turned a wrong-policy mistake into a diagnosis rather than a robot moving in ways
 nobody could explain, and it is now also what catches a truncated download (§9).

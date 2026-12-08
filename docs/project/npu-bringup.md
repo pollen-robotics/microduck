@@ -14,13 +14,21 @@ kept 2 of 2 detections at 95% box overlap against the float model on the desk.
 [`pollen-robotics/microduck-duck-detector`](https://huggingface.co/pollen-robotics/microduck-duck-detector)
 — `duck_detect.rknn` for the NPU and `duck_detect.onnx` for the CPU fallback, at the repo root under
 fixed names, one tag per run. Nothing in this repository carries the weights: `mediad` reads them
-from `/opt/robot/detector/current`, and what fills that is
+from `/opt/robot/detector/duck/current` (`/opt/robot/detector/current` until 2026-11, when a second
+detector arrived and the seeder moved the set under `duck/`), and what fills that is
 
 | | |
 |---|---|
 | `scripts/seed-detector.sh` | run by the release's postinstall hook; installs the pin in `[workspace.metadata.detector]` on a board that has nothing, and never touches a set it did not install |
-| `robotctl duck-detector check` | what is installed against what the repo offers |
-| `sudo robotctl duck-detector update [--version <tag>]` | installs a revision and restarts `mediad` onto it |
+| `robotctl detector check` | what is installed against what the repo offers |
+| `sudo robotctl detector update [--version <tag>]` | installs a revision and restarts `mediad` onto it |
+
+**A person detector joined it in 2026-11**: Ultralytics' COCO `yolo11n` with its head cut to the
+person class, so its output is this model's `[1, 5, N]` and the same code runs it
+(`pollen-robotics/microduck-person-detector`, made by `scripts/person_onnx.py` in `duck_detector`).
+~22 ms a look on the NPU, like the duck's; 97% of the float model's people kept after INT8 on 1,181
+of a duck's own frames. Not seeded: `updaterd` fetches it, and keeps it and the duck's on the newest
+version, at every start. It calls a distant duck a person, which is why `[follow]` runs both. `robotd_params::DETECTORS` is the list.
 
 It is `seed-policies.sh` and `robotctl policy check/update` with a different root and a fixed file
 list, served by the same `updaterd` calls (`detector.check`, `detector.install`), and
@@ -31,8 +39,10 @@ Two things worth knowing. The model repo **shares its name with the dataset repo
 ever addresses the model (`…/resolve/<rev>/…`, `api/models/…`), and the dataset lives under
 `datasets/`, so nothing on the robot can land on a frame by accident. And `update`'s "newest" is
 decided by **version tags** (`v2` sorts above `v1`; a name like `experimental` never counts), so a
-run meant for robots wants a `vN` tag — the first run was tagged `duck-v1`, which is what the pin
-names and is fine to install by name, but is not a version `check` can rank.
+run meant for robots wants a `vN` tag. The first run was tagged `duck-v1`, fine to install by name
+but not a version `check` can rank; `v2` (September) is the last model quantised with its boxes in
+pixels; `v3` — the pin — is the first trained on the DVT/beta camera and the first with fractional
+boxes (below).
 
 ## What is here
 
@@ -50,6 +60,17 @@ it could not be cross-compiled in CI. `robotd` reaches ONNX Runtime the same way
 **The runtime dequantises.** A quantised model's output tensor is int8 with a scale and a zero
 point. `rknn_outputs_get` will convert to float if asked, and it is asked — the alternative is
 carrying the scale into the decoder and getting it wrong once, quietly.
+
+**One scale for the whole head, so the boxes are fractions from v3 on.** The output is one
+`[1, 5, 2100]` tensor, box rows and score row together, and INT8 gives a tensor one scale. With the
+boxes in pixels (up to ~450) a step is ~1.8 and every score below ~0.9 rounds to zero: duck-v1's
+"every detection reads about 1.3" was that, and v3 quantised in pixels kept 2 of the 25 held-out ducks
+its float model found. `duck_detector`'s `to_rknn.py` now divides the head's stride constant by the
+input side before quantising, so the `.rknn` emits boxes as fractions of the input, scores keep
+their real 0..1 values, and the same model kept 27 of 30. `decode` (`box_unit`) tells pixel and
+fractional models apart from the data — a pixel model's anchor centres reach ~316, a fractional
+one's ~1 — so duck-v1, v2, v3 and the pixel-unit `.onnx` CPU fallback all decode. A daemon without
+it reads v3's fractions as pixels and boxes every duck in the top-left corner.
 
 ## Running the benchmark
 
