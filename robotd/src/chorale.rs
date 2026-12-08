@@ -66,11 +66,13 @@
 //! ([`SLOT_MEAN_S`]), so that a duck locked on a relay lands where a duck locked on the conductor
 //! does.
 
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use duck_ipc_proto as proto;
 use sounds::chorale::beat::{Conductor, Follower, SLOT_MEAN_S};
-use sounds::chorale::{Part, Score, seat_all};
+use sounds::chorale::{Part, Score, library, seat_all};
 
 #[cfg(test)]
 mod sim;
@@ -130,28 +132,180 @@ const PIECE_DUCK_STRUT: u8 = 2;
 /// TEST ONLY — remove before release, with `Score::outer_wilds` and its asset.
 const PIECE_OUTER_WILDS: u8 = 3;
 
-/// Every piece a conductor may pick from.
+/// Every built-in piece — what a conductor picks from when nobody pinned one.
+///
+/// Downloaded pieces are not in the coin: a conductor that picked one would leave out every duck
+/// in the room that has not downloaded it. They are sung when pinned (`robotctl chorale --piece`),
+/// which is a person saying the ducks they care about have it.
 const PIECES: [u8; 3] = [PIECE_WISTFUL, PIECE_DUCK_STRUT, PIECE_OUTER_WILDS];
 
-/// Whether this build can sing a piece — what `robot.chorale` validates a `--piece` pin
-/// against at the door.
+/// How often a running chorale looks at the library directory for a piece downloaded (or
+/// removed) since it last did. A `stat` of one directory; the files are only read again when it
+/// changed.
+const LIBRARY_RECHECK: Duration = Duration::from_secs(2);
+
+/// Pieces downloaded onto this robot (`robotctl chorale download`), by the beacon id their bytes
+/// hash to — 128 and up, beside the built-in pieces below it. `updaterd` writes the directory;
+/// this reads it. See `sounds::chorale::library` for why the id is a hash.
 ///
-/// From the id table, not by building the score: this is asked of every beacon heard, every tick.
-pub fn known_piece(id: u8) -> bool {
-    PIECES.contains(&id)
+/// **A removed piece is forgotten by the catalogue, never by [`piece`].** The library is refreshed
+/// from the `robot.chorale` handler as well as from the control loop, so a piece can vanish between
+/// a tick deciding to join it and the join loading its score. Keeping every score ever loaded (at
+/// most 128 of them) means [`piece`] answers for anything [`known_piece`] once said yes to, and
+/// nothing has to be careful about the order.
+#[derive(Debug)]
+pub struct Library {
+    dir: PathBuf,
+    entries: Vec<Entry>,
+    /// The directory's modification time at the last scan — a file added, renamed into place or
+    /// removed changes it.
+    stamp: Option<SystemTime>,
+    checked: Option<Instant>,
 }
 
-/// The catalogue, for the refusal that names what *is* on this robot.
+#[derive(Debug)]
+struct Entry {
+    id: u8,
+    name: String,
+    score: Score,
+    /// Whether the file is still there. Absent entries are kept for [`piece`] only.
+    present: bool,
+}
+
+impl Library {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            entries: Vec::new(),
+            stamp: None,
+            checked: None,
+        }
+    }
+
+    /// Re-read the directory if it changed. Unless `force`, at most every [`LIBRARY_RECHECK`].
+    pub fn refresh(&mut self, now: Instant, force: bool) {
+        if !force
+            && self
+                .checked
+                .is_some_and(|at| now.saturating_duration_since(at) < LIBRARY_RECHECK)
+        {
+            return;
+        }
+        self.checked = Some(now);
+        let stamp = std::fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
+        if stamp == self.stamp && self.stamp.is_some() {
+            return;
+        }
+        self.stamp = stamp;
+        let found = library::scan(&self.dir);
+        for (path, why) in &found.skipped {
+            tracing::warn!(path = %path.display(), %why, "chorale: a stored piece will not sing");
+        }
+        for entry in &mut self.entries {
+            entry.present = false;
+        }
+        for stored in found.pieces {
+            match self.entries.iter_mut().find(|e| e.id == stored.id) {
+                Some(entry) => {
+                    entry.name = stored.name;
+                    entry.score = stored.score;
+                    entry.present = true;
+                }
+                None => {
+                    tracing::warn!(piece = stored.id, name = %stored.name, "chorale: a downloaded piece");
+                    self.entries.push(Entry {
+                        id: stored.id,
+                        name: stored.name,
+                        score: stored.score,
+                        present: true,
+                    });
+                }
+            }
+        }
+        self.entries.sort_by_key(|e| e.id);
+    }
+
+    fn knows(&self, id: u8) -> bool {
+        self.entries.iter().any(|e| e.id == id && e.present)
+    }
+
+    fn score(&self, id: u8) -> Option<Score> {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.score.clone())
+    }
+
+    /// The downloaded half of the catalogue, `id (name)` each.
+    fn listing(&self) -> impl Iterator<Item = String> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.present)
+            .map(|e| format!("{} ({})", e.id, e.name))
+    }
+}
+
+/// The robot's one library. Starts at the board's directory; `robotd` points it at
+/// `[chorale] library` before the chorale is built.
+static LIBRARY: LazyLock<Mutex<Library>> =
+    LazyLock::new(|| Mutex::new(Library::new(PathBuf::from(library::DEFAULT_DIR))));
+
+fn with_library<T>(f: impl FnOnce(&mut Library) -> T) -> T {
+    // A panic while holding it cannot leave the library half-updated in a way that matters: the
+    // worst is a stale catalogue, which the next refresh replaces.
+    f(&mut LIBRARY.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Read downloaded pieces from `dir` from now on, and read them now.
+pub fn use_library(dir: PathBuf) {
+    with_library(|l| {
+        *l = Library::new(dir);
+        l.refresh(Instant::now(), true);
+    });
+}
+
+/// Pick up pieces downloaded or removed since the last look. `force` for the `robot.chorale`
+/// handler, which must validate a `--piece` against what is on disk *now*; otherwise
+/// rate-limited, for the control loop.
+pub fn refresh_library(force: bool) {
+    with_library(|l| l.refresh(Instant::now(), force));
+}
+
+/// Whether this robot can sing a piece — what `robot.chorale` validates a `--piece` pin
+/// against at the door, and what decides whether a beacon's piece is joined.
+///
+/// From the id table and the library's cache, not by building the score: this is asked of every
+/// beacon heard, every tick.
+pub fn known_piece(id: u8) -> bool {
+    PIECES.contains(&id) || (library::is_downloaded(id) && with_library(|l| l.knows(id)))
+}
+
+/// The catalogue, for the refusal that names what *is* on this robot: the built-in pieces, then
+/// the downloaded ones.
 pub fn piece_catalogue() -> String {
+    with_library(|l| catalogue_with(l))
+}
+
+fn catalogue_with(library: &Library) -> String {
     PIECES
         .iter()
-        .filter_map(|id| piece(*id).map(|score| format!("{id} ({})", score.name)))
+        .filter_map(|id| built_in(*id).map(|score| format!("{id} ({})", score.name)))
+        .chain(library.listing())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// The score for a piece id, or `None` for one this build does not know.
+/// The score for a piece id, or `None` for one this robot has never had.
 fn piece(id: u8) -> Option<Score> {
+    built_in(id).or_else(|| {
+        library::is_downloaded(id)
+            .then(|| with_library(|l| l.score(id)))
+            .flatten()
+    })
+}
+
+/// A piece compiled into this build.
+fn built_in(id: u8) -> Option<Score> {
     match id {
         PIECE_WISTFUL => Some(Score::wistful()),
         PIECE_DUCK_STRUT => Some(Score::duck_strut()),
@@ -540,6 +694,11 @@ impl Chorale {
 
     /// One tick. Cheap enough for every one; only the beacon is rate-limited, by changing rarely.
     pub fn tick(&mut self, now: Instant) -> Tick {
+        // A piece downloaded while this duck listens is one it can join a moment later, with no
+        // restart. Rate-limited inside; nothing at all while the chorale is off.
+        if self.active() {
+            refresh_library(false);
+        }
         self.peers
             .retain(|peer| now.saturating_duration_since(peer.at) < PEER_STALE);
         let tick = match &self.state {
@@ -1668,6 +1827,98 @@ mod tests {
         let _ = c.tick(now);
         assert_eq!(c.score().name, "duck-strut");
         assert!((c.score().bpm - 126.0).abs() < 0.5);
+    }
+
+    fn library_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("robotd-chorale-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const STRUT: &[u8] = include_bytes!("../../sounds/scores/duck_strut.mid");
+
+    /// The catalogue a refused `--piece` names: built-ins first, then what was downloaded.
+    #[test]
+    fn the_catalogue_lists_downloaded_pieces_after_the_built_in_ones() {
+        let dir = library_dir("catalogue");
+        let mut library = Library::new(dir.clone());
+        library.refresh(Instant::now(), true);
+        let built_in_only = catalogue_with(&library);
+        assert!(
+            built_in_only.starts_with("1 (wistful), 2 (duck-strut)"),
+            "{built_in_only}"
+        );
+
+        std::fs::write(dir.join(library::file_name("ducks", "strut")), STRUT).unwrap();
+        std::fs::write(dir.join(library::file_name("ducks", "junk")), b"nope").unwrap();
+        library.refresh(Instant::now(), true);
+        let id = library::piece_id(STRUT);
+        let listed = catalogue_with(&library);
+        assert!(
+            listed.ends_with(&format!(", {id} (ducks--strut)")),
+            "{listed}"
+        );
+        assert!(
+            !listed.contains("junk"),
+            "an unsingable file is not offered: {listed}"
+        );
+        assert!(library.knows(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing a piece takes it out of the catalogue at once — but a performance that already
+    /// decided to sing it still gets its score, rather than a panic.
+    #[test]
+    fn a_removed_piece_leaves_the_catalogue_but_not_a_performance() {
+        let dir = library_dir("remove");
+        let path = dir.join(library::file_name("ducks", "strut"));
+        std::fs::write(&path, STRUT).unwrap();
+        let mut library = Library::new(dir.clone());
+        let now = Instant::now();
+        library.refresh(now, true);
+        let id = library::piece_id(STRUT);
+        assert!(library.knows(id));
+
+        std::fs::remove_file(&path).unwrap();
+        // Rate-limited: an unforced refresh right away does not look.
+        library.refresh(now, false);
+        assert!(library.knows(id));
+        library.refresh(now + LIBRARY_RECHECK, false);
+        assert!(!library.knows(id), "gone from the catalogue");
+        assert!(!catalogue_with(&library).contains("ducks--strut"));
+        assert_eq!(
+            library.score(id).map(|s| s.name),
+            Some("ducks--strut".to_owned()),
+            "still loadable for a join already decided"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole point: a piece downloaded onto this duck, named by another duck's beacon, is
+    /// joined and sung — the id agreed by hashing the same file, with no coordination.
+    #[test]
+    fn a_downloaded_piece_named_by_a_beacon_is_joined() {
+        let dir = library_dir("join");
+        std::fs::write(dir.join(library::file_name("ducks", "strut")), STRUT).unwrap();
+        use_library(dir.clone());
+        let id = library::piece_id(STRUT);
+        assert!(known_piece(id));
+        assert!(piece_catalogue().contains(&format!("{id} (ducks--strut)")));
+
+        let mut c = chorale();
+        let now = Instant::now();
+        c.set_active(true, now, None);
+        let mine = (c.register, c.id);
+        c.heard(&conducting(9, 120, id, 0, 0, vec![(120, 9), mine]), now);
+        let _ = c.tick(now);
+        assert_eq!(c.score().name, "ducks--strut");
+
+        // And this duck, pinned to it, conducts it.
+        let mut conductor = Chorale::with_round(214.4, 7, Some(id), 0);
+        conductor.set_active(true, now, None);
+        assert_eq!(conductor.forced_piece, Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A piece this build does not know is not joined, and not sung over either.

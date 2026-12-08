@@ -35,6 +35,7 @@
 //! pitch, which is a constant.
 
 pub mod beat;
+pub mod library;
 pub mod midi;
 pub mod text;
 
@@ -969,17 +970,8 @@ mod tests {
             "{}s",
             score.duration_s()
         );
-        // Bass A2..A3, tenor E3..E4, alto A3..A4, soprano D4..D5.
-        let bounds = [(45u8, 57u8), (52, 64), (57, 69), (62, 74)];
-        for note in &score.notes {
-            let (low, high) = bounds[note.part as usize];
-            assert!(
-                (low..=high).contains(&note.midi),
-                "{:?} sings {}, outside {low}..={high}",
-                note.part,
-                note.midi
-            );
-        }
+        // Inside the duck part ranges — the same rule a downloaded score is held to.
+        assert_eq!(library::unsingable(&score), None);
         // It is genuinely rhythmically independent — the thing the MIDI path exists for: the
         // voices do not all move together.
         let mut starts: Vec<f64> = score.notes.iter().map(|n| n.start_beat).collect();

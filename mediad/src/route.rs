@@ -81,6 +81,9 @@ fn permits(call: &proto::Call) -> bool {
         // The chorale is between robots, over BLE — a browser is neither in the room nor a duck.
         // Its daemon-to-daemon plumbing has even less business on a WebRTC channel.
         RobotChorale(_) | ChoraleSubscribe | ChoraleBeaconSet(_) | ChoraleHeard(_) => false,
+        // And so is stocking it: a piece is only ever sung through `robot.chorale`, which is
+        // refused above, so a remote client storing one would be preparing something it cannot do.
+        ChoraleDownload(_) | ChoraleRemove(_) => false,
         RobotHealth | RobotMode => true,
 
         // Telemetry at up to the control rate. BLE called this "a firehose into a 20-byte pipe",

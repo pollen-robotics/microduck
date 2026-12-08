@@ -728,7 +728,17 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
 /// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
 /// as "this robot has no switch", not as off.
-pub const API_VERSION: u32 = 73;
+///
+/// # v74 — chorale pieces from the Hub
+///
+/// [`method::CHORALE_DOWNLOAD`] fetches a MIDI score from a Hugging Face dataset, checks that a
+/// duck can sing it, and stores it where `robotd` finds it; [`method::CHORALE_REMOVE`] takes one
+/// away. Both served by `updaterd`, the daemon with a network stack: an older one answers
+/// METHOD_NOT_FOUND. A downloaded piece's beacon id is 128 and up, from a hash of the file
+/// (`sounds::chorale::library`), so **the chorale beacon itself is unchanged** — a duck on v73
+/// hears a v74 duck singing a downloaded piece as a piece it does not know, and keeps listening,
+/// which is what it always did with one.
+pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1241,6 +1251,19 @@ pub mod method {
     /// [`super::DetectorInstallParams`].
     pub const DETECTOR_INSTALL: &str = "detector.install";
 
+    // ── chorale.* (updaterd) ─────────────────────────────────────────────────
+    //
+    // Pieces for the duck chorale that did not ship in the binary. Served by `updaterd` for
+    // `policy.*`'s reason — it is the daemon with a network stack — and read by `robotd` from the
+    // directory they land in.
+
+    /// Fetch a MIDI score from a Hugging Face dataset, check a duck can sing it, and store it.
+    /// Params [`super::ChoraleDownloadParams`], answer [`super::ChoralePiece`].
+    pub const CHORALE_DOWNLOAD: &str = "chorale.download";
+    /// Take a downloaded piece off the robot. Params [`super::ChoraleRemoveParams`], answer
+    /// [`super::ChoralePiece`] — what was removed.
+    pub const CHORALE_REMOVE: &str = "chorale.remove";
+
     // ── account.* ────────────────────────────────────────────────────────────
     //
     // Which Hugging Face account this robot belongs to. Served by `updaterd` for `policy.*`'s
@@ -1631,6 +1654,12 @@ pub enum Call {
     /// Install a detector and restart `mediad` onto it; see [`method::DETECTOR_INSTALL`].
     DetectorInstall(DetectorInstallParams),
 
+    // ── chorale.* (updaterd) ─────────────────────────────────────────────────
+    /// Download a piece; see [`method::CHORALE_DOWNLOAD`].
+    ChoraleDownload(ChoraleDownloadParams),
+    /// Remove one; see [`method::CHORALE_REMOVE`].
+    ChoraleRemove(ChoraleRemoveParams),
+
     // ── account.* ────────────────────────────────────────────────────────────
     /// Start a device-code login; see [`method::ACCOUNT_LOGIN`].
     AccountLogin(AccountLoginParams),
@@ -1841,6 +1870,8 @@ impl Call {
             Call::PolicySearch(_) => method::POLICY_SEARCH,
             Call::DetectorCheck(_) => method::DETECTOR_CHECK,
             Call::DetectorInstall(_) => method::DETECTOR_INSTALL,
+            Call::ChoraleDownload(_) => method::CHORALE_DOWNLOAD,
+            Call::ChoraleRemove(_) => method::CHORALE_REMOVE,
             Call::AccountLogin(_) => method::ACCOUNT_LOGIN,
             Call::AccountStatus => method::ACCOUNT_STATUS,
             Call::AccountLogout => method::ACCOUNT_LOGOUT,
@@ -1995,6 +2026,8 @@ impl Call {
             // The same two, for the detector: one round trip, or a fourteen-megabyte download
             // and a `mediad` restart.
             Call::DetectorCheck(_) | Call::DetectorInstall(_) => (Updater, Prompt),
+            // One small file, or one unlink.
+            Call::ChoraleDownload(_) | Call::ChoraleRemove(_) => (Updater, Prompt),
             // `fetch` downloads one file and `search` is a single query; both are bounded and
             // neither streams.
             Call::PolicyFetch(_) | Call::PolicySearch(_) => (Updater, Prompt),
@@ -2192,6 +2225,8 @@ impl Call {
             Call::PolicyInstall(p) => encode(p),
             Call::DetectorCheck(p) => encode(p),
             Call::DetectorInstall(p) => encode(p),
+            Call::ChoraleDownload(p) => encode(p),
+            Call::ChoraleRemove(p) => encode(p),
             Call::PolicyFetch(p) => encode(p),
             Call::PolicySearch(p) => encode(p),
             Call::AccountLogin(p) => encode(p),
@@ -2355,6 +2390,8 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::DetectorInstall(decode(params.or(Some(&empty)))?)
             }
+            method::CHORALE_DOWNLOAD => Call::ChoraleDownload(decode(params)?),
+            method::CHORALE_REMOVE => Call::ChoraleRemove(decode(params)?),
             method::ACCOUNT_LOGIN => Call::AccountLogin(decode(params)?),
             method::ACCOUNT_STATUS => Call::AccountStatus,
             method::ACCOUNT_LOGOUT => Call::AccountLogout,
@@ -2571,6 +2608,12 @@ pub mod test_support {
                 version: Some("v2".into()),
                 detector: Some("person".into()),
             }),
+            Call::ChoraleDownload(ChoraleDownloadParams {
+                repo: "pollen-robotics/duck-strut".into(),
+                revision: None,
+                file: None,
+            }),
+            Call::ChoraleRemove(ChoraleRemoveParams { piece: 131 }),
             Call::AccountLogin(AccountLoginParams { force: false }),
             Call::AccountStatus,
             Call::AccountLogout,
@@ -4028,6 +4071,53 @@ pub struct DetectorSelect {
     /// what the call meant before there was more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
+}
+
+/// Which score to download, for [`Call::ChoraleDownload`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChoraleDownloadParams {
+    /// A Hugging Face **dataset** repo, `org/name`.
+    pub repo: String,
+    /// A branch, tag or commit. Absent means `main`.
+    pub revision: Option<String>,
+    /// Which file in the dataset. Absent means "the only `.mid` in it"; a dataset with several is
+    /// a refusal naming them, not a guess.
+    pub file: Option<String>,
+}
+
+/// Which downloaded piece to remove, for [`Call::ChoraleRemove`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChoraleRemoveParams {
+    /// Its beacon id, as `robotctl chorale download` printed it. 128 and up — the built-in
+    /// pieces cannot be removed.
+    pub piece: u8,
+}
+
+/// A downloaded chorale piece: the answer to [`Call::ChoraleDownload`] and [`Call::ChoraleRemove`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoralePiece {
+    /// The beacon id it is sung under — what `robotctl chorale --piece` takes. The same on every
+    /// duck that downloaded the same file.
+    pub piece: u8,
+    /// Its name on this robot, `<org>--<name>`.
+    pub name: String,
+    /// Where it is stored.
+    pub path: String,
+    /// The dataset and revision it came from. Empty on a removal.
+    pub repo: String,
+    pub revision: String,
+    pub file: String,
+    /// The parts it has, low to high: `bass`, `tenor`, `alto`, `soprano`.
+    pub parts: Vec<String>,
+    pub bpm: f64,
+    pub duration_s: f64,
+    /// The piece this download replaced — the same dataset downloaded before, at another
+    /// revision, and so under another id. Ducks still holding the old one will not join the new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<u8>,
 }
 
 /// Which detector set to install, for [`Call::DetectorInstall`].
@@ -8012,7 +8102,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            92,
+            94,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }

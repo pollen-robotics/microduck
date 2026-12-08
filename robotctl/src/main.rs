@@ -263,7 +263,12 @@ enum Namespace {
     ///
     /// Refused by a robot whose config has not opted in (`[chorale] accept` in robotd.toml, false
     /// by default), because a chorale moves the mouth and the head.
+    ///
+    /// `robotctl chorale download <org>/<name>` adds a piece from a Hugging Face dataset.
+    #[command(args_conflicts_with_subcommands = true)]
     Chorale {
+        #[command(subcommand)]
+        command: Option<ChoraleCommand>,
         /// Stop and fall silent instead of starting.
         #[arg(long)]
         off: bool,
@@ -1293,6 +1298,66 @@ fn soccer_line(soccer: &proto::SoccerState) -> String {
     )
 }
 
+/// `robotctl chorale download|remove` — through `updaterd`, the process with a network stack
+/// and the directory's writer.
+fn run_chorale_library(updater_socket: &Path, command: ChoraleCommand) -> Result<(), Failure> {
+    let (call, json) = match command {
+        ChoraleCommand::Download { dataset, json } => {
+            let (repo, file) = match dataset.split_once(':') {
+                Some((repo, file)) => (repo, Some(file.to_owned())),
+                None => (dataset.as_str(), None),
+            };
+            let (repo, revision) = match repo.split_once('@') {
+                Some((repo, revision)) => (repo, Some(revision.to_owned())),
+                None => (repo, None),
+            };
+            (
+                proto::Call::ChoraleDownload(proto::ChoraleDownloadParams {
+                    repo: repo.to_owned(),
+                    revision,
+                    file,
+                }),
+                json,
+            )
+        }
+        ChoraleCommand::Remove { piece, json } => (
+            proto::Call::ChoraleRemove(proto::ChoraleRemoveParams { piece }),
+            json,
+        ),
+    };
+    let removing = matches!(call, proto::Call::ChoraleRemove(_));
+    let mut client = Client::connect_to("updaterd", updater_socket)?;
+    client.hello()?;
+    let result = result_of(client.call(&call)?)?;
+    if json {
+        println!("{result}");
+        return Ok(());
+    }
+    let piece: proto::ChoralePiece = decode(&result)?;
+    if removing {
+        println!("removed piece {} ({})", piece.piece, piece.name);
+        return Ok(());
+    }
+    println!(
+        "piece {} — {} from {}@{} ({})",
+        piece.piece, piece.name, piece.repo, piece.revision, piece.file
+    );
+    println!(
+        "  {}, {:.0} bpm, {:.0} s",
+        piece.parts.join(" · "),
+        piece.bpm,
+        piece.duration_s
+    );
+    if let Some(old) = piece.replaced {
+        println!("  replaced piece {old}: ducks still holding that version will not join this one");
+    }
+    println!(
+        "  every duck that should sing it needs it too; then `robotctl chorale --piece {}`",
+        piece.piece
+    );
+    Ok(())
+}
+
 /// `robotctl chorale` — go looking for other ducks to sing with, and watch what happens.
 ///
 /// A live view for the same reason the theremin's is: every question about this feature is about
@@ -1536,6 +1601,31 @@ enum AccountCommand {
     },
     /// Forget the account. The robot stops being reachable from outside the LAN.
     Logout {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `robotctl chorale …` — the pieces on this robot. Without one, `robotctl chorale` sings.
+#[derive(Subcommand, Debug)]
+enum ChoraleCommand {
+    /// Download a piece from a Hugging Face dataset holding a MIDI file, and make it singable.
+    ///
+    /// `<org>/<name>[@revision][:file]`. The dataset's one `.mid` unless `:file` names another.
+    /// Checked before it is stored — it has to parse, and every part has to stay in a duck's
+    /// range — so a file that will not sing is refused here with the reason.
+    ///
+    /// The piece gets an id of 128 or more, from a hash of the file: every duck that downloads
+    /// the same file gets the same id, and that is what makes them sing it together. Pin it with
+    /// `robotctl chorale --piece <id>` on the duck that should conduct (or on all of them).
+    Download {
+        dataset: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a downloaded piece, by the id `download` printed.
+    Remove {
+        piece: u8,
         #[arg(long)]
         json: bool,
     },
@@ -6144,7 +6234,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::Autonomous { state } => {
             return run_autonomous(&cli.robot_socket, state.as_deref());
         }
-        Namespace::Chorale { off, piece } => {
+        Namespace::Chorale {
+            command: Some(command),
+            ..
+        } => {
+            return run_chorale_library(&cli.socket, command);
+        }
+        Namespace::Chorale {
+            command: None,
+            off,
+            piece,
+        } => {
             return run_chorale(&cli.robot_socket, off, piece);
         }
         Namespace::Configure {

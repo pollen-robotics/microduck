@@ -996,6 +996,41 @@ refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds 
 not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
 fallback — note it must be on **robotd**, not on the `robotctl` command line.
 
+#### Pieces from the Hub
+
+```
+robotctl chorale download <org>/<name>             # the dataset's one .mid
+robotctl chorale download <org>/<name>@v2:song.mid # a revision, and a file when there are several
+robotctl chorale remove <id>
+```
+
+A piece is a MIDI file — what MuseScore exports — in a Hugging Face **dataset**. `updaterd` fetches
+it (so a private dataset works once the robot is signed in, `robotctl account login`), checks that
+it parses and that every part stays in a duck's range (bass A2–A3, tenor E3–E4, alto A3–A4,
+soprano D4–D5, at most ten minutes), and stores it in `/var/lib/robot/chorale/<org>--<name>.mid`. A
+file that will not sing is refused with the first note that is out of range, and nothing is stored.
+
+```
+piece 162 — ducks--strut from ducks/strut@main (strut.mid)
+  bass · tenor · alto · soprano, 126 bpm, 52 s
+  every duck that should sing it needs it too; then `robotctl chorale --piece 162`
+```
+
+**The id is the file.** A downloaded piece's id is 128 or more, from a hash of the file's bytes, so
+every duck that downloaded the same file has the same id with nothing to coordinate — download it on
+each duck, then pin it on the one that should conduct (or on all of them):
+
+```
+robotctl chorale --piece 162
+```
+
+A downloaded piece is only sung when pinned; the conductor's own pick stays among the built-in
+pieces, which every duck has. A duck without the piece keeps listening, as it does for any piece it
+does not know. A running chorale notices a download within two seconds, no restart. Downloading the
+dataset again after it changed gives a **new** id (the download says which it replaced) — download it
+again on every duck. Two different files landing on the same id is refused at download, naming the
+piece already holding it; `robotctl chorale remove <id>` makes room.
+
 To hear the arrangement without any ducks, one machine can render the whole ensemble:
 
 ```
