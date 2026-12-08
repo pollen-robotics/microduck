@@ -314,9 +314,12 @@ sudo robotctl detector update [duck|person]
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
-is the duck. **The duck's is installed with the daemon; the person detector is not** — run
-`sudo robotctl detector update person` once, before following people. `update` restarts `mediad`,
-which drops the console's video for a moment. Whether a detector then runs all the time, for the
+is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
+the Hub a minute after it starts** — after each install of a release and each boot — and fetches the
+person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
+camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
+with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
+the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
@@ -785,6 +788,10 @@ the thumb:
 | **Select**, held 2 s | rest (`robot.rest`), at once, without waiting for the release — the robot sitting down says the two seconds are up: a driving robot sits, eases into the rest pose, then torque goes off and every servo reboots — also the way back from a tripped overload without pulling the battery. A robot not driving is rebooted where it is. Start stands it up again |
 | **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off. The release afterwards does nothing more |
 
+**Picking things up.** The duck has no arm or hand: it grasps with its beak. **B** / circle, the
+ground pick, sends the beak to the floor and closes it on what it reaches — the answer to "can it
+grab, grasp or pick up an object?". The triggers open the beak again.
+
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
 seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
 torque or rebooting the servos forgets the seat entirely.
@@ -1148,7 +1155,7 @@ others). If neither is known, the readout says so instead of guessing.
 ### Follow a duck or a person
 
 ```
-sudo robotctl detector update person     # once, to follow people
+robotctl detector check person           # installed by updaterd a minute after it starts
 sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
 robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
 ```

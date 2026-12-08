@@ -227,7 +227,10 @@ service. Every Reachy Mini in the field is in the same position; that is context
 
 What the account actually needs is `openid profile`, plus `read-repos` for one real thing:
 `policy.install` reaching a **private** policy repo from the same token file, with no new
-mechanism (`policy-channel-design.md` §7).
+mechanism (`policy-channel-design.md` §7). That is built: `updaterd` sends the account's token
+with every request to `huggingface.co` itself (never to a host a file redirects to), leaves an
+expired one off, and asks again anonymously when the Hub answers 401 — so a revoked token cannot
+stop a robot fetching a public set (`updater/src/source/http.rs`).
 
 **So the narrow version is a Pollen-owned public device-code client with
 `openid profile read-repos`** — one `Config::client_id` and one click by somebody with HF org

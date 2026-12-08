@@ -209,8 +209,8 @@ pub async fn check(root: &Path) -> crate::proto::PolicyCheckResult {
 
 /// [`check`], and for a set that is not installed, what `fallback` offers.
 ///
-/// A detector other than the duck's is never seeded, so "nothing installed" is its ordinary state
-/// until somebody wants it — and the useful answer then is what the Hub has: `repo` set and
+/// A detector other than the duck's is never seeded, so "nothing installed" is its state until
+/// `updaterd`'s first refresh reaches the Hub — and the useful answer then is what the Hub has: `repo` set and
 /// `installed` absent. Without a fallback (the policies), nothing installed stays an empty answer.
 pub async fn check_or(root: &Path, fallback: Option<&str>) -> crate::proto::PolicyCheckResult {
     // Nothing installed is not a network problem, and saying so through `unreachable` reported a
@@ -483,9 +483,100 @@ fn swap_current(root: &Path, name: &str) -> Result<(), Error> {
     })
 }
 
+/// Whether a detector set may be moved to its repo's newest version with nobody asking.
+///
+/// What `updaterd` decides at every start (`Engine::refresh_detectors`): detectors follow their
+/// Hub repo, so a retrain reaches every robot at its next update or boot without anybody running
+/// `robotctl detector update`. **Only a set that is ours moves**: nothing installed yet, or
+/// `current` pointing at a `releases/seed-*` set whose `.source` names the table's repo. A board
+/// pointed at a fork, or at a model somebody loaded by hand outside `releases/`, is theirs, and
+/// a refresh that replaced it would undo their choice on every boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refresh {
+    /// Install the newest version (which may be what is installed already — `install_set`
+    /// answers that without downloading anything).
+    Follow,
+    /// Leave it, for the reason given.
+    Leave(&'static str),
+}
+
+pub fn refresh_of(root: &Path, repo: &str) -> Refresh {
+    let link = match std::fs::read_link(root.join("current")) {
+        Ok(link) => link,
+        // No `current` at all is a detector never installed: the ordinary state of every one but
+        // the duck's before this existed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !root.join("current").exists() => {
+            return Refresh::Follow;
+        }
+        Err(_) => return Refresh::Leave("current is not a symlink"),
+    };
+    let ours = link
+        .strip_prefix("releases")
+        .ok()
+        .and_then(|rest| rest.to_str())
+        .is_some_and(|name| name.starts_with(SET_PREFIX) && !name.contains('/'));
+    if !ours {
+        return Refresh::Leave("current points outside releases/seed-*");
+    }
+    match installed(root) {
+        Some(source) if source.repo == repo => Refresh::Follow,
+        Some(_) => Refresh::Leave("installed from another repo"),
+        None => Refresh::Leave("the installed set does not say where it came from"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detector_root(link: Option<&str>, source: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(link) = link {
+            let set = dir.path().join(link);
+            std::fs::create_dir_all(&set).unwrap();
+            if let Some(source) = source {
+                std::fs::write(set.join(SOURCE_FILE), source).unwrap();
+            }
+            std::os::unix::fs::symlink(link, dir.path().join("current")).unwrap();
+        }
+        dir
+    }
+
+    /// Detectors follow their repo: nothing installed, or a seeded set from the table's repo,
+    /// moves; a fork, a hand-loaded model or a set that will not say where it came from does not.
+    #[test]
+    fn only_a_detector_set_that_is_ours_follows_the_hub() {
+        let repo = "pollen-robotics/microduck-duck-detector";
+        let ours = format!("repo={repo}\nversion=duck-v1\n");
+        let fork = "repo=someone/their-ducks\nversion=v9\n";
+
+        assert_eq!(
+            refresh_of(detector_root(None, None).path(), repo),
+            Refresh::Follow
+        );
+        assert_eq!(
+            refresh_of(
+                detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
+                repo
+            ),
+            Refresh::Follow
+        );
+        assert!(matches!(
+            refresh_of(
+                detector_root(Some("releases/seed-v9"), Some(fork)).path(),
+                repo
+            ),
+            Refresh::Leave(_)
+        ));
+        assert!(matches!(
+            refresh_of(detector_root(Some("releases/seed-v1"), None).path(), repo),
+            Refresh::Leave(_)
+        ));
+        assert!(matches!(
+            refresh_of(detector_root(Some("mine"), Some(&ours)).path(), repo),
+            Refresh::Leave(_)
+        ));
+    }
 
     #[test]
     fn a_source_record_round_trips() {
@@ -1017,6 +1108,34 @@ mod tests {
         assert_eq!(mouth.incompatibility(Expectations::here(Some(3))), None);
     }
 
+    /// **The mouth owner is a claim like the widths.** Absent or `robot` is what every manifest
+    /// to date means; `policy` is fine on a network with a mouth output and refused on one
+    /// without; anything else is no owner this robot knows.
+    #[test]
+    fn the_mouth_owner_is_checked_against_the_actions() {
+        for owner in [None, Some("robot")] {
+            let m = manifest(serde_json::json!({
+                "obs_len": 65, "action_len": 15, "mouth": owner,
+            }));
+            assert_eq!(m.incompatibility(here()), None, "{owner:?}");
+        }
+        let owned = manifest(serde_json::json!({
+            "obs_len": 65, "action_len": 15, "mouth": "policy",
+        }));
+        assert_eq!(owned.incompatibility(here()), None);
+        let legacy = manifest(serde_json::json!({
+            "obs_len": 61, "action_len": 14, "mouth": "policy",
+        }));
+        assert!(
+            legacy
+                .incompatibility(here())
+                .unwrap()
+                .contains("drives the mouth")
+        );
+        let unknown = manifest(serde_json::json!({ "mouth": "daemon" }));
+        assert!(unknown.incompatibility(here()).unwrap().contains("daemon"));
+    }
+
     /// A policy published for a different robot is not this robot's to run.
     #[test]
     fn a_policy_for_another_robot_is_refused() {
@@ -1283,6 +1402,11 @@ pub struct PolicyManifest {
     pub command: Option<ManifestCommand>,
     pub obs_len: Option<usize>,
     pub action_len: Option<usize>,
+    /// Who writes the mouth servo: `policy` or `robot`, the robot when absent. The network's own
+    /// ONNX metadata (`mouth`) is what `robotd` acts on; this is the same claim, checked before
+    /// the download — `policy` on a network with no mouth output, or an owner nobody knows, is
+    /// refused here as it would be at load.
+    pub mouth: Option<String>,
     pub model_api: Option<u32>,
     pub robot: Option<ManifestRobot>,
 }
@@ -1395,6 +1519,25 @@ impl PolicyManifest {
                  runs {}",
                 pairs.join(" or ")
             ));
+        }
+        match self.mouth.as_deref() {
+            None | Some("robot") => {}
+            Some("policy") => {
+                if let Some(actions) = self.action_len
+                    && actions != crate::proto::POLICY_MOUTH_ACTION_LEN
+                {
+                    return Some(format!(
+                        "its manifest says the policy drives the mouth, and its {actions} actions \
+                         have none for it"
+                    ));
+                }
+            }
+            Some(other) => {
+                return Some(format!(
+                    "its manifest says the mouth is driven by {other:?}, and this robot knows \
+                     \"policy\" or \"robot\""
+                ));
+            }
         }
         if let Some(model) = self.robot.as_ref().and_then(|r| r.model.as_deref())
             && !model.eq_ignore_ascii_case(expected.robot_model)

@@ -335,6 +335,8 @@ async fn serve_on_an_adapter(
         address: ask_address(&sockets, None).await,
         // Nothing has been served yet: the GATT application below is not even registered.
         connectable: true,
+        // Read once: it is derived from the SoC serial, which does not change under a process.
+        first_name: robotd_params::serial::this_first_name(),
     };
     let handle = Some(advertise(&adapter, &advertised).await?);
 
@@ -766,6 +768,9 @@ struct Advertised {
     /// Whether a central may connect to this. False while one is already being served — see
     /// [`advertise`] for what that changes and why it is not just politeness.
     connectable: bool,
+    /// The name on the robot's label, which the extended twin carries beside the advertised one —
+    /// see [`duck_ble::adv`]. `None` on a board with no SoC serial to derive it from.
+    first_name: Option<String>,
 }
 
 impl std::fmt::Display for Advertised {
@@ -880,6 +885,14 @@ async fn advertise(adapter: &bluer::Adapter, advertised: &Advertised) -> bluer::
 
     let advertisement = |address: Option<Vec<u8>>, secondary_channel| Advertisement {
         service_uuids: [SERVICE_UUID].into_iter().collect(),
+        // Only the twin's: the legacy advertisement has no room, and `duck_ble::adv` says why the
+        // address field cannot make some.
+        service_data: match (&secondary_channel, &advertised.first_name) {
+            (Some(_), Some(first_name)) => duck_ble::adv::first_name_data(first_name)
+                .into_iter()
+                .collect(),
+            _ => Default::default(),
+        },
         manufacturer_data: address
             .map(|data| [(duck_ble::adv::COMPANY_ID, data)].into_iter().collect())
             .unwrap_or_default(),
@@ -923,8 +936,32 @@ async fn advertise(adapter: &bluer::Adapter, advertised: &Advertised) -> bluer::
             Some(duck_ble::adv::extended_address_data(advertised.address)),
             Some(SecondaryChannel::OneM),
         );
-        match adapter.advertise(twin).await {
+        match adapter.advertise(twin.clone()).await {
             Ok(handle) => Some(handle),
+            // The first name is the newest thing in the twin, so it goes first: a twin without it is
+            // still the one a Linux laptop connects through.
+            Err(e) if !twin.service_data.is_empty() => {
+                tracing::warn!(
+                    error = %e,
+                    "BlueZ refused the extended advertisement carrying the first name; retrying \
+                     without it, so `--name <first name>` will not find this robot once renamed"
+                );
+                let twin = Advertisement {
+                    service_data: Default::default(),
+                    ..twin
+                };
+                match adapter.advertise(twin).await {
+                    Ok(handle) => Some(handle),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "BlueZ refused the extended advertisement; a Linux laptop will see \
+                             this robot and fail to connect"
+                        );
+                        None
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -996,6 +1033,7 @@ async fn reconcile_advertisement(
             name,
             address,
             connectable: !serving(session),
+            first_name: advertised.first_name.clone(),
         };
         // `handle` is `None` only after a failed re-advertise, and then the robot is invisible —
         // so retry regardless of whether anything moved.

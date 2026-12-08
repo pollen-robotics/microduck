@@ -31,9 +31,12 @@ pub use mjcf::ParseError;
 
 use std::sync::LazyLock;
 
-/// The alpha kinematic tree, stripped from the same `mjlab_microduck` scene the
-/// walking policies are trained in. Updating the mechanics means replacing this
-/// file and rerunning the fixture generator — no Rust changes.
+/// The robot's kinematic tree — today the DVT's, mouth hinge included — stripped
+/// from the same `mjlab_microduck` model the walking policies are trained in.
+/// Updating the mechanics means rerunning `scripts/gen-kinematics-asset.py`,
+/// which rewrites this file and the fixture together. The `alpha` names (the
+/// path, [`Model::alpha`]) are the first robot's and stayed: renaming them is
+/// churn in every caller for no behaviour.
 const ALPHA_MJCF: &str = include_str!("../assets/alpha/robot_walk.xml");
 
 /// A site, resolved. Cheap to copy, only meaningful with the model that
@@ -137,7 +140,7 @@ impl Model {
         })
     }
 
-    /// The alpha robot's model, parsed once for the process. The embedded asset
+    /// The robot's model (see [`ALPHA_MJCF`]), parsed once for the process. The embedded asset
     /// is covered by the MuJoCo fixture test, so this cannot fail at runtime
     /// without failing CI first.
     pub fn alpha() -> &'static Model {

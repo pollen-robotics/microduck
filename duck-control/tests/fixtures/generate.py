@@ -98,3 +98,16 @@ def tagged(name, source, layout):
     onnx.save(m, ROOT / (name + '.onnx'))
 tagged('mouth_v1_tagged', 'feedforward_mouth', 'mouth-v1')
 tagged('mouth_unknown_layout', 'feedforward_mouth', 'mouth-v2')
+
+# Who writes the mouth servo is declared under `mouth`: absent is the robot, `policy` the
+# network's action 9. Only a network with a mouth output can claim it, and an unknown value is
+# refused rather than guessed at.
+def owned(name, source, owner, layout=None):
+    m = onnx.load(ROOT / (source + '.onnx'))
+    if layout:
+        m.metadata_props.add(key='layout', value=layout)
+    m.metadata_props.add(key='mouth', value=owner)
+    onnx.save(m, ROOT / (name + '.onnx'))
+owned('mouth_policy_owned', 'feedforward_mouth', 'policy', 'mouth-v1')
+owned('mouth_owner_unknown', 'feedforward_mouth', 'daemon', 'mouth-v1')
+owned('legacy_mouth_policy', 'feedforward', 'policy')

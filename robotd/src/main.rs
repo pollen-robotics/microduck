@@ -759,6 +759,9 @@ fn drop_unloadable_overrides_with(
 struct RobotState {
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
+    /// The control loop's period, ns: the spacing of `state_tx`'s samples, which a decimated
+    /// subscription needs to tell a late tick from an early one ([`Decimator`]).
+    tick_ns: u64,
     ticks: AtomicU64,
     /// Ticks whose work overran the period. Cumulative, for diagnosis; the rate check is
     /// what catches a sustained problem.
@@ -970,6 +973,7 @@ impl RobotState {
     ) -> Self {
         Self {
             started: Instant::now(),
+            tick_ns: u64::try_from(params.period().as_nanos()).unwrap_or(u64::MAX),
             ticks: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             last_tick_us: AtomicU64::new(0),
@@ -1756,6 +1760,7 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
 /// Open and verify the bus, or explain why not.
 /// The body IMU's sensor→trunk mount on `board`: the power board stands on edge in a `zero3`
 /// and lies flat in a `beta`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the bus is opened on Linux only
 fn body_imu_mount(board: robotd_params::board::Board) -> [f64; 4] {
     use duck_control::imu::SflpDecoder;
     match board {
@@ -1767,6 +1772,7 @@ fn body_imu_mount(board: robotd_params::board::Board) -> [f64; 4] {
 }
 
 /// What `[bus]` asks the servos' impact guard to be: its six settings, or off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the bus is opened on Linux only
 fn impact_guard(bus: &params::Bus) -> duck_control::model::ImpactGuard {
     use duck_control::model::ImpactGuard;
     if !bus.impact_guard {
@@ -2753,8 +2759,9 @@ async fn control_loop<T: RobotIo>(
     // The mouth command a mouth-family policy observes, radians from home: the one source of the
     // mouth's target, whichever of the theremin, the chorale, a client or the idle yawn set it,
     // made at the end of a tick and read by the next (20 ms stale, like the chorale's head sway).
-    // A legacy policy is driven around it, the old way; only who applies it changes with the
-    // family, so a swap between the two does not move what the mouth was asked for.
+    // Unless the network declares the mouth its own, the loop writes the same target to the servo
+    // and the network only observes it; only who applies it changes, so a swap between networks
+    // does not move what the mouth was asked for.
     let mut mouth_command = PolicyCommand::default().mouth;
     // The emotion being played, if any — see `emotion`.
     let mut playing: Option<emotion::Playing> = None;
@@ -4368,8 +4375,10 @@ async fn control_loop<T: RobotIo>(
         };
 
         // Whether this tick's mouth target is the policy's own output — a mouth-family network
-        // drove. Then nothing below writes the mouth servo: what wanted the mouth goes into the
-        // next tick's mouth command instead.
+        // that declares the mouth its own (`duck_control::obs::MouthOwner`) drove. Then nothing
+        // below writes the mouth servo: what wanted the mouth goes into the next tick's mouth
+        // command instead. Any other network — legacy, or mouth-family without the claim, which
+        // is every export to date — leaves the servo to the loop.
         let mut policy_mouth = false;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
@@ -4508,7 +4517,8 @@ async fn control_loop<T: RobotIo>(
                     // policy has no mouth, and a duck playing a theremin while sitting — which
                     // is how anyone will first try this — has to be able to open its beak:
                     // gating on `driving` made the visible half of the whole gesture silently
-                    // absent on a sitting robot. A mouth-family policy opens it from the command.
+                    // absent on a sitting robot. A policy that owns the mouth opens it from the
+                    // command.
                     theremin_mouth = Some(note.mouth);
                     if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                         targets[duck_control::model::MOUTH_INDEX] =
@@ -4633,11 +4643,12 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        // Under a legacy policy the intent, and the idle yawn, are what move the mouth. Only
+        // Unless the policy owns the mouth, the intent and the idle yawn are what move it. Only
         // while driving — a held or homing robot keeps whatever its hold pose says, so a restart
         // cannot snap a mouth. An idle yawn opens it further than a client asked, never less: the
         // yawn only runs while nothing asks the robot to move, and a client holding the beak open
-        // keeps it so. Under a mouth-family policy the same opening is the next mouth command.
+        // keeps it so. The same opening is the next mouth command either way: a mouth-family
+        // network observes the mouth it is getting, and one that owns it, the mouth to make.
         let open = snapshot.mouth.max(idle.mouth);
         if driving && theremin_state.is_none() && chorale_state.is_none() && !policy_mouth {
             targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(open);
@@ -5218,6 +5229,67 @@ async fn serve(
     }
 }
 
+/// Which state samples a subscription that asked for `hz` gets.
+///
+/// **On a schedule, not "a period since the last one sent".** The samples come a control tick
+/// apart, give or take the loop's jitter; comparing each one with the last *sent* drops every
+/// sample that lands a hair early, so a 50 Hz request off a 50 Hz loop got ~32 Hz. Here each send
+/// moves the due time on by exactly one period, and a sample counts as on time within half a
+/// tick of it — so 50 Hz is every tick, 25 Hz every other one, 30 Hz alternates one and two
+/// ticks and averages 30, and none of them drifts.
+///
+/// Decided on the sample's own `t_ns` (the tick's read time), so jitter in when this task runs
+/// does not matter, and the check is integer compares: cheaper than the clock read it replaces.
+#[derive(Debug, Clone, Copy)]
+struct Decimator {
+    /// Requested spacing, ns. Zero: every sample.
+    period_ns: u64,
+    /// Half the control tick: how early a sample may be and still be the due one.
+    slack_ns: u64,
+    next_due_ns: Option<u64>,
+}
+
+impl Decimator {
+    fn every_tick() -> Self {
+        Self {
+            period_ns: 0,
+            slack_ns: 0,
+            next_due_ns: None,
+        }
+    }
+
+    fn new(hz: Option<u32>, tick_ns: u64) -> Self {
+        Self {
+            period_ns: hz
+                .filter(|hz| *hz > 0)
+                .map_or(0, |hz| 1_000_000_000 / u64::from(hz)),
+            slack_ns: tick_ns / 2,
+            next_due_ns: None,
+        }
+    }
+
+    /// Whether the sample captured at `t_ns` goes out.
+    fn take(&mut self, t_ns: u64) -> bool {
+        if self.period_ns == 0 {
+            return true;
+        }
+        if let Some(due) = self.next_due_ns
+            && t_ns.saturating_add(self.slack_ns) < due
+        {
+            return false;
+        }
+        self.next_due_ns = Some(match self.next_due_ns {
+            // A whole period behind (a stall, a lagged receiver, a rate above the loop's): start
+            // again from this sample rather than sending a burst to catch up.
+            Some(due) if t_ns < due.saturating_add(self.period_ns) => {
+                due.saturating_add(self.period_ns)
+            }
+            _ => t_ns.saturating_add(self.period_ns),
+        });
+        true
+    }
+}
+
 async fn handle(
     state: Arc<RobotState>,
     intents: Arc<Intents>,
@@ -5232,8 +5304,7 @@ async fn handle(
     // What to advertise, once `btd` has subscribed. A second stream on the same connection, which
     // is why the read loop selects over a pair of options rather than one receiver.
     let mut beacons: Option<tokio::sync::broadcast::Receiver<proto::ChoraleAdvertise>> = None;
-    let mut decimate = Duration::ZERO;
-    let mut last_sent: Option<Instant> = None;
+    let mut decimate = Decimator::every_tick();
     // What the client called itself in `hello`, for `move.source`: the brain's only way to see a
     // pad that has taken over, since nothing here arbitrates between drivers.
     let mut client: Option<Arc<str>> = None;
@@ -5298,11 +5369,7 @@ async fn handle(
                             Ok(state) => {
                                 // Decimate per subscriber: a dashboard asking for 10 Hz
                                 // should not cost what a digital twin asking for 50 does.
-                                let due = last_sent
-                                    .map(|at| at.elapsed() >= decimate)
-                                    .unwrap_or(true);
-                                if due {
-                                    last_sent = Some(Instant::now());
+                                if decimate.take(state.t_ns) {
                                     write_line(&mut write_half, &proto::Request::notify_state(&state))
                                         .await?;
                                 }
@@ -5386,14 +5453,9 @@ async fn handle(
         }
 
         if let Ok(proto::Call::RobotSubscribe(params)) = &call {
-            decimate = params
-                .hz
-                .filter(|hz| *hz > 0)
-                .map(|hz| Duration::from_secs_f64(1.0 / hz as f64))
-                .unwrap_or(Duration::ZERO);
+            decimate = Decimator::new(params.hz, state.tick_ns);
             // Subscribing again replaces the rate rather than opening a second stream.
             states = Some(state.state_tx.subscribe());
-            last_sent = None;
         }
 
         let response = match call {
@@ -6767,7 +6829,7 @@ mod mapping {
     pub fn model() -> proto::ModelResult {
         let model = kinematics::Model::alpha();
         proto::ModelResult {
-            asset: "alpha".to_owned(),
+            asset: "dvt".to_owned(),
             trunk_height_m: model.trunk_height_m(),
             joint_names: proto::JOINT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
             head_joints: HEAD.iter().map(|s| (*s).to_owned()).collect(),
@@ -9237,6 +9299,69 @@ mod tests {
         );
         assert_eq!(frame.policy, "held", "no policy was loaded");
         assert_eq!(frame.joints.len(), NUM_JOINTS);
+    }
+
+    /// Samples `n` ticks of a 50 Hz loop with ±0.4 ms of jitter, through a decimator for `hz`:
+    /// how many went out, and the largest gap between two that did.
+    fn decimated(hz: Option<u32>, n: u64) -> (usize, u64) {
+        let tick = 20_000_000u64;
+        let mut d = Decimator::new(hz, tick);
+        let mut sent = Vec::new();
+        for k in 0..n {
+            // A fixed pseudo-random jitter pattern, early and late, up to 0.4 ms.
+            let jitter = [0i64, -400_000, 250_000, -100_000, 400_000, -300_000][(k % 6) as usize];
+            let t = (1_000_000_000 + k * tick)
+                .checked_add_signed(jitter)
+                .unwrap();
+            if d.take(t) {
+                sent.push(t);
+            }
+        }
+        let gap = sent.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        (sent.len(), gap)
+    }
+
+    /// The bug this replaced: 50 Hz asked of a 50 Hz loop came out at ~32 Hz, because a tick a
+    /// hair early was a tick dropped.
+    #[test]
+    fn a_rate_the_loop_runs_at_gets_every_tick() {
+        let (n, gap) = decimated(Some(50), 500);
+        assert_eq!(n, 500);
+        assert!(gap <= 20_800_000, "{gap}");
+        assert_eq!(decimated(None, 500).0, 500);
+        assert_eq!(decimated(Some(0), 500).0, 500);
+        // Faster than the loop is every tick, not a burst.
+        assert_eq!(decimated(Some(200), 500).0, 500);
+    }
+
+    #[test]
+    fn a_divisor_of_the_loop_rate_is_exactly_every_nth_tick() {
+        let (n, gap) = decimated(Some(25), 500);
+        assert_eq!(n, 250);
+        assert!(gap <= 40_800_000, "{gap}");
+        let (n, gap) = decimated(Some(10), 500);
+        assert_eq!(n, 100);
+        assert!(gap <= 100_800_000, "{gap}");
+    }
+
+    /// A rate that is not a divisor alternates gaps and averages what was asked, without drift.
+    #[test]
+    fn any_other_rate_averages_what_was_asked() {
+        let (n, gap) = decimated(Some(30), 1500); // 30 s
+        assert!((898..=902).contains(&n), "{n}");
+        assert!(gap <= 40_800_000, "{gap}");
+    }
+
+    /// After a stall the stream resumes at its rate from the next sample, with no catch-up burst.
+    #[test]
+    fn a_stall_does_not_cause_a_burst() {
+        let mut d = Decimator::new(Some(25), 20_000_000);
+        assert!(d.take(1_000_000_000));
+        assert!(d.take(1_040_000_000));
+        // Two seconds without a sample.
+        assert!(d.take(3_040_000_000));
+        assert!(!d.take(3_060_000_000));
+        assert!(d.take(3_080_000_000));
     }
 
     /// Measured velocity and load must reach the state stream.

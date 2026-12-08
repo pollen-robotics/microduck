@@ -1280,6 +1280,7 @@ robot all drive one updater:
 | `os.check` | no | asks the channel; `BUSY` while an update runs |
 | `os.apply {build?}` | yes | the channel's newest, or a named build (older ones allowed); answers once the download is under way |
 | `os.switch` | yes | reboots into the other slot, downloading nothing — the undo; only a slot RAUC last saw good |
+| `os.set {auto_updates?, ring?}` | yes | the owner's switch for automatic updates, and the early ring (`API_VERSION` 73; below) |
 
 Why not a component of `update.*`: a component is a store of releases swapped
 by a symlink, with `golden`, units restarted on apply and a health gate run by
@@ -1317,8 +1318,23 @@ drops a BLE link, and the client rides it out the same way. Another peer's call
 is what the session check (§7.2) protects: with anyone else connected the
 update is refused, and the client asks again with `interrupt_sessions` once its
 user has agreed to drop them. A board with
-no script answers `NOT_SUPPORTED` (15). Nothing applies an OS update unattended:
-the periodic check does not look at the channel.
+no script answers `NOT_SUPPORTED` (15). `updaterd`'s periodic check does not look
+at the channel.
+
+Unattended OS updates are the image's too: from the stable after 1.4.2 a timer
+asks Pollen's hawkBit fleet server once per boot and installs what it assigns,
+without rebooting, so the update starts at the next boot (`microduck_yocto`'s
+`docs/agents/hawkbit.md` owns it). `os.set` is the owner's say over that, and
+only that: `auto_updates: false` keeps the robot on the build it runs — for a
+demo that must not change over several boots, or an owner who updates by hand —
+and puts back an update already waiting for the next boot; `os.apply` keeps
+working. `ring` joins `alpha-tester` or `beta-tester`, the early rings of the
+fleet's rollouts, or `none`. Both take effect at the robot's next check, and
+`os.status` reads them back as `auto_updates` and `ring`. It is gated like
+`update.pin`, which is the same kind of decision; it takes no engine lock, and
+turning updates off while an OS update runs is `BUSY`, since the script would
+put back the update it is installing. An image whose script predates the switch
+answers `NOT_SUPPORTED`, and its `os.status` has neither field.
 
 Known gap, carried from the script: the channel's manifest is unsigned, so
 whoever can write the bucket can point a robot at an older, validly signed

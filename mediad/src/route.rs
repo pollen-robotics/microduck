@@ -286,6 +286,10 @@ fn permits(call: &proto::Call) -> bool {
         // not refused for its own presence: `session::Seat` answers the check for it when it is
         // alone.
         OsApply(_) | OsSwitch(_) => true,
+        // The switch for automatic OS updates, and the early ring: less than either of the
+        // above, since nothing is installed or booted, and the port-8090 page already offers it
+        // to this LAN. Through here it is `updaterd`'s, with its peer policy, as for those.
+        OsSet(_) => true,
         // The dashboard's switch for anonymous usage data. With no authorisation here (§4) any
         // LAN peer can flip it, which is acceptable for a choice that sends nothing personal,
         // moves nothing, and is undone by flipping it back. Not mutating for the same reason, so
@@ -479,6 +483,8 @@ mod tests {
                 // client polls `os.status` until the robot is back.
                 proto::method::OS_APPLY,
                 proto::method::OS_SWITCH,
+                // The switch for automatic OS updates, which the 8090 page offers too.
+                proto::method::OS_SET,
                 // Renaming it. The console shows the name in its header, so the place to change
                 // it is the place it is wrong.
                 proto::method::SYSTEM_SET_NAME,
