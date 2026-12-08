@@ -47,6 +47,33 @@ const MAX_LINE: usize = 1024 * 1024;
 /// as a thundering herd.
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(60);
 
+/// How long [`Server::spawn_detector_refresh`] waits before each attempt, after the first delay.
+const DETECTOR_RETRIES: &[Duration] = &[
+    Duration::ZERO,
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(2 * 60 * 60),
+];
+
+/// Whether `path`, or the nearest directory above it that exists, is on a read-only filesystem.
+fn read_only(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(dir) = path.ancestors().find(|dir| dir.exists()) else {
+        return false;
+    };
+    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a valid NUL-terminated path and a pointer to space for one `statvfs`.
+    if unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `statvfs` returned 0, so it filled the struct.
+    let stats = unsafe { stats.assume_init() };
+    stats.f_flag & libc::ST_RDONLY != 0
+}
+
 /// Who may perform mutating operations.
 ///
 /// Two tiers. Reaching the socket at all requires its group (mode 0660); *mutating*
@@ -342,6 +369,42 @@ impl Server {
     /// while the owner's switch is off; see [`crate::telemetry`].
     pub fn spawn_telemetry(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(Arc::clone(&self.telemetry).run(self.vetbook.robot_socket.clone()))
+    }
+
+    /// Bring every detector to the newest version on the Hub, once per start of this process.
+    ///
+    /// A start of `updaterd` is every boot and every install of a release, which is when a robot
+    /// should pick up a retrained detector — and a person detector it has never had. See
+    /// [`Engine::refresh_detectors`] for which sets move. Unconditional, like the account
+    /// maintenance: it is not an update of the release and `auto_apply` does not govern it.
+    ///
+    /// **Not on a read-only root.** The shipping image seeds its detectors with the OS and
+    /// updates them through RAUC, by decision (microduck_yocto, `docs/agents/rauc.md`), so a board
+    /// whose `/opt/robot/detector` cannot be written is one where this has nothing to do.
+    pub fn spawn_detector_refresh(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            if read_only(std::path::Path::new(robotd_params::DETECTOR_ROOT)) {
+                tracing::info!("detectors are read-only here; they come with the OS");
+                return;
+            }
+            tokio::time::sleep(INITIAL_CHECK_DELAY).await;
+            // A boot whose network is not up yet, or a Hub that is briefly down, is retried a few
+            // times; past that, the next start tries again.
+            for wait in DETECTOR_RETRIES {
+                tokio::time::sleep(*wait).await;
+                let result = server.engine.lock().await.refresh_detectors().await;
+                match result {
+                    Ok(true) => {
+                        Engine::restart_mediad_when_idle().await;
+                        return;
+                    }
+                    Ok(false) => return,
+                    Err(_) => continue,
+                }
+            }
+            tracing::warn!("detectors not refreshed; the next start of updaterd tries again");
+        })
     }
 
     /// One pass of the scheduler. Exposed so tests can drive it without waiting for
@@ -775,6 +838,12 @@ impl Server {
                 Err(e) => Response::err(Some(id), e),
             },
             Call::OsCheck => match crate::os::check(&self.os).await {
+                Ok(status) => Response::ok(Some(id), &status),
+                Err(e) => Response::err(Some(id), e),
+            },
+            // No engine lock: two small files the script owns, and a refusal of its own while an
+            // OS update runs.
+            Call::OsSet(params) => match crate::os::set(&self.os, &params).await {
                 Ok(status) => Response::ok(Some(id), &status),
                 Err(e) => Response::err(Some(id), e),
             },

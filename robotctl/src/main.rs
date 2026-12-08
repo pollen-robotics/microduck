@@ -5196,7 +5196,7 @@ fn run_set_check(updater_socket: &Path, set: Set, json: bool) -> Result<(), Fail
     }
     let check: proto::PolicyCheckResult = decode(&result)?;
 
-    // A detector not installed yet, which only the duck's is at install: `updaterd` names the
+    // A detector not installed yet (`updaterd` fetches each a minute after it starts): it names the
     // repo it would come from and what it offers, and the answer is the command that fetches it.
     if let (Some(repo), None) = (&check.repo, &check.installed) {
         println!("installed  nothing yet  ({repo})");

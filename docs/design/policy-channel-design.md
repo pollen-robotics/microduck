@@ -280,7 +280,9 @@ needs and a release has no business carrying. The duck detector followed the sam
 release — `scripts/seed-detector.sh`, `/opt/robot/detector/<name>/current`, `robotctl detector
 check/update`, a pin in `[workspace.metadata.detector]` — with a fixed file list in place of the
 manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). Only the duck's is
-seeded; other detectors (`robotd_params::DETECTORS`) are fetched the first time they are wanted. The pin lives in `[workspace.metadata.policies]`
+seeded, as a floor for a board that has never been online; `updaterd` then moves every detector
+(`robotd_params::DETECTORS`) to the newest version on the Hub at each start, unless it is a fork or
+a hand-loaded model (`Engine::refresh_detectors`). The pin lives in `[workspace.metadata.policies]`
 and as literals in the script, with a test asserting they agree — `setup-gstreamer.sh`'s trap,
 because a script that runs from inside a release cannot read the manifest.
 

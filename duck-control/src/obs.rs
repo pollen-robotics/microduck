@@ -158,10 +158,51 @@ impl Family {
         }
     }
 
-    /// Whether a policy of this family drives the mouth servo — and so whether the runtime must
-    /// leave it alone and send its mouth target as the command instead.
-    pub const fn drives_mouth(self) -> bool {
+    /// Whether a network of this family *can* drive the mouth servo: it has an output for it.
+    /// Whether one *does* is a claim of its own, [`MouthOwner`] — a mouth-family network leaves
+    /// the servo to the robot unless its export says otherwise.
+    pub const fn has_mouth(self) -> bool {
         matches!(self, Family::Mouth)
+    }
+}
+
+/// Who writes the mouth servo while a network drives.
+///
+/// **Declared, never inferred from the shape.** A mouth-family network observes the mouth and has
+/// an action for it whoever owns it: the shape says what the network reads and writes, and this
+/// says whether the robot uses that one output. Absent — every export to date, `velstand_prod`
+/// included — is [`MouthOwner::Robot`]: the loop writes the mouth target to the servo directly,
+/// exactly as it does under a legacy network, so a quack opens the beak on the sound rather than
+/// one tracking lag later. A training export opts in by writing `mouth = "policy"` into the ONNX
+/// metadata ([`MouthOwner::METADATA_KEY`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouthOwner {
+    /// The loop writes the servo; a mouth-family network's action 9 is discarded.
+    #[default]
+    Robot,
+    /// The network's action 9 is the servo target. Only a mouth-family network can claim it.
+    Policy,
+}
+
+impl MouthOwner {
+    /// The ONNX metadata key a training export declares the owner under.
+    pub const METADATA_KEY: &'static str = "mouth";
+
+    /// The owner a metadata value names. Empty — `ort`'s answer for a missing key — is the
+    /// default; an unrecognised value is `None`, for the loader to refuse rather than guess.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" | "robot" => Some(MouthOwner::Robot),
+            "policy" => Some(MouthOwner::Policy),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MouthOwner::Robot => "robot",
+            MouthOwner::Policy => "policy",
+        }
     }
 }
 
@@ -463,11 +504,12 @@ fn layout<const J: usize, const T: usize>(
 }
 
 /// One policy output, raw — before action scaling — and tagged with the family that produced
-/// it, so whoever applies it knows whether the mouth is in it.
+/// it and who owns the mouth, so whoever applies it knows whether the mouth output is to be used.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Action {
     data: [f32; MOUTH_ACTION_LEN],
     family: Family,
+    mouth: MouthOwner,
 }
 
 /// A legacy network's 14 outputs.
@@ -478,21 +520,33 @@ impl From<[f32; ACTION_LEN]> for Action {
         Self {
             data,
             family: Family::Legacy,
+            mouth: MouthOwner::Robot,
         }
     }
 }
 
-/// A mouth-family network's 15 outputs.
+/// A mouth-family network's 15 outputs, the mouth's left to the robot — see
+/// [`Action::with_mouth_owner`] for a network that declares it.
 impl From<[f32; MOUTH_ACTION_LEN]> for Action {
     fn from(data: [f32; MOUTH_ACTION_LEN]) -> Self {
         Self {
             data,
             family: Family::Mouth,
+            mouth: MouthOwner::Robot,
         }
     }
 }
 
 impl Action {
+    /// The same outputs with the mouth's owner as the network declared it. A legacy action has
+    /// no mouth output, so it stays the robot's whatever is asked.
+    pub fn with_mouth_owner(mut self, owner: MouthOwner) -> Self {
+        if self.family.has_mouth() {
+            self.mouth = owner;
+        }
+        self
+    }
+
     /// The outputs in the network's own order, exactly as many as it has.
     pub fn as_slice(&self) -> &[f32] {
         &self.data[..self.family.action_len()]
@@ -502,11 +556,12 @@ impl Action {
         self.family
     }
 
-    /// The outputs in joint order, 15 wide, and whether the mouth's slot is one of them.
+    /// The outputs in joint order, 15 wide, and whether the mouth's slot is to reach the servo.
     ///
-    /// The mouth family maps one to one. A legacy action skips the mouth — every joint after
-    /// index 9 moves up one, through the same mapping its observation reads through — and
-    /// reports the mouth as not driven: its slot is 0.0 and must not reach the servo.
+    /// The mouth family maps one to one, and drives the mouth only when the network declared it
+    /// ([`MouthOwner::Policy`]); otherwise its action 9 is there but not the servo's. A legacy
+    /// action skips the mouth — every joint after index 9 moves up one, through the same mapping
+    /// its observation reads through — and reports the mouth as not driven: its slot is 0.0.
     pub fn joints(&self) -> ([f32; NUM_JOINTS], bool) {
         match self.family {
             Family::Legacy => {
@@ -517,7 +572,7 @@ impl Action {
                     false,
                 )
             }
-            Family::Mouth => (self.data, true),
+            Family::Mouth => (self.data, self.mouth == MouthOwner::Policy),
         }
     }
 }
@@ -599,8 +654,23 @@ mod tests {
         for (obs, actions) in [(65, 14), (61, 15), (51, 14), (61, 13), (66, 15), (0, 0)] {
             assert_eq!(Family::from_shape(obs, actions), None, "{obs} -> {actions}");
         }
-        assert!(Family::Mouth.drives_mouth());
-        assert!(!Family::Legacy.drives_mouth());
+        assert!(Family::Mouth.has_mouth());
+        assert!(!Family::Legacy.has_mouth());
+    }
+
+    /// The metadata value names the owner; nothing named is the robot, and a value this daemon
+    /// does not know is no answer at all — the loader refuses it rather than guess.
+    #[test]
+    fn the_mouth_owner_is_read_off_its_metadata_value() {
+        assert_eq!(MouthOwner::parse(""), Some(MouthOwner::Robot));
+        assert_eq!(MouthOwner::parse("robot"), Some(MouthOwner::Robot));
+        assert_eq!(MouthOwner::parse("policy"), Some(MouthOwner::Policy));
+        assert_eq!(MouthOwner::parse("Policy"), None);
+        assert_eq!(MouthOwner::parse("daemon"), None);
+        assert_eq!(MouthOwner::default(), MouthOwner::Robot);
+        for owner in [MouthOwner::Robot, MouthOwner::Policy] {
+            assert_eq!(MouthOwner::parse(owner.as_str()), Some(owner));
+        }
     }
 
     /// Each block must land at the offset the policy expects. This pins all six boundaries
@@ -828,17 +898,27 @@ mod tests {
         assert_eq!(scattered[NUM_JOINTS - 1], ACTION_LEN as f64);
     }
 
-    /// An action knows its family: 15 outputs map one to one with the mouth driven, 14 skip
-    /// the mouth and say it is not driven, so nothing applies a 0.0 to the servo.
+    /// An action knows its family: 15 outputs map one to one, and drive the mouth only when the
+    /// network declared it; 14 skip the mouth and say it is not driven, so nothing applies a 0.0
+    /// to the servo — and a legacy action cannot be made to claim it.
     #[test]
     fn an_action_maps_to_joints_by_its_family() {
         let mouth: [f32; MOUTH_ACTION_LEN] = std::array::from_fn(|i| i as f32 + 1.0);
         let (joints, drives_mouth) = Action::from(mouth).joints();
-        assert!(drives_mouth);
+        assert!(!drives_mouth, "undeclared: the robot's");
         assert_eq!(joints, mouth);
         assert_eq!(Action::from(mouth).as_slice().len(), 15);
+        let (joints, drives_mouth) = Action::from(mouth)
+            .with_mouth_owner(MouthOwner::Policy)
+            .joints();
+        assert!(drives_mouth, "declared: the network's");
+        assert_eq!(joints, mouth);
 
         let legacy: [f32; ACTION_LEN] = std::array::from_fn(|i| i as f32 + 1.0);
+        let (_, drives_mouth) = Action::from(legacy)
+            .with_mouth_owner(MouthOwner::Policy)
+            .joints();
+        assert!(!drives_mouth, "no output to drive it with");
         let (joints, drives_mouth) = Action::from(legacy).joints();
         assert!(!drives_mouth);
         assert_eq!(joints[MOUTH_INDEX], 0.0);

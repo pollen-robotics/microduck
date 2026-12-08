@@ -720,14 +720,23 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
 /// `mediad`, and `peak_yuv` is now the halo's colour.
 ///
-/// # v73 — what moved in the picture
+/// # v73 — the owner's say over automatic OS updates
+///
+/// [`method::OS_SET`]: whether the robot installs the OS updates Pollen's fleet server sends it,
+/// and which early ring of those rollouts it joins ([`OsSetParams`]). [`OsStatus::auto_updates`]
+/// and [`OsStatus::ring`] read them back. New route: an `updaterd` predating it answers
+/// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
+/// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
+/// as "this robot has no switch", not as off.
+///
+/// # v74 — what moved in the picture
 ///
 /// [`method::MEDIA_MOTION`]: a local subscription like [`method::MEDIA_DETECT`], for change rather
 /// than things — one [`MotionSeen`] per look, each region carrying the camera ray of its centre.
 /// Its client is `autod`'s attention, which turns the head to whatever moved. An older `mediad`
 /// refuses the method, and `autod` says once that the duck will not notice motion until the
 /// robot is updated; everything else it does is unchanged.
-pub const API_VERSION: u32 = 73;
+pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -949,7 +958,7 @@ pub mod method {
     /// Look for what moved between one look and the next, on `mediad`'s local socket: answered
     /// with `null`, then one [`MEDIA_MOVED`] per look until the connection closes. Local-only and
     /// not a `Call`; its client is `autod`'s attention. Params are [`super::MotionDetectParams`].
-    /// (v73)
+    /// (v74)
     pub const MEDIA_MOTION: &str = "media.motion";
     /// `mediad` → subscriber: one look's answer, [`super::MotionSeen`], sent whether or not
     /// anything moved.
@@ -1300,6 +1309,14 @@ pub mod method {
     pub const OS_APPLY: &str = "os.apply";
     /// Reboot into the other slot as it is, with no download: the way back from an OS update.
     pub const OS_SWITCH: &str = "os.switch";
+    /// The owner's switch for automatic OS updates, and the early ring of rollouts the robot
+    /// joins. Answers with the [`crate::OsStatus`] that reads them back.
+    ///
+    /// Automatic updates come from Pollen's fleet server: installed in the background, started
+    /// at the next boot. Off is for a demo that must not change over several boots, or an owner
+    /// who updates by hand only ([`OS_APPLY`] still works); turning it off also puts back an
+    /// update already waiting for the next boot. Both take effect at the robot's next check.
+    pub const OS_SET: &str = "os.set";
 
     // ── telemetry.* ──────────────────────────────────────────────────────────
     //
@@ -1651,6 +1668,8 @@ pub enum Call {
     OsApply(OsApplyParams),
     /// Reboot into the other slot; see [`method::OS_SWITCH`].
     OsSwitch(OsSwitchParams),
+    /// Automatic updates on or off, and the early ring; see [`method::OS_SET`].
+    OsSet(OsSetParams),
 
     // ── telemetry.* ──────────────────────────────────────────────────────────
     /// Whether usage data is shared; see [`method::TELEMETRY_STATUS`].
@@ -1848,6 +1867,7 @@ impl Call {
             Call::OsCheck => method::OS_CHECK,
             Call::OsApply(_) => method::OS_APPLY,
             Call::OsSwitch(_) => method::OS_SWITCH,
+            Call::OsSet(_) => method::OS_SET,
             Call::TelemetryStatus => method::TELEMETRY_STATUS,
             Call::TelemetrySet(_) => method::TELEMETRY_SET,
             Call::RobotSubscribe(_) => method::ROBOT_SUBSCRIBE,
@@ -1924,6 +1944,9 @@ impl Call {
                 // and `os.check` are reads and stay ungated, like `update.check`.
                 | Call::OsApply(_)
                 | Call::OsSwitch(_)
+                // Whether the OS updates itself, which is `update.pin`'s kind of decision: it
+                // settles what software the robot runs for every boot after it.
+                | Call::OsSet(_)
                 // Signing the robot in binds it to a Hugging Face account, and signing it out
                 // takes it away again. That is the most consequential pair here by one measure
                 // nothing else in this list shares: it decides who can reach the robot *from
@@ -2015,6 +2038,9 @@ impl Call {
             // worth of waiting, so a refusal the script makes at once comes back as an error
             // rather than as a phase. Long enough to want its own lane, and they change the robot.
             Call::OsApply(_) | Call::OsSwitch(_) => (Updater, Operation),
+            // Writes a file or two, puts back at most one waiting update (`rauc status
+            // mark-active`), then reads the status.
+            Call::OsSet(_) => (Updater, Prompt),
             // A small file and a flag; the sending happens in a task `updaterd` owns.
             Call::TelemetryStatus | Call::TelemetrySet(_) => (Updater, Prompt),
             // Owns its connection until the peer goes away and never reads another request.
@@ -2190,6 +2216,7 @@ impl Call {
             Call::VetbookShare(p) => encode(p),
             Call::OsApply(p) => encode(p),
             Call::OsSwitch(p) => encode(p),
+            Call::OsSet(p) => encode(p),
             Call::TelemetrySet(p) => encode(p),
             Call::RobotSound(p) => encode(p),
             Call::RobotFlashlight(p) => encode(p),
@@ -2367,6 +2394,7 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::OsSwitch(decode(params.or(Some(&empty)))?)
             }
+            method::OS_SET => Call::OsSet(decode(params)?),
             method::TELEMETRY_STATUS => Call::TelemetryStatus,
             method::TELEMETRY_SET => Call::TelemetrySet(decode(params)?),
             method::ROBOT_SUBSCRIBE => Call::RobotSubscribe(decode(params)?),
@@ -2573,6 +2601,10 @@ pub mod test_support {
             }),
             Call::OsSwitch(OsSwitchParams {
                 interrupt_sessions: true,
+            }),
+            Call::OsSet(OsSetParams {
+                auto_updates: Some(false),
+                ring: Some(OsRing::BetaTester),
             }),
             Call::TelemetryStatus,
             Call::TelemetrySet(TelemetrySetParams { enabled: false }),
@@ -3745,7 +3777,7 @@ pub struct ObjectsSeen {
     pub took_ms: f64,
 }
 
-/// [`method::MEDIA_MOTION`]'s params. (v73)
+/// [`method::MEDIA_MOTION`]'s params. (v74)
 ///
 /// The picture is judged on a coarse grid, about 80 cells across whatever the resolution, each
 /// cell its mean brightness, compared with the cells around the same place one look earlier —
@@ -3781,7 +3813,7 @@ impl Default for MotionDetectParams {
     }
 }
 
-/// One region that changed, in [`MotionSeen`]. (v73)
+/// One region that changed, in [`MotionSeen`]. (v74)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Moved {
@@ -3793,7 +3825,7 @@ pub struct Moved {
     pub cells: u32,
 }
 
-/// One look's answer, the params of [`method::MEDIA_MOVED`]. (v73)
+/// One look's answer, the params of [`method::MEDIA_MOVED`]. (v74)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MotionSeen {
@@ -4349,6 +4381,41 @@ pub struct OsSwitchParams {
     pub interrupt_sessions: bool,
 }
 
+/// Parameters of [`Call::OsSet`]. Each is optional; what is absent stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsSetParams {
+    /// Whether the robot installs the OS updates Pollen's fleet server sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring of the fleet's rollouts this robot joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
+}
+
+/// An early ring of the fleet's OS rollouts: its robots get a release before everyone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OsRing {
+    /// No early ring: updates arrive with everyone's.
+    None,
+    /// Volunteers, second.
+    BetaTester,
+    /// Pollen's own robots, first.
+    AlphaTester,
+}
+
+impl OsRing {
+    /// The name on the wire, which is also what `microduck-osupdate rings` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OsRing::None => "none",
+            OsRing::BetaTester => "beta-tester",
+            OsRing::AlphaTester => "alpha-tester",
+        }
+    }
+}
+
 /// Parameters of [`Call::TelemetrySet`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4399,6 +4466,14 @@ pub struct OsStatus {
     /// How the last update ended, written on the boot after it: `updated to …`, `switched to …`,
     /// or `rolled back: … did not come up`.
     pub last_result: Option<String>,
+    /// Whether the robot installs the fleet server's updates by itself; see [`Call::OsSet`].
+    /// Absent from an image that predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring the robot joined, [`OsRing::None`] for none. Absent from an image that
+    /// predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
 }
 
 /// A build the channel offers.
@@ -5702,13 +5777,10 @@ pub struct PoseState {
 pub struct FramesState {
     pub camera: PoseState,
     pub tof: PoseState,
-    /// The head IMU in the trunk frame. The `head_imu.stream` samples are in the IMU's own
-    /// tilted axes; this pose (sensor→trunk, from the same head FK) is how a consumer rotates
-    /// them into the trunk/camera frame. Absent from a daemon predating it. (v24)
-    ///
-    /// **The mount is the `zero3` HAT's BMI088.** The kinematic model has no `beta` face board
-    /// yet, so on a `beta` this pose does not describe its LSM6DSV16X until the model gains that
-    /// mount.
+    /// The head IMU in the trunk frame: the face board's LSM6DSV16X, from the same head FK.
+    /// Rotating a `head_imu.stream` vector by it puts the sample in the trunk frame. Its axes are
+    /// the head's — x forward, y left, z up with the head level — the axes `robotd` gives the
+    /// samples in, and parallel to the camera's site. Absent from a daemon predating it. (v24)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_imu: Option<PoseState>,
 }
@@ -6972,10 +7044,9 @@ pub struct HeadImuStreamResult {
 ///
 /// Which chip and which daemon is the board's: on `zero3` the BMI088 on the HAT, read by `tofd`
 /// (it owns that I²C bus) with a Madgwick fusion; on `beta` the face board's LSM6DSV16X, read by
-/// `robotd`, its quaternion fused on the chip (SFLP game vector). All values are in the IMU's own
-/// axes, which are tilted relative to the head/camera — the mount is not axis-aligned. To place a
-/// sample in the trunk/camera frame, rotate it by [`FramesState::head_imu`] (the sensor→trunk
-/// pose the kinematics compute for this tick). This is the head IMU, distinct from the body IMU
+/// `robotd`, its quaternion fused on the chip (SFLP game vector). On `beta` the values are in the
+/// head's axes (x forward, y left, z up with the head level; `robotd` applies the chip's mount);
+/// to place a sample in the trunk frame, rotate it by [`FramesState::head_imu`]. This is the head IMU, distinct from the body IMU
 /// that [`RobotState::imu`] carries on the motor bus. Units: rad/s, m/s², unitless quaternion.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -8029,7 +8100,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            91,
+            92,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -8257,6 +8328,8 @@ mod tests {
                 // list, like `update.check`.
                 method::OS_APPLY,
                 method::OS_SWITCH,
+                // Whether the OS updates itself from now on, `update.pin`'s kind of decision.
+                method::OS_SET,
                 method::NET_CONNECT,
                 method::NET_FORGET,
                 method::SYSTEM_SET_NAME,
