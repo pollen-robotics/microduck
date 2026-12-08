@@ -1004,6 +1004,7 @@ impl Server {
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
+            | Call::RobotChoralePieces
             | Call::ChoraleSubscribe
             | Call::ChoraleBeaconSet(_)
             | Call::ChoraleHeard(_)

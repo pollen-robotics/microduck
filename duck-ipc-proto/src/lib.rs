@@ -738,6 +738,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// (`sounds::chorale::library`), so **the chorale beacon itself is unchanged** — a duck on v73
 /// hears a v74 duck singing a downloaded piece as a piece it does not know, and keeps listening,
 /// which is what it always did with one.
+///
+/// [`method::ROBOT_CHORALE_PIECES`], on `robotd`: every piece this robot can sing, built in and
+/// downloaded, with the id `--piece` takes. An older `robotd` answers METHOD_NOT_FOUND.
 pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
@@ -1168,6 +1171,10 @@ pub mod method {
     /// false by default: a chorale moves the mouth and the head, and a robot that began animating
     /// because another robot walked into the room would be doing unrequested motion.
     pub const ROBOT_CHORALE: &str = "robot.chorale";
+    /// Every piece this robot can sing — built in, then downloaded (`chorale.download`) — with
+    /// the id [`super::ChoraleParams::piece`] takes. No params; answer
+    /// [`super::ChoralePieces`]. Re-reads the library first, so a download a moment ago is in it.
+    pub const ROBOT_CHORALE_PIECES: &str = "robot.chorale_pieces";
     /// Sit down gracefully, then power the machine off. The prototype's Select long-press.
     pub const ROBOT_SHUTDOWN: &str = "robot.shutdown";
     /// Which drive mode this `robotd` is in: `walk` or `roller`.
@@ -1606,6 +1613,8 @@ pub enum Call {
     /// Start or stop looking for other ducks to sing with. Discrete; the answer is
     /// [`ChoraleResult`].
     RobotChorale(ChoraleParams),
+    /// What it can sing; see [`method::ROBOT_CHORALE_PIECES`].
+    RobotChoralePieces,
     /// `btd` subscribing to what it should advertise. Answered, then a stream of
     /// [`method::CHORALE_BEACON`] notifications.
     ChoraleSubscribe,
@@ -1849,6 +1858,7 @@ impl Call {
             Call::RobotSoccer(_) => method::ROBOT_SOCCER,
             Call::RobotAutonomous(_) => method::ROBOT_AUTONOMOUS,
             Call::RobotChorale(_) => method::ROBOT_CHORALE,
+            Call::RobotChoralePieces => method::ROBOT_CHORALE_PIECES,
             Call::ChoraleSubscribe => method::CHORALE_SUBSCRIBE,
             Call::ChoraleBeaconSet(_) => method::CHORALE_BEACON,
             Call::ChoraleHeard(_) => method::CHORALE_HEARD,
@@ -2096,6 +2106,7 @@ impl Call {
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
+            | Call::RobotChoralePieces
             | Call::RobotSetMode(_)
             | Call::RobotLoadPolicy(_)
             | Call::RobotReloadPolicies
@@ -2277,6 +2288,7 @@ impl Call {
             | Call::RobotModel
             | Call::RobotVetbook
             | Call::RobotVolume
+            | Call::RobotChoralePieces
             | Call::RobotReloadPolicies
             | Call::PolicyCheck
             | Call::AccountStatus
@@ -2362,6 +2374,7 @@ impl Call {
             method::ROBOT_SOCCER => Call::RobotSoccer(decode(params)?),
             method::ROBOT_AUTONOMOUS => Call::RobotAutonomous(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
+            method::ROBOT_CHORALE_PIECES => Call::RobotChoralePieces,
             method::CHORALE_SUBSCRIBE => Call::ChoraleSubscribe,
             method::CHORALE_BEACON => Call::ChoraleBeaconSet(decode(params)?),
             method::CHORALE_HEARD => Call::ChoraleHeard(decode(params)?),
@@ -2583,6 +2596,7 @@ pub mod test_support {
                 text: "reglued the beak".into(),
             }),
             Call::RobotVolume,
+            Call::RobotChoralePieces,
             Call::RobotSetVolume(VolumeParams { volume: 40 }),
             Call::RobotVetbookTally(vetbook::VetbookTallyParams {
                 tallies: [(vetbook::key::PHOTOS.to_owned(), 1.0)].into(),
@@ -7085,6 +7099,30 @@ pub struct ChoraleParams {
     pub piece: Option<u8>,
 }
 
+/// Answer to [`Call::RobotChoralePieces`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoralePieces {
+    /// Built in first, then downloaded; each by id.
+    pub pieces: Vec<ChoraleListed>,
+}
+
+/// One piece in [`ChoralePieces`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoraleListed {
+    /// What [`ChoraleParams::piece`] takes. 128 and up for a downloaded piece, the same on every
+    /// duck holding the same file.
+    pub piece: u8,
+    pub name: String,
+    /// Whether it came from `chorale.download` rather than the build.
+    pub downloaded: bool,
+    /// The parts it has, low to high.
+    pub parts: Vec<String>,
+    pub bpm: f64,
+    pub duration_s: f64,
+}
+
 /// Answer to [`Call::RobotChorale`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -8102,7 +8140,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            94,
+            95,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }

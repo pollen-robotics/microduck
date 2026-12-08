@@ -314,7 +314,7 @@ fn permits(call: &proto::Call) -> bool {
         // animation that follows was asked for by none of the people in the room.
         RobotChorale(_) => false,
         // Its pieces too: stocking a chorale nobody on this transport can start is no use.
-        ChoraleDownload(_) | ChoraleRemove(_) => false,
+        ChoraleDownload(_) | ChoraleRemove(_) | RobotChoralePieces => false,
         // The games: laser chase, soccer, the duck on its own. They walk the robot, and that was
         // the reason to refuse them — "the radio is not a control transport". But none of them is
         // a stream from the phone: each is one switch, and what walks the robot afterwards is the

@@ -992,13 +992,15 @@ The conductor picks the piece per performance, and after the last note and a bre
 straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
-refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
-not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
-fallback — note it must be on **robotd**, not on the `robotctl` command line.
+refused with the robot's catalogue, and `robotctl chorale list` prints it. Built-in ids:
+1 wistful, 2 duck-strut, 3 outer-wilds (test asset, not for release). `DUCK_CHORALE_PIECE=<id>`
+in `robotd`'s environment is the standing fallback — note it must be on **robotd**, not on the
+`robotctl` command line.
 
 #### Pieces from the Hub
 
 ```
+robotctl chorale list                              # every piece, with the id --piece takes
 robotctl chorale download <org>/<name>             # the dataset's one .mid
 robotctl chorale download <org>/<name>@v2:song.mid # a revision, and a file when there are several
 robotctl chorale remove <id>
@@ -1012,13 +1014,21 @@ file that will not sing is refused with the first note that is out of range, and
 
 ```
 piece 162 — ducks--strut from ducks/strut@main (strut.mid)
-  bass · tenor · alto · soprano, 126 bpm, 52 s
+  bass · tenor · alto · soprano, 126 bpm, 57 s
   every duck that should sing it needs it too; then `robotctl chorale --piece 162`
 ```
 
 **The id is the file.** A downloaded piece's id is 128 or more, from a hash of the file's bytes, so
-every duck that downloaded the same file has the same id with nothing to coordinate — download it on
-each duck, then pin it on the one that should conduct (or on all of them):
+every duck that downloaded the same file has the same id with nothing to coordinate. `robotctl
+chorale list` shows it whenever you need it again:
+
+```
+  1  wistful       built in     58 bpm   59 s  SATB
+  2  duck-strut    built in    126 bpm   57 s  SATB
+162  ducks--strut  downloaded  126 bpm   57 s  SATB
+```
+
+Download it on each duck, then pin it on the one that should conduct (or on all of them):
 
 ```
 robotctl chorale --piece 162

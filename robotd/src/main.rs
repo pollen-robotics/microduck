@@ -6440,6 +6440,15 @@ fn dispatch(
             state.vetbook.tally(p);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
+        // Not gated on `[chorale] accept`: what a robot *could* sing is worth knowing before
+        // deciding to let it.
+        proto::Call::RobotChoralePieces => proto::Response::ok(
+            Some(id),
+            &proto::ChoralePieces {
+                pieces: chorale::pieces(),
+            },
+        ),
+
         proto::Call::RobotVolume => match volume_now(&state.config_path) {
             Ok(result) => proto::Response::ok(Some(id), &result),
             Err(e) => {

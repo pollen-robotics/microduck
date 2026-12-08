@@ -295,6 +295,37 @@ fn catalogue_with(library: &Library) -> String {
         .join(", ")
 }
 
+/// Every piece this robot can sing, for `robot.chorale_pieces`: built in, then downloaded. Reads
+/// the directory first, so a download a moment ago is listed.
+pub fn pieces() -> Vec<proto::ChoraleListed> {
+    with_library(|l| {
+        l.refresh(Instant::now(), true);
+        listed_with(l)
+    })
+}
+
+fn listed_with(library: &Library) -> Vec<proto::ChoraleListed> {
+    let listed = |piece: u8, name: &str, downloaded: bool, score: &Score| proto::ChoraleListed {
+        piece,
+        name: name.to_owned(),
+        downloaded,
+        parts: library::part_names(score),
+        bpm: score.bpm,
+        duration_s: score.duration_s(),
+    };
+    PIECES
+        .iter()
+        .filter_map(|id| built_in(*id).map(|score| listed(*id, &score.name, false, &score)))
+        .chain(
+            library
+                .entries
+                .iter()
+                .filter(|e| e.present)
+                .map(|e| listed(e.id, &e.name, true, &e.score)),
+        )
+        .collect()
+}
+
 /// The score for a piece id, or `None` for one this robot has never had.
 fn piece(id: u8) -> Option<Score> {
     built_in(id).or_else(|| {
@@ -1864,6 +1895,17 @@ mod tests {
             "an unsingable file is not offered: {listed}"
         );
         assert!(library.knows(id));
+
+        // And `robotctl chorale list` sees the same, with the id to pin and which half it is in.
+        let pieces = listed_with(&library);
+        assert_eq!(pieces[0].piece, PIECE_WISTFUL);
+        assert!(!pieces[0].downloaded);
+        let last = pieces.last().expect("pieces");
+        assert_eq!(
+            (last.piece, last.name.as_str(), last.downloaded),
+            (id, "ducks--strut", true)
+        );
+        assert_eq!(last.parts, ["bass", "tenor", "alto", "soprano"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
