@@ -104,6 +104,14 @@ if [ -f "$script" ]; then
         || echo "postinstall: the duck detector was not seeded; mediad will say so if asked for it" >&2
 fi
 
+# Navette's floor model, the same way, into /opt/robot/detector/floor: what `navd` drives on.
+# `mediad` runs it whenever `navd` subscribes, so a fresh robot needs nothing switched on.
+script=scripts/seed-floor.sh
+if [ -f "$script" ]; then
+    sh "$script" \
+        || echo "postinstall: the floor model was not seeded; mediad will say so if asked for it" >&2
+fi
+
 [ -d systemd ] || exit 0
 
 # Users and groups before units: a unit naming a `User=` that does not exist fails to start, and

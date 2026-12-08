@@ -389,6 +389,7 @@ cargo run -p xtask -- package \
     --include "scripts/setup-quiet-boot.sh=scripts/setup-quiet-boot.sh" \
     --include "scripts/seed-policies.sh=scripts/seed-policies.sh" \
     --include "scripts/seed-detector.sh=scripts/seed-detector.sh" \
+    --include "scripts/seed-floor.sh=scripts/seed-floor.sh" \
     --include "scripts/robot-rescue=scripts/robot-rescue" \
     --include "scripts/robot-boot-check=scripts/robot-boot-check" \
     --include "updater/systemd/robot-boot-check.service=systemd/robot-boot-check.service" \

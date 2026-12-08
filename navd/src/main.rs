@@ -92,11 +92,6 @@ async fn run(args: Args) -> Result<()> {
         map_moving = cfg.survey.map_moving,
         "Navette config"
     );
-    if !params.floor_seg.enabled {
-        // Not a refusal: `media.floorSubscribe` runs the model on demand. Said because the
-        // console's overlay will not show what navd sees.
-        tracing::info!("[floor_seg] enabled is off — the console shows no floor overlay");
-    }
     let _ = std::fs::create_dir_all(&args.runs);
     let session = session::Session::new(cfg, duck, args.runs.clone());
 

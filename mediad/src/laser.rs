@@ -550,9 +550,13 @@ pub struct Hub {
     #[cfg(any(target_os = "linux", feature = "gstreamer"))]
     pub catalog: std::sync::OnceLock<crate::detect::Catalog>,
     /// The floor model's looks ([`crate::floor`]): every console as `media.floor`, every
-    /// `media.floorSubscribe` as `media.floorSeen`. Unlike the others it runs whether or not
-    /// anybody listens, while `[floor_seg] enabled` is on — the overlay detectors' rule.
+    /// `media.floorSubscribe` as `media.floorSeen`. While `[floor_seg] enabled` is on it runs
+    /// whether or not anybody listens — the overlay detectors' rule; while it is off it runs only
+    /// while [`Hub::floor_subscribers`] is above zero, so `navd` needs no switch flipped.
     pub floor: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::FloorSeen>>,
+    /// How many `media.floorSubscribe` subscriptions are open — what wakes the floor model when
+    /// the overlay is off. Consoles are not counted: they read the looks, they do not ask for them.
+    pub floor_subscribers: std::sync::atomic::AtomicUsize,
     /// Whether the floor model is running: its rate, or why not. Set once by `main` at startup;
     /// what a `media.floorSubscribe` is answered from.
     pub floor_running: std::sync::OnceLock<std::result::Result<f64, String>>,
@@ -570,6 +574,7 @@ impl Default for Hub {
             catalog: std::sync::OnceLock::new(),
             floor: tokio::sync::broadcast::channel(4).0,
             floor_running: std::sync::OnceLock::new(),
+            floor_subscribers: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }

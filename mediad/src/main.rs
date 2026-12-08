@@ -591,8 +591,9 @@ fn main() -> ExitCode {
             })
             .collect();
 
-        // **The floor model**, from `[floor_seg]`: one thread for the daemon's life while it is
-        // enabled, its looks on `laser_hub.floor` — every console's `media.floor`, and every
+        // **The floor model**, from `[floor_seg]`: one thread for the daemon's life whenever a set
+        // is installed — looking always while it is enabled, else only for a subscriber — its
+        // looks on `laser_hub.floor` — every console's `media.floor`, and every
         // `media.floorSubscribe` on the frame socket (`navd`). Never fatal, as the detectors are
         // not: a missing model is a warning and a reason a subscriber is told.
         mediad::floor::start(

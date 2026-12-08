@@ -14,6 +14,11 @@ config is `navd/navette.toml` (built in, each number argued there) and `[nav]` i
 overrides it per duck (`deploy/robotd.toml` comments each key). The model and its cost on the NPU
 are [`../project/floor-seg-npu.md`](../project/floor-seg-npu.md)'s.
 
+**Nothing to switch on.** Every daemon update installs the floor model from
+`pollen-robotics/floor_seg` (`scripts/seed-floor.sh`, pinned in `Cargo.toml`), and `mediad` runs it
+whenever `navd` subscribes, `[floor_seg] enabled` or not — that key is the console's always-on
+overlay only. A fresh robot on a build with `navd` can be put in `watch` from the console.
+
 **A second navigation stack, not a replacement.** `mapd` maps from the ToF where the duck stops
 ([`mapping-design.md`](mapping-design.md)); `autod` is the duck on its own
 ([`autonomous.md`](autonomous.md)). `navd` shares neither's map nor brain: the two approaches are

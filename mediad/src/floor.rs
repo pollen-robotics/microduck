@@ -1,10 +1,14 @@
 //! Navette's floor segmentation on the camera: which pixels of the picture are floor the duck can
 //! walk on.
 //!
-//! One model, one thread, for the life of the daemon while `[floor_seg] enabled` is on — the overlay
-//! detectors' rule ([`crate::detect::spawn_first`]), and for their reasons: a look is 38 ms of NPU
+//! One model, one thread, for the life of the daemon whenever a floor model is installed. It *looks*
+//! all the time while `[floor_seg] enabled` is on — the overlay detectors' rule
+//! ([`crate::detect::spawn_first`]) — and otherwise only while a `media.floorSubscribe` is open, so
+//! `navd` works on a robot nobody configured; it idles, model loaded, the rest of the time. A look
+//! is 38 ms of NPU
 //! (fp16 `.rknn`) or ~87 ms of CPU (`.onnx`), blocking work that has no business on the runtime
-//! serving WebRTC, and paced at `[floor_seg] hz` because a board run flat out throttles. Each look
+//! serving WebRTC, paced at `[floor_seg] hz` because a board run flat out throttles. The set is
+//! fetched at install by `scripts/seed-floor.sh`. Each look
 //! is published once, on [`crate::laser::Hub::floor`], and read two ways:
 //!
 //! - **every console** gets it as `media.floor` ([`overlay_notification`]), the mask runs-encoded
@@ -163,6 +167,26 @@ impl Pace {
     }
 }
 
+/// One open `media.floorSubscribe`, counted on [`Hub::floor_subscribers`] for as long as it lives —
+/// however the subscription ends, an error included.
+struct Subscribed<'a>(&'a Hub);
+
+impl<'a> Subscribed<'a> {
+    fn new(hub: &'a Hub) -> Self {
+        hub.floor_subscribers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(hub)
+    }
+}
+
+impl Drop for Subscribed<'_> {
+    fn drop(&mut self) {
+        self.0
+            .floor_subscribers
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 async fn respond<W: AsyncWrite + Unpin>(write: &mut W, response: proto::Response) -> Result<()> {
     let mut line = serde_json::to_vec(&response)?;
     line.push(b'\n');
@@ -174,8 +198,7 @@ async fn respond<W: AsyncWrite + Unpin>(write: &mut W, response: proto::Response
 /// The local subscription `media.floorSubscribe`: answer `null`, then one `media.floorSeen` per
 /// look — or per `1 / hz` — until the subscriber hangs up.
 ///
-/// Refused with the reason when the model is not running (`[floor_seg]` off, or no model would
-/// load), so `navd` can say *why* it has no floor rather than waiting for looks that never come;
+/// Refused with the reason when the model is not running (none installed, or none would load), so `navd` can say *why* it has no floor rather than waiting for looks that never come;
 /// and refused for an `hz` that is not a positive number. A subscriber asking more than the model
 /// makes gets the model's rate, logged.
 ///
@@ -244,6 +267,7 @@ where
         );
     }
     let mut looks = hub.floor.subscribe();
+    let _counted = Subscribed::new(hub);
     respond(&mut write, proto::Response::ok(id, &())).await?;
     tracing::info!(hz, "floor: subscribed");
 
@@ -273,7 +297,8 @@ where
     }
 }
 
-/// Start the floor model when `[floor_seg]` asks for it, and say on the hub whether it runs.
+/// Start the floor model whenever one is installed, and say on the hub whether it runs. It looks
+/// continuously while `[floor_seg] enabled` is on, and otherwise only for a subscriber.
 ///
 /// Never fails: a model that was asked for and will not load is a warning, and the rest of
 /// `mediad` carries on without it — the detectors' rule. `turn` is the sampler's: none when the
@@ -285,12 +310,25 @@ pub fn start(
     hub: std::sync::Arc<Hub>,
     turn: Turn,
 ) {
-    let models = params.models();
+    // Every candidate that is there: an absent file is not a model that refused to load, and a
+    // robot without the set says so once, at info, rather than warning on every start.
+    let models: Vec<_> = params
+        .models_for()
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
     if models.is_empty() {
-        tracing::info!("floor segmentation off ([floor_seg] enabled = false, or no model)");
-        let _ = hub
-            .floor_running
-            .set(Err("[floor_seg] enabled = false on this robot".to_owned()));
+        let why = if params.model.is_some() {
+            "[floor_seg] model names no model that is there".to_owned()
+        } else {
+            format!(
+                "no floor model is installed in {} (the next daemon update fetches it, \
+                 scripts/seed-floor.sh)",
+                robotd_params::FloorSegParams::dir().display()
+            )
+        };
+        tracing::info!(why = %why, "floor segmentation off");
+        let _ = hub.floor_running.set(Err(why));
         return;
     }
     let hz = params.hz().max(0.1);
@@ -304,6 +342,7 @@ pub fn start(
                     hub: std::sync::Arc::clone(&hub),
                     turn,
                     hz,
+                    always: params.enabled,
                     floor_threshold: params.floor_threshold(),
                     under_threshold: params.under_threshold(),
                 };
@@ -429,6 +468,8 @@ mod runtime {
         pub hub: Arc<Hub>,
         pub turn: Turn,
         pub hz: f64,
+        /// `[floor_seg] enabled`: look whether or not anybody subscribed, for the overlay.
+        pub always: bool,
         pub floor_threshold: f32,
         pub under_threshold: f32,
     }
@@ -452,7 +493,11 @@ mod runtime {
             // Since the last report, as the detectors count.
             let (mut ticks, mut looks, mut starved) = (0u64, 0u64, 0u64);
             let (mut took_ms, mut walkable) = (0.0f64, 0.0f32);
-            tracing::info!(hz = self.hz, "floor segmentation running");
+            tracing::info!(
+                hz = self.hz,
+                always = self.always,
+                "floor segmentation ready (always: for the overlay; else for a subscriber)"
+            );
 
             loop {
                 let now = Instant::now();
@@ -462,6 +507,18 @@ mod runtime {
                 // From the deadline, so a slow look eats its own slot — but never queued behind a
                 // stall: a camera that went quiet for a second does not owe five looks.
                 next = (next + period).max(Instant::now());
+
+                // Off for the overlay and nobody subscribed: idle at the model's period, the NPU
+                // left alone, until `navd` asks.
+                if !self.always
+                    && self
+                        .hub
+                        .floor_subscribers
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == 0
+                {
+                    continue;
+                }
 
                 ticks += 1;
                 if ticks >= REPORT_LOOKS {
@@ -732,6 +789,12 @@ mod tests {
         let answer = line(&mut client).await;
         assert_eq!(answer["id"], 1);
         assert!(answer["result"].is_null() && answer.get("error").is_none());
+        // Counted while open: what wakes a model whose overlay is off.
+        assert_eq!(
+            hub.floor_subscribers
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         // 200 ms apart at 5 Hz; a 2.5 Hz subscriber gets the first and the third.
         for t in [1_000_000_000u64, 1_200_000_000, 1_400_000_000] {
@@ -751,6 +814,11 @@ mod tests {
             .expect("hanging up ends the subscription")
             .unwrap()
             .unwrap();
+        assert_eq!(
+            hub.floor_subscribers
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 
     /// A model that is not running is a refusal that says why — not an answer followed by silence.
@@ -758,7 +826,7 @@ mod tests {
     async fn a_subscription_without_a_model_is_refused_with_the_reason() {
         let hub = Arc::new(Hub::default());
         hub.floor_running
-            .set(Err("[floor_seg] enabled = false on this robot".into()))
+            .set(Err("no floor model is installed".into()))
             .unwrap();
         let (mut client, task) = subscribe(
             hub,
@@ -771,7 +839,7 @@ mod tests {
             answer["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("enabled = false")
+                .contains("no floor model is installed")
         );
         task.await.unwrap().unwrap();
     }

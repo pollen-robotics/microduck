@@ -10,7 +10,8 @@ runtime and `setup-npu.sh` are [`npu-bringup.md`](npu-bringup.md)'s; this page i
 [`pollen-robotics/floor_seg`](https://huggingface.co/pollen-robotics/floor_seg) (`floor.onnx`, the
 development model `v10c_crossdoor`, Navette's current choice; the same bytes as in
 `SteveNguyen/reachy-mini-floor-seg-dev`). The fp16 build for a DVT is published beside it as
-`floor_rk3566_fp16.rknn`, and is what `[floor_seg]` expects as `floor_seg.rknn`:
+`floor_rk3566_fp16.rknn`, and is what `[floor_seg]` expects as `floor_seg.rknn` — every daemon
+update installs both from a pinned commit (`scripts/seed-floor.sh`):
 LR-ASPP on MobileNetV3-Small, ~1 M parameters, 4.3 MB ONNX. 320×192 RGB in, ImageNet
 normalisation; three logit planes out. Planes 0-1 are not-floor / floor (softmax over the two),
 plane 2 is "under" — floor with something low above it (sigmoid). Drivable = floor > 0.7 and

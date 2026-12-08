@@ -67,6 +67,12 @@ version = "v10"
 repo    = "pollen-robotics/microduck-duck-detector"
 version = "v3"
 
+# Navette's floor model, the same way: `scripts/seed-floor.sh` installs it from this pin into
+# /opt/robot/detector/floor. The repo has no tags, so the pin is a commit.
+[workspace.metadata.floor_seg]
+repo    = "pollen-robotics/floor_seg"
+version = "f8f2695d214cb3a25e8c2729d4010a23a60f729a"
+
 # The prebuilt GStreamer plugins `mediad` needs, built in CI from pinned upstream sources at
 # https://github.com/pollen-robotics/microduck-gst-plugins — `mpph264enc` (hardware H.264 through
 # Rockchip MPP) and `webrtcsink`/`webrtcsrc`, neither of which exists in any Debian suite.

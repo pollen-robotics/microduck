@@ -1255,6 +1255,118 @@ mod tests {
         }
     }
 
+    /// **The floor model's pin is in two places too**: `seed-floor.sh` cannot read Cargo.toml.
+    #[test]
+    fn seed_floor_pins_the_same_model() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+        let meta = &manifest["workspace"]["metadata"]["floor_seg"];
+        let version = meta["version"].as_str().unwrap();
+        let repo = meta["repo"].as_str().unwrap();
+
+        let script = std::fs::read_to_string(root.join("scripts/seed-floor.sh")).unwrap();
+        for expected in [
+            format!("FLOOR_VERSION=\"${{FLOOR_VERSION:-{version}}}\""),
+            format!("FLOOR_REPO=\"${{FLOOR_REPO:-{repo}}}\""),
+        ] {
+            assert!(
+                script.contains(&expected),
+                "seed-floor.sh must carry the line {expected:?}"
+            );
+        }
+    }
+
+    /// Run `scripts/seed-floor.sh` against a throwaway tree, with the Hub faked by a directory.
+    /// What `current` points at, and its `.rknn`'s content.
+    fn seed_floor(
+        root: &std::path::Path,
+        version: &str,
+        hub: &std::path::Path,
+    ) -> (Option<String>, Option<String>) {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask/ has a parent");
+        let status = std::process::Command::new("sh")
+            .arg(repo_root.join("scripts/seed-floor.sh"))
+            .arg(root)
+            .env("FLOOR_VERSION", version)
+            .env("FLOOR_BASE_URL", format!("file://{}", hub.display()))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("sh");
+        assert!(status.success(), "the seeder must never fail an update");
+        let floor = root.join("floor");
+        let link = std::fs::read_link(floor.join("current"))
+            .ok()
+            .map(|p| p.display().to_string());
+        let content = std::fs::read_to_string(floor.join("current/floor_seg.rknn")).ok();
+        (link, content)
+    }
+
+    /// The Hub's names become the ones `mediad` looks for (`FloorSegParams::models_for`), and a
+    /// set already there — the seeder's or a hand copy — is never replaced.
+    #[test]
+    fn the_floor_model_is_fetched_renamed_and_then_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hub");
+        std::fs::create_dir_all(&hub).unwrap();
+        std::fs::write(hub.join("floor_rk3566_fp16.rknn"), "npu").unwrap();
+        std::fs::write(hub.join("floor.onnx"), "cpu").unwrap();
+        let root = tmp.path().join("detector");
+
+        let (link, content) = seed_floor(&root, "abcdef0123", &hub);
+        assert_eq!(link.as_deref(), Some("releases/seed-abcdef0"));
+        assert_eq!(content.as_deref(), Some("npu"));
+        let installed: Vec<_> = robotd_params::FloorSegParams::default()
+            .models_for()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_owned())
+            .collect();
+        for name in installed {
+            assert!(
+                root.join("floor/current").join(&name).exists(),
+                "{name:?} missing"
+            );
+        }
+        let source = std::fs::read_to_string(root.join("floor/current/.source")).unwrap();
+        assert!(
+            source.contains("repo=pollen-robotics/floor_seg"),
+            "{source}"
+        );
+
+        std::fs::write(hub.join("floor_rk3566_fp16.rknn"), "newer").unwrap();
+        let (link, content) = seed_floor(&root, "9999999999", &hub);
+        assert_eq!(link.as_deref(), Some("releases/seed-abcdef0"));
+        assert_eq!(
+            content.as_deref(),
+            Some("npu"),
+            "an installed set is never replaced"
+        );
+
+        // A hand copy into a plain directory, as the doc used to say: someone's, left alone.
+        let hand = tmp.path().join("hand");
+        std::fs::create_dir_all(hand.join("floor/current")).unwrap();
+        std::fs::write(hand.join("floor/current/floor_seg.rknn"), "mine").unwrap();
+        let (link, content) = seed_floor(&hand, "abcdef0123", &hub);
+        assert_eq!(link, None);
+        assert_eq!(content.as_deref(), Some("mine"));
+    }
+
+    /// Half a set is not installed: a board whose NPU is off would have a model that never loads.
+    #[test]
+    fn a_floor_revision_missing_a_file_is_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hub");
+        std::fs::create_dir_all(&hub).unwrap();
+        std::fs::write(hub.join("floor_rk3566_fp16.rknn"), "npu only").unwrap();
+        let root = tmp.path().join("detector");
+
+        let (link, _) = seed_floor(&root, "abcdef0123", &hub);
+        assert_eq!(link, None, "nothing partial goes live");
+        assert!(!root.join("floor/releases/.staging").exists());
+    }
+
     /// The duck's row in `robotd_params::DETECTORS` is the repo the seeder pins — `robotctl
     /// detector update` asks the row's repo only for a set with no record, but a board seeded from
     /// one repo and offered updates from another would be two detectors under one name.

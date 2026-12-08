@@ -713,9 +713,11 @@ mode = "walk"
 
 [floor_seg]
 # Navette's floor segmentation: which pixels of the camera are floor the duck can walk on, for the
-# console's overlay (toggle "floor") and for navd. Off by default. The set lives in
-# /opt/robot/detector/floor/current/ (floor_seg.rknn, fp16, on the NPU; floor_seg.onnx on the CPU),
-# not yet published on the Hub: copy it there by hand (docs/project/floor-seg-npu.md).
+# console's overlay (toggle "floor") and for navd. `enabled` is the always-on overlay only: navd
+# needs nothing here — mediad runs the model whenever navd subscribes, and the console shows its
+# looks then too. The set lives in /opt/robot/detector/floor/current/ (floor_seg.rknn, fp16, on
+# the NPU; floor_seg.onnx on the CPU), installed from pollen-robotics/floor_seg by every daemon
+# update (scripts/seed-floor.sh) and never replaced once there.
 # enabled = true
 # model = "/home/microduck/floor_seg.rknn"
 # hz = 10.0

@@ -1126,16 +1126,17 @@ impl DetectorParams {
 ///
 /// **Not a row of [`DETECTORS`]**: those are box detectors, and everything a row implies — the YOLO
 /// decode, the overlay's boxes, `media.detect` — would be wrong for a mask. It keeps their layout on
-/// disk all the same, `<DETECTOR_ROOT>/floor/current/`, so the set can be published and installed
-/// the way theirs are once it has a home on the Hub.
+/// disk all the same, `<DETECTOR_ROOT>/floor/current/`, installed from `pollen-robotics/floor_seg`
+/// by `scripts/seed-floor.sh` the way the duck's is by `seed-detector.sh`.
 ///
-/// Read by `mediad`, like the detectors' sections. `enabled` is the always-on overlay (and what
-/// `navd` reads from); the model is the floor model of Navette (`docs/project/floor-seg-npu.md`):
+/// Read by `mediad`, like the detectors' sections. `enabled` is the always-on overlay; `navd` needs
+/// it off or on alike, as `mediad` runs the model whenever a `media.floorSubscribe` is open. The model is the floor model of Navette (`docs/project/floor-seg-npu.md`):
 /// 320×192 RGB in, floor / not-floor / under logits out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FloorSegParams {
-    /// Off by default: ~38 ms of NPU in fp16 and ~11 ms of CPU per look.
+    /// The always-on overlay. Off by default: ~38 ms of NPU in fp16 and ~11 ms of CPU per look,
+    /// spent then only while `navd` (or another subscriber) asks.
     pub enabled: bool,
     /// The model, and therefore what runs it: `.rknn` on the NPU, `.onnx` on the CPU. Absent is the
     /// installed set, NPU first — see [`FloorSegParams::models_for`].
@@ -1176,14 +1177,6 @@ impl FloorSegParams {
         }
         let dir = Self::dir();
         vec![dir.join("floor_seg.rknn"), dir.join("floor_seg.onnx")]
-    }
-
-    /// The overlay's models: [`FloorSegParams::models_for`], or none while `enabled` is off.
-    pub fn models(&self) -> Vec<PathBuf> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        self.models_for()
     }
 
     pub fn hz(&self) -> f64 {
