@@ -166,6 +166,9 @@ pub struct Library {
 #[derive(Debug)]
 struct Entry {
     id: u8,
+    /// `library::piece_check` of the file: what a beacon must carry beside `id` for this to be
+    /// the piece it names.
+    check: u16,
     name: String,
     score: Score,
     /// Whether the file is still there. Absent entries are kept for [`piece`] only.
@@ -207,6 +210,7 @@ impl Library {
         for stored in found.pieces {
             match self.entries.iter_mut().find(|e| e.id == stored.id) {
                 Some(entry) => {
+                    entry.check = stored.check;
                     entry.name = stored.name;
                     entry.score = stored.score;
                     entry.present = true;
@@ -215,6 +219,7 @@ impl Library {
                     tracing::warn!(piece = stored.id, name = %stored.name, "chorale: a downloaded piece");
                     self.entries.push(Entry {
                         id: stored.id,
+                        check: stored.check,
                         name: stored.name,
                         score: stored.score,
                         present: true,
@@ -227,6 +232,12 @@ impl Library {
 
     fn knows(&self, id: u8) -> bool {
         self.entries.iter().any(|e| e.id == id && e.present)
+    }
+
+    /// The check of piece `id`, present or not — like [`Library::score`], so a piece removed
+    /// mid-performance keeps the identity it was joined under.
+    fn check(&self, id: u8) -> Option<u16> {
+        self.entries.iter().find(|e| e.id == id).map(|e| e.check)
     }
 
     fn score(&self, id: u8) -> Option<Score> {
@@ -278,6 +289,23 @@ pub fn refresh_library(force: bool) {
 /// beacon heard, every tick.
 pub fn known_piece(id: u8) -> bool {
     PIECES.contains(&id) || (library::is_downloaded(id) && with_library(|l| l.knows(id)))
+}
+
+/// The check a beacon for piece `id` carries: zero for a built-in piece, the file's
+/// `library::piece_check` for a downloaded one.
+fn piece_check(id: u8) -> u16 {
+    if library::is_downloaded(id) {
+        with_library(|l| l.check(id)).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Whether a beacon's piece is one this robot has — the id *and*, for a downloaded piece, the
+/// rest of its hash. A different file that happens to share the id is somebody else's song: this
+/// duck keeps listening rather than singing its own over the top.
+fn sings(piece: u8, check: u16) -> bool {
+    known_piece(piece) && piece_check(piece) == check
 }
 
 /// The catalogue, for the refusal that names what *is* on this robot: the built-in pieces, then
@@ -385,6 +413,8 @@ struct Performance {
     conductor: u16,
     round: u8,
     piece: u8,
+    /// The beacon's `piece_check`: part of which piece this is, for a downloaded one.
+    check: u16,
 }
 
 impl Performance {
@@ -394,6 +424,7 @@ impl Performance {
             conductor: beacon.conductor,
             round: beacon.round,
             piece: beacon.piece,
+            check: beacon.piece_check,
         })
     }
 }
@@ -682,14 +713,14 @@ impl Chorale {
             .peers
             .iter()
             .filter_map(|p| Performance::of(&p.beacon))
-            .filter(|perf| perf.conductor != self.id && known_piece(perf.piece))
+            .filter(|perf| perf.conductor != self.id && sings(perf.piece, perf.check))
             .map(|perf| perf.conductor)
             .min()?;
         let singers: Vec<&proto::ChoraleBeacon> = self
             .peers
             .iter()
             .map(|p| &p.beacon)
-            .filter(|b| b.singing() && b.conductor == conductor && known_piece(b.piece))
+            .filter(|b| b.singing() && b.conductor == conductor && sings(b.piece, b.piece_check))
             .collect();
         // Which of that conductor's rounds: its own word if it can be heard, otherwise the newest
         // any of its followers is relaying.
@@ -786,7 +817,7 @@ impl Chorale {
         let unknown_singing = self
             .peers
             .iter()
-            .any(|p| p.beacon.singing() && !known_piece(p.beacon.piece));
+            .any(|p| p.beacon.singing() && !sings(p.beacon.piece, p.beacon.piece_check));
         if !self.peers.is_empty()
             && !unknown_singing
             && now.saturating_duration_since(since) >= patience
@@ -942,6 +973,7 @@ impl Chorale {
             round,
             timed: true,
             roster: roster.clone(),
+            piece_check: piece_check(self.piece_id),
         };
         Tick {
             advertise: self.publish(Some(beacon), true),
@@ -1067,6 +1099,7 @@ impl Chorale {
             round: mine.round,
             timed: counter.is_some(),
             roster: relayed,
+            piece_check: mine.check,
         };
         let singing =
             position.and_then(|at| self.part(&roster, provisional).map(|part| (part, at)));
@@ -1126,6 +1159,7 @@ impl Chorale {
             round: 0,
             timed: false,
             roster: Vec::new(),
+            piece_check: 0,
         }
     }
 
@@ -1250,10 +1284,12 @@ mod tests {
             round: 0,
             timed: false,
             roster: vec![],
+            piece_check: 0,
         })
     }
 
-    /// A conductor's own beacon.
+    /// A conductor's own beacon — singing the same file this duck holds, when the piece is a
+    /// download.
     fn conducting(
         id: u16,
         register: u8,
@@ -1271,6 +1307,7 @@ mod tests {
             round,
             timed: true,
             roster,
+            piece_check: piece_check(piece),
         })
     }
 
@@ -1432,6 +1469,7 @@ mod tests {
                 round: 3,
                 timed: false,
                 roster: vec![(150, lower)],
+                piece_check: 0,
             }),
             at,
         );
@@ -1502,6 +1540,7 @@ mod tests {
                 round: 1,
                 timed: true,
                 roster: roster.clone(),
+                piece_check: 0,
             })
         });
         let tick = c.tick(at);
@@ -1740,6 +1779,7 @@ mod tests {
                 round: first.round,
                 timed: true,
                 roster: first.roster.clone(),
+                piece_check: 0,
             }),
             at,
         );
@@ -1956,10 +1996,54 @@ mod tests {
         let _ = c.tick(now);
         assert_eq!(c.score().name, "ducks--strut");
 
-        // And this duck, pinned to it, conducts it.
+        // And this duck, pinned to it, conducts it — saying which file, not only which id.
         let mut conductor = Chorale::with_round(214.4, 7, Some(id), 0);
         conductor.set_active(true, now, None);
         assert_eq!(conductor.forced_piece, Some(id));
+        conductor.heard(&idle(conductor.id.wrapping_add(1), 250, 0), now);
+        let tick = conductor.tick(now + SETTLE);
+        let beacon = beacon_of(&tick)
+            .filter(|b| b.singing())
+            .expect("conducting the pinned piece");
+        assert_eq!(beacon.piece, id);
+        assert_eq!(beacon.piece_check, library::piece_check(STRUT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two halves of "which ids are downloads" agree: the beacon decides by it whether a check
+    /// rides along, the library by it which ids are hashes.
+    #[test]
+    fn the_beacon_and_the_library_agree_where_downloads_start() {
+        assert_eq!(
+            proto::ChoraleBeacon::FIRST_DOWNLOADED,
+            library::FIRST_DOWNLOADED
+        );
+    }
+
+    /// Another file that hashes to the same id is somebody else's song: this duck neither joins it
+    /// nor starts a rival performance over it.
+    #[test]
+    fn the_same_id_from_a_different_file_is_not_joined() {
+        let dir = library_dir("lookalike");
+        std::fs::write(dir.join(library::file_name("ducks", "strut")), STRUT).unwrap();
+        use_library(dir.clone());
+        let id = library::piece_id(STRUT);
+        let theirs = library::piece_check(STRUT) ^ 0x5A5A;
+
+        let mut c = chorale();
+        let now = Instant::now();
+        c.set_active(true, now, None);
+        let mine = (c.register, c.id);
+        let mut beacon = conducting(9, 120, id, 0, 0, vec![(120, 9), mine]);
+        beacon.beacon.piece_check = theirs;
+        c.heard(&beacon, now);
+        let tick = c.tick(now);
+        assert_ne!(c.score().name, "ducks--strut", "not joined");
+        assert!(
+            beacon_of(&tick).is_none_or(|b| !b.singing()),
+            "and not sung over: {:?}",
+            beacon_of(&tick)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2068,6 +2152,7 @@ mod tests {
                 round: first.round,
                 timed: true,
                 roster: proposal,
+                piece_check: 0,
             }),
             at,
         );

@@ -62,6 +62,15 @@ pub fn piece_id(bytes: &[u8]) -> u8 {
     FIRST_DOWNLOADED | (Sha256::digest(bytes)[0] & 0x7f)
 }
 
+/// The other sixteen bits of a downloaded piece's identity: the second and third bytes of the
+/// file's SHA-256, big-endian. The beacon carries them beside [`piece_id`]
+/// (`ChoraleBeacon::piece_check`), so ducks holding two *different* files that share an id — one
+/// pair in 128 — do not join each other's performance and sing two songs at once.
+pub fn piece_check(bytes: &[u8]) -> u16 {
+    let digest = Sha256::digest(bytes);
+    u16::from_be_bytes([digest[1], digest[2]])
+}
+
 /// Whether `id` is in the downloaded range.
 pub fn is_downloaded(id: u8) -> bool {
     id >= FIRST_DOWNLOADED
@@ -137,6 +146,8 @@ pub fn check(bytes: &[u8], name: &str) -> Result<Score, String> {
 #[derive(Debug, Clone)]
 pub struct Stored {
     pub id: u8,
+    /// [`piece_check`] of the file — what a beacon for this piece must also carry.
+    pub check: u16,
     /// The file name without its extension — `<org>--<name>` for a download.
     pub name: String,
     pub path: PathBuf,
@@ -177,10 +188,13 @@ pub fn scan(dir: &Path) -> Scan {
         };
         let read = std::fs::read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| check(&bytes, &name).map(|score| (piece_id(&bytes), score)));
+            .and_then(|bytes| {
+                check(&bytes, &name).map(|score| (piece_id(&bytes), piece_check(&bytes), score))
+            });
         match read {
-            Ok((id, score)) => found.pieces.push(Stored {
+            Ok((id, check, score)) => found.pieces.push(Stored {
                 id,
+                check,
                 name,
                 path,
                 score,
@@ -237,6 +251,31 @@ mod tests {
             let id = FIRST_DOWNLOADED | (first & 0x7f);
             assert!(id >= FIRST_DOWNLOADED);
         }
+    }
+
+    #[test]
+    fn the_check_is_the_next_sixteen_bits_of_the_same_hash() {
+        let bytes = duck_strut_bytes();
+        let digest = Sha256::digest(bytes);
+        assert_eq!(piece_id(bytes), FIRST_DOWNLOADED | (digest[0] & 0x7f));
+        assert_eq!(
+            piece_check(bytes),
+            u16::from_be_bytes([digest[1], digest[2]])
+        );
+        // Bytes that share the id still differ in the check, almost always: one file in 128 shares
+        // an id with this one, one in eight million shares both.
+        let mut altered = bytes.to_vec();
+        let mut same_id = None;
+        for k in 0u32..20_000 {
+            altered.truncate(bytes.len());
+            altered.extend(k.to_be_bytes());
+            if piece_id(&altered) == piece_id(bytes) {
+                same_id = Some(altered.clone());
+                break;
+            }
+        }
+        let same_id = same_id.expect("one in 128 shares the id");
+        assert_ne!(piece_check(&same_id), piece_check(bytes));
     }
 
     #[test]

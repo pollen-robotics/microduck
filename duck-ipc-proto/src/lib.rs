@@ -7245,9 +7245,21 @@ pub struct ChoraleBeacon {
     /// keeps the roster and broadcasts it; everyone else replays `seat_all` over it. One source of
     /// truth, which is what a conductor is for.
     ///
-    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 22 at
+    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 24 at
     /// most — or BlueZ switches the instance to extended PDUs, which a legacy scanner cannot see.
     pub roster: Vec<(u8, u16)>,
+    /// For a downloaded piece ([`ChoraleBeacon::FIRST_DOWNLOADED`] and up), sixteen more bits of
+    /// the file's hash, after the seven in [`ChoraleBeacon::piece`]. Zero, and not on the air, for
+    /// anything else.
+    ///
+    /// **This is what stops two ducks singing two different songs together.** A downloaded
+    /// piece's id is seven bits of a hash, so two different files from the Hub share an id one
+    /// time in 128 — and a duck holding the other one would join and sing it in time with the
+    /// conductor. With these, a follower joins only a file whose 23 bits match one it holds: one
+    /// in eight million. Sent after the roster, so every beacon that is not a downloaded piece is
+    /// byte for byte the layout before it (v74).
+    #[serde(default)]
+    pub piece_check: u16,
 }
 
 impl ChoraleBeacon {
@@ -7277,6 +7289,10 @@ impl ChoraleBeacon {
     /// is the right failure for two ducks that cannot sing together.
     pub const TAG: u8 = 0xC1;
 
+    /// The first piece id that is a download rather than built in — and so carries a
+    /// [`ChoraleBeacon::piece_check`]. `sounds::chorale::library::FIRST_DOWNLOADED`.
+    pub const FIRST_DOWNLOADED: u8 = 128;
+
     /// The flag in the roster-count byte that carries [`ChoraleBeacon::timed`].
     const TIMED: u8 = 0x80;
 
@@ -7305,9 +7321,15 @@ impl ChoraleBeacon {
     /// hardware, this and the roster guard in `robotd`'s chorale are the two places that cap it.
     pub const MAX_ROSTER: usize = 4;
 
+    /// Whether this beacon's piece is a download, and so carries a [`ChoraleBeacon::piece_check`].
+    pub fn downloaded(&self) -> bool {
+        self.piece >= Self::FIRST_DOWNLOADED
+    }
+
     /// The manufacturer-data payload: tag, the fixed fields, then the roster length (with the
-    /// `timed` flag in its top bit) and its entries. Ids are big-endian u16 — see
-    /// [`ChoraleBeacon::id`] for why they grew.
+    /// `timed` flag in its top bit) and its entries, then — for a downloaded piece only — the
+    /// piece check. Ids and the check are big-endian u16 — see [`ChoraleBeacon::id`] for why ids
+    /// grew.
     pub fn to_bytes(&self) -> Vec<u8> {
         let roster = &self.roster[..self.roster.len().min(Self::MAX_ROSTER)];
         let mut bytes = vec![Self::TAG, self.piece, self.beat, self.register];
@@ -7318,6 +7340,9 @@ impl ChoraleBeacon {
         for (register, id) in roster {
             bytes.push(*register);
             bytes.extend(id.to_be_bytes());
+        }
+        if self.downloaded() {
+            bytes.extend(self.piece_check.to_be_bytes());
         }
         bytes
     }
@@ -7348,9 +7373,21 @@ impl ChoraleBeacon {
         };
         let timed = count & Self::TIMED != 0;
         let count = usize::from(count & !Self::TIMED);
-        if count > Self::MAX_ROSTER || rest.len() != count * 3 {
+        // A downloaded piece always carries its check, and nothing else does: the length is exact
+        // either way.
+        let check_len = if *piece >= Self::FIRST_DOWNLOADED {
+            2
+        } else {
+            0
+        };
+        if count > Self::MAX_ROSTER || rest.len() != count * 3 + check_len {
             return None;
         }
+        let (rest, check) = rest.split_at(count * 3);
+        let piece_check = match check {
+            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
+            _ => 0,
+        };
         Some(Self {
             piece: *piece,
             beat: *beat,
@@ -7365,6 +7402,7 @@ impl ChoraleBeacon {
                 .iter()
                 .map(|entry| (entry[0], u16::from_be_bytes([entry[1], entry[2]])))
                 .collect(),
+            piece_check,
         })
     }
 
@@ -8614,17 +8652,22 @@ mod tests {
             round: 201,
             timed: true,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71)],
+            piece_check: 0,
         };
         let bytes = beacon.to_bytes();
         assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(beacon.clone()));
         assert!(beacon.singing());
-        // A full quartet stays a legacy advertisement: 22 bytes of payload, plus the AD header
-        // (length, type, company id) and room for BlueZ's flags field, inside 31.
+        // A full quartet singing a *downloaded* piece — the longest beacon, 24 bytes with the
+        // piece check — stays a legacy advertisement: the payload, plus the AD header (length,
+        // type, company id) and room for BlueZ's flags field, inside 31.
         let quartet = ChoraleBeacon {
+            piece: 247,
+            piece_check: 0xF3A2,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71), (90, 0xFFFF)],
             ..beacon.clone()
         };
         let quartet_bytes = quartet.to_bytes();
+        assert_eq!(quartet_bytes.len(), 24);
         assert_eq!(ChoraleBeacon::from_bytes(&quartet_bytes), Some(quartet));
         assert!(
             quartet_bytes.len() + 4 + 3 <= 31,
@@ -8682,6 +8725,7 @@ mod tests {
             round: 0,
             timed: true,
             roster: vec![(56, 1), (140, 2)],
+            piece_check: 0,
         };
         let bytes = good.to_bytes();
         assert!(ChoraleBeacon::from_bytes(&bytes).is_some());
@@ -8703,6 +8747,48 @@ mod tests {
         let bytes = crowd.to_bytes();
         let back = ChoraleBeacon::from_bytes(&bytes).expect("truncated to four, not refused");
         assert_eq!(back.roster.len(), ChoraleBeacon::MAX_ROSTER);
+    }
+
+    /// The piece check rides only with a downloaded piece, after the roster: a built-in piece's
+    /// beacon is the v74 layout to the byte, and a downloaded one without its check (or a built-in
+    /// one with a stray pair of bytes) is not a beacon.
+    #[test]
+    fn only_a_downloaded_piece_carries_its_check() {
+        let built_in = ChoraleBeacon {
+            piece: 2,
+            beat: 9,
+            register: 56,
+            id: 7,
+            conductor: 7,
+            round: 1,
+            timed: true,
+            roster: vec![(56, 7), (140, 8)],
+            piece_check: 0,
+        };
+        let plain = built_in.to_bytes();
+        assert_eq!(plain.len(), 10 + 2 * 3, "no check on a built-in piece");
+        assert_eq!(ChoraleBeacon::from_bytes(&plain), Some(built_in.clone()));
+        let mut stray = plain.clone();
+        stray.extend([0xF3, 0xA2]);
+        assert_eq!(ChoraleBeacon::from_bytes(&stray), None);
+
+        let downloaded = ChoraleBeacon {
+            piece: 175,
+            piece_check: 0x2F50,
+            ..built_in
+        };
+        let bytes = downloaded.to_bytes();
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0x2F, 0x50],
+            "the check, big-endian, last"
+        );
+        assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(downloaded));
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&bytes[..bytes.len() - 2]),
+            None,
+            "a downloaded piece without its check"
+        );
     }
 
     /// The tag is what stops a scanner reading the *other* advertising instance's IPv4 address as a
@@ -8742,6 +8828,7 @@ mod tests {
                 round: 0,
                 timed: false,
                 roster: Vec::new(),
+                piece_check: 0,
             }
             .pitch_center_hz()
         };

@@ -1039,8 +1039,13 @@ A downloaded piece is only sung when pinned; the conductor's own pick stays amon
 pieces, which every duck has. A duck without the piece keeps listening, as it does for any piece it
 does not know. A running chorale notices a download within two seconds, no restart. Downloading the
 dataset again after it changed gives a **new** id (the download says which it replaced) — download it
-again on every duck. Two different files landing on the same id is refused at download, naming the
-piece already holding it; `robotctl chorale remove <id>` makes room.
+again on every duck. Two different files landing on the same id on **one** duck is refused at
+download, naming the piece already holding it; `robotctl chorale remove <id>` makes room.
+
+Across ducks, the beacon carries sixteen more bits of the file's hash beside the id, so a duck
+holding a *different* file that happens to share the id does not join — it keeps listening rather
+than singing its own song in time with yours. Every duck singing a downloaded piece needs a build
+from v74 with this; an older one simply never joins it.
 
 To hear the arrangement without any ducks, one machine can render the whole ensemble:
 
