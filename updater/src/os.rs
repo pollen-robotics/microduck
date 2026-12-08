@@ -246,12 +246,26 @@ async fn active(tools: &Tools, unit: &str) -> bool {
     let unit = format!("{unit}.service");
     match run(
         &tools.systemctl,
-        &["show", "-p", "ActiveState", "--value", &unit],
+        &[
+            "show",
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+            "--value",
+            &unit,
+        ],
         STATUS_TIMEOUT,
     )
     .await
     {
-        Ok(state) => matches!(state.trim(), "active" | "activating" | "deactivating"),
+        // `activating` + `auto-restart` is a failed poll waiting out `RestartSec` (an offline
+        // robot, for 10 min at a time): it holds no lock and installs nothing until it runs again.
+        Ok(state) => {
+            let mut lines = state.lines().map(str::trim);
+            matches!(lines.next(), Some("active" | "activating" | "deactivating"))
+                && lines.next() != Some("auto-restart")
+        }
         // A systemctl that cannot answer is not evidence of an update; the script's own lock
         // still refuses a second one.
         Err(_) => false,
@@ -592,6 +606,27 @@ esac
             assert_eq!(e.code, proto::code::BUSY, "{unit}: {}", e.message);
             assert!(!tools.state_dir.join("manual").exists(), "{unit}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_offline_robot_can_still_turn_updates_off() {
+        // A failed poll waiting to retry is `activating (auto-restart)`, not an update running.
+        let (dir, mut tools) = switch_stub();
+        let systemctl = dir.path().join("systemctl-restart");
+        write_exec(
+            &systemctl,
+            // Like systemctl, it prints the SubState line only when asked for it.
+            "#!/bin/sh\ncase \"$*\" in *hawkbit.service*) echo activating ;; *) echo inactive ;; esac\n\
+             case \"$*\" in *SubState*hawkbit.service*) echo auto-restart ;; *SubState*) echo dead ;; esac\n",
+        );
+        tools.systemctl = systemctl;
+        let off = proto::OsSetParams {
+            auto_updates: Some(false),
+            ring: None,
+        };
+        let status = set(&tools, &off).await.unwrap();
+        assert_eq!(status.auto_updates, Some(false));
+        assert!(tools.state_dir.join("manual").exists());
     }
 
     #[tokio::test]
