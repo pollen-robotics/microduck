@@ -970,8 +970,9 @@ mod tests {
             "{}s",
             score.duration_s()
         );
-        // Inside the duck part ranges — the same rule a downloaded score is held to.
+        // Inside the duck part ranges — what a downloaded score is warned against leaving.
         assert_eq!(library::unsingable(&score), None);
+        assert!(library::out_of_range(&score).is_empty());
         // It is genuinely rhythmically independent — the thing the MIDI path exists for: the
         // voices do not all move together.
         let mut starts: Vec<f64> = score.notes.iter().map(|n| n.start_beat).collect();

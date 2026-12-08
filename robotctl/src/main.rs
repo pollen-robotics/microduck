@@ -1392,6 +1392,9 @@ fn run_chorale_library(updater_socket: &Path, command: ChoraleCommand) -> Result
     if let Some(old) = piece.replaced {
         println!("  replaced piece {old}: ducks still holding that version will not join this one");
     }
+    for warning in &piece.warnings {
+        println!("  note: {warning} — sung anyway");
+    }
     println!(
         "  every duck that should sing it needs it too; then `robotctl chorale --piece {}`",
         piece.piece

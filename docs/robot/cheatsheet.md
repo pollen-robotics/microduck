@@ -1008,9 +1008,10 @@ robotctl chorale remove <id>
 
 A piece is a MIDI file — what MuseScore exports — in a Hugging Face **dataset**. `updaterd` fetches
 it (so a private dataset works once the robot is signed in, `robotctl account login`), checks that
-it parses and that every part stays in a duck's range (bass A2–A3, tenor E3–E4, alto A3–A4,
-soprano D4–D5, at most ten minutes), and stores it in `/var/lib/robot/chorale/<org>--<name>.mid`. A
-file that will not sing is refused with the first note that is out of range, and nothing is stored.
+it parses and runs at most ten minutes, and stores it in `/var/lib/robot/chorale/<org>--<name>.mid`.
+A part that leaves the range a duck sings well in (bass A2–A3, tenor E3–E4, alto A3–A4, soprano
+D4–D5) is printed as a note and sung anyway — a low bass or a squeal above the soprano can be the
+point of an arrangement.
 
 ```
 piece 162 — ducks--strut from ducks/strut@main (strut.mid)

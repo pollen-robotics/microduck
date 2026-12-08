@@ -46,9 +46,11 @@ pub const MAX_BYTES: usize = 512 * 1024;
 /// in is refused rather than holding a room of ducks for an hour.
 pub const MAX_DURATION_S: f64 = 600.0;
 
-/// The range each part may sing, as MIDI numbers, indexed by [`Part`] — bass A2..A3, tenor
-/// E3..E4, alto A3..A4, soprano D4..D5. What the shipped quartets are written inside, and what a
-/// downloaded score is held to.
+/// The range each part sings well in, as MIDI numbers, indexed by [`Part`] — bass A2..A3, tenor
+/// E3..E4, alto A3..A4, soprano D4..D5. What the shipped quartets are written inside. A downloaded
+/// score outside it is *warned about*, not refused ([`out_of_range`]): these are what sounds good
+/// on a duck's speaker, not what the synth can produce, and an arrangement may step outside on
+/// purpose — a bass a third lower for weight, a squeal an octave above the soprano.
 pub const PART_RANGES: [(u8, u8); 4] = [(45, 57), (52, 64), (57, 69), (62, 74)];
 
 /// The beacon id of a downloaded piece: [`FIRST_DOWNLOADED`] plus the low seven bits of the first
@@ -67,28 +69,11 @@ pub fn is_downloaded(id: u8) -> bool {
 
 /// Why a score is not one a duck can sing, or `None` when it is.
 ///
-/// One part or more, each note inside its part's range ([`PART_RANGES`]), and no longer than
-/// [`MAX_DURATION_S`]. The first out-of-range note is named, by part, pitch and beat, so the fix
-/// in the notation editor is one look away.
+/// One part or more, and no longer than [`MAX_DURATION_S`]. Range is not a reason: see
+/// [`out_of_range`].
 pub fn unsingable(score: &Score) -> Option<String> {
     if score.parts().is_empty() {
         return Some("it has no parts".to_owned());
-    }
-    for note in &score.notes {
-        let (low, high) = PART_RANGES[note.part as usize];
-        if !(low..=high).contains(&note.midi) {
-            return Some(format!(
-                "the {} sings {} ({}) at beat {:.1}, outside its range {} ({})..={} ({})",
-                note.part.as_str(),
-                note.midi,
-                note_name(note.midi),
-                note.start_beat + 1.0,
-                low,
-                note_name(low),
-                high,
-                note_name(high),
-            ));
-        }
     }
     let duration = score.duration_s();
     if duration > MAX_DURATION_S {
@@ -97,6 +82,36 @@ pub fn unsingable(score: &Score) -> Option<String> {
         ));
     }
     None
+}
+
+/// Each part that leaves its range ([`PART_RANGES`]), as one line naming its lowest and highest
+/// note and the range — empty when every note is inside. A warning to print, not a refusal.
+pub fn out_of_range(score: &Score) -> Vec<String> {
+    let mut lines = Vec::new();
+    for part in Part::ALL {
+        let (low, high) = PART_RANGES[part as usize];
+        let outside: Vec<u8> = score
+            .line(part)
+            .map(|n| n.midi)
+            .filter(|m| !(low..=high).contains(m))
+            .collect();
+        let (Some(lowest), Some(highest)) = (outside.iter().min(), outside.iter().max()) else {
+            continue;
+        };
+        let reach = if lowest == highest {
+            note_name(*lowest)
+        } else {
+            format!("{}..{}", note_name(*lowest), note_name(*highest))
+        };
+        lines.push(format!(
+            "the {} sings {reach}, outside its range {}..{} ({} notes)",
+            part.as_str(),
+            note_name(low),
+            note_name(high),
+            outside.len(),
+        ));
+    }
+    lines
 }
 
 /// Read a downloaded file into a score a duck can sing, or say why it is not one.
@@ -243,6 +258,7 @@ mod tests {
     fn the_shipped_quartet_passes_the_download_check() {
         let score = check(duck_strut_bytes(), "duck-strut").expect("singable");
         assert_eq!(score.name, "duck-strut");
+        assert!(out_of_range(&score).is_empty());
         assert_eq!(part_names(&score), ["bass", "tenor", "alto", "soprano"]);
     }
 
@@ -253,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn a_note_out_of_range_is_refused_naming_it() {
+    fn a_note_out_of_range_is_warned_about_not_refused() {
         let mut score = Score::duck_strut();
         let note = score
             .notes
@@ -261,9 +277,13 @@ mod tests {
             .find(|n| n.part == Part::Soprano)
             .expect("a soprano");
         note.midi = 84;
-        let why = unsingable(&score).expect("refused");
-        assert!(why.contains("soprano sings 84 (C6)"), "{why}");
-        assert!(why.contains("62 (D4)..=74 (D5)"), "{why}");
+        assert_eq!(unsingable(&score), None, "range is not a refusal");
+        let warned = out_of_range(&score);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].contains("soprano sings C6, outside its range D4..D5 (1 notes)"),
+            "{warned:?}"
+        );
     }
 
     #[test]

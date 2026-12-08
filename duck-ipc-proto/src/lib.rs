@@ -4132,6 +4132,10 @@ pub struct ChoralePiece {
     /// revision, and so under another id. Ducks still holding the old one will not join the new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced: Option<u8>,
+    /// Parts that leave the range a duck sings well in, one line each. Stored and sung anyway: a
+    /// warning, so a deliberate low bass or high squeal is not refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Which detector set to install, for [`Call::DetectorInstall`].

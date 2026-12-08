@@ -108,6 +108,7 @@ pub fn store(
         bpm: score.bpm,
         duration_s: score.duration_s(),
         replaced,
+        warnings: library::out_of_range(&score),
     })
 }
 
