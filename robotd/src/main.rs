@@ -2755,8 +2755,9 @@ async fn control_loop<T: RobotIo>(
     // The mouth command a mouth-family policy observes, radians from home: the one source of the
     // mouth's target, whichever of the theremin, the chorale, a client or the idle yawn set it,
     // made at the end of a tick and read by the next (20 ms stale, like the chorale's head sway).
-    // A legacy policy is driven around it, the old way; only who applies it changes with the
-    // family, so a swap between the two does not move what the mouth was asked for.
+    // Unless the network declares the mouth its own, the loop writes the same target to the servo
+    // and the network only observes it; only who applies it changes, so a swap between networks
+    // does not move what the mouth was asked for.
     let mut mouth_command = PolicyCommand::default().mouth;
     // The emotion being played, if any — see `emotion`.
     let mut playing: Option<emotion::Playing> = None;
@@ -4370,8 +4371,10 @@ async fn control_loop<T: RobotIo>(
         };
 
         // Whether this tick's mouth target is the policy's own output — a mouth-family network
-        // drove. Then nothing below writes the mouth servo: what wanted the mouth goes into the
-        // next tick's mouth command instead.
+        // that declares the mouth its own (`duck_control::obs::MouthOwner`) drove. Then nothing
+        // below writes the mouth servo: what wanted the mouth goes into the next tick's mouth
+        // command instead. Any other network — legacy, or mouth-family without the claim, which
+        // is every export to date — leaves the servo to the loop.
         let mut policy_mouth = false;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
@@ -4510,7 +4513,8 @@ async fn control_loop<T: RobotIo>(
                     // policy has no mouth, and a duck playing a theremin while sitting — which
                     // is how anyone will first try this — has to be able to open its beak:
                     // gating on `driving` made the visible half of the whole gesture silently
-                    // absent on a sitting robot. A mouth-family policy opens it from the command.
+                    // absent on a sitting robot. A policy that owns the mouth opens it from the
+                    // command.
                     theremin_mouth = Some(note.mouth);
                     if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                         targets[duck_control::model::MOUTH_INDEX] =
@@ -4635,11 +4639,12 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        // Under a legacy policy the intent, and the idle yawn, are what move the mouth. Only
+        // Unless the policy owns the mouth, the intent and the idle yawn are what move it. Only
         // while driving — a held or homing robot keeps whatever its hold pose says, so a restart
         // cannot snap a mouth. An idle yawn opens it further than a client asked, never less: the
         // yawn only runs while nothing asks the robot to move, and a client holding the beak open
-        // keeps it so. Under a mouth-family policy the same opening is the next mouth command.
+        // keeps it so. The same opening is the next mouth command either way: a mouth-family
+        // network observes the mouth it is getting, and one that owns it, the mouth to make.
         let open = snapshot.mouth.max(idle.mouth);
         if driving && theremin_state.is_none() && chorale_state.is_none() && !policy_mouth {
             targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(open);

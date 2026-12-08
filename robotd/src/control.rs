@@ -217,9 +217,11 @@ pub struct Step {
     /// A scripted move is mid-flight — the robot is moving regardless of the twist, so
     /// restarting the daemon now would put it on the floor.
     pub busy: bool,
-    /// The network that drove is of the mouth family, so `targets[MOUTH_INDEX]` is its output
-    /// and the caller must not overwrite it. `false` is a legacy network, which leaves the mouth
-    /// at home for the caller to drive directly, as it always has.
+    /// The network that drove owns the mouth — mouth family, and declared so in its export
+    /// (`duck_control::obs::MouthOwner`) — so `targets[MOUTH_INDEX]` is its output and the caller
+    /// must not overwrite it. `false` is any other network, legacy or a mouth-family one without
+    /// the claim: the caller drives the mouth directly, as it always has, and `targets[MOUTH_INDEX]`
+    /// is not to reach the servo.
     pub drives_mouth: bool,
 }
 
@@ -870,9 +872,9 @@ impl Controller {
 /// Targets from one policy output: home pose plus `scale` times the action, joint by joint, and
 /// whether the mouth's target is the policy's.
 ///
-/// A mouth-family action covers all 15 joints and drives the mouth like any other. A legacy
-/// action covers 14: the mouth stays at home here, untouched by any output, for the caller to
-/// drive directly.
+/// A mouth-family action covers all 15 joints, and drives the mouth like any other when its
+/// network owns it. A legacy action covers 14: the mouth stays at home here, untouched by any
+/// output. Either way a mouth the policy does not own is the caller's to drive directly.
 pub fn apply_action(action: &Action, scale: f64) -> ([f64; NUM_JOINTS], bool) {
     let (offsets, drives_mouth) = action.joints();
     (
@@ -883,10 +885,14 @@ pub fn apply_action(action: &Action, scale: f64) -> ([f64; NUM_JOINTS], bool) {
 
 /// The previous action the next observation feeds back, in joint order.
 ///
-/// The policy's own output wherever it has one. A legacy network has none for the mouth, and
-/// the slot is only read if a mouth-family network takes over next: it gets the action that
-/// would have put the mouth where it was being asked to be, `mouth` (radians from home) over the
-/// scale — the mouth that network inherits, rather than a mouth it believes it left at home.
+/// The policy's own output wherever it drives. The mouth, when the policy does not own it, gets
+/// the action that would have put the mouth where it was being asked to be: `mouth` (radians from
+/// home, the command this tick observed) over the scale. A legacy network has no mouth output at
+/// all, and the slot matters if a mouth-family network takes over next. A mouth-family network
+/// that does not own the mouth reads it every tick: the loop writes the commanded target to the
+/// servo and discards the network's action 9, so the network sees its command, its mouth and its
+/// own last action agree — what tracking it perfectly would look like, which is in its training
+/// distribution, where a mouth the observation says nothing about would not be.
 fn feedback(action: &Action, mouth: f64, scale: f64) -> [f32; NUM_JOINTS] {
     let (mut joints, drives_mouth) = action.joints();
     if !drives_mouth {
@@ -902,6 +908,7 @@ fn feedback(action: &Action, mouth: f64, scale: f64) -> [f32; NUM_JOINTS] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use duck_control::obs::MouthOwner;
 
     #[test]
     #[ignore = "requires ONNX Runtime >= 1.23"]
@@ -1219,13 +1226,17 @@ mod tests {
     }
 
     /// **The applier follows the action's family.** Fifteen outputs drive every joint, the mouth
-    /// at index 9 among them; fourteen skip the mouth — every joint after it moves up one — and
-    /// leave it at home, whatever the outputs say, for the loop to drive directly.
+    /// at index 9 among them — the mouth only if the network owns it; fourteen skip the mouth —
+    /// every joint after it moves up one — and leave it at home, whatever the outputs say, for the
+    /// loop to drive directly.
     #[test]
     fn the_applier_maps_15_actions_with_the_mouth_and_14_around_it() {
         let scale = 0.5;
         let mouth: [f32; 15] = std::array::from_fn(|i| i as f32 + 1.0);
-        let (targets, drives_mouth) = apply_action(&Action::from(mouth), scale);
+        let (_, drives_mouth) = apply_action(&Action::from(mouth), scale);
+        assert!(!drives_mouth, "undeclared: the loop's");
+        let owned = Action::from(mouth).with_mouth_owner(MouthOwner::Policy);
+        let (targets, drives_mouth) = apply_action(&owned, scale);
         assert!(drives_mouth);
         for j in 0..NUM_JOINTS {
             let want = DEFAULT_POSITION[j] + scale * (j as f64 + 1.0);
@@ -1248,9 +1259,10 @@ mod tests {
         assert!((targets[14] - (DEFAULT_POSITION[14] + scale * 14.0)).abs() < 1e-9);
     }
 
-    /// The previous action fed back is the policy's own output wherever it has one. A legacy
-    /// network has none for the mouth; the slot carries the action that would have put the mouth
-    /// where it was asked to be, so a mouth-family network taking over inherits that mouth.
+    /// The previous action fed back is the policy's own output wherever it drives. A legacy
+    /// network has none for the mouth, and a mouth-family one that does not own it has its action
+    /// 9 discarded; either way the slot carries the action that would have put the mouth where it
+    /// was asked to be — the mouth the loop actually wrote.
     #[test]
     fn the_feedback_carries_the_mouth_across_a_family_switch() {
         let legacy = Action::from([1.0f32; 14]);
@@ -1269,13 +1281,27 @@ mod tests {
 
         let mouth: [f32; 15] = std::array::from_fn(|i| i as f32);
         assert_eq!(
-            feedback(&Action::from(mouth), 0.3, 0.5),
+            feedback(
+                &Action::from(mouth).with_mouth_owner(MouthOwner::Policy),
+                0.3,
+                0.5
+            ),
             mouth,
             "its own output"
         );
+        let fed = feedback(&Action::from(mouth), 0.3, 0.5);
+        assert!(
+            (fed[MOUTH_INDEX] - 0.6).abs() < 1e-6,
+            "not its mouth: the commanded one, not its action 9"
+        );
+        assert!(
+            fed.iter()
+                .enumerate()
+                .all(|(j, v)| j == MOUTH_INDEX || *v == mouth[j])
+        );
     }
 
-    /// A legacy walk and a mouth-family stand in one controller — the swap the runtime does every
+    /// A legacy walk and a mouth-owning stand in one controller — the swap the runtime does every
     /// time the stick returns to zero. The mouth command reaches `obs[64]` only for the mouth
     /// network (its fixture's action 9 *is* `obs[64]`), that network drives the mouth servo, and
     /// the legacy one hands the mouth back to the loop: the same command, only who applies it
@@ -1290,7 +1316,7 @@ mod tests {
         let policy = Policy::load(
             &duck_control::policy::PolicyPaths {
                 walk: fixture("feedforward"),
-                stand: Some(fixture("feedforward_mouth")),
+                stand: Some(fixture("mouth_policy_owned")),
                 ..Default::default()
             },
             0.05,
@@ -1322,7 +1348,7 @@ mod tests {
 
         let step = c.step(&sensors, &standing, false, 0.02, 1.0).unwrap();
         assert_eq!(step.label, "stand");
-        assert!(step.drives_mouth, "the mouth-family stand drives it");
+        assert!(step.drives_mouth, "the mouth-owning stand drives it");
         let want = DEFAULT_POSITION[MOUTH_INDEX] + tuning.standing_action_scale * 0.4;
         assert!(
             (step.targets[MOUTH_INDEX] - want).abs() < 1e-6,
@@ -1343,6 +1369,44 @@ mod tests {
         assert!(!step.drives_mouth, "and back: the loop has the mouth again");
     }
 
+    /// **A mouth-family network that does not claim the mouth only observes it** — every export
+    /// to date. The loop has the servo; the network sees the command it is given, and the mouth
+    /// fed back as its last action is the commanded one, not its own action 9.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn an_undeclared_mouth_family_network_leaves_the_mouth_to_the_loop() {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/mouth_v1_tagged.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net,
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            head_lowpass: None,
+            legs_lowpass: None,
+            ..Tuning::default()
+        };
+        let mut c = Controller::new(policy, tuning, SkillTuning::default());
+        let sensors = duck_control::Sensors::default();
+        let command = Command {
+            twist: [0.3, 0.0, 0.0],
+            mouth: 0.4,
+            ..Command::default()
+        };
+        let step = c.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(step.label, "walk");
+        assert!(!step.drives_mouth, "the loop writes the mouth");
+        let fed = c.last_action[MOUTH_INDEX] as f64 * tuning.action_scale;
+        assert!(
+            (fed - 0.4).abs() < 1e-6,
+            "the commanded mouth is fed back: {fed}"
+        );
+    }
+
     /// **Skills and the ground pick follow the live mouth command.** Every mouth-family env,
     /// tricks and the pick included, trains on a random mouth command — and a pick has to be able
     /// to close the beak on what it reaches for. Head and body stay zero-padded; only the mouth
@@ -1352,7 +1416,7 @@ mod tests {
     #[ignore = "requires ONNX Runtime >= 1.23"]
     fn skills_and_the_ground_pick_follow_the_live_mouth_command() {
         let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../duck-control/tests/fixtures/feedforward_mouth.onnx");
+            .join("../duck-control/tests/fixtures/mouth_policy_owned.onnx");
         let policy = Policy::load(
             &duck_control::policy::PolicyPaths {
                 walk: net.clone(),
