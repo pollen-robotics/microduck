@@ -24,7 +24,7 @@ use ort::tensor::TensorElementType;
 use ort::value::{Tensor, Value, ValueType};
 use sha2::{Digest, Sha256};
 
-use crate::obs::{ACTION_LEN, Action, Family, MOUTH_ACTION_LEN, Observation};
+use crate::obs::{ACTION_LEN, Action, Family, MOUTH_ACTION_LEN, MouthOwner, Observation};
 
 /// Below this velocity magnitude the standing policy takes over. The prototype's value.
 pub const DEFAULT_STANDING_THRESHOLD: f64 = 0.05;
@@ -280,6 +280,7 @@ impl Policy {
                     path = %path.display(),
                     family = %network.family,
                     layout = network.family.layout(),
+                    mouth = network.mouth.as_str(),
                     recurrent = network.state.is_some(),
                     "policy network loaded"
                 );
@@ -366,6 +367,11 @@ impl Policy {
     /// Per network, since a robot can run a legacy gait and a mouth-family skill side by side.
     pub fn family(&self, net: Net) -> Family {
         self.network(net).family
+    }
+
+    /// Who writes the mouth servo while `net` drives, as its export declared it.
+    pub fn mouth_owner(&self, net: Net) -> MouthOwner {
+        self.network(net).mouth
     }
 
     /// One inference on the named network. A missing optional network falls back to
@@ -491,6 +497,8 @@ struct Network {
     session: Session,
     /// Read off the graph's own input and output widths at load.
     family: Family,
+    /// Declared in the ONNX metadata, the robot's when it is not — see [`MouthOwner`].
+    mouth: MouthOwner,
     state: Option<LstmState>,
     action_name: String,
     path: PathBuf,
@@ -552,7 +560,7 @@ impl Network {
             Family::Mouth => {
                 let mut values = [0.0; MOUTH_ACTION_LEN];
                 values.copy_from_slice(actions);
-                Action::from(values)
+                Action::from(values).with_mouth_owner(self.mouth)
             }
         };
         if let Some(state) = &mut self.state {
@@ -720,6 +728,33 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
             format!("{layout:?}"),
         ));
     }
+    // Who writes the mouth servo, if the export says: absent is the robot. A value this daemon
+    // does not know, or a claim on a mouth the network has no output for, is refused — neither
+    // has an answer that would not be a guess.
+    let declared = session
+        .metadata()
+        .ok()
+        .and_then(|m| m.custom(MouthOwner::METADATA_KEY))
+        .unwrap_or_default();
+    let mouth = match MouthOwner::parse(&declared) {
+        Some(MouthOwner::Policy) if !family.has_mouth() => {
+            return Err(shape_error(
+                path,
+                "mouth owner (ONNX metadata `mouth`)",
+                &format!("\"robot\" or none for {family}, which has no mouth output"),
+                format!("{declared:?}"),
+            ));
+        }
+        Some(owner) => owner,
+        None => {
+            return Err(shape_error(
+                path,
+                "mouth owner (ONNX metadata `mouth`)",
+                "\"policy\", \"robot\" or none",
+                format!("{declared:?}"),
+            ));
+        }
+    };
     let action_name = action.name().to_owned();
     let state = if recurrent {
         let mut shapes = Vec::new();
@@ -783,6 +818,7 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     Ok(Network {
         session,
         family,
+        mouth,
         state,
         action_name,
         path: path.to_owned(),

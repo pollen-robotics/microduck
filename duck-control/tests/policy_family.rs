@@ -1,6 +1,6 @@
 //! The two policy families, told apart by the network's own shape. Needs ONNX Runtime >= 1.23:
 //! cargo test -p duck-control --test policy_family -- --ignored
-use duck_control::obs::{Family, Observation};
+use duck_control::obs::{Family, MouthOwner, Observation};
 use duck_control::policy::{Net, Policy, PolicyPaths, validate};
 use std::path::PathBuf;
 
@@ -104,4 +104,37 @@ fn a_layout_name_in_the_metadata_must_match_the_family() {
         why.contains("mouth-v2") && why.contains("mouth-v1"),
         "the refusal should name both layouts: {why}"
     );
+}
+
+/// Who writes the mouth servo is the export's claim, not the shape's: a mouth-family network
+/// without one — every export to date — leaves it to the robot, and only `mouth = "policy"` hands
+/// it action 9. A claim on a mouth the network has no output for, or an owner this daemon does
+/// not know, is refused at load.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn the_mouth_is_the_networks_only_when_its_export_says_so() {
+    let mut p = Policy::load(
+        &PolicyPaths {
+            walk: fixture("mouth_v1_tagged"),
+            stand: Some(fixture("mouth_policy_owned")),
+            ..Default::default()
+        },
+        0.05,
+    )
+    .unwrap();
+    assert_eq!(p.mouth_owner(Net::Walk), MouthOwner::Robot);
+    assert_eq!(p.mouth_owner(Net::Stand), MouthOwner::Policy);
+    let obs = Observation::zeroed(Family::Mouth);
+    assert!(!p.infer(&obs, Net::Walk).unwrap().joints().1, "undeclared");
+    assert!(p.infer(&obs, Net::Stand).unwrap().joints().1, "declared");
+
+    for (name, says) in [
+        ("legacy_mouth_policy", "no mouth output"),
+        ("mouth_owner_unknown", "daemon"),
+    ] {
+        let why = validate(&fixture(name))
+            .expect_err(&format!("accepted {name}"))
+            .to_string();
+        assert!(why.contains("mouth") && why.contains(says), "{name}: {why}");
+    }
 }

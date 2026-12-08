@@ -1017,6 +1017,34 @@ mod tests {
         assert_eq!(mouth.incompatibility(Expectations::here(Some(3))), None);
     }
 
+    /// **The mouth owner is a claim like the widths.** Absent or `robot` is what every manifest
+    /// to date means; `policy` is fine on a network with a mouth output and refused on one
+    /// without; anything else is no owner this robot knows.
+    #[test]
+    fn the_mouth_owner_is_checked_against_the_actions() {
+        for owner in [None, Some("robot")] {
+            let m = manifest(serde_json::json!({
+                "obs_len": 65, "action_len": 15, "mouth": owner,
+            }));
+            assert_eq!(m.incompatibility(here()), None, "{owner:?}");
+        }
+        let owned = manifest(serde_json::json!({
+            "obs_len": 65, "action_len": 15, "mouth": "policy",
+        }));
+        assert_eq!(owned.incompatibility(here()), None);
+        let legacy = manifest(serde_json::json!({
+            "obs_len": 61, "action_len": 14, "mouth": "policy",
+        }));
+        assert!(
+            legacy
+                .incompatibility(here())
+                .unwrap()
+                .contains("drives the mouth")
+        );
+        let unknown = manifest(serde_json::json!({ "mouth": "daemon" }));
+        assert!(unknown.incompatibility(here()).unwrap().contains("daemon"));
+    }
+
     /// A policy published for a different robot is not this robot's to run.
     #[test]
     fn a_policy_for_another_robot_is_refused() {
@@ -1283,6 +1311,11 @@ pub struct PolicyManifest {
     pub command: Option<ManifestCommand>,
     pub obs_len: Option<usize>,
     pub action_len: Option<usize>,
+    /// Who writes the mouth servo: `policy` or `robot`, the robot when absent. The network's own
+    /// ONNX metadata (`mouth`) is what `robotd` acts on; this is the same claim, checked before
+    /// the download — `policy` on a network with no mouth output, or an owner nobody knows, is
+    /// refused here as it would be at load.
+    pub mouth: Option<String>,
     pub model_api: Option<u32>,
     pub robot: Option<ManifestRobot>,
 }
@@ -1395,6 +1428,25 @@ impl PolicyManifest {
                  runs {}",
                 pairs.join(" or ")
             ));
+        }
+        match self.mouth.as_deref() {
+            None | Some("robot") => {}
+            Some("policy") => {
+                if let Some(actions) = self.action_len
+                    && actions != crate::proto::POLICY_MOUTH_ACTION_LEN
+                {
+                    return Some(format!(
+                        "its manifest says the policy drives the mouth, and its {actions} actions \
+                         have none for it"
+                    ));
+                }
+            }
+            Some(other) => {
+                return Some(format!(
+                    "its manifest says the mouth is driven by {other:?}, and this robot knows \
+                     \"policy\" or \"robot\""
+                ));
+            }
         }
         if let Some(model) = self.robot.as_ref().and_then(|r| r.model.as_deref())
             && !model.eq_ignore_ascii_case(expected.robot_model)
