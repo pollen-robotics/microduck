@@ -635,11 +635,19 @@ fn motion_feed() -> CameraFeed {
     }
 }
 
-/// The head may drift this much, radians a joint, between two looks compared for motion, and the
-/// body this much, metres and radians: a calm head's drift, which `mediad` slides out.
-const STILL_HEAD_RAD: f64 = 0.03;
+/// The head may range this much, radians a joint, across two looks compared for motion, the trunk
+/// tilt this much (projected gravity, so about radians), and the body this much, metres and
+/// radians. `mediad` slides out a shift of one cell, an eightieth of the picture — about 0.015 rad
+/// of camera — and anything more turns the edges of a still room into motion.
+const STILL_HEAD_RAD: f64 = 0.015;
+const STILL_TILT: f64 = 0.012;
 const STILL_BODY_M: f64 = 0.01;
-const STILL_YAW_RAD: f64 = 0.02;
+const STILL_YAW_RAD: f64 = 0.015;
+/// The robot must have been still from this long before the older look to this long after the
+/// newer one: a look's capture time is known to a frame or so, and a head that has just stopped
+/// leaves the body swaying.
+const STILL_BEFORE_S: f64 = 0.15;
+const STILL_AFTER_S: f64 = 0.05;
 
 /// Where the robot was when a look was taken — a look carries no capture time: it was taken
 /// before its inference, and the frame before that — and, given the gap to the look it was
@@ -665,12 +673,29 @@ fn look_in(
         else {
             return false;
         };
-        let head = (0..4)
-            .map(|i| (at.head[i] - before.head[i]).abs())
-            .fold(0.0, f64::max);
-        let moved = (at.pose[0] - before.pose[0]).hypot(at.pose[1] - before.pose[1]);
-        let turned = brain::wrap_angle(at.pose[2] - before.pose[2]).abs();
-        head <= STILL_HEAD_RAD && moved <= STILL_BODY_M && turned <= STILL_YAW_RAD
+        // Still across the whole stretch, not at its two ends: a head that went and came back,
+        // or one that stopped a moment before the older look, was not still.
+        let from = before.t_ns.saturating_sub((STILL_BEFORE_S * 1e9) as u64);
+        let to = at.t_ns + (STILL_AFTER_S * 1e9) as u64;
+        // Unit vectors, whatever scale the IMU reports gravity in.
+        let unit = |g: [f64; 3]| {
+            let n = g.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+            g.map(|v| v / n)
+        };
+        let down = unit(at.gravity);
+        history.between(from, to).all(|s| {
+            let head = (0..4)
+                .map(|i| (s.head[i] - at.head[i]).abs())
+                .fold(0.0, f64::max);
+            let g = unit(s.gravity);
+            let tilt = (0..3).map(|i| (g[i] - down[i]).abs()).fold(0.0, f64::max);
+            let moved = (s.pose[0] - at.pose[0]).hypot(s.pose[1] - at.pose[1]);
+            let turned = brain::wrap_angle(s.pose[2] - at.pose[2]).abs();
+            head <= STILL_HEAD_RAD
+                && tilt <= STILL_TILT
+                && moved <= STILL_BODY_M
+                && turned <= STILL_YAW_RAD
+        })
     });
     let place = attention::At {
         head: at.head,
@@ -1493,13 +1518,18 @@ mod tests {
 
     /// A second of robot at 50 Hz, the head yaw at `yaw(t)` seconds.
     fn history(yaw: impl Fn(f64) -> f64) -> obstacle::History {
+        swaying(yaw, |_| 0.0)
+    }
+
+    /// The same, the trunk pitched by `tilt(t)` radians.
+    fn swaying(yaw: impl Fn(f64) -> f64, tilt: impl Fn(f64) -> f64) -> obstacle::History {
         let mut h = obstacle::History::default();
         for k in 0..50 {
             let t = f64::from(k) * 0.02;
             h.push(obstacle::Sample {
                 t_ns: (t * 1e9) as u64,
                 head: [0.0, 0.0, yaw(t), 0.0],
-                gravity: [0.0, 0.0, -9.81],
+                gravity: [9.81 * tilt(t).sin(), 0.0, -9.81 * tilt(t).cos()],
                 trunk_height_m: Some(0.12),
                 pose: [0.0; 3],
             });
@@ -1522,6 +1552,29 @@ mod tests {
         );
         // Compared with a look older than the history holds: not judged still.
         assert!(!look_in(&calm, newest, 10.0, Some(5.0)).unwrap().1);
+    }
+
+    /// Still means still all the way across, body included. The newer look here is at 0.93 s and
+    /// the older at 0.73 s.
+    #[test]
+    fn a_head_that_just_stopped_or_a_swaying_trunk_is_not_still() {
+        let newest = 980_000_000;
+        // The head was turning until 0.68 s and has not moved since: both looks see the same
+        // joints, and the older one was taken a frame after the stop.
+        let stopped = history(|t| 0.8 * t.min(0.68));
+        assert!(!look_in(&stopped, newest, 10.0, Some(0.2)).unwrap().1);
+        // The same stop, long enough ago.
+        let settled = history(|t| 0.8 * t.min(0.4));
+        assert!(look_in(&settled, newest, 10.0, Some(0.2)).unwrap().1);
+        // A glance away and back between the two looks.
+        let flick = history(|t| if (0.8..0.86).contains(&t) { 0.1 } else { 0.0 });
+        assert!(!look_in(&flick, newest, 10.0, Some(0.2)).unwrap().1);
+        // The head still on a trunk that sways 2 degrees: the camera moved all the same.
+        let sway = swaying(|_| 0.0, |t| 0.035 * (12.0 * t).sin());
+        assert!(!look_in(&sway, newest, 10.0, Some(0.2)).unwrap().1);
+        // A trunk that barely breathes is still.
+        let calm = swaying(|_| 0.0, |t| 0.003 * (12.0 * t).sin());
+        assert!(look_in(&calm, newest, 10.0, Some(0.2)).unwrap().1);
     }
 
     /// Switching the laser off a moment after switching it on goes out at once. Held back by

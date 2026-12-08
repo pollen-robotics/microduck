@@ -352,8 +352,10 @@ const ENGAGED_MAX_S: f64 = 30.0;
 /// empties it again.
 const COMPANY_FILL_S: f64 = 20.0;
 const COMPANY_FADE_S: f64 = 600.0;
-/// Somebody seen this recently is company.
+/// Somebody seen this recently is company — if they are within `COMPANY_NEAR_M`. Somebody across
+/// the room is not company yet: they neither fill it nor let it fade, and are worth going over to.
 const COMPANY_SEEN_S: f64 = 2.0;
+const COMPANY_NEAR_M: f64 = 1.5;
 /// Below this the duck is lonely: it calls out now and then, and wanders more — looking for
 /// somebody.
 const LONELY: f64 = 0.3;
@@ -362,7 +364,7 @@ const LONELY: f64 = 0.3;
 const CALL_GAP_S: (f64, f64) = (40.0, 90.0);
 const CALL_QUIET_S: f64 = 30.0;
 /// Below this much company, a person looked at for `APPROACH_LOOK_S` gets walked to.
-const APPROACH_SEEK: f64 = 0.6;
+const APPROACH_SEEK: f64 = 0.7;
 const APPROACH_LOOK_S: f64 = 1.5;
 /// Only people this far, metres: nearer is already company, farther is a guess.
 const APPROACH_MIN_M: f64 = 0.8;
@@ -378,6 +380,15 @@ const APPROACH_MAX_S: f64 = 25.0;
 const APPROACH_COOL_S: f64 = 60.0;
 /// Too tired to go over to anybody.
 const APPROACH_MIN_E: f64 = 0.25;
+/// Another duck is gone over to out of curiosity, whatever the company: one found by at least
+/// `VISIT_HITS` looks (the duck detector sees ducks that are not there, a look or two at a time),
+/// from `VISIT_MIN_M` away, up to `VISIT_ARRIVE_M` from it, and not again for `VISIT_COOL_S`.
+const VISIT_HITS: u32 = 5;
+const VISIT_MIN_M: f64 = 0.6;
+const VISIT_ARRIVE_M: f64 = 0.45;
+const VISIT_COOL_S: f64 = 120.0;
+/// A walk stops to watch somebody new or moving, and not again for this long.
+const WATCH_COOL_S: f64 = 20.0;
 
 /// Wrap an angle to (-π, π].
 pub fn wrap_angle(a: f64) -> f64 {
@@ -594,8 +605,15 @@ pub struct Brain {
     /// When a person was last in any look, whether the next person looked at gets a hello, and
     /// how long standing about has been held for somebody.
     person_seen_at: f64,
+    /// When a person within `COMPANY_NEAR_M` was last in a look, and when a duck was.
+    person_near_at: f64,
+    duck_seen_at: f64,
     hello_due: bool,
     engaged_s: f64,
+    /// No stopping a walk to watch somebody before this.
+    watch_after: f64,
+    /// What the approach under way is going to: "person" or "duck".
+    approach_what: &'static str,
     /// Company, 0..1: full after somebody's attention, empty after a long while alone.
     company: f64,
     /// A lonely duck's next call, seconds; and how many it has made (for the tests and the log).
@@ -608,6 +626,11 @@ pub struct Brain {
     approach_to: Option<([f64; 2], f64)>,
     approach_best: (f64, f64),
     approach_after: f64,
+}
+
+/// A person or another duck: who the duck engages with, as opposed to what merely moved.
+fn somebody(f: &Focus) -> bool {
+    matches!(f.label.as_str(), "person" | "duck")
 }
 
 impl Brain {
@@ -690,6 +713,10 @@ impl Brain {
             face: None,
             last_person: None,
             person_seen_at: f64::NEG_INFINITY,
+            person_near_at: f64::NEG_INFINITY,
+            duck_seen_at: f64::NEG_INFINITY,
+            watch_after: 0.0,
+            approach_what: "person",
             hello_due: false,
             engaged_s: 0.0,
             company: 0.5,
@@ -709,6 +736,16 @@ impl Brain {
                 self.hello_due = true;
             }
             self.person_seen_at = self.clock;
+            let [x, y, _] = self.last_pose;
+            if sightings
+                .iter()
+                .any(|s| s.label == "person" && (s.xy[0] - x).hypot(s.xy[1] - y) <= COMPANY_NEAR_M)
+            {
+                self.person_near_at = self.clock;
+            }
+        }
+        if sightings.iter().any(|s| s.label == "duck") {
+            self.duck_seen_at = self.clock;
         }
         self.attention
             .observe(sightings, self.clock, self.last_pose);
@@ -1832,7 +1869,7 @@ impl Brain {
         }
 
         // Somebody holds the duck's attention: standing about goes on, so it keeps looking.
-        let engaged = self.focus.as_ref().is_some_and(|f| f.label == "person")
+        let engaged = self.focus.as_ref().is_some_and(somebody)
             && matches!(self.state, State::Chill | State::LookAround);
         self.engaged_s = if engaged { self.engaged_s + dt } else { 0.0 };
         if engaged && self.engaged_s < ENGAGED_MAX_S && self.t_state >= self.state_dur - dt {
@@ -1922,13 +1959,23 @@ impl Brain {
         };
         if f.label == "person" {
             self.last_person = Some((f.xy, self.clock));
-            if self.looked_at.is_none_or(|(id, _)| id != f.id) {
-                self.looked_at = Some((f.id, self.clock));
-            }
-        } else {
+        }
+        if !somebody(&f) {
             self.looked_at = None;
+        } else if self.looked_at.is_none_or(|(id, _)| id != f.id) {
+            self.looked_at = Some((f.id, self.clock));
         }
         self.maybe_approach(&f);
+        // Somebody new, or walking past: a walk stops to watch them.
+        if somebody(&f)
+            && (f.new || f.moving)
+            && self.state == State::Wander
+            && self.clock >= self.watch_after
+        {
+            tracing::info!(what = %f.label, moving = f.moving, "stopping to watch");
+            self.watch_after = self.clock + WATCH_COOL_S;
+            self.enter(State::LookAround);
+        }
         if f.new {
             tracing::info!(
                 what = %f.label,
@@ -1947,7 +1994,7 @@ impl Brain {
                 *sound = Some(Sound::Chirp);
             }
         }
-        if f.label == "person"
+        if somebody(&f)
             && f.bearing.abs() > FACE_RAD
             && self.face.is_none()
             && matches!(self.state, State::Chill | State::LookAround)
@@ -1956,8 +2003,16 @@ impl Brain {
         }
     }
 
-    /// Somebody looked at for a moment, while the duck wants company, is walked over to.
+    /// Somebody looked at for a moment is walked over to: a person while the duck wants company,
+    /// another duck out of curiosity.
     fn maybe_approach(&mut self, f: &Focus) {
+        let duck = f.label == "duck";
+        let wanted = if duck {
+            f.hits >= VISIT_HITS
+        } else {
+            f.label == "person" && self.company < APPROACH_SEEK
+        };
+        let min_m = if duck { VISIT_MIN_M } else { APPROACH_MIN_M };
         let free = matches!(
             self.state,
             State::Chill | State::LookAround | State::Wander | State::TurnInPlace
@@ -1965,13 +2020,12 @@ impl Brain {
         let looked = self
             .looked_at
             .is_some_and(|(id, since)| id == f.id && self.clock - since >= APPROACH_LOOK_S);
-        if f.label != "person"
+        if !wanted
             || !free
             || !looked
-            || self.company >= APPROACH_SEEK
             || self.energy < APPROACH_MIN_E
             || self.clock < self.approach_after
-            || !(APPROACH_MIN_M..=APPROACH_MAX_M).contains(&f.dist_m)
+            || !(min_m..=APPROACH_MAX_M).contains(&f.dist_m)
             || self.toward_edge(f.bearing)
         {
             return;
@@ -1980,9 +2034,15 @@ impl Brain {
             dist_m = format_args!("{:.1}", f.dist_m),
             bearing = format_args!("{:.2}", f.bearing),
             company = format_args!("{:.2}", self.company),
-            "going over to say hello"
+            "{}",
+            if duck {
+                "going over to see the duck"
+            } else {
+                "going over to say hello"
+            }
         );
         self.enter(State::Approach);
+        self.approach_what = if duck { "duck" } else { "person" };
         self.approach_to = Some((f.xy, self.clock));
     }
 
@@ -1990,11 +2050,14 @@ impl Brain {
     /// lonely duck calls out now and then.
     fn keep_company(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) {
         // Somebody around, looked at or not: attention looks away on purpose, company does not.
-        let with = self.clock - self.person_seen_at < COMPANY_SEEN_S;
+        let with = self.clock - self.person_near_at < COMPANY_SEEN_S;
+        let alone = self.clock - self.person_seen_at >= COMPANY_SEEN_S;
         self.company = if with {
             self.company + dt / COMPANY_FILL_S
-        } else {
+        } else if alone {
             self.company - dt / COMPANY_FADE_S
+        } else {
+            self.company
         }
         .clamp(0.0, 1.0);
         let can_call = self.company < LONELY
@@ -2023,7 +2086,14 @@ impl Brain {
     /// One tick of walking over to somebody: toward where they were last seen, head low so the
     /// ToF keeps watching the floor, and done at their feet.
     fn approach(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) {
-        if let Some(f) = self.focus.as_ref().filter(|f| f.label == "person") {
+        let what = self.approach_what;
+        let duck = what == "duck";
+        let arrive_m = if duck {
+            VISIT_ARRIVE_M
+        } else {
+            APPROACH_ARRIVE_M
+        };
+        if let Some(f) = self.focus.as_ref().filter(|f| f.label == what) {
             self.approach_to = Some((f.xy, self.clock));
         }
         let Some((xy, _)) = self.approach_to else {
@@ -2044,7 +2114,12 @@ impl Brain {
                 .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m < REACT_M && o.drop_m > o.ahead_m);
         // At somebody's feet the camera frames only legs and the detector stops seeing a person:
         // out of sight that close is arrived, not gone.
-        let lost = self.clock - self.person_seen_at > APPROACH_LOST_S;
+        let seen_at = if duck {
+            self.duck_seen_at
+        } else {
+            self.person_seen_at
+        };
+        let lost = self.clock - seen_at > APPROACH_LOST_S;
         // The last time a person was in a look: attention remembers a track well past that, and
         // walking to a memory for eight seconds is chasing nobody.
         let gave_up = if lost {
@@ -2058,17 +2133,28 @@ impl Brain {
         } else {
             None
         };
-        self.approach_after = self.clock + APPROACH_COOL_S;
-        if dist <= APPROACH_ARRIVE_M || legs || (lost && near) {
+        self.approach_after = self.clock + if duck { VISIT_COOL_S } else { APPROACH_COOL_S };
+        if dist <= arrive_m || legs || (lost && near) {
             tracing::info!(
                 dist_m = format_args!("{dist:.2}"),
                 legs,
                 lost,
-                "here — looking up at them"
+                "{}",
+                if duck {
+                    "here — saying hello to the duck"
+                } else {
+                    "here — looking up at them"
+                }
             );
             self.cmd = [0.0; 3];
-            self.company = (self.company + 0.3).min(1.0);
-            *sound = Some(Sound::Coo);
+            if duck {
+                self.company = (self.company + 0.1).min(1.0);
+                self.start_quack_burst();
+                *sound = Some(Sound::Chirp);
+            } else {
+                self.company = (self.company + 0.3).min(1.0);
+                *sound = Some(Sound::Coo);
+            }
             self.enter(State::Chill);
             return;
         }
@@ -2089,7 +2175,7 @@ impl Brain {
             (1.2 * bearing).clamp(-0.6, 0.6)
         };
         // Keen but not a charge, and slowing into the last half metre.
-        let slow = ((dist - APPROACH_ARRIVE_M) / 0.5).clamp(0.3, 1.0);
+        let slow = ((dist - arrive_m) / 0.5).clamp(0.3, 1.0);
         let base_vx = if pivoting {
             self.creep(&world.obstacle, dt)
         } else {
@@ -2159,8 +2245,11 @@ impl Brain {
         // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn,
         // settling in about a fifth of a second — the place it turns to is updated a few times a
         // second, and a faster head shows every update as a twitch.
+        // Somebody walking past is followed faster than somebody standing is looked at.
         *alpha = alpha.max(if f.label == attention::MOTION {
             0.35
+        } else if f.moving {
+            0.2
         } else {
             0.1
         });
@@ -2847,8 +2936,82 @@ mod tests {
         assert!(!states.contains(&State::Approach));
     }
 
-    /// Company fills while somebody holds the duck's attention, and empties slowly alone; a lonely
-    /// duck calls out now and then, a content one never does.
+    /// Somebody seen across the room neither fills company nor lets it fade: they are worth going
+    /// over to, which is what the approach is for.
+    #[test]
+    fn somebody_across_the_room_is_not_company_yet() {
+        let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);
+        b.company = 0.4;
+        b.approach_after = 1e9;
+        watched(&mut b, 2.8, 0.0, 30.0);
+        assert!(
+            (0.39..=0.41).contains(&b.company),
+            "somebody far changed company to {:.2}",
+            b.company
+        );
+    }
+
+    /// Another duck seen for a while is gone over to and greeted, whatever the company; one seen
+    /// for a look or two is not.
+    #[test]
+    fn a_duck_friend_is_gone_over_to() {
+        let duck_at = |x: f64, y: f64| {
+            vec![Sighting {
+                label: "duck".into(),
+                xy: [x, y],
+                z: -0.05,
+            }]
+        };
+        let friend = [1.8, -0.4];
+        let mut bench = quiet_bench(5, 1.0);
+        let (mut states, mut sounds) = (Vec::new(), Vec::new());
+        for k in 0..(40 * 50) {
+            if k % 25 == 0 {
+                bench.brain.see(&duck_at(friend[0], friend[1]));
+            }
+            sounds.push(bench.tick(|_| {}).sound);
+            states.push(bench.brain.state());
+            if bench.brain.state() == State::Chill && bench.brain.approach_after > 0.0 {
+                break;
+            }
+        }
+        assert!(states.contains(&State::Approach), "never went to see it");
+        let left = (friend[0] - bench.pose[0]).hypot(friend[1] - bench.pose[1]);
+        assert!(
+            (0.25..=VISIT_ARRIVE_M + 0.1).contains(&left),
+            "stopped {left:.2} m from the duck"
+        );
+        assert!(
+            sounds.contains(&Some(Sound::Chirp)),
+            "no hello for the duck"
+        );
+
+        // Two looks of a duck that is not there: looked at, not walked to.
+        let mut bench = quiet_bench(5, 1.0);
+        let mut states = Vec::new();
+        for k in 0..(10 * 50) {
+            if k == 0 || k == 25 {
+                bench.brain.see(&duck_at(friend[0], friend[1]));
+            }
+            bench.tick(|_| {});
+            states.push(bench.brain.state());
+        }
+        assert!(!states.contains(&State::Approach), "walked to a glimpse");
+    }
+
+    /// A walk stops to watch somebody who turns up.
+    #[test]
+    fn a_walk_stops_to_watch_somebody_new() {
+        let mut bench = quiet_bench(5, 1.0);
+        bench.brain.enter(State::Wander);
+        let (_, states) = with_somebody(&mut bench, Some([2.0, 0.8]), 3.0, |b| {
+            b.brain.state() == State::LookAround
+        });
+        assert_eq!(states.last(), Some(&State::LookAround), "walked on by");
+    }
+
+    /// Company fills while somebody is near, and empties slowly alone; a lonely duck calls out now
+    /// and then, a content one never does.
     #[test]
     fn company_fills_with_somebody_and_a_lonely_duck_calls() {
         let mut b = Brain::new(MAX_SPEED, MAX_TURN, 3);

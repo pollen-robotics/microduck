@@ -35,9 +35,12 @@ pub const MOTION: &str = "motion";
 const GATE_RAD: f64 = 0.35;
 const GATE_PER_S: f64 = 0.3;
 const GATE_MAX_RAD: f64 = 0.9;
-/// And at a distance not more than this factor off the track's, either way: two people in a line
-/// stay two.
+/// And at a distance not more than this factor off the track's, either way — unless it is within
+/// [`GATE_SURE_RAD`] of the track's direction, where the distance, the weak part of a look, is not
+/// allowed to make a second person of one. Two people in a line still stay two: one look's two
+/// boxes never continue the same track.
 const GATE_RATIO: f64 = 2.5;
+const GATE_SURE_RAD: f64 = 0.1;
 /// A track is looked at once it has been seen this many times: one look's mistake is not a thing.
 const CONFIRM: u32 = 2;
 /// Each look pulls a track's place this far toward it: the place steadies instead of jumping
@@ -53,10 +56,20 @@ const MIN_INTEREST: f64 = 0.25;
 const START_INTEREST: f64 = 0.5;
 /// A track this young is new, and new is interesting.
 const NEW_S: f64 = 3.0;
-/// A track that moved this far within a second, and at least this share of its distance, is
-/// moving, which is interesting again. The share keeps a far one's wobbling distance from counting.
-const MOVED_M: f64 = 0.25;
-const MOVED_SHARE: f64 = 0.25;
+/// A track that moved this far across the line of sight within [`MOVED_OVER_S`], and at least
+/// this share of its distance (so this angle), is moving, which is interesting again. Across, not
+/// along: a look's direction is good and its distance wobbles, and a wobble is not a walk.
+const MOVED_M: f64 = 0.12;
+const MOVED_SHARE: f64 = 0.08;
+const MOVED_OVER_S: f64 = 0.5;
+/// How long after it moved a track still counts as moving.
+const MOVING_S: f64 = 2.0;
+/// A track's direction follows a look faster than its distance does ([`SMOOTH`]): the direction
+/// is the good part of a look, and a head that trails somebody walking past is not watching them.
+const SMOOTH_DIR: f64 = 0.7;
+/// Something moving does not bore: while it moves, interest comes back with this time constant
+/// even though it is being looked at.
+const MOVING_TAU_S: f64 = 3.0;
 /// Another target has to beat the current one by this factor, and the current one has been held
 /// at least this long: two people get looked at in turn, not flicked between.
 const SWITCH_FACTOR: f64 = 1.4;
@@ -91,6 +104,10 @@ pub struct Focus {
     pub interest: f64,
     /// The track was born this tick: worth a perk.
     pub new: bool,
+    /// It moved in the last [`MOVING_S`]: somebody walking past, to be followed with the eyes.
+    pub moving: bool,
+    /// How many looks have found it.
+    pub hits: u32,
     pub id: u32,
 }
 
@@ -266,20 +283,27 @@ impl Attention {
                     let gate =
                         (GATE_RAD + GATE_PER_S * (now - t.seen_s).max(0.0)).min(GATE_MAX_RAD);
                     let ratio = (dist(t.xy) / sd).max(sd / dist(t.xy));
-                    (off, off <= gate && ratio <= GATE_RATIO, t)
+                    (
+                        off,
+                        off <= gate && (ratio <= GATE_RATIO || off <= GATE_SURE_RAD),
+                        t,
+                    )
                 })
                 .filter(|(_, ok, _)| *ok)
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             match best {
                 Some((_, _, t)) => {
-                    t.xy = [
-                        t.xy[0] + SMOOTH * (s.xy[0] - t.xy[0]),
-                        t.xy[1] + SMOOTH * (s.xy[1] - t.xy[1]),
-                    ];
+                    let (tb, td) = (bearing(t.xy), dist(t.xy));
+                    let b = tb + SMOOTH_DIR * crate::brain::wrap_angle(sb - tb);
+                    let d = td + SMOOTH * (sd - td);
+                    t.xy = [pose[0] + d * b.cos(), pose[1] + d * b.sin()];
                     t.z += SMOOTH * (s.z - t.z);
-                    if now - t.then.1 >= 1.0 {
-                        let moved = (t.then.0[0] - t.xy[0]).hypot(t.then.0[1] - t.xy[1]);
-                        if moved >= MOVED_M.max(MOVED_SHARE * dist(t.xy)) {
+                    if now - t.then.1 >= MOVED_OVER_S {
+                        let d = dist(t.xy);
+                        let los = [(t.xy[0] - pose[0]) / d, (t.xy[1] - pose[1]) / d];
+                        let step = [t.xy[0] - t.then.0[0], t.xy[1] - t.then.0[1]];
+                        let across = (step[0] * los[1] - step[1] * los[0]).abs();
+                        if across >= MOVED_M.max(MOVED_SHARE * d) {
                             t.moved_s = now;
                         }
                         t.then = (t.xy, now);
@@ -320,7 +344,9 @@ impl Attention {
     pub fn step(&mut self, dt: f64, now: f64, pose: [f64; 3]) -> Option<Focus> {
         self.tracks.retain(|t| now - t.seen_s <= forget_s(&t.label));
         for t in &mut self.tracks {
-            if Some(t.id) == self.focus {
+            if Some(t.id) == self.focus && now - t.moved_s < MOVING_S {
+                t.interest = 1.0 - (1.0 - t.interest) * (-dt / MOVING_TAU_S).exp();
+            } else if Some(t.id) == self.focus {
                 t.interest *= (-dt / BORED_TAU_S).exp();
             } else {
                 t.interest = 1.0 - (1.0 - t.interest) * (-dt / REFILL_TAU_S).exp();
@@ -328,7 +354,7 @@ impl Attention {
         }
         let score = |t: &Track| {
             let new = if now - t.born_s < NEW_S { 1.5 } else { 1.0 };
-            let moving = if now - t.moved_s < 2.0 { 1.3 } else { 1.0 };
+            let moving = if now - t.moved_s < MOVING_S { 1.3 } else { 1.0 };
             // A track not seen for a while is a fading memory, not a thing in view.
             let fresh = (1.0 - (now - t.seen_s) / forget_s(&t.label)).clamp(0.0, 1.0);
             salience(&t.label) * new * moving * fresh * t.interest
@@ -376,6 +402,8 @@ impl Attention {
             dist_m: dx.hypot(dy),
             interest: t.interest,
             new,
+            moving: now - t.moved_s < MOVING_S,
+            hits: t.hits,
             id: t.id,
         })
     }
@@ -693,6 +721,49 @@ mod tests {
     }
 
     /// A detector's one-look mistake never takes the gaze.
+    /// Somebody walking past is followed for as long as they walk: the place keeps up with them,
+    /// they are reported moving, and the interest that drains on somebody standing does not.
+    #[test]
+    fn somebody_walking_past_is_followed() {
+        let mut a = Attention::default();
+        let pose = [0.0; 3];
+        let (mut now, mut last) = (0.0, None);
+        // Across the front at 1.5 m, 0.6 m/s, seen four times a second, for 6 s.
+        for k in 0..(6 * 50) {
+            now = f64::from(k) * 0.02;
+            let y = -1.8 + 0.6 * now;
+            if k % 12 == 0 {
+                a.observe(&[person(1.5, y)], now, pose);
+            }
+            if let Some(f) = a.step(0.02, now, pose) {
+                last = Some((f, y));
+            }
+        }
+        let (f, y) = last.expect("looked at nobody");
+        assert!(now > 5.9 && f.label == "person");
+        assert!(f.moving, "not seen as moving");
+        assert!(f.interest > 0.6, "bored of a walker: {:.2}", f.interest);
+        assert!(
+            // A quarter of a second since the last look is 0.15 m of walking by itself.
+            (f.xy[1] - y).abs() < 0.3,
+            "trailing them by {:.2} m",
+            (f.xy[1] - y).abs()
+        );
+        // Standing for as long, they bore as before.
+        let mut a = Attention::default();
+        let mut least: f64 = 1.0;
+        for k in 0..(12 * 50) {
+            let now = f64::from(k) * 0.02;
+            if k % 12 == 0 {
+                a.observe(&[person(1.5, 0.0)], now, pose);
+            }
+            if let Some(f) = a.step(0.02, now, pose) {
+                least = least.min(f.interest);
+            }
+        }
+        assert!(least < 0.4, "never bored of a still one: {least:.2}");
+    }
+
     #[test]
     fn one_look_is_not_a_thing() {
         let mut a = Attention::default();

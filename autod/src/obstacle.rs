@@ -156,6 +156,13 @@ impl History {
         self.0.push_back(sample);
     }
 
+    /// Every sample taken from `from_ns` to `to_ns`, oldest first.
+    pub fn between(&self, from_ns: u64, to_ns: u64) -> impl Iterator<Item = &Sample> {
+        self.0
+            .iter()
+            .filter(move |s| (from_ns..=to_ns).contains(&s.t_ns))
+    }
+
     pub fn nearest(&self, t_ns: u64) -> Option<Sample> {
         self.0.iter().min_by_key(|s| s.t_ns.abs_diff(t_ns)).copied()
     }
