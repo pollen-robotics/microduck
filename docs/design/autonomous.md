@@ -153,7 +153,7 @@ states come over:
 | Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap |
 | Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
-| Approach | walks over to a person and stops at their feet, looking up (company, below) |
+| Approach | walks over to a person and stops at their feet, looking up — or to another duck, to say hello (company, below) |
 
 Across all states:
 
@@ -184,8 +184,11 @@ looks. `attention.rs` keeps one track per thing seen and picks one focus each ti
 - **Tracks are matched by direction.** A look's distance is its weak part — the foot of anyone
   close is below the picture — and its direction is good to a few degrees. A sighting continues the
   track of its label within 0.35 rad of it from the duck (widening by 0.3 rad a second unseen, to
-  0.9), at a distance within 2.5× either way. Each look pulls the track's place 40 % of the way, so
-  it steadies rather than jumping. A track is forgotten 8 s after it was last seen. The first robot
+  0.9), at a distance within 2.5× either way — or at any distance within 0.1 rad, where a jumping
+  distance must not make a second person of one (two people in a line stay two all the same: one
+  look's two boxes never continue the same track). Each look pulls the track's distance 40 % of
+  the way, so it steadies rather than jumping, and its direction 70 %, so the head keeps up with
+  somebody walking past rather than trailing them. A track is forgotten 8 s after it was last seen. The first robot
   run, before this, met the same person anew every few seconds, at 1.1, 3.6, then 0.7 m, and the
   gaze jumped with every one.
 - **Two looks make a thing.** A track is not looked at until a second look has found it: one look's
@@ -196,17 +199,25 @@ looks. `attention.rs` keeps one track per thing seen and picks one focus each ti
 - **Habituation.** Interest drains while the duck looks (5 s time constant) and comes back while
   it does not (30 s). Under 0.25 the duck looks away, and it does not look back until the interest
   is above 0.5. So it looks, holds, loses interest, looks elsewhere, and comes back to you later.
-  It does not stare.
+  It does not stare. Something that is moving does not bore: while a track moved in the last 2 s,
+  its interest comes back (3 s) though it is looked at, so somebody walking past is followed for
+  as long as they walk.
 - **One at a time.** A focus is held at least 2.5 s, and another target has to beat it by 1.4×.
   Two people get looked at in turn.
-- **Something moved.** A person or duck that has moved 0.25 m in a second is worth more again. And
+- **Something moved.** A person or duck that has moved 0.12 m across the line of sight in half a
+  second, and at least 0.08 rad of direction, is moving, and worth more again — across, not along,
+  because a look's distance wobbles and a wobble is not a walk. And
   what no detector knows — a cat, a hand, a rolling toy — comes from `media.motion`: `mediad`
   compares a coarse grid of mean brightness (about 80 cells across) with the previous look, after
   sliding out the whole picture's own shift and its change of brightness, and reports the regions
   that still changed, as rays. A cell counts as changed only if no cell near it in the other look,
   at any half-cell offset, is as bright, so an edge or a grille the head nudged by a few pixels is
-  not motion. One pass over the frame's luma at 5 Hz, half a millisecond a look on a laptop. `autod` keeps a look only if the robot was still across the two frames compared:
-  head joints within 0.03 rad, body within 1 cm and 0.02 rad. That is why the duck notices motion
+  not motion. One pass over the frame's luma at 5 Hz, half a millisecond a look on a laptop. `autod` keeps a look only if the robot was still across the two frames compared —
+  from 0.15 s before the older to 0.05 s after the newer, every sample of it, not the two ends:
+  head joints within 0.015 rad, trunk tilt within 0.012, body within 1 cm and 0.015 rad. The
+  slide takes out one cell, an eightieth of the picture, about 0.015 rad of camera; a head allowed
+  0.03 rad between the two ends, as it first was, turned the edges of a still room into motion on
+  every glance, and so did a trunk still swaying from a head that had just stopped. That is why the duck notices motion
   while it stands about and not while it walks or glances, which is when an animal does too.
   Motion in the direction of a person or duck seen in the last 2 s is that one moving. Anything
   else is a motion track, worth 0.8, forgotten after 1.5 s. The head snaps to it (a faster head
@@ -219,17 +230,22 @@ about (Chill, LookAround), 60 % on a walk but only for something ahead (the walk
 the path), half in a turn, and a little of a dance. It takes none where the head is a gesture
 (Stretch, Ruffle, Sneeze, Petted, Nap) or is `robotd`'s. The head turns to it calmly, settling in
 about a fifth of a second (`robot.head` alpha 0.1); the place it turns to changes a few times a
-second, and a faster head shows each change as a twitch. A person seen after two minutes with
-nobody is greeted with one chirp — meeting somebody, not finding them again. A person more than 0.9 rad off the nose, while the duck stands about, gets the whole
-duck turned to face them, on the spot. Standing about is held for as long as somebody holds the
+second, and a faster head shows each change as a twitch. Somebody moving is followed twice as fast
+(alpha 0.2). A walk stops to watch a person or a duck that turns up or walks past (Wander to
+LookAround, `stopping to watch`, at most every 20 s). A person seen after two minutes with
+nobody is greeted with one chirp — meeting somebody, not finding them again. A person or a duck more than 0.9 rad off the nose, while the duck stands about, gets the whole
+duck turned to face them, on the spot. Standing about is held for as long as either holds the
 duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-look.
 
 **Company, and going over to somebody.** Company is the first drive beside energy, 0 to 1. It fills
-over 20 s while a person has been seen in the last 2 s — looked at or not, since attention looks
-away on purpose — and drains over 10 min alone. Below 0.3 the duck is lonely: every 40–90 s, if
+over 20 s while a person within 1.5 m has been seen in the last 2 s — looked at or not, since
+attention looks away on purpose — and drains over 10 min with nobody in sight. Somebody farther
+off does neither: they are not company yet, and are what the approach is for. (It first filled
+for anybody in sight, so two seconds of seeing somebody across the room took a half-content duck
+past the approach threshold, and it never went over.) Below 0.3 the duck is lonely: every 40–90 s, if
 nobody has been seen for 30 s and it is standing about or wandering, it calls out (head up, a burst
 of two or three chirps, `lonely — calling out` in the journal), and its standing pool leans toward
-Wander, which is going looking. Below 0.6 it goes over to people: a person the focus has stayed on
+Wander, which is going looking. Below 0.7 it goes over to people: a person the focus has stayed on
 for 1.5 s, 0.8–3.5 m off, with energy above 0.25 and not past an edge, starts Approach. Approach
 walks toward where the focus puts them, with Wander's pivot-then-walk, its obstacle gate and its
 edge stops, at 80 % of the walking speed and slowing over the last half metre. The head looks
@@ -240,6 +256,12 @@ looking up at them, which is the engaged hold above, and company gains 0.3. It g
 without a person in any look (attention's memory of a track is not a person there), heading for an
 edge, 8 s without getting 10 cm closer, or 25 s in all. Either way, the next approach waits a
 minute.
+
+**Going to see another duck.** A duck is gone over to out of curiosity, whatever the company: one
+the focus has stayed on for 1.5 s and that at least five looks have found (the duck detector sees
+ducks that are not there, a look or two at a time), 0.6–3.5 m off. It is the same Approach, ending
+0.45 m from the duck with a burst of chirps (`here — saying hello to the duck`), a tenth of
+company, and two minutes before the next approach of either kind.
 
 **The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
 playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
