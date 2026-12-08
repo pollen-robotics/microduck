@@ -633,7 +633,7 @@ mode = "walk"
 # floor, and only takes another once it has been out of sight for `memory_ms`. Ducks following ducks
 # each take the nearest one ahead, so several form a line.
 #
-# The detectors come from the Hub: `sudo robotctl detector update person` once, before following people.
+# The detectors come from the Hub, and `updaterd` keeps each on its newest version at every start.
 # enabled = true
 
 # What to follow: "any" (duck or person, whichever is found first), "duck", "person".
@@ -702,8 +702,8 @@ mode = "walk"
 
 [person_detector]
 # The same, for people: Ultralytics' COCO yolo11n cut to its person class
-# (pollen-robotics/microduck-person-detector). Not seeded at install — fetch it once with
-# `sudo robotctl detector update person`. Off by default; `[follow]` runs it itself when it needs it.
+# (pollen-robotics/microduck-person-detector). Not in the release: `updaterd` fetches it from the Hub
+# a minute after it starts. Off by default; `[follow]` runs it itself when it needs it.
 # enabled = true
 # model = "/home/microduck/my_person_detector.rknn"
 # hz = 2.0

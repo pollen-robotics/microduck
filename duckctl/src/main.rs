@@ -1883,6 +1883,20 @@ enum Os {
         #[arg(long)]
         interrupt_sessions: bool,
     },
+    /// Turn automatic OS updates on or off, or join an early ring of the fleet's rollouts.
+    ///
+    /// Automatic updates come from Pollen's fleet server, install in the background and start
+    /// at the next boot. Off keeps the robot on the build it runs — an update already waiting for
+    /// the next boot is put back — and leaves `os apply` working. Takes effect at the robot's
+    /// next check. `os status` shows both.
+    Set {
+        /// Whether the robot installs the fleet server's updates by itself.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
+        auto: Option<String>,
+        /// Get releases early: `alpha-tester` first, `beta-tester` second, `none` with everyone.
+        #[arg(long, value_parser = ["none", "beta-tester", "alpha-tester"])]
+        ring: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3472,6 +3486,18 @@ fn os_request_line(os: &Os) -> Result<(String, Duration), Box<dyn std::error::Er
             }),
             SLOW_REPLY_TIMEOUT,
         ),
+        // clap allowed only the listed values.
+        Os::Set { auto, ring } => (
+            proto::Call::OsSet(proto::OsSetParams {
+                auto_updates: auto.as_deref().map(|a| a == "on"),
+                ring: ring.as_deref().map(|r| match r {
+                    "alpha-tester" => proto::OsRing::AlphaTester,
+                    "beta-tester" => proto::OsRing::BetaTester,
+                    _ => proto::OsRing::None,
+                }),
+            }),
+            REPLY_TIMEOUT,
+        ),
     };
     let request = proto::Request::call(proto::Id::Number(1), &call);
     Ok((serde_json::to_string(&request)?, timeout))
@@ -4847,6 +4873,16 @@ mod tests {
                 vec!["switch", "--interrupt-sessions"],
                 "os.switch",
                 r#"{"interrupt_sessions":true}"#,
+            ),
+            (
+                vec!["set", "--auto", "off", "--ring", "beta-tester"],
+                "os.set",
+                r#"{"auto_updates":false,"ring":"beta-tester"}"#,
+            ),
+            (
+                vec!["set", "--ring", "none"],
+                "os.set",
+                r#"{"ring":"none"}"#,
             ),
         ] {
             let mut argv = vec!["duckctl", "os"];

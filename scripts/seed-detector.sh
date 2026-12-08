@@ -23,9 +23,9 @@
 # model: `huggingface.co/<repo>/resolve/<rev>/<file>` is the model's URL, and the dataset's carries
 # a `datasets/` prefix this script never writes. Nothing here can fetch a frame by accident.
 #
-# **Only the duck's.** The other detectors in `robotd_params::DETECTORS` (the person detector) are
-# not seeded: this hook runs under a timeout the policies already spend most of, and every robot
-# would pay for a download most never use. `robotctl detector update <name>` fetches one when wanted.
+# **Only the duck's.** This hook runs under a timeout the policies already spend most of. Every
+# detector in `robotd_params::DETECTORS`, this one included, is then moved to the newest version on
+# the Hub by `updaterd` a minute after it starts (`Engine::refresh_detectors`), outside that budget.
 #
 # Usage: seed-detector.sh [DETECTOR_ROOT]
 # Defaults to what a robot uses; the argument exists so this can be tested off a board.
@@ -53,9 +53,9 @@ fi
 # The pin. An xtask test asserts these literals match `[workspace.metadata.detector]` in
 # Cargo.toml — this script runs from inside a release and cannot read the manifest.
 #
-# A floor, not a ceiling: what a board installs when it has *nothing*. A board moves past it with
-# `robotctl detector update`, which needs no daemon release; bump this when fresh boards should get
-# a newer model, not to push one to boards that already have one.
+# A floor, not a ceiling: what a board installs when it has *nothing*. `updaterd` moves it to the
+# newest on the Hub at its next start; bump this when a board that never reaches the Hub should get
+# a newer model.
 DETECTOR_REPO="${DETECTOR_REPO:-pollen-robotics/microduck-duck-detector}"
 DETECTOR_VERSION="${DETECTOR_VERSION:-v3}"
 DETECTOR_BASE_URL="${DETECTOR_BASE_URL:-https://huggingface.co/${DETECTOR_REPO}/resolve/${DETECTOR_VERSION}}"

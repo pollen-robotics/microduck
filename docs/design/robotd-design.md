@@ -474,20 +474,42 @@ index   width
 64        1   mouth command: target, rad from home (home = 0), clamped to −5°..+30°; closed by default
 ```
 
-Its action 9 drives the mouth like any other joint: home + scale × action.
+Its action 9 is home + scale × action like any other joint — but whether it reaches the servo is
+a separate claim, below.
 
 **The family is read off the network's own shape** at load — `(61, 14)` or `(65, 15)`, anything
 else refused, a mix like `(65, 14)` included — and kept per network, so a legacy walk and a
 mouth-family skill can be loaded side by side and every tick builds the layout of the network
 about to run (`duck_control::obs::Family`). No config says which is which.
 
+**Who writes the mouth servo is declared, not read off the shape.** The shape says the network
+observes the mouth and has an output for it; whether the robot uses that output is the export's
+claim, the ONNX metadata key `mouth` (`duck_control::obs::MouthOwner`):
+
+| `mouth` | the servo gets | the network |
+| --- | --- | --- |
+| absent, or `robot` | the loop's mouth target, exactly as under a legacy network | observes the target as its mouth command; its action 9 is discarded |
+| `policy` | the network's action 9 | is commanded through `obs[64]` and tracks it itself |
+
+Absent is every export to date, `velstand_prod` included. Letting the network track the command
+itself put its own lag and overshoot between a quack and the beak, and moved the beak on
+its own while walking; a network has to be trained for that job, and say so, before it gets it.
+`policy` on a network with no mouth output, or any other value, is refused at load.
+
+**A mouth the network does not own is still observed honestly.** The command it sees is the target
+the loop writes, and the last action fed back for the mouth is that target over the action scale,
+not the network's discarded action 9 — the observation a network tracking its command perfectly
+would get, which is inside what it trained on. Pinning the command closed while the loop opened
+the beak would not be: command, joint and last action would disagree, which no training episode
+shows it.
+
 **The mouth has one source either way.** Whatever moves the mouth — a chorale that is up, a
 theremin that is up, `robot.mouth` (the pad's triggers, `autod`'s quack, an emotion's keyframes), the
-idle yawn, in that precedence — makes one target each tick. Under a legacy network the loop writes
-it to the servo, exactly as before. Under a mouth-family network it is the next tick's mouth
-command instead (20 ms stale, like the chorale's head sway) and the servo target is the network's
-own action 9; the loop does not touch the mouth. A swap between families changes who applies the
-target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
+idle yawn, in that precedence — makes one target each tick. Unless the network owns the mouth, the
+loop writes it to the servo, exactly as before. It is also the next tick's mouth command (20 ms
+stale, like the chorale's head sway); under a network that owns the mouth that command is the
+only way it reaches the servo, through the network's action 9, and the loop does not touch the
+mouth. A swap between networks changes who applies the target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
 triggers let go — is **closed**, −5°, under both families: past shut on purpose, so the beak
 squeezes what it holds. One-shot skills and the ground pick get the live mouth command too —
 every mouth-family env trains on a random one, and a pick has to close on what it reaches for —
