@@ -27,8 +27,8 @@ detector arrived and the seeder moved the set under `duck/`), and what fills tha
 person class, so its output is this model's `[1, 5, N]` and the same code runs it
 (`pollen-robotics/microduck-person-detector`, made by `scripts/person_onnx.py` in `duck_detector`).
 ~22 ms a look on the NPU, like the duck's; 97% of the float model's people kept after INT8 on 1,181
-of a duck's own frames. Not seeded — `sudo robotctl detector update person` — and it calls a
-distant duck a person, which is why `[follow]` runs both. `robotd_params::DETECTORS` is the list.
+of a duck's own frames. Not seeded: `updaterd` fetches it, and keeps it and the duck's on the newest
+version, at every start. It calls a distant duck a person, which is why `[follow]` runs both. `robotd_params::DETECTORS` is the list.
 
 It is `seed-policies.sh` and `robotctl policy check/update` with a different root and a fixed file
 list, served by the same `updaterd` calls (`detector.check`, `detector.install`), and

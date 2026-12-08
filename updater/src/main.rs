@@ -647,6 +647,9 @@ async fn serve(args: Args) -> ExitCode {
     // unless something renews it. `docs/design/remote-access-design.md` §2.7.
     server.spawn_account_maintenance();
     server.spawn_telemetry();
+    // Every detector to the newest on the Hub: a retrain or a new detector reaches this robot at
+    // its next update or boot, with nobody running `robotctl detector update`.
+    server.spawn_detector_refresh();
 
     // The scheduler is what makes `min_supported` effective: without it the floor is
     // inert, because a robot only learns of it when someone opens the app.

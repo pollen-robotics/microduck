@@ -314,9 +314,12 @@ sudo robotctl detector update [duck|person]
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
-is the duck. **The duck's is installed with the daemon; the person detector is not** — run
-`sudo robotctl detector update person` once, before following people. `update` restarts `mediad`,
-which drops the console's video for a moment. Whether a detector then runs all the time, for the
+is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
+the Hub a minute after it starts** — after each install of a release and each boot — and fetches the
+person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
+camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
+with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
+the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
@@ -1098,7 +1101,7 @@ others). If neither is known, the readout says so instead of guessing.
 ### Follow a duck or a person
 
 ```
-sudo robotctl detector update person     # once, to follow people
+robotctl detector check person           # installed by updaterd a minute after it starts
 sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
 robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
 ```

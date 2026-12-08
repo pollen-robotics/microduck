@@ -104,10 +104,10 @@ impl DetectorKind {
 /// Every detector this build knows. The first is the one an unnamed `detector.*` call means.
 ///
 /// **Only the duck is seeded at install** (`scripts/seed-detector.sh`, pinned by
-/// `[workspace.metadata.detector]`): the postinstall hook runs under a timeout the policies
-/// already spend most of, and a second download there would be paid on every update by every
-/// robot for a detector most never switch on. The others are fetched from their repo by
-/// `robotctl detector update <name>` the first time somebody wants one.
+/// `[workspace.metadata.detector]`), as a floor for a board that has never been online: the
+/// postinstall hook runs under a timeout the policies already spend most of. Every row is then
+/// kept on its repo's newest version by `updaterd` at each start (`Engine::refresh_detectors`),
+/// which is how the others arrive at all.
 pub const DETECTORS: &[DetectorKind] = &[
     DetectorKind {
         name: "duck",
