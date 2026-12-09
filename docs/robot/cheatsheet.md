@@ -851,6 +851,7 @@ duckctl call robot.setMode '{"mode":"roller"}'
 The app sends the same call over Bluetooth, and the `roller_skating_mode` / `walk_mode` tags make
 the same switch.
 
+Laser tracking, soccer and the duck on its own go off first (not when it is already in that mode).
 The robot quacks once for walking or twice for roller, returns to its home pose, loads that mode's
 policies there and drives again — a few seconds, torque on throughout, no restart, and the pad's
 stick shaping follows within a second. `robotd.toml` is not touched, so a reboot comes back in the

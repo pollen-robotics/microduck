@@ -1194,8 +1194,10 @@ pub mod method {
 
     /// Switch drive mode: `walk` or `roller`.
     ///
-    /// Held on the gamepad's D-pad up, as the prototype held it — putting wheels on a duck is a
-    /// thing you do in the room with it, not from a laptop. The robot returns to its home pose,
+    /// Sent by the mode tags and by the app over Bluetooth — putting wheels on a duck is a thing
+    /// you do in the room with it. Laser tracking, soccer and the duck on its own go off first,
+    /// so the new mode does not start by chasing an old dot or ball; asked for the mode it is
+    /// already in, nothing changes and nothing goes off. The robot returns to its home pose,
     /// loads the other mode's policies, and drives again; the config is untouched, so a reboot
     /// comes back in the configured mode.
     pub const ROBOT_SET_MODE: &str = "robot.setMode";
