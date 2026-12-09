@@ -40,8 +40,9 @@
 //! network is trained on the sitstand contract — flag 1 squats, flag 0 rises — so it is driven the
 //! same way, with two differences. It starts with a short pause standing still, twist zeroed,
 //! because a robot asked to squat mid-stride fell over. And from the request until it is standing
-//! again the robot counts as busy: no skill, no ground pick, no sit, no emotion, no walking — only
-//! the toggle that stands it up.
+//! again no skill, no ground pick, no sit and no walking runs — only the toggle that stands it up.
+//! Like the seat, the settled squat is parked rather than busy: the idle look-around and the
+//! emotions play from it; the pause, the descent and the rise are busy.
 
 use duck_control::model::{DEFAULT_POSITION, NUM_JOINTS};
 use duck_control::obs::{ACTION_LEN, Command, Observation};
@@ -441,14 +442,23 @@ impl Controller {
     }
 
     /// A scripted move is mid-flight. Sitting itself is not busy — a seated robot is
-    /// parked, not travelling.
+    /// parked, not travelling — and neither is a settled squat: the idle look-around and the
+    /// emotions run from it as they do from the seat.
     pub fn busy(&self) -> bool {
         self.ground_pick.is_some()
             || self.active.is_some()
             || matches!(self.sit, Sit::Rising { .. })
-            // The whole crouch, held squat included: busy is what keeps the emotions, the fall
-            // reflex and a daemon restart off a robot that is not standing on its own.
-            || self.is_crouching()
+            || self.crouch_in_motion()
+    }
+
+    /// The pause before the squat, the descent until it settles, and the rise: the parts of the
+    /// crouch that move the robot.
+    fn crouch_in_motion(&self) -> bool {
+        match self.crouch {
+            Crouch::Up => false,
+            Crouch::Down => self.crouch_settle > 0.0,
+            Crouch::Pausing { .. } | Crouch::Rising { .. } => true,
+        }
     }
 
     /// Start a one-shot ground pick. Refused while any other move runs or the robot is
@@ -1102,6 +1112,7 @@ mod tests {
         }
         assert_eq!(step_walking(&mut c), "crouch", "the squat after the pause");
         assert_eq!(c.crouch_toggle(), Err("still crouching down"));
+        assert!(c.busy(), "the descent is a move");
 
         let blocked = "the robot is crouching — stand it up first";
         assert_eq!(c.start_ground_pick(), Err(blocked));
@@ -1112,8 +1123,8 @@ mod tests {
         tick(&mut c, 1.1);
         assert_eq!(step_walking(&mut c), "crouch", "held while nobody asks");
         assert!(
-            c.busy(),
-            "a held squat is still busy: no emotion, no fall reflex"
+            !c.busy() && c.is_crouching(),
+            "a settled squat is parked, like the seat: idle and emotions may run"
         );
         assert_eq!(c.crouch_toggle(), Ok("stand"));
         assert_eq!(step_walking(&mut c), "crouch_rise");

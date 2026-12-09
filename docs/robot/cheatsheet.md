@@ -390,8 +390,10 @@ sudo robotctl policy load crouchstand /path/to/crouchstand.onnx
 
 The robot first stands still for half a second, sticks ignored — a robot asked to squat
 mid-stride fell over — then glides down in a second and holds the squat. From the press until it
-is standing again it does nothing else: no skill, no ground pick, no sit, no emotion, no walking.
-X again stands it up, once the squat is finished. Start or Select end it the usual way.
+is standing again it moves nowhere: no skill, no ground pick, no sit, no walking. Once it holds
+the squat it looks around when left alone and plays emotions, as it does seated (an emotion's sit
+is skipped). X again stands it up, once the squat is finished. Start or Select end it the usual
+way.
 
 #### Emotions
 

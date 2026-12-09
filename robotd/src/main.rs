@@ -3271,11 +3271,11 @@ async fn control_loop<T: RobotIo>(
                         && shutdown_sit.is_none()
                         && !powered_off
                         // A roulade tips the robot over on purpose, a ground pick pitches it
-                        // forward, and a sit is not a fall. Limping through any of them would
+                        // forward, and a sit or a squat is not a fall. Limping through any of them would
                         // break a move that was working.
                         && controller
                             .as_ref()
-                            .is_some_and(|c| !c.busy() && !c.is_sitting());
+                            .is_some_and(|c| !c.busy() && !c.is_sitting() && !c.is_crouching());
                     match fresh.as_ref() {
                         Some(fresh) if eligible && safety.imu_ready() => {
                             if falling.observe(&fresh.imu, period) {
@@ -3367,7 +3367,7 @@ async fn control_loop<T: RobotIo>(
                     && !powered_off
                     && controller
                         .as_ref()
-                        .is_some_and(|c| !c.busy() && !c.is_sitting());
+                        .is_some_and(|c| !c.busy() && !c.is_sitting() && !c.is_crouching());
                 let p_held = watch.p_held().map(|p| format!("{p:.2}"));
                 match watch.tick(watching, fresh.as_ref(), period) {
                     Some(pickup::Edge::Pause) => {
