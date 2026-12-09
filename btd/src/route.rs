@@ -872,7 +872,7 @@ mod tests {
             }),
             proto::Call::RobotAutonomous(proto::AutonomyParams { active: true }),
             proto::Call::RobotMode,
-            // Walk or roller, as the mode tag and the held D-pad up switch it.
+            // Walk or roller, as the mode tag switches it.
             proto::Call::RobotSetMode(proto::SetModeParams {
                 mode: "roller".into(),
             }),

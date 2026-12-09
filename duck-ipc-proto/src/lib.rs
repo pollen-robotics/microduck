@@ -732,7 +732,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// # v74 — walk or roller from the phone
 ///
 /// `btd` now routes [`method::ROBOT_SET_MODE`], so the app's home screen can switch the drive mode
-/// over Bluetooth the way the `roller_skating_mode` tag and the held D-pad up already do. A route
+/// over Bluetooth the way the `roller_skating_mode` tag already does. A route
 /// opening, not a wire change, as v67 was: an older `btd` refuses it with PERMISSION_DENIED, by
 /// name, which is how the app tells — the robot then needs this release for the switch to work.
 /// WebRTC still refuses it.
