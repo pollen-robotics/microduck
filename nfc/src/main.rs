@@ -34,6 +34,15 @@
 //! the tag from being acted on just as a write does: reading a pairing tag does not pair. A tag
 //! that moves during the read is read again on the next poll, until the wait runs out.
 //!
+//! ## Holding the cards off
+//!
+//! `nfc.hold` on the same socket stops tags being acted on for up to a minute — the app sets up a
+//! stack of cards, and each one it handles would otherwise switch the mode or start a pairing.
+//! A tag touched while held is logged, its UID only, and starts nothing; `nfc.read` and `nfc.write` are
+//! served as ever, without the questioning quack each read would start with. The hold ends on its
+//! own ([`Hold`]), and a tag still on the reader then counts as already seen: lifting it and
+//! touching it again is what acts on it.
+//!
 //! ## Why its own daemon
 //!
 //! The reader is a device someone has to own, and nothing else here wants it: `configd` is in the
@@ -52,7 +61,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -243,6 +252,7 @@ fn main() -> std::process::ExitCode {
     // One photo sequence at a time, whether a tag or `photo.take` started it.
     let posing = Arc::new(AtomicBool::new(false));
     let (asked, jobs) = mpsc::channel();
+    let hold = Hold::default();
     let asker = Sockets {
         config: args.config_socket.clone(),
         robot: args.robot_socket.clone(),
@@ -254,6 +264,7 @@ fn main() -> std::process::ExitCode {
         asked,
         reader_up.clone(),
         posing.clone(),
+        hold.clone(),
         asker,
     ) {
         // Tags are still acted on; only writing and reading one on request is gone.
@@ -276,7 +287,7 @@ fn main() -> std::process::ExitCode {
                 said = None;
                 backoff = RETRY_MIN;
                 reader_up.store(true, Ordering::Release);
-                let why = watch(&mut chip, period, &mut robot, &mut waiting, &posing);
+                let why = watch(&mut chip, period, &mut robot, &mut waiting, &posing, &hold);
                 reader_up.store(false, Ordering::Release);
                 tracing::warn!(device = %device.display(), error = %why, "reader lost");
             }
@@ -542,6 +553,7 @@ fn watch(
     robot: &mut Sockets,
     waiting: &mut Jobs,
     posing: &Arc<AtomicBool>,
+    hold: &Hold,
 ) -> Error {
     let mut touches = Touches::default();
     loop {
@@ -561,7 +573,19 @@ fn watch(
             }
         };
 
-        if let Some((uid, tech, _)) = touched.as_ref()
+        let uid = touched.as_ref().map(|(uid, _, _)| uid.as_slice());
+        let touch = decide(
+            uid,
+            waiting.is_waiting(),
+            hold.held(Instant::now()),
+            &mut touches,
+        );
+        if touch == Touch::Held
+            && let Some((uid, tech, antenna)) = touched.as_ref()
+        {
+            tracing::warn!(tag = %hex(uid), ?tech, ?antenna, "tag in the field — held, not acted on");
+        } else if touch == Touch::Job
+            && let Some((uid, tech, _)) = touched.as_ref()
             && let Some(job) = waiting.take()
         {
             let lost = match job.ask {
@@ -592,10 +616,10 @@ fn watch(
             if let Some(e) = lost {
                 return e;
             }
-        } else if let Some((uid, tech, antenna)) = touched
-            .as_ref()
-            .map(|(uid, tech, antenna)| (uid.as_slice(), *tech, *antenna))
-            && touches.seen(Some(uid))
+        } else if touch == Touch::Act
+            && let Some((uid, tech, antenna)) = touched
+                .as_ref()
+                .map(|(uid, tech, antenna)| (uid.as_slice(), *tech, *antenna))
         {
             let id = hex(uid);
             let place = match antenna {
@@ -653,11 +677,77 @@ fn watch(
                     report(pairing::on_touch(robot));
                 }
             }
-        } else if touched.is_none() {
-            touches.seen(None);
         }
 
         continue_after(period, start);
+    }
+}
+
+/// What one poll does with what it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touch {
+    /// A `nfc.write` or `nfc.read` is waiting: the tag is its.
+    Job,
+    /// A new touch: acted on — a mode, a pairing, a photo.
+    Act,
+    /// A new touch during `nfc.hold`: logged, and nothing more. It now counts as seen, so it
+    /// does not act when the hold ends either, until it is lifted.
+    Held,
+    /// No tag, or the one already seen.
+    Nothing,
+}
+
+/// Decide a poll: `uid` is the tag found, if any. A waiting job comes first, hold or not — the
+/// hold is there so that setting cards up works, and that is what the jobs are.
+fn decide(uid: Option<&[u8]>, job_waiting: bool, held: bool, touches: &mut Touches) -> Touch {
+    match uid {
+        // The tag a job just had stays where it is: not a touch to act on. [`watch`] marks it
+        // seen after the job, since a read that has to be tried again must not have it marked.
+        Some(_) if job_waiting => Touch::Job,
+        Some(uid) if touches.seen(Some(uid)) => {
+            if held {
+                Touch::Held
+            } else {
+                Touch::Act
+            }
+        }
+        Some(_) => Touch::Nothing,
+        None => {
+            touches.seen(None);
+            Touch::Nothing
+        }
+    }
+}
+
+/// `nfc.hold`: until when touches are not acted on, shared between the socket's threads, which
+/// set it, and the poll loop, which reads it.
+#[derive(Clone, Default)]
+struct Hold(Arc<Mutex<Option<Instant>>>);
+
+impl Hold {
+    /// Hold for `params.ttl()` from `now`, pushing back any end already set, or end it at once.
+    fn ask(&self, params: &proto::NfcHoldParams, now: Instant) -> proto::IntentResult {
+        let mut until = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if params.on {
+            let ttl = params.ttl();
+            *until = Some(now + ttl);
+            tracing::warn!(
+                seconds = ttl.as_secs(),
+                "nfc held — tags read, not acted on"
+            );
+        } else if until.take().is_some() {
+            tracing::warn!("nfc hold ended, as asked");
+        }
+        proto::IntentResult::accepted()
+    }
+
+    /// Whether touches are held off at `now`. An end that has passed is cleared, and said once.
+    fn held(&self, now: Instant) -> bool {
+        let mut until = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if until.take_if(|until| now >= *until).is_some() {
+            tracing::warn!("nfc hold ran out — tags acted on again");
+        }
+        until.is_some()
     }
 }
 
@@ -737,6 +827,10 @@ impl Jobs {
 
     fn take(&mut self) -> Option<Job> {
         self.waiting.take()
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
     }
 
     /// Put a job back to wait for the next poll, ahead of any asked after it.
@@ -854,6 +948,7 @@ fn serve(
     asked: mpsc::Sender<Job>,
     reader_up: Arc<AtomicBool>,
     posing: Arc<AtomicBool>,
+    hold: Hold,
     robot: Sockets,
 ) -> std::io::Result<()> {
     if let Some(parent) = socket.parent() {
@@ -875,9 +970,12 @@ fn serve(
                     let asked = asked.clone();
                     let reader_up = reader_up.clone();
                     let posing = posing.clone();
+                    let hold = hold.clone();
                     let mut robot = robot.clone();
                     std::thread::spawn(move || {
-                        if let Err(e) = client(stream, &asked, &reader_up, &posing, &mut robot) {
+                        if let Err(e) =
+                            client(stream, &asked, &reader_up, &posing, &hold, &mut robot)
+                        {
                             tracing::debug!(error = %e, "nfc.write client ended");
                         }
                     });
@@ -898,6 +996,7 @@ fn client(
     asked: &mpsc::Sender<Job>,
     reader_up: &AtomicBool,
     posing: &Arc<AtomicBool>,
+    hold: &Hold,
     robot: &mut Sockets,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -931,8 +1030,12 @@ fn client(
                         id,
                         &write_when_touched(params, asked, reader_up, robot),
                     ),
-                    Ok(proto::Call::NfcRead(params)) => {
-                        proto::Response::ok(id, &read_when_touched(params, asked, reader_up, robot))
+                    Ok(proto::Call::NfcRead(params)) => proto::Response::ok(
+                        id,
+                        &read_when_touched(params, asked, reader_up, hold, robot),
+                    ),
+                    Ok(proto::Call::NfcHold(params)) => {
+                        proto::Response::ok(id, &hold.ask(&params, Instant::now()))
                     }
                     // The photos are files, read here on this connection's thread: no reader and
                     // no poll loop involved, so they are answered mid-sequence too.
@@ -956,7 +1059,7 @@ fn client(
                         id,
                         proto::Error::new(
                             proto::code::METHOD_NOT_FOUND,
-                            "nfcd serves nfc.write, nfc.read and photo.*, and nothing else",
+                            "nfcd serves nfc.write, nfc.read, nfc.hold and photo.*, and nothing else",
                         ),
                     ),
                     Err(e) => proto::Response::err(id, e),
@@ -1076,6 +1179,7 @@ fn read_when_touched(
     params: proto::NfcReadParams,
     asked: &mpsc::Sender<Job>,
     reader_up: &AtomicBool,
+    hold: &Hold,
     robot: &mut Sockets,
 ) -> proto::NfcReadResult {
     if !reader_up.load(Ordering::Acquire) {
@@ -1088,8 +1192,11 @@ fn read_when_touched(
         ask: Ask::Read { answer },
         until: Instant::now() + wait,
     };
-    // As for a write: the ask is heard before a tag already on the reader is.
-    if let Err(why) = Robot::sound(robot, WAITING) {
+    // As for a write: the ask is heard before a tag already on the reader is. Not while held: an
+    // app going through a stack of cards reads one after another, and asks for each.
+    if !hold.held(Instant::now())
+        && let Err(why) = Robot::sound(robot, WAITING)
+    {
         tracing::info!(%why, "the robot would not quack to ask for a tag");
     }
     if asked.send(job).is_err() {
@@ -1550,4 +1657,110 @@ fn call<T: for<'de> serde::Deserialize<'de>>(
     response
         .result_as()
         .map_err(|e| format!("unexpected answer: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODE_CARD: &[u8] = &[0x04, 0xa1, 0x22, 0x33];
+
+    /// Polls with nothing on the reader until the tag that was there counts as lifted.
+    fn lift(touches: &mut Touches) {
+        for _ in 0..20 {
+            assert_eq!(decide(None, false, false, touches), Touch::Nothing);
+        }
+    }
+
+    fn hold(on: bool, ttl_s: Option<u32>) -> proto::NfcHoldParams {
+        proto::NfcHoldParams { on, ttl_s }
+    }
+
+    #[test]
+    fn a_mode_card_touched_while_held_starts_nothing() {
+        let mut touches = Touches::default();
+        assert_eq!(
+            decide(Some(MODE_CARD), false, true, &mut touches),
+            Touch::Held
+        );
+        // Still there on the next polls: nothing more.
+        assert_eq!(
+            decide(Some(MODE_CARD), false, true, &mut touches),
+            Touch::Nothing
+        );
+        // Lifted and touched again, still held: still nothing acted on.
+        lift(&mut touches);
+        assert_eq!(
+            decide(Some(MODE_CARD), false, true, &mut touches),
+            Touch::Held
+        );
+    }
+
+    #[test]
+    fn a_write_or_a_read_gets_its_tag_while_held() {
+        let mut touches = Touches::default();
+        assert_eq!(
+            decide(Some(MODE_CARD), true, true, &mut touches),
+            Touch::Job
+        );
+    }
+
+    #[test]
+    fn the_hold_runs_out_on_its_own() {
+        let held = Hold::default();
+        let t0 = Instant::now();
+        assert!(!held.held(t0), "not held until asked");
+
+        assert!(held.ask(&hold(true, None), t0).accepted);
+        assert!(held.held(t0 + Duration::from_secs(29)));
+        assert!(!held.held(t0 + Duration::from_secs(30)), "30 s by default");
+
+        // Capped at a minute, however long is asked for.
+        held.ask(&hold(true, Some(600)), t0);
+        assert!(held.held(t0 + Duration::from_secs(59)));
+        assert!(!held.held(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn each_hold_pushes_the_end_back_and_off_ends_it_at_once() {
+        let held = Hold::default();
+        let t0 = Instant::now();
+        held.ask(&hold(true, Some(10)), t0);
+        held.ask(&hold(true, Some(10)), t0 + Duration::from_secs(8));
+        assert!(
+            held.held(t0 + Duration::from_secs(15)),
+            "pushed back to 18 s"
+        );
+        assert!(!held.held(t0 + Duration::from_secs(18)));
+
+        held.ask(&hold(true, Some(10)), t0);
+        assert!(held.ask(&hold(false, None), t0).accepted);
+        assert!(!held.held(t0), "off ends it now");
+        // And off with nothing held is no error.
+        assert!(held.ask(&hold(false, None), t0).accepted);
+    }
+
+    #[test]
+    fn a_card_left_on_the_head_starts_nothing_when_the_hold_ends() {
+        let mut touches = Touches::default();
+        assert_eq!(
+            decide(Some(MODE_CARD), false, true, &mut touches),
+            Touch::Held
+        );
+        // The hold ends with the card still there.
+        assert_eq!(
+            decide(Some(MODE_CARD), false, false, &mut touches),
+            Touch::Nothing
+        );
+        assert_eq!(
+            decide(Some(MODE_CARD), false, false, &mut touches),
+            Touch::Nothing
+        );
+        // Lifted and touched again, it acts.
+        lift(&mut touches);
+        assert_eq!(
+            decide(Some(MODE_CARD), false, false, &mut touches),
+            Touch::Act
+        );
+    }
 }
