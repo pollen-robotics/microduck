@@ -728,7 +728,15 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
 /// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
 /// as "this robot has no switch", not as off.
-pub const API_VERSION: u32 = 73;
+///
+/// # v74 — walk or roller from the phone
+///
+/// `btd` now routes [`method::ROBOT_SET_MODE`], so the app's home screen can switch the drive mode
+/// over Bluetooth the way the `roller_skating_mode` tag and the held D-pad up already do. A route
+/// opening, not a wire change, as v67 was: an older `btd` refuses it with PERMISSION_DENIED, by
+/// name, which is how the app tells — the robot then needs this release for the switch to work.
+/// WebRTC still refuses it.
+pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
