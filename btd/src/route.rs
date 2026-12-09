@@ -567,6 +567,9 @@ fn permits(call: &proto::Call) -> bool {
         NfcWrite(_) => true,
         // Reading one is the same touch, and changes nothing at all: the tag read is not acted on.
         NfcRead(_) => true,
+        // And holding them off while an app sets a stack of cards up: it changes nothing on the
+        // robot but which touches it acts on, for a minute at most, and ends on its own.
+        NfcHold(_) => true,
         // **The phone's gallery, and the reason it is here rather than on WebRTC.** The photos are
         // the owner's — their home, their people — and this link proved the setup code before any
         // call reached a service, which is what makes it the place to read them from. A picture is

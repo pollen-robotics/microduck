@@ -736,7 +736,16 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// opening, not a wire change, as v67 was: an older `btd` refuses it with PERMISSION_DENIED, by
 /// name, which is how the app tells — the robot then needs this release for the switch to work.
 /// WebRTC still refuses it.
-pub const API_VERSION: u32 = 74;
+///
+/// # v75 — `nfc.hold`
+///
+/// [`method::NFC_HOLD`]: `nfcd` acts on none of the tags touched, for a while, so an
+/// app setting up a stack of cards does not switch the mode or start a pairing with each one it
+/// handles ([`NfcHoldParams`], answered with an [`IntentResult`]). `nfc.read` and `nfc.write` work
+/// as ever meanwhile. New route on `nfcd` and on `btd`: an older `nfcd` answers METHOD_NOT_FOUND,
+/// an older `btd` PERMISSION_DENIED, both by name — the robot then needs this release, and the
+/// cards it is shown act as they always did.
+pub const API_VERSION: u32 = 75;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1117,6 +1126,14 @@ pub mod method {
     /// While a read waits, the tag touched is read rather than acted on: reading a pairing tag
     /// does not pair, reading a mode tag does not switch the mode.
     pub const NFC_READ: &str = "nfc.read";
+    /// Stop acting on tags for a while, or start again; see [`super::NfcHoldParams`]. Answered by
+    /// `nfcd` with an [`super::IntentResult`].
+    ///
+    /// While held, a tag touched starts nothing — no mode, no pairing, no photo —
+    /// and one still on the reader when the hold ends starts nothing either until it is lifted.
+    /// `nfc.read` and `nfc.write` are served as ever. The hold ends on its own after its time-to-
+    /// live, so an app that went away does not leave the robot's cards dead.
+    pub const NFC_HOLD: &str = "nfc.hold";
     /// The photos the photo sequence has kept, newest first: a name, a size and when each was
     /// taken; see [`super::PhotoListResult`]. Answered by `nfcd`, from its photo directory, while
     /// a sequence runs too. No params.
@@ -1716,6 +1733,8 @@ pub enum Call {
     NfcWrite(NfcWriteParams),
     /// Read the next tag touched; see [`method::NFC_READ`]. Answered by `nfcd`.
     NfcRead(NfcReadParams),
+    /// Act on no tag for a while; see [`method::NFC_HOLD`]. Answered by `nfcd`.
+    NfcHold(NfcHoldParams),
     /// The photos kept; see [`method::PHOTO_LIST`]. Answered by `nfcd`.
     PhotoList,
     /// A chunk of one photo; see [`method::PHOTO_GET`]. Answered by `nfcd`.
@@ -1821,6 +1840,7 @@ impl Call {
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
+            Call::NfcHold(_) => method::NFC_HOLD,
             Call::PhotoList => method::PHOTO_LIST,
             Call::PhotoGet(_) => method::PHOTO_GET,
             Call::PhotoDelete(_) => method::PHOTO_DELETE,
@@ -2129,6 +2149,8 @@ impl Call {
             // Waits for somebody to touch a tag, up to the timeout it was given: seconds, so its
             // own lane.
             Call::NfcWrite(_) | Call::NfcRead(_) => (Nfc, Operation),
+            // A flag and a deadline; nothing waits for a tag.
+            Call::NfcHold(_) => (Nfc, Prompt),
             // A directory listing and a file read: milliseconds, and a preview's first making is
             // one JPEG decoded and shrunk, well under a second.
             Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) => (Nfc, Prompt),
@@ -2217,6 +2239,7 @@ impl Call {
             Call::RobotLaserTrack(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
+            Call::NfcHold(p) => encode(p),
             Call::PhotoGet(p) => encode(p),
             Call::PhotoDelete(p) => encode(p),
             Call::RobotSoccer(p) => encode(p),
@@ -2328,6 +2351,7 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::NfcRead(decode(params.or(Some(&empty)))?)
             }
+            method::NFC_HOLD => Call::NfcHold(decode(params)?),
             method::PHOTO_LIST => Call::PhotoList,
             method::PHOTO_TAKE => Call::PhotoTake,
             method::PHOTO_GET => Call::PhotoGet(decode(params)?),
@@ -2657,6 +2681,10 @@ pub mod test_support {
             }),
             Call::NfcRead(NfcReadParams {
                 timeout_s: Some(30),
+            }),
+            Call::NfcHold(NfcHoldParams {
+                on: true,
+                ttl_s: Some(30),
             }),
             Call::PhotoList,
             Call::PhotoGet(PhotoGetParams {
@@ -3284,6 +3312,34 @@ impl NfcReadParams {
             timeout_s: self.timeout_s,
         }
         .timeout()
+    }
+}
+
+/// See [`method::NFC_HOLD`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NfcHoldParams {
+    /// True holds, or pushes the end of a hold already running out to `ttl_s` from now; false
+    /// ends it at once.
+    pub on: bool,
+    /// How long the hold lasts, in seconds. Absent: [`NfcHoldParams::DEFAULT_TTL_S`]; more than
+    /// [`NfcHoldParams::MAX_TTL_S`] is cut to it. Ignored with `on: false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u32>,
+}
+
+impl NfcHoldParams {
+    pub const DEFAULT_TTL_S: u32 = 30;
+    /// The longest hold honoured: a client that wants longer says `on: true` again.
+    pub const MAX_TTL_S: u32 = 60;
+
+    /// How long this hold lasts, defaulted and capped.
+    pub fn ttl(&self) -> std::time::Duration {
+        let s = self
+            .ttl_s
+            .unwrap_or(Self::DEFAULT_TTL_S)
+            .clamp(1, Self::MAX_TTL_S);
+        std::time::Duration::from_secs(u64::from(s))
     }
 }
 
@@ -8020,7 +8076,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            92,
+            93,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
