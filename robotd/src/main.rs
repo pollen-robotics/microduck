@@ -471,6 +471,20 @@ fn mode_of(code: u8) -> Mode {
     }
 }
 
+/// Laser tracking, soccer and the duck on its own, all off: what a drive-mode switch does first.
+/// The laser is asked off whether or not it was on, as `robot.soccer` asks it; it is a request
+/// the loop takes, and off when off changes nothing.
+fn games_off(intents: &Intents) {
+    let soccer = intents.soccer().active;
+    let autonomous = intents.autonomous();
+    if soccer || autonomous {
+        tracing::warn!(soccer, autonomous, "mode switch: the games go off first");
+    }
+    intents.request_laser(false);
+    intents.set_soccer(false, false);
+    intents.set_autonomous(false);
+}
+
 /// The policy file names for one mode, as a set.
 ///
 /// `None` in a skill slot doubles as "this robot cannot do that", which is what lets `dispatch`
@@ -6413,6 +6427,15 @@ fn dispatch(
                     "no policy on this robot, so there is nothing to switch between",
                 ),
                 Some(mode) => {
+                    // The games off with a real switch, as the mode tag has always done, so that
+                    // the new mode does not start by chasing an old dot or ball on the other
+                    // policy — whoever asked: the app, `robotctl`, the tag. Here rather than in
+                    // the loop, because a caller that switches a game on right after (the
+                    // `laser_mode` tag on a roller robot) must find the switch already made.
+                    // Not for the mode it is already in: that is a no-op, and stays one.
+                    if mode != mode_of(state.mode.load(Ordering::Relaxed)) {
+                        games_off(intents);
+                    }
                     intents.request_mode_switch(mode_code(mode));
                     state.vetbook.bump(proto::vetbook::key::GAIT_CHANGES, 1.0);
                     proto::IntentResult::accepted()
@@ -7627,17 +7650,45 @@ mod tests {
             .expect("an object")
         };
 
-        // Default params name a walking bundle, so there is something to switch between.
+        // Default params name a walking bundle, so there is something to switch between. The
+        // robot is playing when the switch comes: the games go off before the new mode starts.
+        intents.set_soccer(true, true);
+        intents.set_autonomous(true);
         assert!(set("roller").accepted, "a real mode is accepted");
+        assert!(!intents.soccer().active, "soccer goes off with a switch");
+        assert!(!intents.autonomous(), "so does the duck on its own");
+        assert_eq!(intents.take_laser_request(), Some(false), "and the laser");
         assert_eq!(
             intents.take_mode_switch(),
             Some(mode_code(Mode::Roller)),
             "the loop is the thing that switches; dispatch only queues it"
         );
 
-        // The same mode is an acceptance, not a refusal: the caller asked for a state.
+        // The same mode is an acceptance, not a refusal: the caller asked for a state. And it
+        // switches nothing, so a game being played is left to play.
+        intents.set_soccer(true, false);
+        intents.set_autonomous(true);
         assert!(set("walk").accepted);
         assert_eq!(intents.take_mode_switch(), Some(mode_code(Mode::Walk)));
+        assert!(
+            intents.soccer().active && intents.autonomous(),
+            "the mode it is already in stops no game"
+        );
+        assert_eq!(intents.take_laser_request(), None);
+
+        // A game switched on right after the switch — the `laser_mode` tag on a roller robot —
+        // stays on: the games went off at the request, not later in the loop.
+        assert!(set("roller").accepted);
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
+        );
+        assert_eq!(intents.take_laser_request(), Some(true));
+        assert_eq!(intents.take_mode_switch(), Some(mode_code(Mode::Roller)));
+        intents.set_soccer(false, false);
+        intents.set_autonomous(false);
 
         let refused = set("hovercraft");
         assert!(!refused.accepted);
