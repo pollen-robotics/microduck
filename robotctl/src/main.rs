@@ -2060,7 +2060,9 @@ fn head_attitude(q: [f32; 4]) -> ([f32; 3], [f32; 3]) {
 /// `robotctl head-imu`: subscribe on robotd's socket and redraw one line ~10 times a second.
 fn run_head_imu(robot_socket: &Path) -> Result<(), Failure> {
     let mut client = Client::connect_to("robotd", robot_socket)?;
-    let response = client.call(&proto::Call::HeadImuStream)?;
+    let response = client.call(&proto::Call::HeadImuStream(
+        proto::HeadImuStreamParams::default(),
+    ))?;
     let answer: proto::HeadImuStreamResult = response
         .result
         .clone()

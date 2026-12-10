@@ -1324,8 +1324,10 @@ which daemon serves the stream, depends on the board:
   default**. It costs ~4% of a core at 100 Hz. `tofd --imu` reads it for one
   session without touching the file, and `--imu-hz` trades rate for cost.
 - **beta**: `robotd` reads the face board's LSM6DSV16X at 60 Hz, **on by
-  default**. The chip fuses the orientation itself and batches samples, so it
-  costs a burst read 15 times a second and no fusion on the CPU.
+  default**. The chip fuses the orientation itself and batches samples in its
+  FIFO, drained at `[head_imu] wake_hz` (15 Hz by default); a `head_imu.stream`
+  subscriber can pass `{"max_latency_ms": 20}` to drain faster while connected
+  (`docs/project/tof-on-demand.md`).
 
 `[head_imu] enabled` in `robotd.toml` overrides either default; `robotctl
 configure` offers the restart of whichever daemon reads it. Ask the other

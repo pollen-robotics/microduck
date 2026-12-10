@@ -852,6 +852,9 @@ struct RobotState {
     head_imu_tx: tokio::sync::broadcast::Sender<proto::HeadImuFrame>,
     /// What a `head_imu.stream` subscriber is told before the frames: the chip, or why none.
     head_imu: head_imu::HeadImuStatus,
+    /// FIFO wake-rate arbitration for `head_imu.stream` on a `beta`: `[head_imu] wake_hz` at
+    /// rest, faster while any subscriber asks for lower latency.
+    head_imu_wake: head_imu::WakeSchedule,
     /// Which board this robot is (`[board] version`). Decides the body IMU's mount.
     board: robotd_params::board::Board,
     /// Why the policy is not loaded, if it is not. Set once at startup; the loop keeps
@@ -1015,6 +1018,7 @@ impl RobotState {
             chorale_tx: tokio::sync::broadcast::Sender::new(8),
             head_imu_tx: tokio::sync::broadcast::Sender::new(head_imu::FRAME_BUFFER),
             head_imu: head_imu::HeadImuStatus::new(),
+            head_imu_wake: head_imu::WakeSchedule::new(params.head_imu.wake_hz),
             board: params.board.version,
             policy_error: ArcSwapOption::empty(),
             policy_change_error: ArcSwapOption::empty(),
@@ -5179,7 +5183,14 @@ fn start_head_imu(state: &Arc<RobotState>, params: &Params, no_hardware: bool) {
     let state = Arc::clone(state);
     let spawned = std::thread::Builder::new()
         .name("head-imu".into())
-        .spawn(move || head_imu::run(&state.head_imu, &state.head_imu_tx, &state.shutdown));
+        .spawn(move || {
+            head_imu::run(
+                &state.head_imu,
+                &state.head_imu_tx,
+                &state.head_imu_wake,
+                &state.shutdown,
+            )
+        });
     if let Err(e) = spawned {
         tracing::error!(error = %e, "cannot start the head IMU reader");
     }
@@ -5457,7 +5468,8 @@ async fn handle(
             continue;
         };
 
-        if let Ok(proto::Call::HeadImuStream) = &call {
+        if let Ok(proto::Call::HeadImuStream(params)) = &call {
+            let _wake_lease = state.head_imu_wake.request(params.max_latency_ms);
             let response = proto::Response::ok(Some(id), &state.head_imu.result());
             write_line(&mut write_half, &response).await?;
             let mut frames = state.head_imu_tx.subscribe();
@@ -9213,6 +9225,51 @@ mod tests {
         assert_eq!(intents.twist_source(), None);
         drop(write);
         served.await.unwrap().unwrap();
+    }
+
+    /// A `head_imu.stream` subscriber requesting `max_latency_ms` raises the FIFO wake rate while
+    /// connected and reverts it when the socket closes.
+    #[tokio::test]
+    async fn head_imu_stream_latency_lease_tracks_subscriber_lifetime() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let s = Arc::new(RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        assert_eq!(s.head_imu_wake.effective_hz(), 15);
+
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server));
+        let (read, mut write) = client.into_split();
+        let mut replies = tokio::io::BufReader::new(read).lines();
+
+        let req = proto::Request::call(
+            proto::Id::Number(1),
+            &proto::Call::HeadImuStream(proto::HeadImuStreamParams {
+                max_latency_ms: Some(20),
+            }),
+        );
+        write
+            .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let ok_reply: proto::Response =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(
+            ok_reply
+                .result_as::<proto::HeadImuStreamResult>()
+                .unwrap()
+                .accepted
+        );
+        assert_eq!(s.head_imu_wake.effective_hz(), 50);
+
+        drop(write);
+        drop(replies);
+        served.await.unwrap().unwrap();
+        assert_eq!(s.head_imu_wake.effective_hz(), 15);
     }
 
     /// A head target may carry its own smoothing rate; the next one without it goes back to the

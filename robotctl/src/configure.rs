@@ -1846,12 +1846,12 @@ mod tests {
         assert_eq!(plan.live, vec!["the speaker"]);
     }
 
-    /// A section whose only key is a feature switch draws no header.
+    /// A section whose keys are all feature switches draws no header.
     ///
-    /// `[chorale]` was exactly that — one opt-in bool — and it appeared on the board as a bare
-    /// heading with nothing under it, which reads as a section that forgot its settings. It has
-    /// `library` now; `[head_imu]` is the one-switch section that remains. The switch itself must
-    /// still be there, in the features block, or this "fix" hides it.
+    /// `[chorale]` and `[head_imu]` used to be one-switch sections that appeared on the board as a
+    /// bare heading with nothing under it, which reads as a section that forgot its settings. Both
+    /// have non-feature keys now (`library` and `wake_hz`); `[pad]` is an all-feature section that
+    /// remains. Its keys must still be reachable in the features block, or this "fix" hides them.
     #[test]
     fn an_all_feature_section_has_no_empty_header() {
         let m = model("");
@@ -1864,8 +1864,8 @@ mod tests {
             })
             .collect();
         assert!(
-            !headers.contains(&"head_imu"),
-            "head_imu's only key is a feature switch: {headers:?}"
+            !headers.contains(&"pad"),
+            "pad's keys are all feature switches: {headers:?}"
         );
         // Every header that *is* drawn has at least one key under it.
         for (at, item) in items.iter().enumerate() {
@@ -1876,14 +1876,14 @@ mod tests {
                 );
             }
         }
-        // And the switch is still reachable, up in the features block.
+        // And its keys are still reachable, up in the features block.
         let rows = m.rows();
         assert!(
             items.iter().any(|item| match item {
-                Item::Key(index) => rows[*index].entry.key == "head_imu.enabled",
+                Item::Key(index) => rows[*index].entry.key == "pad.a",
                 Item::Header(_) | Item::DevDaemon | Item::Volume(_) => false,
             }),
-            "head_imu.enabled must still be editable"
+            "pad.a must still be editable"
         );
     }
 
