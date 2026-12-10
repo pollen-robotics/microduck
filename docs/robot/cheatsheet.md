@@ -848,6 +848,10 @@ taken them off:
 duckctl call robot.setMode '{"mode":"roller"}'
 ```
 
+The app sends the same call over Bluetooth, and the `roller_skating_mode` / `walk_mode` tags make
+the same switch.
+
+Laser tracking, soccer and the duck on its own go off first (not when it is already in that mode).
 The robot quacks once for walking or twice for roller, returns to its home pose, loads that mode's
 policies there and drives again — a few seconds, torque on throughout, no restart, and the pad's
 stick shaping follows within a second. `robotd.toml` is not touched, so a reboot comes back in the
@@ -1045,7 +1049,7 @@ download, naming the piece already holding it; `robotctl chorale remove <id>` ma
 Across ducks, the beacon carries sixteen more bits of the file's hash beside the id, so a duck
 holding a *different* file that happens to share the id does not join — it keeps listening rather
 than singing its own song in time with yours. Every duck singing a downloaded piece needs a build
-from v74 with this; an older one simply never joins it.
+from v76 with this; an older one simply never joins it.
 
 To hear the arrangement without any ducks, one machine can render the whole ensemble:
 

@@ -1093,11 +1093,11 @@ impl Server {
                 ),
             ),
 
-            Call::NfcWrite(_) | Call::NfcRead(_) => Response::err(
+            Call::NfcWrite(_) | Call::NfcRead(_) | Call::NfcHold(_) => Response::err(
                 Some(id),
                 proto::Error::new(
                     proto::code::METHOD_NOT_FOUND,
-                    "nfc.write and nfc.read are served by nfcd, on /run/nfcd/nfc.sock",
+                    "nfc.write, nfc.read and nfc.hold are served by nfcd, on /run/nfcd/nfc.sock",
                 ),
             ),
             Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) | Call::PhotoTake => Response::err(

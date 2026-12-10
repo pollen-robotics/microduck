@@ -344,10 +344,15 @@ fn permits(call: &proto::Call) -> bool {
         // switch them too. A read of a few bytes; it was refused only for having no client.
         RobotMode => true,
 
-        // Switching modes means the robot goes home, loads other policies and drives differently
-        // — and the reason to switch is that somebody just put wheels on it. That is a decision
-        // made in the room, holding the pad, the same place `robot.shutdown` is refused for.
-        RobotSetMode(_) => false,
+        // Walk or roller. Refused once as "a decision made in the room, holding the pad" — and a
+        // phone on this radio is in the room: the switch is a claim about the wheels, and the
+        // person who just put them on is the one within ten metres, PIN-bonded. The
+        // `roller_skating_mode` tag already makes the same switch with no bond at all, and
+        // `robot.loadPolicy` below, which puts any file in charge rather than one of the two
+        // shipped sets, was opened on this argument first. One switch, like the games: the robot
+        // goes home, loads the other set and drives again; config is untouched, so a reboot comes
+        // back in the configured mode.
+        RobotSetMode(_) => true,
 
         // Loading a policy is `robot.setMode` with a wider blast radius: it puts an arbitrary
         // `.onnx` in charge of fifteen servos, and that file can come from a stranger on the Hub.
@@ -564,6 +569,9 @@ fn permits(call: &proto::Call) -> bool {
         NfcWrite(_) => true,
         // Reading one is the same touch, and changes nothing at all: the tag read is not acted on.
         NfcRead(_) => true,
+        // And holding them off while an app sets a stack of cards up: it changes nothing on the
+        // robot but which touches it acts on, for a minute at most, and ends on its own.
+        NfcHold(_) => true,
         // **The phone's gallery, and the reason it is here rather than on WebRTC.** The photos are
         // the owner's — their home, their people — and this link proved the setup code before any
         // call reached a service, which is what makes it the place to read them from. A picture is
@@ -853,8 +861,9 @@ mod tests {
         assert_eq!(route_for(&chorale), Route::Refused);
     }
 
-    /// **The games are switches a phone may throw, and `robot.mode` says which are thrown.**
-    /// The steering is not among them: the robot walks to the dot or the ball on its own.
+    /// **The games and the drive mode are switches a phone may throw, and `robot.mode` says which
+    /// are thrown.** The steering is not among them: the robot walks to the dot or the ball on
+    /// its own.
     #[test]
     fn games_are_switched_over_bluetooth_and_read_back() {
         let games = [
@@ -865,6 +874,10 @@ mod tests {
             }),
             proto::Call::RobotAutonomous(proto::AutonomyParams { active: true }),
             proto::Call::RobotMode,
+            // Walk or roller, as the mode tag switches it.
+            proto::Call::RobotSetMode(proto::SetModeParams {
+                mode: "roller".into(),
+            }),
         ];
         for call in &games {
             assert_eq!(upstream_for(call), Some(Upstream::Robot), "{call:?}");

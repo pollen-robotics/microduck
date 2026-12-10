@@ -251,6 +251,8 @@ fn permits(call: &proto::Call) -> bool {
         NfcWrite(_) => false,
         // Reading one too: it needs the same person at the head, holding the same tag.
         NfcRead(_) => false,
+        // Holding them off is for whoever is setting the cards up at the head, which is BLE's.
+        NfcHold(_) => false,
         // The photos are the owner's pictures of their home, and a LAN peer on the legacy direct
         // path is not authenticated (`policy-channel-design.md`): anyone on the wifi could read
         // them. `btd` carries them, after the setup code. A remote gallery is a decision about the
