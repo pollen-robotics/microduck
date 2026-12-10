@@ -741,6 +741,17 @@ enum RobotCommand {
     /// be enabled and driving.
     Do {
         skill: String,
+        /// The twist to feed the skill for this one run, as `X,Y,Z`, instead of the constant
+        /// its `policy add --command` stored.
+        ///
+        /// For a policy whose command says where: `robot do object-grasp --command 0.11,-0.02,0`
+        /// is an object 11 cm ahead and 2 cm to the right. What the three numbers mean, and the
+        /// range they were trained on, is in the policy's README — the robot clamps nothing.
+        /// Only a `[[policy.skill]]` takes one; `ground_pick`, `sit_toggle` and the emotions
+        /// refuse it.
+        // `allow_hyphen_values`, or `--command -0.02,0,0` reads the value as a flag.
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
+        command: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -4012,9 +4023,14 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             proto::Call::RobotRebootMotors(proto::RebootMotorsParams { ids: ids.clone() }),
             *json,
         ),
-        RobotCommand::Do { skill, json } => (
+        RobotCommand::Do {
+            skill,
+            command,
+            json,
+        } => (
             proto::Call::RobotDo(proto::DoParams {
                 skill: skill.clone(),
+                command: command.as_deref().map(twist_of).transpose()?,
             }),
             *json,
         ),
@@ -4094,6 +4110,11 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
         RobotCommand::RebootMotors { ids, .. } => {
             println!("rebooting servos {ids:?}, torque off — then `robot init` or Start")
         }
+        RobotCommand::Do {
+            skill,
+            command: Some(command),
+            ..
+        } => println!("{skill:?} queued, command {command}"),
         RobotCommand::Do { skill, .. } => println!("{skill:?} queued"),
         RobotCommand::Mode { .. } | RobotCommand::Look { .. } => unreachable!("answered above"),
     }
@@ -6480,6 +6501,48 @@ mod tests {
         assert_eq!(
             (service.as_str(), lines, boot, json),
             ("robotd", 20, -1, false)
+        );
+    }
+
+    // ── robotctl robot do ────────────────────────────────────────────────
+
+    /// `robot do --command` is `policy add --command`'s spelling, for one run: three
+    /// comma-separated numbers, a leading minus included, and absent when not given — which is
+    /// the request an older robotd still understands.
+    #[test]
+    fn robot_do_takes_a_twist_for_one_run() {
+        let twist_given = |args: &[&str]| -> Option<String> {
+            let cli = Cli::try_parse_from(args).expect("robot do must parse");
+            let Namespace::Robot {
+                command: RobotCommand::Do { skill, command, .. },
+            } = cli.namespace
+            else {
+                panic!("expected robot do, got {:?}", cli.namespace);
+            };
+            assert_eq!(skill, "object-grasp");
+            command
+        };
+        let aimed = twist_given(&[
+            "robotctl",
+            "robot",
+            "do",
+            "object-grasp",
+            "--command",
+            "0.11,-0.02,0",
+        ]);
+        assert_eq!(must(twist_of(&aimed.unwrap())), [0.11, -0.02, 0.0]);
+        let right = twist_given(&[
+            "robotctl",
+            "robot",
+            "do",
+            "object-grasp",
+            "--command",
+            "-0.02,0,0",
+        ]);
+        assert_eq!(must(twist_of(&right.unwrap())), [-0.02, 0.0, 0.0]);
+        assert_eq!(
+            twist_given(&["robotctl", "robot", "do", "object-grasp"]),
+            None
         );
     }
 

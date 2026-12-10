@@ -1169,6 +1169,7 @@ fn sleep_rest(period: Duration, tick: Instant) {
 fn skill(commands: &mut UnixStream, next_id: &mut u64, name: &str) -> std::io::Result<()> {
     let call = proto::Call::RobotDo(proto::DoParams {
         skill: name.to_owned(),
+        command: None,
     });
     request(commands, next_id, &call).map(|_| ())
 }

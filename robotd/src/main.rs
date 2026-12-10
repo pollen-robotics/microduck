@@ -3022,7 +3022,7 @@ async fn control_loop<T: RobotIo>(
                 if let Some(kick) = drive.kick {
                     if client_twist {
                         soccer_kick_result = Some(Err("a stick is pushed".to_owned()));
-                    } else if !queue_skill(&state, &intents, kick) {
+                    } else if !queue_skill(&state, &intents, kick, None) {
                         soccer_kick_result =
                             Some(Err(format!("this robot has no {kick} skill configured")));
                     }
@@ -3235,12 +3235,20 @@ async fn control_loop<T: RobotIo>(
                             .get(index)
                             .cloned()
                             .unwrap_or_else(|| index.to_string());
-                        let started = controller.start_skill(index);
+                        // The twist a `robot.do` gave for this run, if it gave one. A button
+                        // never does, and holds on the skill's stored constant.
+                        let aimed = requests.command_for(index);
+                        let started = controller.start_skill(index, aimed);
                         if soccer_kick == Some(name.as_str()) {
                             soccer_kick_result = Some(started.map(|_| ()).map_err(str::to_owned));
                         }
                         match started {
-                            Ok(true) => tracing::warn!(skill = %name, "skill started"),
+                            Ok(true) => match aimed {
+                                Some(command) => {
+                                    tracing::warn!(skill = %name, ?command, "skill started");
+                                }
+                                None => tracing::warn!(skill = %name, "skill started"),
+                            },
                             Ok(false) => {}
                             Err(reason) => {
                                 tracing::debug!(skill = %name, reason, "skill refused");
@@ -5521,8 +5529,16 @@ fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bo
         // resends `roulade` every tick to keep a chain alive, and an answer per resend
         // would be pure overhead. The one-shot press stays a request (`dispatch` refuses
         // it with a reason); the loop arbitrates either way.
+        //
+        // One that carries a twist it cannot have is dropped whole rather than run on the stored
+        // constant: a move aimed somewhere, run aimed somewhere else, is worse than no move.
         proto::Call::RobotDo(p) => {
-            queue_skill(state, intents, &p.skill);
+            match command_refusal(state, p) {
+                Some(reason) => tracing::warn!(skill = %p.skill, reason, "skill refused"),
+                None => {
+                    queue_skill(state, intents, &p.skill, p.command);
+                }
+            }
             true
         }
         // Same story for the wheee hold, which arrives per tick while the trigger is down.
@@ -6166,7 +6182,45 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
     control::pose_blocks(seat_of(state), entry)
 }
 
-fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
+/// Why `robot.do`'s `command` cannot be honoured for this request, or `None` when it can — which
+/// includes every request that carries none.
+///
+/// **Only a configured skill takes a twist.** Its network reads a constant in those three slots,
+/// and the request is naming the constant for one run. `ground_pick` writes its scripted phase
+/// there and the sit↔stand its posture flag, so a twist handed to either would have to be
+/// silently dropped or silently break the move; an emotion has no network at all. Each is refused
+/// by name instead. A name this robot does not know is left to the caller's own "no skill named"
+/// answer, which is the more useful one.
+fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<String> {
+    let command = params.command?;
+    if !command.iter().all(|v| v.is_finite()) {
+        return Some(format!("command {command:?} is not three finite numbers"));
+    }
+    let skill = params.skill.as_str();
+    let policies = state.policies.load();
+    match skill {
+        "ground_pick" if policies.ground_pick.is_some() => Some(
+            "ground_pick takes no command: its twist slots carry the pick's own phase".to_owned(),
+        ),
+        "sit_toggle" if policies.sitstand.is_some() => {
+            Some("sit_toggle takes no command: its twist slots carry the sit/stand flag".to_owned())
+        }
+        name if policies.skills.iter().any(|s| s == name) => None,
+        name if state.emotions.index(name).is_some() => Some(format!(
+            "{name:?} is an emotion, which takes no command; only a policy skill does"
+        )),
+        _ => None,
+    }
+}
+
+/// Queue `skill` for the loop. `command` is the twist a configured skill holds on for this one
+/// run, in place of its stored constant; [`command_refusal`] has already said it may have one.
+fn queue_skill(
+    state: &RobotState,
+    intents: &Intents,
+    skill: &str,
+    command: Option<[f64; 3]>,
+) -> bool {
     let policies = state.policies.load();
     match skill {
         "ground_pick" if policies.ground_pick.is_some() => {
@@ -6179,7 +6233,10 @@ fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
         }
         name => match policies.skills.iter().position(|s| s == name) {
             Some(index) => {
-                intents.request_skill(index);
+                match command {
+                    Some(command) => intents.request_skill_with(index, command),
+                    None => intents.request_skill(index),
+                }
                 true
             }
             None => match state.emotions.index(name) {
@@ -6257,7 +6314,9 @@ fn dispatch(
                 )
             } else if let Some(reason) = pose_refusal(state, &p.skill) {
                 proto::IntentResult::refused(reason)
-            } else if queue_skill(state, intents, &p.skill) {
+            } else if let Some(reason) = command_refusal(state, p) {
+                proto::IntentResult::refused(reason)
+            } else if queue_skill(state, intents, &p.skill, p.command) {
                 proto::IntentResult::accepted()
             } else {
                 let known = do_names(&state.policies.load(), &state.emotions);
@@ -8173,6 +8232,114 @@ mod tests {
         std::fs::remove_dir_all(&empty).ok();
     }
 
+    /// **`robot.do`'s `command` reaches the loop with the skill it was given for, and only a
+    /// configured skill may carry one.** The moves with their own encoding in the twist slots
+    /// refuse it by name rather than run without it, and so does an emotion — "accepted", then a
+    /// move aimed somewhere other than where the caller said, is the answer to avoid.
+    #[test]
+    fn robot_do_carries_a_command_to_a_skill_and_refuses_it_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("yes.json"),
+            r#"{"keyframes": [{"t": 0.0}]}"#,
+        )
+        .unwrap();
+        let mut params = Params::default();
+        params.emotions.dir = dir.path().to_owned();
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let ask = |skill: &str, command: Option<[f64; 3]>| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: skill.into(),
+                    command,
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let roulade = s
+            .policies
+            .load()
+            .skills
+            .iter()
+            .position(|name| name == "roulade")
+            .expect("a stock robot has roulade");
+
+        // Given a twist, it is queued with the skill it is for.
+        assert!(ask("roulade", Some([0.11, -0.02, 0.0])).accepted);
+        let queued = intents.take_skills();
+        assert_eq!(queued.requested().collect::<Vec<_>>(), [roulade]);
+        assert_eq!(queued.command_for(roulade), Some([0.11, -0.02, 0.0]));
+        assert_eq!(queued.command_for(roulade + 1), None, "for that skill only");
+
+        // Given none, none is queued — and the one before does not linger.
+        assert!(ask("roulade", None).accepted);
+        let queued = intents.take_skills();
+        assert_eq!(queued.requested().collect::<Vec<_>>(), [roulade]);
+        assert_eq!(queued.command, None);
+
+        // The moves that write their own encoding, an emotion, and a number that is not one.
+        for (skill, command, says) in [
+            (
+                "ground_pick",
+                [0.1, 0.0, 0.0],
+                "ground_pick takes no command",
+            ),
+            ("sit_toggle", [0.1, 0.0, 0.0], "sit_toggle takes no command"),
+            ("yes", [0.1, 0.0, 0.0], "emotion"),
+            ("roulade", [f64::NAN, 0.0, 0.0], "finite"),
+            ("roulade", [0.1, f64::INFINITY, 0.0], "finite"),
+        ] {
+            let refused = ask(skill, Some(command));
+            assert!(!refused.accepted, "{skill} took {command:?}");
+            let reason = refused.reason.unwrap();
+            assert!(reason.contains(says), "{skill}: {reason}");
+            let queued = intents.take_skills();
+            assert!(!queued.any(), "{skill}: a refusal must not queue");
+            assert_eq!(queued.command, None);
+            assert_eq!(intents.take_emotion(), None, "{skill}");
+        }
+
+        // An unknown name keeps its own answer, twist or no twist.
+        let unknown = ask("no-such-move", Some([0.1, 0.0, 0.0]));
+        assert!(unknown.reason.unwrap().contains("no skill named"));
+
+        // The notification is the same request without an answer: the twist rides along, and one
+        // that cannot be honoured drops the request whole.
+        apply_intent(
+            &s,
+            &intents,
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "roulade".into(),
+                command: Some([0.09, 0.01, 0.0]),
+            }),
+        );
+        assert_eq!(
+            intents.take_skills().command_for(roulade),
+            Some([0.09, 0.01, 0.0])
+        );
+        apply_intent(
+            &s,
+            &intents,
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "ground_pick".into(),
+                command: Some([0.09, 0.01, 0.0]),
+            }),
+        );
+        assert!(!intents.take_skills().any());
+    }
+
     /// A skill whose network was never configured is refused at the door with a reason —
     /// not queued for a loop that would silently drop it. And a configured one is queued:
     /// the request must reach the intents for the loop to take.
@@ -8191,6 +8358,7 @@ mod tests {
             id(),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "ground_pick".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -8225,6 +8393,7 @@ mod tests {
             id(),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "kick_left".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -8243,6 +8412,7 @@ mod tests {
             id(),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "sit_toggle".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -8281,6 +8451,7 @@ mod tests {
                 proto::Id::Number(1),
                 &proto::Call::RobotDo(proto::DoParams {
                     skill: skill.into(),
+                    command: None,
                 }),
             )
             .result_as()
@@ -8350,6 +8521,7 @@ mod tests {
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "yes".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -10750,6 +10922,7 @@ mod tests {
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "roulade".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -10780,6 +10953,7 @@ mod tests {
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "roulade".into(),
+                command: None,
             }),
         )
         .result_as()

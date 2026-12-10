@@ -394,6 +394,19 @@ an all-zero command and being selected *is* the trigger. A policy that reads its
 something else — flamingo's is `[flag, side, 0]` — needs it spelled out, and its README says
 what the slots mean.
 
+The same flag on `robot do` gives the twist for that one run instead, leaving the stored one
+alone. It is for a policy whose twist says *where* — the object grasp reads `[x, y, 0]`, the
+object's place on the floor in metres from the trunk, x ahead and y left:
+
+```
+robotctl robot do object-grasp --command 0.11,-0.02,0
+```
+
+Without it the skill runs on what `policy add --command` stored, as a pad button always does.
+The robot does not clamp the numbers: stay inside the range the policy's README gives.
+`ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a robot
+on this release or later; an older one refuses the request naming `command`.
+
 `sudo robotctl policy remove <name>` takes one out. A skill this robot's release ships comes back
 when you do, since removing the entry only removes the override.
 

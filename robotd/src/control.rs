@@ -252,6 +252,26 @@ struct ActiveSkill {
     /// that lands while the skill runs, and positive at the end of a window means start
     /// another.
     chain: f64,
+    /// The twist this run was asked to hold on, in place of the definition's `command` —
+    /// `robot.do`'s `command`. `None` is the stored constant, which is every button press.
+    ///
+    /// It lives exactly as long as the run: a chained replay is the same held button and keeps
+    /// it, and the next start is a new [`ActiveSkill`] that says its own.
+    command: Option<[f64; 3]>,
+}
+
+impl ActiveSkill {
+    /// The twist to feed `def`'s network on this tick.
+    ///
+    /// The hold is the request's twist when it gave one and the definition's otherwise. The
+    /// unwind is always the definition's: it is the daemon's "stop doing the thing", which is the
+    /// same wherever the thing was aimed.
+    fn twist(&self, def: &robotd_params::SkillDef) -> [f64; 3] {
+        match self.phase {
+            SkillPhase::Holding => self.command.unwrap_or(def.command),
+            SkillPhase::Unwinding => def.unwind,
+        }
+    }
 }
 
 /// Which half of a skill is running.
@@ -527,7 +547,17 @@ impl Controller {
     /// A seated skill starts only from a settled seat, and a standing one only standing. Nothing
     /// about the seat changes under a seated one: the skill outranks the sitstand network while it
     /// runs, and when it ends the seat is still the seat, so the sitstand network holds it again.
-    pub fn start_skill(&mut self, index: usize) -> Result<bool, &'static str> {
+    ///
+    /// `command` is the twist to hold on for this one run instead of the definition's constant —
+    /// `robot.do`'s `command` — and `None`, which is every button press, is the constant. A
+    /// request that only refreshes a running chain (`Ok(false)`) does not re-aim it: the twist is
+    /// written once, when the move starts, which is what a policy reading it as a place was
+    /// trained on.
+    pub fn start_skill(
+        &mut self,
+        index: usize,
+        command: Option<[f64; 3]>,
+    ) -> Result<bool, &'static str> {
         let Some(def) = self.skills.skills.get(index) else {
             return Err("no such skill on this robot");
         };
@@ -548,6 +578,7 @@ impl Controller {
             phase: SkillPhase::Holding,
             remaining: duration,
             chain: 0.0,
+            command,
         });
         Ok(true)
     }
@@ -631,6 +662,79 @@ impl Controller {
         self.previous = Some(*pose);
     }
 
+    /// Re-encode the command for whatever is active and pick the network: which net runs this
+    /// tick, the command it is fed, and the wire label.
+    ///
+    /// The priority chain is the prototype's, with its three one-shots now one entry: skill >
+    /// ground pick > sit/rise > stand-by-magnitude > walk, and the skills themselves ordered by
+    /// config. Reads the state and changes none of it, so a test can ask what a network would be
+    /// fed without having one that reports it.
+    fn route(
+        &self,
+        command: &Command,
+        body_active: bool,
+    ) -> (Net, Command, std::borrow::Cow<'static, str>) {
+        if let Some(active) = self.active {
+            // Head and body are zeroed whatever the phase — every one-shot published so far
+            // declares them unused, and a policy trained with `zero_command_padding` expects
+            // exactly that. Only the twist differs, and for most skills it is zero too, which is
+            // what made the kick and roulade arms the same arm. The mouth command stays live:
+            // every mouth-family env, tricks included, trains on a random mouth command, so a
+            // skill follows `robot.mouth` like the gait does.
+            let def = self.skills.skills.get(active.index);
+            let twist = def.map_or([0.0; 3], |d| active.twist(d));
+            let label = def.map_or(std::borrow::Cow::Borrowed("skill"), |d| {
+                std::borrow::Cow::Owned(match active.phase {
+                    SkillPhase::Holding => d.name.clone(),
+                    SkillPhase::Unwinding => format!("{}:unwind", d.name),
+                })
+            });
+            let c = Command {
+                twist,
+                mouth: command.mouth,
+                ..Command::default()
+            };
+            (Net::Skill(active.index), c, label)
+        } else if let Some(phase) = self.ground_pick {
+            // The twist slots carry the phase encoding; head and body are zero-padded,
+            // mirroring the training env's `zero_command_padding`. The mouth stays live, so a
+            // client can close the beak on what the pick is reaching for.
+            let angle = std::f64::consts::TAU * phase;
+            let c = Command {
+                twist: [angle.cos(), angle.sin(), 0.0],
+                mouth: command.mouth,
+                ..Command::default()
+            };
+            (Net::GroundPick, c, "ground_pick".into())
+        } else {
+            let mut c = *command;
+            match self.sit {
+                // The posture flag rides the twist vx slot: 1 = sit, 0 = stand. Head and
+                // body slots stay live — the prototype keeps them in the buffer too.
+                Sit::Sitting => {
+                    c.twist = [1.0, 0.0, 0.0];
+                    (Net::SitStand, c, "sit".into())
+                }
+                Sit::Rising { .. } => {
+                    c.twist = [0.0; 3];
+                    (Net::SitStand, c, "rise".into())
+                }
+                Sit::Up => {
+                    if body_active {
+                        c.twist = [0.0; 3];
+                    }
+                    let standing = self.policy.will_stand(c.twist_magnitude())
+                        || (body_active && self.policy.has_standing());
+                    if standing {
+                        (Net::Stand, c, "stand".into())
+                    } else {
+                        (Net::Walk, c, "walk".into())
+                    }
+                }
+            }
+        }
+    }
+
     /// One tick.
     ///
     /// `body_active` says a client is holding the body-pose mode: the twist is zeroed and
@@ -697,71 +801,7 @@ impl Controller {
             };
         }
 
-        // Re-encode the command for the active skill and pick the network. The priority chain
-        // is the prototype's, with its three one-shots now one entry: skill > ground pick >
-        // sit/rise > stand-by-magnitude > walk, and the skills themselves ordered by config.
-        let (net, effective, label) = if let Some(active) = self.active {
-            // Head and body are zeroed whatever the phase — every one-shot published so far
-            // declares them unused, and a policy trained with `zero_command_padding` expects
-            // exactly that. Only the twist differs, and for most skills it is zero too, which is
-            // what made the kick and roulade arms the same arm. The mouth command stays live:
-            // every mouth-family env, tricks included, trains on a random mouth command, so a
-            // skill follows `robot.mouth` like the gait does.
-            let def = self.skills.skills.get(active.index);
-            let twist = def.map_or([0.0; 3], |d| match active.phase {
-                SkillPhase::Holding => d.command,
-                SkillPhase::Unwinding => d.unwind,
-            });
-            let label = def.map_or(std::borrow::Cow::Borrowed("skill"), |d| {
-                std::borrow::Cow::Owned(match active.phase {
-                    SkillPhase::Holding => d.name.clone(),
-                    SkillPhase::Unwinding => format!("{}:unwind", d.name),
-                })
-            });
-            let c = Command {
-                twist,
-                mouth: command.mouth,
-                ..Command::default()
-            };
-            (Net::Skill(active.index), c, label)
-        } else if let Some(phase) = self.ground_pick {
-            // The twist slots carry the phase encoding; head and body are zero-padded,
-            // mirroring the training env's `zero_command_padding`. The mouth stays live, so a
-            // client can close the beak on what the pick is reaching for.
-            let angle = std::f64::consts::TAU * phase;
-            let c = Command {
-                twist: [angle.cos(), angle.sin(), 0.0],
-                mouth: command.mouth,
-                ..Command::default()
-            };
-            (Net::GroundPick, c, "ground_pick".into())
-        } else {
-            let mut c = *command;
-            match self.sit {
-                // The posture flag rides the twist vx slot: 1 = sit, 0 = stand. Head and
-                // body slots stay live — the prototype keeps them in the buffer too.
-                Sit::Sitting => {
-                    c.twist = [1.0, 0.0, 0.0];
-                    (Net::SitStand, c, "sit".into())
-                }
-                Sit::Rising { .. } => {
-                    c.twist = [0.0; 3];
-                    (Net::SitStand, c, "rise".into())
-                }
-                Sit::Up => {
-                    if body_active {
-                        c.twist = [0.0; 3];
-                    }
-                    let standing = self.policy.will_stand(c.twist_magnitude())
-                        || (body_active && self.policy.has_standing());
-                    if standing {
-                        (Net::Stand, c, "stand".into())
-                    } else {
-                        (Net::Walk, c, "walk".into())
-                    }
-                }
-            }
-        };
+        let (net, effective, label) = self.route(command, body_active);
 
         self.last_net = Some(net);
 
@@ -1109,8 +1149,11 @@ mod tests {
         assert!(c.is_sitting());
 
         assert!(c.start_ground_pick().is_err());
-        assert!(c.start_skill(0).is_err(), "no kick from the seat");
-        assert!(c.start_skill(1).is_err(), "no roll out of the seat either");
+        assert!(c.start_skill(0, None).is_err(), "no kick from the seat");
+        assert!(
+            c.start_skill(1, None).is_err(),
+            "no roll out of the seat either"
+        );
         assert!(c.is_sitting() && !c.busy(), "and the seat is untouched");
 
         assert_eq!(c.sit_toggle(), Ok("stand"));
@@ -1128,12 +1171,15 @@ mod tests {
         let mut c = full_controller();
         assert_eq!(c.sit_toggle(), Ok("sit"));
         tick(&mut c, 1.0);
-        assert!(c.start_skill(2).is_err(), "not while still sitting down");
+        assert!(
+            c.start_skill(2, None).is_err(),
+            "not while still sitting down"
+        );
         tick(&mut c, 2.0);
 
-        assert_eq!(c.start_skill(2), Ok(true), "from the settled seat");
+        assert_eq!(c.start_skill(2, None), Ok(true), "from the settled seat");
         assert!(
-            c.start_skill(0).is_err(),
+            c.start_skill(0, None).is_err(),
             "and it is still one move at a time"
         );
         assert!(c.sit_toggle().is_err(), "no standing up out of it");
@@ -1144,7 +1190,10 @@ mod tests {
         tick(&mut c, 1.0);
         assert!(!c.busy(), "it has ended");
         assert_eq!(c.driving(), Some(Driving::Seated), "back in the seat");
-        assert!(c.start_skill(0).is_err(), "which still refuses a kick");
+        assert!(
+            c.start_skill(0, None).is_err(),
+            "which still refuses a kick"
+        );
         assert_eq!(c.sit_toggle(), Ok("stand"));
     }
 
@@ -1154,12 +1203,12 @@ mod tests {
     #[ignore = "requires ONNX Runtime >= 1.23"]
     fn a_seated_skill_is_refused_standing() {
         let mut c = full_controller();
-        assert_eq!(c.start_skill(2), Err(STANDING));
+        assert_eq!(c.start_skill(2, None), Err(STANDING));
         assert!(!c.busy());
 
         c.enter_seat();
         assert_eq!(c.sit_toggle(), Ok("stand"));
-        assert!(c.start_skill(2).is_err(), "not while it rises");
+        assert!(c.start_skill(2, None).is_err(), "not while it rises");
     }
 
     /// The glide down into the seat is a move too: standing up halfway down is refused.
@@ -1174,6 +1223,153 @@ mod tests {
         assert_eq!(c.sit_toggle(), Ok("stand"));
     }
 
+    /// The twist a run holds on is the request's when it gave one and the definition's when it
+    /// did not; the unwind is the definition's either way. No network needed to say so.
+    #[test]
+    fn a_skill_holds_on_the_requested_twist_and_unwinds_on_its_own() {
+        let def = robotd_params::SkillDef {
+            name: "object-grasp".into(),
+            duration: 3.0,
+            command: [0.10, 0.0, 0.0],
+            unwind: [0.0, 0.0, 0.5],
+            unwind_s: 1.0,
+            ..Default::default()
+        };
+        let run = |phase, command| ActiveSkill {
+            index: 0,
+            phase,
+            remaining: 1.0,
+            chain: 0.0,
+            command,
+        };
+        let aim = [0.11, -0.02, 0.0];
+        assert_eq!(run(SkillPhase::Holding, Some(aim)).twist(&def), aim);
+        assert_eq!(run(SkillPhase::Holding, None).twist(&def), def.command);
+        assert_eq!(
+            run(SkillPhase::Unwinding, Some(aim)).twist(&def),
+            def.unwind
+        );
+        assert_eq!(run(SkillPhase::Unwinding, None).twist(&def), def.unwind);
+    }
+
+    /// A controller with one skill that reads its twist as a place — the object grasp's shape:
+    /// a stored constant, and an unwind that is neither it nor zero, so each is recognisable.
+    fn aimed_controller() -> Controller {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/feedforward.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                skills: vec![net],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![robotd_params::SkillDef {
+                    name: "object-grasp".into(),
+                    duration: 0.5,
+                    command: STORED,
+                    unwind: UNWIND,
+                    unwind_s: 0.2,
+                    ..Default::default()
+                }],
+                ..SkillTuning::default()
+            },
+        )
+    }
+
+    const STORED: [f64; 3] = [0.10, 0.0, 0.0];
+    const UNWIND: [f64; 3] = [0.0, 0.0, 0.5];
+    const AIM: [f64; 3] = [0.11, -0.02, 0.0];
+
+    /// What the network about to run would be fed, and under which label — the command
+    /// [`Controller::step`] builds its observation from. A client twist that is none of the
+    /// skill's, and a head command, so that a pass means the skill's command replaced them.
+    fn fed(c: &Controller) -> ([f64; 3], String, [f64; 4]) {
+        let client = Command {
+            twist: [0.3, 0.3, 0.3],
+            head: [0.3; 4],
+            ..Command::default()
+        };
+        let (net, command, label) = c.route(&client, false);
+        assert_eq!(net, Net::Skill(0));
+        (command.twist, label.into_owned(), command.head)
+    }
+
+    /// **A twist given with the request is what the skill's network reads while it holds** —
+    /// every tick of the hold, in the observation's twist slots — and it is gone when the run is.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_requested_command_replaces_the_stored_one_for_that_run_only() {
+        let mut c = aimed_controller();
+        let sensors = duck_control::Sensors::default();
+
+        assert_eq!(c.start_skill(0, Some(AIM)), Ok(true));
+        let (twist, label, head) = fed(&c);
+        assert_eq!((twist, label.as_str()), (AIM, "object-grasp"));
+        assert_eq!(
+            head, [0.0; 4],
+            "head and body stay zeroed, as for any skill"
+        );
+        // The whole hold, not its first tick — and what `route` says is what `step` ran on.
+        for _ in 0..20 {
+            let step = c
+                .step(&sensors, &Command::default(), false, 0.02, 1.0)
+                .unwrap();
+            assert_eq!(step.label, "object-grasp");
+            assert_eq!(fed(&c).0, AIM);
+        }
+        // The observation itself, built as `step` builds it: the aim is in its command block,
+        // where the stored constant would otherwise be.
+        let (net, command, _) = c.route(&Command::default(), false);
+        let observation = Observation::build(
+            c.policy.family(net),
+            &sensors.imu,
+            &sensors.positions,
+            &sensors.velocities,
+            &DEFAULT_POSITION,
+            &c.last_action,
+            &command,
+        );
+        let holds = |twist: [f64; 3]| {
+            let twist = twist.map(|v| v as f32);
+            observation.as_slice().windows(3).any(|w| w == twist)
+        };
+        assert!(holds(AIM), "the observation carries the aim");
+        assert!(!holds(STORED), "and not the stored constant");
+
+        // The unwind is the definition's, wherever the hold was aimed.
+        tick(&mut c, 0.12);
+        let (twist, label, _) = fed(&c);
+        assert_eq!((twist, label.as_str()), (UNWIND, "object-grasp:unwind"));
+        tick(&mut c, 0.3);
+        assert!(!c.busy(), "the run has ended");
+
+        // The next run, asked for without one, is back on the stored constant.
+        assert_eq!(c.start_skill(0, None), Ok(true));
+        assert_eq!(fed(&c).0, STORED);
+    }
+
+    /// No twist with the request is the stored constant, hold and unwind — what every button
+    /// press is, and what every run was before a request could carry one.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn without_a_requested_command_a_skill_holds_on_its_stored_one() {
+        let mut c = aimed_controller();
+        assert_eq!(c.start_skill(0, None), Ok(true));
+        assert_eq!(fed(&c).0, STORED);
+        tick(&mut c, 0.3);
+        assert_eq!(fed(&c).0, STORED);
+        tick(&mut c, 0.3);
+        let (twist, label, _) = fed(&c);
+        assert_eq!((twist, label.as_str()), (UNWIND, "object-grasp:unwind"));
+    }
+
     /// **One move at a time.** No kick inside a pick, no pick inside a kick, no sit inside
     /// either, and a chaining skill no longer preempts a kick's tail.
     #[test]
@@ -1181,20 +1377,27 @@ mod tests {
     fn a_move_in_flight_blocks_every_other() {
         let mut c = full_controller();
         assert_eq!(c.start_ground_pick(), Ok(()));
-        assert!(c.start_skill(0).is_err(), "no kick during a pick");
+        assert!(c.start_skill(0, None).is_err(), "no kick during a pick");
         assert!(c.sit_toggle().is_err(), "no sit during a pick");
         tick(&mut c, 3.0);
         assert!(!c.busy(), "the pick has ended");
 
-        assert_eq!(c.start_skill(0), Ok(true));
+        assert_eq!(c.start_skill(0, None), Ok(true));
         assert!(c.start_ground_pick().is_err(), "no pick during a kick");
-        assert!(c.start_skill(1).is_err(), "no roll cutting into a kick");
+        assert!(
+            c.start_skill(1, None).is_err(),
+            "no roll cutting into a kick"
+        );
         assert!(c.sit_toggle().is_err(), "no sit during a kick");
         tick(&mut c, 0.6);
 
         // The held button is still the held button: a chaining skill refreshes itself.
-        assert_eq!(c.start_skill(1), Ok(true));
-        assert_eq!(c.start_skill(1), Ok(false), "a hold, not a second move");
+        assert_eq!(c.start_skill(1, None), Ok(true));
+        assert_eq!(
+            c.start_skill(1, None),
+            Ok(false),
+            "a hold, not a second move"
+        );
     }
 
     /// A seat found at torque-on is already settled: it refuses moves like any seat, and stands
@@ -1469,7 +1672,7 @@ mod tests {
         c.start_ground_pick().unwrap();
         check(&mut c, "ground_pick");
         c.forget();
-        assert_eq!(c.start_skill(0), Ok(true));
+        assert_eq!(c.start_skill(0, None), Ok(true));
         check(&mut c, "trick");
     }
 

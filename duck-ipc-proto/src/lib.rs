@@ -745,7 +745,16 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// as ever meanwhile. New route on `nfcd` and on `btd`: an older `nfcd` answers METHOD_NOT_FOUND,
 /// an older `btd` PERMISSION_DENIED, both by name — the robot then needs this release, and the
 /// cards it is shown act as they always did.
-pub const API_VERSION: u32 = 75;
+///
+/// # v76 — a skill's twist, given when it is asked for
+///
+/// [`DoParams::command`]: the twist a configured skill is fed for this one run, in place of the
+/// constant in its `[[policy.skill]]` entry — how a policy whose command is *where* (an object on
+/// the floor, say) is aimed without re-adding the skill for each place. Absent is the stored
+/// constant, and is not serialised, so a v75 client asks what it always asked and a v76 client
+/// that names no twist is understood by a v75 `robotd`. A v76 client naming one to a v75 `robotd`
+/// is refused for the unknown field, by name — the robot then needs this release.
+pub const API_VERSION: u32 = 76;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -2552,6 +2561,7 @@ pub mod test_support {
             Call::RobotRest,
             Call::RobotDo(DoParams {
                 skill: "ground_pick".into(),
+                command: None,
             }),
             Call::RobotPose(PoseParams {
                 z: -0.01,
@@ -3884,10 +3894,24 @@ pub struct RebootMotorsParams {
     pub ids: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoParams {
     pub skill: Skill,
+    /// The twist this run's network is fed while it holds, in place of the constant in the
+    /// skill's `[[policy.skill]]` entry. Absent — the common case — is that constant.
+    ///
+    /// For a policy whose command says *where* or *which* rather than "go": the object grasp reads
+    /// `[x, y, 0]`, the object's place on the floor in metres from the trunk, x ahead and y left.
+    /// What the three slots mean is the policy's own business, and so is the range it was
+    /// trained on: the robot clamps nothing, as with [`PoseParams`].
+    ///
+    /// **One run.** The next request without it is back on the stored constant, and the unwind
+    /// twist is never touched. Only a configured skill takes one: `ground_pick` and `sit_toggle`
+    /// write their own encoding into the same slots, and an emotion has no network to feed, so
+    /// all three refuse it rather than ignore it. Numbers that are not finite are refused too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<[f64; 3]>,
 }
 
 /// Standing body pose offsets. Continuous intent — see [`method::ROBOT_POSE`].
@@ -8180,6 +8204,54 @@ mod tests {
 
         let back: Request = serde_json::from_str(&line).unwrap();
         assert_eq!(back.as_call().unwrap(), call);
+    }
+
+    /// **`robot.do`'s twist is on the wire only when somebody gave one.** A pad, a tag and every
+    /// client that predates the field send `{"skill": ...}` and nothing else, which is also what
+    /// an older `robotd` — `deny_unknown_fields`, and no `command` — still accepts from a newer
+    /// client that names no twist.
+    #[test]
+    fn a_skill_command_round_trips_and_is_omitted_when_unset() {
+        let aimed = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: Some([0.11, -0.02, 0.0]),
+        });
+        let line = serde_json::to_string(&Request::call(Id::Number(1), &aimed)).unwrap();
+        assert!(line.contains(r#""command":[0.11,-0.02,0.0]"#), "{line}");
+        let back: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.as_call().unwrap(), aimed);
+
+        let plain = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: None,
+        });
+        assert_eq!(
+            plain.params(),
+            serde_json::json!({ "skill": "object-grasp" }),
+            "absent, not null: an older robotd refuses a member it does not know"
+        );
+        // What an older client sends is what it always meant.
+        let old = Call::parse(
+            method::ROBOT_DO,
+            Some(&serde_json::json!({ "skill": "object-grasp" })),
+        )
+        .unwrap();
+        assert_eq!(old, plain);
+
+        // Three numbers, or it is not a twist.
+        for bad in [
+            serde_json::json!([0.1, 0.0]),
+            serde_json::json!([0.1, 0.0, 0.0, 0.0]),
+            serde_json::json!([0.1, null, 0.0]),
+            serde_json::json!("0.1,0,0"),
+        ] {
+            let error = Call::parse(
+                method::ROBOT_DO,
+                Some(&serde_json::json!({ "skill": "object-grasp", "command": bad })),
+            )
+            .expect_err("a malformed twist was accepted");
+            assert_eq!(error.code, code::INVALID_PARAMS);
+        }
     }
 
     /// An unknown method and unparseable parameters are different failures, and a client

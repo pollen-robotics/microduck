@@ -2372,6 +2372,10 @@ pub struct SkillDef {
     ///
     /// Head and body stay zeroed either way. Every one-shot published so far declares them
     /// unused, and a skill that wanted them live would be a different shape than this.
+    ///
+    /// **The default, not the only value**: `robot.do` may carry a `command` that replaces this
+    /// for one run, which is how a policy reading its twist as a place is aimed. A pad button
+    /// never does, so this is always what a press runs on.
     #[serde(default)]
     pub command: [f64; 3],
 
