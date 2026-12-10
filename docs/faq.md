@@ -82,3 +82,14 @@ reach.
 `scripts/duck-sim` runs the real daemons against a MuJoCo body
 ([`robot/simulation.md`](robot/simulation.md)). It registers with the rendezvous the way a board
 does, flagged simulated, so a Space reaches it exactly as it reaches a robot.
+
+## ssh says "connection refused" over Wi-Fi
+
+That is on purpose: the shipped image answers ssh only on the head's USB-C link (the robot is
+`192.168.42.1` there), not on Wi-Fi. You do not need to open the robot to get in over Wi-Fi.
+
+**Hold the face button for 5 s.** It sits behind a small hole: press it with a pin or another
+pointy object. At the 5 s mark the duck honks (let go then) and the network light blinks blue
+while ssh is open on Wi-Fi. It closes again after 30 minutes, or at the next reboot, whichever
+comes first; sessions already open carry on. Holding the button again restarts the 30 minutes.
+`configd/src/wifi_ssh.rs` is the implementation.
