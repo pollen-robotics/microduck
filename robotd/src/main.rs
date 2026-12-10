@@ -2797,6 +2797,10 @@ async fn control_loop<T: RobotIo>(
     let mut chorale = (params.chorale.accept && params.audio.enabled)
         .then(|| {
             let personality = voice.as_mut().and_then(|v| v.personality())?;
+            // Downloaded pieces first, so a pin naming one is checked against them.
+            chorale::use_library(params.chorale.library.clone().unwrap_or_else(|| {
+                std::path::PathBuf::from(sounds::chorale::library::DEFAULT_DIR)
+            }));
             // `DUCK_CHORALE_PIECE=<id>` pins the conductor's pick — a bench lever for testing
             // one piece, read once like everything else about this process's configuration.
             let forced_piece = std::env::var("DUCK_CHORALE_PIECE")
@@ -6459,6 +6463,15 @@ fn dispatch(
             state.vetbook.tally(p);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
+        // Not gated on `[chorale] accept`: what a robot *could* sing is worth knowing before
+        // deciding to let it.
+        proto::Call::RobotChoralePieces => proto::Response::ok(
+            Some(id),
+            &proto::ChoralePieces {
+                pieces: chorale::pieces(),
+            },
+        ),
+
         proto::Call::RobotVolume => match volume_now(&state.config_path) {
             Ok(result) => proto::Response::ok(Some(id), &result),
             Err(e) => {
@@ -6586,7 +6599,11 @@ fn dispatch(
                     accepted: false,
                     reason: Some("this robot has no voice to sing with".to_owned()),
                 }
-            } else if let Some(id) = p.piece.filter(|id| !chorale::known_piece(*id)) {
+            } else if let Some(id) = p.piece.filter(|id| {
+                // What is on disk *now*: the pin most often names a piece downloaded a moment ago.
+                chorale::refresh_library(true);
+                !chorale::known_piece(*id)
+            }) {
                 // Refused at the door with the catalogue, rather than accepted into the coin:
                 // a pin that silently did not pin is exactly the confusion it exists to end.
                 proto::ChoraleResult {
