@@ -560,7 +560,7 @@ fn permits(call: &proto::Call) -> bool {
         // (`architecture.md` §5.2), where depth belongs next to the frame it annotates.
         TofStream => false,
         // Same as the ToF: the head IMU is tofd's, reached over mediad's video path, not BLE.
-        HeadImuStream => false,
+        HeadImuStream(_) => false,
 
         // **Writing a tag is asked from the room by construction**: nothing is written until
         // somebody touches a tag to the robot's head, which is where a phone in BLE range is.
