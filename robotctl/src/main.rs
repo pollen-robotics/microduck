@@ -1652,6 +1652,25 @@ enum PolicyCommand {
         /// which is what every one-shot published so far expects.
         #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
         command: Option<String>,
+        /// The least `robot do --command` may give on each axis, with `--command-max` the most —
+        /// both or neither. A request outside is refused, never clamped. For a policy whose
+        /// twist says where: `--command-min 0.05,-0.05,0 --command-max 0.15,0.05,0`. Without
+        /// them any finite twist is taken.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            allow_hyphen_values = true,
+            requires = "command_max"
+        )]
+        command_min: Option<String>,
+        /// The most `robot do --command` may give on each axis. See `--command-min`.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            allow_hyphen_values = true,
+            requires = "command_min"
+        )]
+        command_max: Option<String>,
         /// The twist fed while it unwinds. Zeros unless given.
         #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
         unwind_command: Option<String>,
@@ -4683,6 +4702,37 @@ fn twist_of(spec: &str) -> Result<[f64; 3], Failure> {
     Ok(twist)
 }
 
+/// `--command-min` and `--command-max`, as the range a skill's trigger-time command must lie in.
+///
+/// Both or neither, each three numbers, `min <= max` on every axis — and `stored`, the twist the
+/// skill runs on when a request gives none, inside it: a default the skill's own range refuses
+/// is one of the three flags mistyped.
+fn command_range_of(
+    min: Option<&str>,
+    max: Option<&str>,
+    stored: [f64; 3],
+) -> Result<Option<robotd_params::CommandRange>, Failure> {
+    let (min, max) = match (min, max) {
+        (None, None) => return Ok(None),
+        (Some(min), Some(max)) => (twist_of(min)?, twist_of(max)?),
+        _ => {
+            return Err(Failure::new(
+                exit::USAGE,
+                "--command-min and --command-max go together: give both, or neither".into(),
+            ));
+        }
+    };
+    let range =
+        robotd_params::CommandRange::new(min, max).map_err(|e| Failure::new(exit::USAGE, e))?;
+    if let Some(reason) = range.refusal(stored) {
+        return Err(Failure::new(
+            exit::USAGE,
+            format!("the skill's own --command is outside its range: {reason}"),
+        ));
+    }
+    Ok(Some(range))
+}
+
 /// `robotctl policy add` / `remove` — the one-shot skills a robot can be asked to do.
 ///
 /// The config half of `robot.do`. Writing the entry is all it takes: the daemon resolves the
@@ -4715,6 +4765,8 @@ fn run_policy_skill(
         hold,
         unwind,
         command: command_spec,
+        command_min,
+        command_max,
         unwind_command,
         entry_pose,
         json,
@@ -4722,6 +4774,15 @@ fn run_policy_skill(
     else {
         unreachable!("only add and remove reach here");
     };
+
+    // Before the fetch too: a range that is not one, or a stored twist its own range would
+    // refuse from a client, is a typo to say now rather than a refusal to find on the robot.
+    let stored = command_spec
+        .as_deref()
+        .map(twist_of)
+        .transpose()?
+        .unwrap_or_default();
+    let range = command_range_of(command_min.as_deref(), command_max.as_deref(), stored)?;
 
     // Before the fetch, so a change that could never be written fails before anything is
     // downloaded — the same order `policy load` uses.
@@ -4795,11 +4856,9 @@ fn run_policy_skill(
         // a kick does not — and the manifest is where it says it.
         chain: from_manifest.as_ref().is_some_and(|m| m.chain),
         entry_pose: pose.resolved(),
-        command: command_spec
-            .as_deref()
-            .map(twist_of)
-            .transpose()?
-            .unwrap_or_default(),
+        command: stored,
+        command_min: range.map(|r| r.min),
+        command_max: range.map(|r| r.max),
         // The manifest knows how to stop: `command.idle` is the twist that means "stop doing
         // the thing", and `unwind_s` is how long the policy needs to get there. A flag on the
         // command line wins, because a person watching the robot is a better judge than a
@@ -4829,6 +4888,12 @@ fn run_policy_skill(
     println!("{name} added, {duration}s");
     if let Some(note) = pose.note() {
         println!("  {note}");
+    }
+    if let Some(range) = range {
+        println!(
+            "  `robot do {name} --command` is taken from {:?} to {:?}, and refused outside",
+            range.min, range.max
+        );
     }
     if skill.unwind_s > 0.0 {
         println!(
@@ -6547,6 +6612,53 @@ mod tests {
     }
 
     // ── robotctl policy add ──────────────────────────────────────────────
+
+    /// `--command-min` and `--command-max` are one range: both or neither, at clap and again
+    /// where it is built; `min <= max` on every axis; and the skill's own `--command` inside it.
+    #[test]
+    fn a_command_range_is_both_ends_in_order_around_the_stored_twist() {
+        let add = |extra: &[&str]| {
+            let mut args = vec!["robotctl", "policy", "add", "object-grasp", "g.onnx"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(
+            add(&[
+                "--command-min",
+                "0.05,-0.05,0",
+                "--command-max",
+                "0.15,0.05,0"
+            ])
+            .is_ok()
+        );
+        assert!(add(&["--command-min", "0.05,-0.05,0"]).is_err(), "half");
+        assert!(add(&["--command-max", "0.15,0.05,0"]).is_err(), "half");
+
+        let stored = [0.10, 0.0, 0.0];
+        assert_eq!(must(command_range_of(None, None, stored)), None);
+        assert_eq!(
+            must(command_range_of(
+                Some("0.05,-0.05,0"),
+                Some("0.15,0.05,0"),
+                stored
+            )),
+            Some(robotd_params::CommandRange {
+                min: [0.05, -0.05, 0.0],
+                max: [0.15, 0.05, 0.0],
+            })
+        );
+        for (min, max, stored) in [
+            (Some("0.05,-0.05,0"), None, stored),
+            (None, Some("0.15,0.05,0"), stored),
+            (Some("0.15,-0.05,0"), Some("0.05,0.05,0"), stored),
+            (Some("0.05,-0.05"), Some("0.15,0.05,0"), stored),
+            // A default the range itself would refuse: no --command given, so zeros.
+            (Some("0.05,-0.05,0"), Some("0.15,0.05,0"), [0.0; 3]),
+        ] {
+            let error = command_range_of(min, max, stored).unwrap_err();
+            assert_eq!(error.code, exit::USAGE, "{min:?} {max:?}");
+        }
+    }
 
     /// A backward twist starts with a minus, which clap reads as a flag unless told otherwise —
     /// and backing up is exactly what the scoot is for.

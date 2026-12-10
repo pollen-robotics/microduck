@@ -403,9 +403,28 @@ robotctl robot do object-grasp --command 0.11,-0.02,0
 ```
 
 Without it the skill runs on what `policy add --command` stored, as a pad button always does.
-The robot does not clamp the numbers: stay inside the range the policy's README gives.
 `ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a robot
 on this release or later; an older one refuses the request naming `command`.
+
+A twist the policy was never trained on can put the robot on the floor — the object grasp falls
+over reaching for something a metre away — so give the skill the range it may be asked for when
+you add it:
+
+```
+sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 0.10,0,0 --command-min 0.05,-0.05,0 --command-max 0.15,0.05,0
+```
+
+`--command-min` and `--command-max` go together, lowest and highest per slot; the same number in
+both pins a slot, as the third is here. A `robot do --command` outside the range is refused,
+saying which slot and what it may be — never moved to the nearest allowed value, because a
+position that far off is wrong, not nearly right:
+
+```
+$ robotctl robot do object-grasp --command 1.0,0,0
+error: object-grasp: command x is 1, outside the allowed 0.05 to 0.15
+```
+
+A skill added without them takes any finite twist, so stay inside the range its README gives.
 
 `sudo robotctl policy remove <name>` takes one out. A skill this robot's release ships comes back
 when you do, since removing the entry only removes the override.
