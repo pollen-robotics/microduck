@@ -23,6 +23,9 @@ duck-ipc-proto = { path = "../duck-ipc-proto" }
 # The board `robotd.toml` declares is the robot's hardware revision (`Config::hw_rev`). Read
 # through the crate that owns that file, so the board's name and its revision are written once.
 robotd-params = { path = "../robotd-params" }
+# `chorale.download` checks a score with the same rules `robotd` sings it by, and gives it the same
+# beacon id — `sounds::chorale::library`, linked by both so they cannot disagree.
+sounds = { path = "../sounds" }
 # The Hugging Face device-code login. Extracted from this crate, because a robot signing in to an
 # account has nothing to do with updating one and every other robot wants the same thing.
 # `src/account.rs` is what is left here: where the credential lives on *this* robot, and how the

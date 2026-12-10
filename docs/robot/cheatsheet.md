@@ -1028,9 +1028,60 @@ The conductor picks the piece per performance, and after the last note and a bre
 straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
-refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
-not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
-fallback — note it must be on **robotd**, not on the `robotctl` command line.
+refused with the robot's catalogue, and `robotctl chorale list` prints it. Built-in ids:
+1 wistful, 2 duck-strut, 3 outer-wilds (test asset, not for release). `DUCK_CHORALE_PIECE=<id>`
+in `robotd`'s environment is the standing fallback — note it must be on **robotd**, not on the
+`robotctl` command line.
+
+#### Pieces from the Hub
+
+```
+robotctl chorale list                              # every piece, with the id --piece takes
+robotctl chorale download <org>/<name>             # the dataset's one .mid
+robotctl chorale download <org>/<name>@v2:song.mid # a revision, and a file when there are several
+robotctl chorale remove <id>
+```
+
+A piece is a MIDI file — what MuseScore exports — in a Hugging Face **dataset**. `updaterd` fetches
+it (so a private dataset works once the robot is signed in, `robotctl account login`), checks that
+it parses and runs at most ten minutes, and stores it in `/var/lib/robot/chorale/<org>--<name>.mid`.
+A part that leaves the range a duck sings well in (bass A2–A3, tenor E3–E4, alto A3–A4, soprano
+D4–D5) is printed as a note and sung anyway — a low bass or a squeal above the soprano can be the
+point of an arrangement.
+
+```
+piece 162 — ducks--strut from ducks/strut@main (strut.mid)
+  bass · tenor · alto · soprano, 126 bpm, 57 s
+  every duck that should sing it needs it too; then `robotctl chorale --piece 162`
+```
+
+**The id is the file.** A downloaded piece's id is 128 or more, from a hash of the file's bytes, so
+every duck that downloaded the same file has the same id with nothing to coordinate. `robotctl
+chorale list` shows it whenever you need it again:
+
+```
+  1  wistful       built in     58 bpm   59 s  SATB
+  2  duck-strut    built in    126 bpm   57 s  SATB
+162  ducks--strut  downloaded  126 bpm   57 s  SATB
+```
+
+Download it on each duck, then pin it on the one that should conduct (or on all of them):
+
+```
+robotctl chorale --piece 162
+```
+
+A downloaded piece is only sung when pinned; the conductor's own pick stays among the built-in
+pieces, which every duck has. A duck without the piece keeps listening, as it does for any piece it
+does not know. A running chorale notices a download within two seconds, no restart. Downloading the
+dataset again after it changed gives a **new** id (the download says which it replaced) — download it
+again on every duck. Two different files landing on the same id on **one** duck is refused at
+download, naming the piece already holding it; `robotctl chorale remove <id>` makes room.
+
+Across ducks, the beacon carries sixteen more bits of the file's hash beside the id, so a duck
+holding a *different* file that happens to share the id does not join — it keeps listening rather
+than singing its own song in time with yours. Every duck singing a downloaded piece needs a build
+from v76 with this; an older one simply never joins it.
 
 To hear the arrangement without any ducks, one machine can render the whole ensemble:
 
