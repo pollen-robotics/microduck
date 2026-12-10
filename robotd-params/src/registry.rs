@@ -458,6 +458,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Sing with nearby ducks — off means silent AND invisible on the air",
     ),
+    entry(
+        "chorale.library",
+        Kind::OptionalPath,
+        "Where downloaded pieces are read; unset = /var/lib/robot/chorale, as updaterd writes them",
+    ),
     // ── [idle] ───────────────────────────────────────────────────────────────
     feature(
         "idle.enabled",

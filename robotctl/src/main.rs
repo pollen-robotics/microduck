@@ -263,7 +263,12 @@ enum Namespace {
     ///
     /// Refused by a robot whose config has not opted in (`[chorale] accept` in robotd.toml, false
     /// by default), because a chorale moves the mouth and the head.
+    ///
+    /// `robotctl chorale download <org>/<name>` adds a piece from a Hugging Face dataset.
+    #[command(args_conflicts_with_subcommands = true)]
     Chorale {
+        #[command(subcommand)]
+        command: Option<ChoraleCommand>,
         /// Stop and fall silent instead of starting.
         #[arg(long)]
         off: bool,
@@ -1293,6 +1298,110 @@ fn soccer_line(soccer: &proto::SoccerState) -> String {
     )
 }
 
+/// `robotctl chorale list` — from `robotd`, which is what will actually sing them.
+fn run_chorale_list(robot_socket: &Path, json: bool) -> Result<(), Failure> {
+    let mut client = Client::connect_to("robotd", robot_socket)?;
+    client.hello()?;
+    let result = result_of(client.call(&proto::Call::RobotChoralePieces)?)?;
+    if json {
+        println!("{result}");
+        return Ok(());
+    }
+    let listing: proto::ChoralePieces = decode(&result)?;
+    print!("{}", chorale_listing(&listing.pieces));
+    Ok(())
+}
+
+/// One line per piece: the id first, since that is what the command is for.
+fn chorale_listing(pieces: &[proto::ChoraleListed]) -> String {
+    let width = pieces.iter().map(|p| p.name.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for p in pieces {
+        let parts = if p.parts.len() == 4 {
+            "SATB".to_owned()
+        } else {
+            p.parts.join("+")
+        };
+        out.push_str(&format!(
+            "{:>3}  {:<width$}  {:<10}  {:>3.0} bpm  {:>3.0} s  {parts}\n",
+            p.piece,
+            p.name,
+            if p.downloaded {
+                "downloaded"
+            } else {
+                "built in"
+            },
+            p.bpm,
+            p.duration_s,
+        ));
+    }
+    out
+}
+
+/// `robotctl chorale download|remove` — through `updaterd`, the process with a network stack
+/// and the directory's writer.
+fn run_chorale_library(updater_socket: &Path, command: ChoraleCommand) -> Result<(), Failure> {
+    let (call, json) = match command {
+        ChoraleCommand::Download { dataset, json } => {
+            let (repo, file) = match dataset.split_once(':') {
+                Some((repo, file)) => (repo, Some(file.to_owned())),
+                None => (dataset.as_str(), None),
+            };
+            let (repo, revision) = match repo.split_once('@') {
+                Some((repo, revision)) => (repo, Some(revision.to_owned())),
+                None => (repo, None),
+            };
+            (
+                proto::Call::ChoraleDownload(proto::ChoraleDownloadParams {
+                    repo: repo.to_owned(),
+                    revision,
+                    file,
+                }),
+                json,
+            )
+        }
+        ChoraleCommand::Remove { piece, json } => (
+            proto::Call::ChoraleRemove(proto::ChoraleRemoveParams { piece }),
+            json,
+        ),
+        ChoraleCommand::List { .. } => unreachable!("`chorale list` asks robotd"),
+    };
+    let removing = matches!(call, proto::Call::ChoraleRemove(_));
+    let mut client = Client::connect_to("updaterd", updater_socket)?;
+    client.hello()?;
+    let result = result_of(client.call(&call)?)?;
+    if json {
+        println!("{result}");
+        return Ok(());
+    }
+    let piece: proto::ChoralePiece = decode(&result)?;
+    if removing {
+        println!("removed piece {} ({})", piece.piece, piece.name);
+        return Ok(());
+    }
+    println!(
+        "piece {} — {} from {}@{} ({})",
+        piece.piece, piece.name, piece.repo, piece.revision, piece.file
+    );
+    println!(
+        "  {}, {:.0} bpm, {:.0} s",
+        piece.parts.join(" · "),
+        piece.bpm,
+        piece.duration_s
+    );
+    if let Some(old) = piece.replaced {
+        println!("  replaced piece {old}: ducks still holding that version will not join this one");
+    }
+    for warning in &piece.warnings {
+        println!("  note: {warning} — sung anyway");
+    }
+    println!(
+        "  every duck that should sing it needs it too; then `robotctl chorale --piece {}`",
+        piece.piece
+    );
+    Ok(())
+}
+
 /// `robotctl chorale` — go looking for other ducks to sing with, and watch what happens.
 ///
 /// A live view for the same reason the theremin's is: every question about this feature is about
@@ -1536,6 +1645,36 @@ enum AccountCommand {
     },
     /// Forget the account. The robot stops being reachable from outside the LAN.
     Logout {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `robotctl chorale …` — the pieces on this robot. Without one, `robotctl chorale` sings.
+#[derive(Subcommand, Debug)]
+enum ChoraleCommand {
+    /// Download a piece from a Hugging Face dataset holding a MIDI file, and make it singable.
+    ///
+    /// `<org>/<name>[@revision][:file]`. The dataset's one `.mid` unless `:file` names another.
+    /// Checked before it is stored — it has to parse, and every part has to stay in a duck's
+    /// range — so a file that will not sing is refused here with the reason.
+    ///
+    /// The piece gets an id of 128 or more, from a hash of the file: every duck that downloads
+    /// the same file gets the same id, and that is what makes them sing it together. Pin it with
+    /// `robotctl chorale --piece <id>` on the duck that should conduct (or on all of them).
+    Download {
+        dataset: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every piece this robot can sing, with the id `--piece` takes — built in, then downloaded.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a downloaded piece, by the id `download` or `list` printed.
+    Remove {
+        piece: u8,
         #[arg(long)]
         json: bool,
     },
@@ -6144,7 +6283,23 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::Autonomous { state } => {
             return run_autonomous(&cli.robot_socket, state.as_deref());
         }
-        Namespace::Chorale { off, piece } => {
+        Namespace::Chorale {
+            command: Some(ChoraleCommand::List { json }),
+            ..
+        } => {
+            return run_chorale_list(&cli.robot_socket, json);
+        }
+        Namespace::Chorale {
+            command: Some(command),
+            ..
+        } => {
+            return run_chorale_library(&cli.socket, command);
+        }
+        Namespace::Chorale {
+            command: None,
+            off,
+            piece,
+        } => {
             return run_chorale(&cli.robot_socket, off, piece);
         }
         Namespace::Configure {
@@ -6461,6 +6616,50 @@ mod head_imu_tests {
 
 #[cfg(test)]
 mod tests {
+
+    // ── robotctl chorale ─────────────────────────────────────────────────
+
+    #[test]
+    fn chorale_list_parses_and_leads_with_the_id() {
+        let cli = Cli::try_parse_from(["robotctl", "chorale", "list"]).expect("parses");
+        assert!(matches!(
+            cli.namespace,
+            Namespace::Chorale {
+                command: Some(ChoraleCommand::List { json: false }),
+                ..
+            }
+        ));
+        // The flags of the bare command still work, and do not mix with a subcommand.
+        assert!(Cli::try_parse_from(["robotctl", "chorale", "--piece", "162"]).is_ok());
+        assert!(Cli::try_parse_from(["robotctl", "chorale", "--off", "list"]).is_err());
+
+        let satb = |piece, name: &str, downloaded| proto::ChoraleListed {
+            piece,
+            name: name.to_owned(),
+            downloaded,
+            parts: ["bass", "tenor", "alto", "soprano"]
+                .map(str::to_owned)
+                .to_vec(),
+            bpm: 126.0,
+            duration_s: 52.0,
+        };
+        let text = chorale_listing(&[
+            satb(2, "duck-strut", false),
+            proto::ChoraleListed {
+                parts: vec!["alto".into(), "soprano".into()],
+                ..satb(162, "ducks--strut", true)
+            },
+        ]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "  2  duck-strut    built in    126 bpm   52 s  SATB"
+        );
+        assert_eq!(
+            lines[1],
+            "162  ducks--strut  downloaded  126 bpm   52 s  alto+soprano"
+        );
+    }
 
     // ── robotctl logs ────────────────────────────────────────────────────
 

@@ -1141,6 +1141,11 @@ pub struct ChoraleParams {
     /// Whether this robot may sing with others at all. `false` — and it is derived rather than
     /// written out, so that the default cannot be changed by editing one word.
     pub accept: bool,
+    /// Where downloaded pieces are read from (`robotctl chorale download`). Absent is the board's
+    /// `/var/lib/robot/chorale`; it must match `chorale_library` in `updater.toml`, which writes
+    /// it. Set only by the simulator, whose ducks cannot write there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<std::path::PathBuf>,
 }
 
 /// `[idle]` — the robot looking around while nothing is happening (`robotd/src/idle_head.rs`).

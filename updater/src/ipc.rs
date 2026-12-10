@@ -164,6 +164,10 @@ pub struct Server {
 
     /// What runs and watches an OS update. A test points it at stubs.
     os: crate::os::Tools,
+
+    /// Where `chorale.download` stores pieces — [`crate::config::Config::chorale_library`], copied out so the
+    /// chorale calls need no engine lock.
+    chorale_library: PathBuf,
 }
 
 impl Server {
@@ -192,7 +196,9 @@ impl Server {
         token_path: PathBuf,
     ) -> Self {
         let (progress_tx, _) = broadcast::channel(PROGRESS_BUFFER);
+        let chorale_library = engine.config().chorale_library.clone();
         Self {
+            chorale_library,
             engine: Arc::new(Mutex::new(engine)),
             cached_status: Arc::new(Mutex::new(Vec::new())),
             latest: Arc::new(Mutex::new(Vec::new())),
@@ -793,6 +799,22 @@ impl Server {
                     Err(e) => Response::err(Some(id), e.to_rpc_error()),
                 }
             }
+            // ── chorale.* ───────────────────────────────────────────────────────
+            //
+            // No engine lock: one small file in a directory outside every release, and nothing an
+            // update touches. `robotd` notices the directory changed on its own.
+            Call::ChoraleDownload(params) => {
+                match crate::chorale::download(&self.chorale_library, &params).await {
+                    Ok(piece) => Response::ok(Some(id), &piece),
+                    Err(e) => Response::err(Some(id), e),
+                }
+            }
+            Call::ChoraleRemove(params) => {
+                match crate::chorale::remove(&self.chorale_library, params.piece) {
+                    Ok(piece) => Response::ok(Some(id), &piece),
+                    Err(e) => Response::err(Some(id), e),
+                }
+            }
             // ── account.* ───────────────────────────────────────────────────────
             //
             // None of the three touches the engine, so none takes its lock: a login is an HTTP
@@ -982,6 +1004,7 @@ impl Server {
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
+            | Call::RobotChoralePieces
             | Call::ChoraleSubscribe
             | Call::ChoraleBeaconSet(_)
             | Call::ChoraleHeard(_)
