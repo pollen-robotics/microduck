@@ -981,6 +981,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Read the head IMU at all — default off on zero3 (BMI088, ~4% of a core), on on beta (LSM6DSV16X, fused on the chip)",
     ),
+    entry(
+        "head_imu.wake_hz",
+        Kind::Integer,
+        "How often robotd drains the beta head IMU FIFO when no subscriber asks for lower latency, Hz (1–60)",
+    ),
     // ── [map] ────────────────────────────────────────────────────────────────
     feature(
         "map.enabled",

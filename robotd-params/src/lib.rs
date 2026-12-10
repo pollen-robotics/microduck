@@ -1981,15 +1981,32 @@ impl ThereminParams {
 ///   orientation itself (SFLP) and batches gyro, accelerometer and quaternion into its FIFO,
 ///   so a burst of several samples is one transaction and there is no fusion on the CPU. That
 ///   removes what made the BMI088 expensive, so it is **on** unless switched off.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HeadImuParams {
     /// Read the head IMU at all. Absent means the board's default ([`Self::enabled_on`]):
     /// off on `zero3`, on on `beta`. `tofd --imu` overrides it for a session on `zero3`.
     pub enabled: Option<bool>,
+    /// How often `robotd` drains the beta board's LSM6DSV16X FIFO when no `head_imu.stream`
+    /// subscriber asks for lower latency, Hz (`1..=60`). At 15 Hz each burst carries ~4 samples
+    /// (0–67 ms old). Ignored on `zero3`, where `tofd` reads the BMI088 one sample at a time.
+    pub wake_hz: u32,
+}
+
+impl Default for HeadImuParams {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            wake_hz: Self::DEFAULT_WAKE_HZ,
+        }
+    }
 }
 
 impl HeadImuParams {
+    /// Default FIFO drain rate on `beta`, Hz (four samples per wakeup at 60 Hz).
+    pub const DEFAULT_WAKE_HZ: u32 = 15;
+    /// Upper bound on FIFO drain rate — the beta head IMU's SFLP sample rate, Hz.
+    pub const MAX_WAKE_HZ: u32 = 60;
     /// Whether the head IMU is read on `board`: the file's word if it has one, otherwise the
     /// board's default — off for the BMI088 a `zero3` reads on the CPU, on for the `beta`'s
     /// self-fusing LSM6DSV16X.
@@ -2062,10 +2079,12 @@ mod head_imu_tests {
         assert!(unset.enabled_on(Board::FaceBoardV1));
         let off = HeadImuParams {
             enabled: Some(false),
+            ..Default::default()
         };
         assert!(!off.enabled_on(Board::Beta));
         let on = HeadImuParams {
             enabled: Some(true),
+            ..Default::default()
         };
         assert!(on.enabled_on(Board::Zero3));
     }
@@ -2075,6 +2094,30 @@ mod head_imu_tests {
         assert_eq!(HeadImuParams::reader(Board::Zero3), "tofd");
         assert_eq!(HeadImuParams::reader(Board::Beta), "robotd");
         assert_eq!(HeadImuParams::reader(Board::FaceBoardV1), "robotd");
+    }
+
+    /// `wake_hz` defaults to 15 Hz when unset; 0 would divide by zero in the reader's sleep
+    /// calculation and anything above 60 Hz exceeds the chip's SFLP sample rate, so both are
+    /// rejected at load/edit time rather than silently clamped or turning into empty I²C reads.
+    #[test]
+    fn wake_hz_defaults_to_15_and_rejects_out_of_range() {
+        assert_eq!(HeadImuParams::default().wake_hz, 15);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("robotd.toml");
+        for valid in [1u32, 15, 60] {
+            std::fs::write(&path, format!("[head_imu]\nwake_hz = {valid}\n")).unwrap();
+            let loaded = Params::load(&path, true).expect("valid wake_hz");
+            assert_eq!(loaded.head_imu.wake_hz, valid);
+        }
+        for invalid in [0u32, 61, 1000] {
+            std::fs::write(&path, format!("[head_imu]\nwake_hz = {invalid}\n")).unwrap();
+            let err = Params::load(&path, true).expect_err("out-of-range wake_hz must fail");
+            assert!(
+                err.to_string().contains("head_imu.wake_hz"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }
 
@@ -3688,6 +3731,8 @@ pub enum ParamsError {
     },
     #[error("{path}: autonomous.pad_idle_s must be a positive number of seconds, got {got}")]
     PadIdle { path: String, got: f64 },
+    #[error("{path}: head_imu.wake_hz must be between 1 and {max}, got {got}")]
+    HeadImuWakeHz { path: String, got: u32, max: u32 },
 }
 
 /// The band `media.bitrate` is accepted in, bits per second.
@@ -3871,6 +3916,13 @@ impl Params {
                 path: path.display().to_string(),
                 key,
                 reason,
+            });
+        }
+        if !(1..=HeadImuParams::MAX_WAKE_HZ).contains(&self.head_imu.wake_hz) {
+            return Err(ParamsError::HeadImuWakeHz {
+                path: path.display().to_string(),
+                got: self.head_imu.wake_hz,
+                max: HeadImuParams::MAX_WAKE_HZ,
             });
         }
         // Checked here rather than in `mediad`, so `robotctl configure` refuses to write it:
@@ -6063,6 +6115,7 @@ mod tests {
             from_file.media.congestion_control,
             built_in.media.congestion_control
         );
+        assert_eq!(from_file.head_imu.wake_hz, built_in.head_imu.wake_hz);
     }
 
     /// The resolved walk-mode defaults are the prototype's **current alpha configuration**
