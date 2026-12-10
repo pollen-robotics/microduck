@@ -726,7 +726,9 @@ async fn subscriber(
                     result = client_disconnected(&mut reader) => result,
                 };
             }
-            Ok(proto::Call::HeadImuStream) => {
+            // `tofd` reads the BMI088 one sample at a time (no FIFO batching), so
+            // `max_latency_ms` has no extra wake-rate knob to adjust here.
+            Ok(proto::Call::HeadImuStream(_)) => {
                 let response = proto::Response::ok(id, &imu_status.result());
                 write_line(&mut write, &response).await?;
                 let mut imu_frames = imu_frames.subscribe();
@@ -734,6 +736,13 @@ async fn subscriber(
                     result = stream_imu(&mut write, &mut imu_frames) => result,
                     result = client_disconnected(&mut reader) => result,
                 };
+            }
+            Err(e)
+                if e.code == proto::code::INVALID_PARAMS
+                    && request.method == proto::method::HEAD_IMU_STREAM =>
+            {
+                let response = proto::Response::err(id, e);
+                write_line(&mut write, &response).await?;
             }
             _ => {
                 let response = proto::Response::err(
@@ -940,7 +949,12 @@ mod tests {
         let imu_status = Arc::new(ImuStatus::new(25));
         imu_status.off();
 
-        for call in [proto::Call::TofStream, proto::Call::HeadImuStream] {
+        for call in [
+            proto::Call::TofStream,
+            proto::Call::HeadImuStream(proto::HeadImuStreamParams {
+                max_latency_ms: Some(17),
+            }),
+        ] {
             for _ in 0..32 {
                 let (client, server) = UnixStream::pair().unwrap();
                 let served = {
@@ -980,6 +994,41 @@ mod tests {
                 assert_eq!(imu_frames.receiver_count(), 0, "IMU receiver leaked");
             }
         }
+    }
+
+    /// Unknown `head_imu.stream` parameters must return `INVALID_PARAMS`, not `METHOD_NOT_FOUND`,
+    /// so a caller with a typo'd field is told what was wrong rather than told `tofd` does not
+    /// serve the method.
+    #[tokio::test]
+    async fn invalid_head_imu_stream_params_are_refused_as_invalid_params() {
+        let (frames, _) = tokio::sync::broadcast::channel::<proto::TofFrame>(4);
+        let (imu_frames, _) = tokio::sync::broadcast::channel::<proto::HeadImuFrame>(4);
+        let status = Arc::new(Status::new(15));
+        let imu_status = Arc::new(ImuStatus::new(25));
+        let (client, server) = UnixStream::pair().unwrap();
+        let served = tokio::spawn(async move {
+            subscriber(server, &status, &frames, &imu_status, &imu_frames).await
+        });
+        let (read, mut write) = client.into_split();
+        let mut reader = BufReader::new(read);
+
+        write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"head_imu.stream\",\"params\":{\"bogus\":1}}\n",
+            )
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        reader.read_line(&mut answer).await.unwrap();
+        let response: proto::Response = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.error.expect("unknown field must fail").code,
+            proto::code::INVALID_PARAMS
+        );
+
+        drop(reader);
+        drop(write);
+        served.await.unwrap().unwrap();
     }
 
     #[test]
