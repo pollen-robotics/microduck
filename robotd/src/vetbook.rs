@@ -113,6 +113,10 @@ impl Book {
     pub fn open(path: Option<PathBuf>, version: &str) -> Self {
         let book = Self::load(path);
         book.started(version);
+        // Again, now that `started` may have dated an update: on a duck that shipped with a
+        // `robotd` from before the repair, the line this update writes — with the clock the
+        // download left set — is often the book's first real date.
+        book.lock().repair_dates();
         book.save();
         book
     }
@@ -979,6 +983,30 @@ mod tests {
         // Once set, never again.
         assert!(book.settle_clock_at(real + 10_000_000, true));
         assert_eq!(book.snapshot().opened, real - 25);
+    }
+
+    /// A duck that shipped before the repair, its book opened on an unset clock and never dated
+    /// right since, is put right by the update that brings the repair: the update's own line is
+    /// the first real date.
+    #[test]
+    fn the_update_that_brings_the_repair_repairs_the_book() {
+        let path = scratch();
+        let bogus = 1_750_000_000;
+        let mut old = Vetbook::open(bogus);
+        old.last_version = "0.24.2".into();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let book = Book::open(Some(path.clone()), "0.25.0");
+        let b = book.snapshot();
+        let update = b.events.iter().find(|e| e.kind == "update").unwrap().at;
+        assert!(
+            update >= duck_ipc_proto::vetbook::FIRST_BOOK,
+            "the test machine's clock is set"
+        );
+        assert_eq!(b.opened, update);
+        assert!(b.motors.iter().all(|m| m.installed == update));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn scratch() -> PathBuf {
