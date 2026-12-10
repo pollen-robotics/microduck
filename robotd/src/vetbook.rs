@@ -20,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use duck_control::model::{JOINT_IDS, NUM_JOINTS};
 use duck_ipc_proto::vetbook::{
@@ -53,10 +54,53 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether the kernel's clock has been set from the network. The board has no RTC: until NTP
+/// answers, the clock runs from wherever `systemd-timesyncd` last saved it, or systemd's build
+/// epoch on a duck never online. `systemd-timesyncd` clears the kernel's `STA_UNSYNC` once it has
+/// set the time, and leaves `/run/systemd/timesync/synchronized`; either says yes.
+#[cfg(target_os = "linux")]
+fn clock_set() -> bool {
+    if Path::new("/run/systemd/timesync/synchronized").exists() {
+        return true;
+    }
+    // SAFETY: `adjtimex` with `modes` zero only reads; `t` is a plain struct it fills in.
+    let mut t: libc::timex = unsafe { std::mem::zeroed() };
+    let state = unsafe { libc::adjtimex(&mut t) };
+    state != -1 && state != libc::TIME_ERROR && t.status & libc::STA_UNSYNC == 0
+}
+
+/// Elsewhere — a dev machine, the simulator — the clock is the host's, and right.
+#[cfg(not(target_os = "linux"))]
+fn clock_set() -> bool {
+    true
+}
+
+/// Seconds since boot, suspend included; zero if it cannot be read.
+fn uptime() -> u64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map_or(0, |s| s as u64)
+}
+
+/// A jump smaller than this when NTP sets the clock is drift, not an unset clock: left alone.
+const CLOCK_JUMP: u64 = 120;
+
+/// Watching for the clock to be set, while it is not. See [`Book::settle_clock`].
+struct ClockWatch {
+    /// Set: dates written from here on are right. Checked once, then never again this run.
+    set: bool,
+    /// The wall clock at boot, as the unset clock had it: dates from this on were written by it.
+    boot: u64,
+    /// The last wall-clock reading while it was unset, and when it was taken.
+    seen: (u64, Instant),
+}
+
 /// The book, shared between the loop, the IPC side and the saver.
 pub struct Book {
     path: Option<PathBuf>,
     inner: Mutex<Vetbook>,
+    clock: Mutex<ClockWatch>,
 }
 
 impl Book {
@@ -80,9 +124,15 @@ impl Book {
         let loaded = path.as_deref().and_then(|p| load(p, at));
         let mut book = loaded.unwrap_or_else(|| Vetbook::open(at));
         book.repair();
+        book.repair_dates();
         Self {
             path,
             inner: Mutex::new(book),
+            clock: Mutex::new(ClockWatch {
+                set: clock_set(),
+                boot: at.saturating_sub(uptime()),
+                seen: (at, Instant::now()),
+            }),
         }
     }
 
@@ -103,6 +153,55 @@ impl Book {
             book.event(at, "update", text);
         }
         book.last_version = version.to_owned();
+    }
+
+    /// Every few seconds until the clock is set, then never: when NTP sets it, the dates this
+    /// boot wrote with the unset clock are moved by the jump ([`Vetbook::redate`]), and any older
+    /// ones from before [`duck_ipc_proto::vetbook::FIRST_BOOK`] become the first real date
+    /// ([`Vetbook::repair_dates`]). Without it a duck switched on for the first time in a box,
+    /// offline, opens its book on systemd's build date and is "200 days old" on its first walk.
+    /// Saved at once when a date moved. Answers whether the clock is set, so the caller can stop
+    /// asking.
+    pub fn settle_clock(&self) -> bool {
+        if self.clock.lock().unwrap_or_else(|e| e.into_inner()).set {
+            return true;
+        }
+        self.settle_clock_at(now(), clock_set())
+    }
+
+    /// [`Self::settle_clock`], told the time and whether it is set.
+    fn settle_clock_at(&self, wall: u64, set: bool) -> bool {
+        let mut watch = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        if watch.set {
+            return true;
+        }
+        if !set {
+            watch.seen = (wall, Instant::now());
+            return false;
+        }
+        watch.set = true;
+        // Where the unset clock would be now, had it run on: the jump is the difference.
+        let (then, at) = watch.seen;
+        let expected = then + at.elapsed().as_secs();
+        let changed = {
+            let mut book = self.lock();
+            let mut changed = false;
+            if wall > expected + CLOCK_JUMP {
+                let by = wall - expected;
+                tracing::info!(
+                    jump_s = by,
+                    "vet book: the clock was set; re-dating this boot"
+                );
+                book.redate(watch.boot, expected, by);
+                changed = true;
+            }
+            book.repair_dates() || changed
+        };
+        drop(watch);
+        if changed {
+            self.save();
+        }
+        true
     }
 
     /// A copy of the book as it stands.
@@ -848,6 +947,38 @@ mod tests {
         assert_eq!(b.life.tallies[key::PHOTOS], 6.0);
         assert_eq!(b.life.lows[key::CLOSEST_MM], 42.0);
         assert_eq!(b.life.tallies[key::GAIT_CHANGES], 1.0);
+    }
+
+    /// A duck switched on for the first time, offline: its clock is systemd's build date until NTP
+    /// answers, and the book it opened then must not stay months old.
+    #[test]
+    fn a_book_opened_on_an_unset_clock_is_redated_when_it_is_set() {
+        let bogus = 1_750_000_000;
+        let book = Book::load(None);
+        {
+            let mut b = book.lock();
+            *b = Vetbook::open(bogus + 30);
+            b.event(bogus + 40, "note", "first steps");
+        }
+        {
+            let mut w = book.clock.lock().unwrap();
+            *w = ClockWatch {
+                set: false,
+                boot: bogus,
+                seen: (bogus + 50, Instant::now()),
+            };
+        }
+        assert!(!book.settle_clock_at(bogus + 55, false));
+        let real = duck_ipc_proto::vetbook::FIRST_BOOK + 86_400 * 70;
+        assert!(book.settle_clock_at(real, true));
+        let b = book.snapshot();
+        // The jump is the real time less where the unset clock had got to (bogus + 55).
+        assert_eq!(b.opened, real - 25);
+        assert_eq!(b.events[1].at, real - 15);
+        assert!(b.motors.iter().all(|m| m.installed == real - 25));
+        // Once set, never again.
+        assert!(book.settle_clock_at(real + 10_000_000, true));
+        assert_eq!(book.snapshot().opened, real - 25);
     }
 
     fn scratch() -> PathBuf {

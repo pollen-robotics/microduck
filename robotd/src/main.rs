@@ -1433,6 +1433,23 @@ async fn main() -> ExitCode {
         }
     });
 
+    // Until NTP sets the clock, every few seconds: the vet book re-dates what it wrote with an
+    // unset one (`vetbook::Book::settle_clock`). The shorter the gap, the less it has to guess.
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                every.tick().await;
+                let state = Arc::clone(&state);
+                let set = tokio::task::spawn_blocking(move || state.vetbook.settle_clock()).await;
+                if set.unwrap_or(true) {
+                    break;
+                }
+            }
+        }
+    });
+
     let serving = serve(
         Arc::clone(&state),
         Arc::clone(&intents),

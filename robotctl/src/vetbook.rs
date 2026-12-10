@@ -599,7 +599,10 @@ impl Page {
         } else {
             format!("{}'s vet book", self.name)
         };
-        let days = (self.now - b.opened as i64).max(0) / 86_400;
+        // A book an older `robotd` opened on an unset clock is dated months early; see
+        // `Vetbook::opened_at`.
+        let opened = b.opened_at().unwrap_or(b.opened) as i64;
+        let days = (self.now - opened).max(0) / 86_400;
         let (verdict, colour) = verdict(b);
         let dim = |t: &str| Span::styled(t.to_owned(), Style::new().fg(DIM));
         let bold = |t: String| Span::styled(t, Style::new().bold());
@@ -608,7 +611,7 @@ impl Page {
             Line::styled(title, Style::new().fg(DUCK).bold()),
             Line::from(vec![
                 dim("opened "),
-                bold(date(b.opened as i64)),
+                bold(date(opened)),
                 dim(&format!(
                     " · {days} day{} in the book",
                     plural(days as usize)
@@ -1555,6 +1558,7 @@ fn stamp(at: i64) -> String {
 fn plain(book: &Vetbook, name: &str, now: i64) -> String {
     use std::fmt::Write;
     let life = &book.life;
+    let opened = book.opened_at().unwrap_or(book.opened) as i64;
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1564,8 +1568,8 @@ fn plain(book: &Vetbook, name: &str, now: i64) -> String {
         } else {
             format!("{name}'s vet book")
         },
-        date(book.opened as i64),
-        (now - book.opened as i64).max(0) / 86_400
+        date(opened),
+        (now - opened).max(0) / 86_400
     );
     let _ = writeln!(out, "verdict      {}", verdict(book).0);
     let _ = writeln!(
