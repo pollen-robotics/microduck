@@ -24,6 +24,7 @@
 
 pub mod chorale;
 pub mod personality;
+pub mod revoice;
 pub mod rng;
 pub mod stream;
 pub mod synth;
@@ -97,6 +98,42 @@ pub fn to_wav(buffer: &[f32], path: &Path) -> Result<()> {
     }
     writer.finalize()?;
     Ok(())
+}
+
+/// Read a mono wav at [`SR`] (16-bit or float), as f32 in -1..1.
+///
+/// Any other rate is refused rather than resampled: everything this crate writes and everything
+/// the robot plays is 48 kHz, so another rate is a file that was never meant for a duck.
+pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path).with_context(|| path.display().to_string())?;
+    let spec = reader.spec();
+    anyhow::ensure!(
+        spec.sample_rate == SR,
+        "{}: {} Hz, not {SR}",
+        path.display(),
+        spec.sample_rate
+    );
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 * scale))
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let channels = usize::from(spec.channels.max(1));
+    Ok(samples
+        .chunks(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect())
+}
+
+/// Sing the wav at `input`, made in `from`'s voice, again in `to`'s, into `out` (see [`revoice`]).
+pub fn revoice_file(input: &Path, out: &Path, from: &Personality, to: &Personality) -> Result<()> {
+    let sound = read_wav(input)?;
+    to_wav(&revoice::revoice(&sound, from, to), out)
 }
 
 /// Render every (tag, variant) pair into `<out_dir>/<tag>/<tag>_<letter>.wav` — the layout
