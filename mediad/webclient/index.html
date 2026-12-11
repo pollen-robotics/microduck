@@ -201,6 +201,38 @@
        font-size: 11px; letter-spacing: .04em; padding-right: .75rem; white-space: nowrap; }
   td { text-align: right; }
 
+  /* **The floor, from above.** Everything is drawn in `currentColor` and the four accents, so it
+     follows the scheme with no rule of its own. A foot is told from the other by its letter and a
+     landing from a plan by its outline, never by colour alone. */
+  #s-footsteps[hidden] { display: none; }
+  #floor { display: block; width: 100%; max-width: 26rem; margin: 0 auto; aspect-ratio: 1;
+           border-radius: 4px; background: var(--fill); }
+  #floor text { font: 10px ui-monospace, monospace; fill: currentColor; text-anchor: middle;
+                dominant-baseline: central; }
+  #floor .grid { stroke: currentColor; stroke-opacity: .08; }
+  #floor .sole { fill: none; stroke: currentColor; stroke-width: 1.5; }
+  #floor .sole.support { fill: color-mix(in srgb, currentColor 30%, transparent); }
+  #floor .target { fill: color-mix(in srgb, var(--out) 18%, transparent); stroke: var(--out);
+                   stroke-width: 1.5; stroke-dasharray: 4 3; }
+  #floor .plan { fill: none; stroke: var(--out); stroke-opacity: .5; }
+  #floor .path { fill: none; stroke: var(--out); stroke-opacity: .35; stroke-dasharray: 2 3; }
+  #floor .goal { fill: color-mix(in srgb, var(--in) 14%, transparent); stroke: var(--in);
+                 stroke-width: 2; }
+  #floor .landed { fill: currentColor; fill-opacity: .5; }
+  #floor .aimed { fill: none; stroke: currentColor; stroke-opacity: .25; }
+  #floor .miss { stroke: var(--warn); stroke-width: 1.5; }
+  #floor .miss.far { stroke: var(--bad); }
+  #floor .shuffle { opacity: .35; }
+  #floor .object { fill: none; stroke: var(--warn); stroke-width: 2; }
+  .key { display: flex; gap: .25rem .75rem; flex-wrap: wrap; font-size: 12px; margin-top: .4rem; }
+  .key i { display: inline-block; width: .8em; height: .8em; margin-right: .3em;
+           vertical-align: -1px; border: 1.5px solid currentColor; border-radius: 2px; }
+  .key .k-support { background: color-mix(in srgb, currentColor 30%, transparent); }
+  .key .k-target { border-color: var(--out); border-style: dashed; }
+  .key .k-plan { border-color: color-mix(in srgb, var(--out) 50%, transparent); border-width: 1px; }
+  .key .k-goal { border-color: var(--in); }
+  .key .k-miss { border: 0; height: 0; border-top: 2px solid var(--warn); vertical-align: .3em; }
+
   details { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
   summary { cursor: pointer; font-size: .75rem; text-transform: uppercase; letter-spacing: .05em;
             opacity: .55; }
@@ -338,6 +370,31 @@
       <p class="hint"><b class="gate-hint">Connect to a robot to use these.</b>
         One request is one skill; holding <b>play</b> on <b>wheee</b> keeps the ride
         going, and letting go releases it.</p>
+    </section>
+    <!-- Hidden until the robot walks on footsteps: `robot.state` carries a `footsteps` block only
+         then, and for a few seconds after, so a robot that never does shows nothing here. -->
+    <section id="s-footsteps" hidden>
+      <h2>footsteps</h2>
+      <svg id="floor" viewBox="0 0 320 320" role="img"
+           aria-label="The robot's feet and its planned footsteps, seen from above"></svg>
+      <div class="key" aria-hidden="true">
+        <span><i class="k-support"></i>support foot</span>
+        <span><i></i>swing foot</span>
+        <span><i class="k-target"></i>where it is going</span>
+        <span><i class="k-plan"></i>planned</span>
+        <span><i class="k-goal"></i>goal</span>
+        <span><i class="k-miss"></i>aimed → landed</span>
+      </div>
+      <table>
+        <tr><th>walk</th><td id="f-walk">–</td></tr>
+        <tr><th>landings</th><td id="f-landings">–</td></tr>
+      </table>
+      <div class="row" style="margin-top:.5rem">
+        <button data-needs-channel data-call="robot.footstepStop">stop the walk</button>
+      </div>
+      <p class="hint">Seen from above in the robot's odometry frame, forward up, one grid square
+        10 cm. A walk is started with <code>robotctl robot goto X Y THETA</code>; this only watches
+        it, and can stop it. Faint landings are changes of support too short to be steps.</p>
     </section>
     <section id="s-telemetry">
       <h2>telemetry</h2>
@@ -1411,6 +1468,7 @@ function startTelemetry() {
   // 2 Hz: enough to watch a robot, and decimation is server-side and per-subscriber, so this costs
   // the robot a twenty-fifth of what a digital twin at 50 Hz would.
   call("robot.subscribe", { hz: 2 }, true).catch(() => {});
+  stateHz = 2;
   call("robot.policies", {}, true).then(onPolicies).catch(() => {});
   poll();
   healthTimer = setInterval(poll, 2000);
@@ -1501,6 +1559,129 @@ function onState(state) {
   const limited = (move.limited_by || []).join(", ");
   $("t-applied").textContent = limited ? `${twist(move.applied)} — ${limited}` : twist(move.applied);
   $("t-applied").className = limited ? "warn" : "";
+  onFootsteps(state.footsteps);
+}
+
+// ── footsteps, from above ──────────────────────────────────────────────────────
+//
+// `state.footsteps` is there while the robot walks on footsteps and for a few seconds after, and
+// absent otherwise — so this panel is too. Poses are `[x, y, yaw]` in the contact odometry's
+// frame, metres and radians, x forward and y left; the view puts forward up, which makes a left
+// foot the left one on screen.
+//
+// **The view only ever grows during a walk.** Fitted afresh at every frame it would zoom at every
+// step and nothing could be followed; fitted once it would cut off a plan that changed its mind.
+// So the bounds are kept and widened, and forgotten when the next walk begins.
+//
+// **Faster while there is something to watch.** Steps land four to six times a second and the
+// stream is at 2 Hz; subscribing again replaces the rate, so the walk gets 10 Hz and the idle
+// robot gets its 2 Hz back.
+
+let stateHz = 2, floorBounds = null, floorLanded = 0;
+
+function setStateHz(hz) {
+  if (hz === stateHz || !open()) return;
+  stateHz = hz;
+  call("robot.subscribe", { hz }, true).catch(() => {});
+}
+
+function onFootsteps(fs) {
+  $("s-footsteps").hidden = !fs;
+  setStateHz(fs && !fs.done ? 10 : 2);
+  if (!fs) { floorBounds = null; floorLanded = 0; return; }
+  const trail = fs.trail || [], plan = fs.plan || [];
+  // A trail that got shorter is another walk: the robot clears it at each start.
+  if (trail.length < floorLanded) floorBounds = null;
+  floorLanded = trail.length;
+
+  const points = [...fs.soles, fs.target, ...plan.map((p) => p.pose),
+                  ...trail.flatMap((f) => [f.target, f.landed])];
+  if (fs.goal) points.push(fs.goal.pose);
+  if (fs.object) points.push(fs.object);
+  const b = floorBounds || { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
+  for (const [x, y] of points) {
+    b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x);
+    b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y);
+  }
+  floorBounds = b;
+  // Square, a foot's length of margin, and never tighter than 40 cm across: a turn in place
+  // should look like a robot on a floor, not fill the panel with two rectangles.
+  const SIZE = 320, span = Math.max(0.4, b.x1 - b.x0 + 0.12, b.y1 - b.y0 + 0.12);
+  const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, k = SIZE / span;
+  const X = (p) => SIZE / 2 - (p[1] - cy) * k, Y = (p) => SIZE / 2 - (p[0] - cx) * k;
+  const n = (v) => v.toFixed(1);
+  const [length, width] = fs.sole || [0.054, 0.041];
+
+  // A sole: its outline to scale, turned to its heading, with a tick at the toe.
+  const sole = (pose, cls, label) => {
+    const w = width * k, l = length * k;
+    return `<g transform="translate(${n(X(pose))} ${n(Y(pose))}) rotate(${n(-pose[2] * 180 / Math.PI)})">`
+      + `<rect class="${cls}" x="${n(-w / 2)}" y="${n(-l / 2)}" width="${n(w)}" height="${n(l)}" rx="${n(w / 4)}"/>`
+      + `<line class="${cls}" x1="0" y1="${n(-l / 2)}" x2="0" y2="${n(-l / 2 - 4)}"/>`
+      + (label ? `<text transform="rotate(${n(pose[2] * 180 / Math.PI)})">${label}</text>` : "")
+      + "</g>";
+  };
+  const side = (foot) => (foot === "left" ? 0 : 1);
+  const letter = (foot) => (foot === "left" ? "L" : "R");
+
+  let svg = "";
+  // The grid: a line every 10 cm of floor, so distances read without an axis.
+  const step = 0.1;
+  for (let x = Math.ceil((cx - span / 2) / step) * step; x <= cx + span / 2; x += step) {
+    svg += `<line class="grid" x1="0" x2="${SIZE}" y1="${n(Y([x, 0]))}" y2="${n(Y([x, 0]))}"/>`;
+  }
+  for (let y = Math.ceil((cy - span / 2) / step) * step; y <= cy + span / 2; y += step) {
+    svg += `<line class="grid" y1="0" y2="${SIZE}" x1="${n(X([0, y]))}" x2="${n(X([0, y]))}"/>`;
+  }
+
+  // Where it has been: each landing as a dot where it came down, an outline where it was sent,
+  // and the miss between them. A swing shorter than a step can be is a change of support.
+  let missSum = 0, steps = 0, worst = 0;
+  for (const f of trail) {
+    const miss = Math.hypot(f.landed[0] - f.target[0], f.landed[1] - f.target[1]);
+    const real = f.swing_s === undefined || f.swing_s >= 0.125;
+    if (real) { missSum += miss; steps += 1; worst = Math.max(worst, miss); }
+    svg += `<g${real ? "" : ' class="shuffle"'}>`
+      + sole(f.target, "aimed")
+      + `<line class="miss${miss > 0.02 ? " far" : ""}" x1="${n(X(f.target))}" y1="${n(Y(f.target))}" x2="${n(X(f.landed))}" y2="${n(Y(f.landed))}"/>`
+      + `<circle class="landed" cx="${n(X(f.landed))}" cy="${n(Y(f.landed))}" r="2.5"/></g>`;
+  }
+
+  // Where it is going: the goal, the planner's rollout towards it, and the swing in progress.
+  if (fs.goal) svg += sole(fs.goal.pose, "goal");
+  if (!fs.done) {
+    const swing = fs.soles[1 - side(fs.support)];
+    const path = [swing, fs.target, ...plan.map((p) => p.pose)];
+    svg += `<polyline class="path" points="${path.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+    plan.forEach((p) => { svg += sole(p.pose, "plan"); });
+    svg += sole(fs.target, "target");
+  }
+  if (fs.object) {
+    const ox = X(fs.object), oy = Y(fs.object);
+    svg += `<path class="object" d="M${n(ox)} ${n(oy - 7)}L${n(ox + 7)} ${n(oy)}L${n(ox)} ${n(oy + 7)}L${n(ox - 7)} ${n(oy)}Z"/>`;
+  }
+  // The feet last, on top of everything they stand on.
+  fs.soles.forEach((pose, i) => {
+    const foot = i === 0 ? "left" : "right";
+    svg += sole(pose, foot === fs.support && !fs.done ? "sole support" : "sole", letter(foot));
+  });
+  $("floor").innerHTML = svg;
+
+  const mm = (m) => `${Math.round(m * 1000)} mm`;
+  const done = fs.done;
+  let walk;
+  if (done) {
+    const off = done.miss_mm === undefined ? ""
+      : ` — ${Math.round(done.miss_mm)} mm, ${done.miss_deg.toFixed(1)}° off${done.settling ? " (settling)" : ""}`;
+    walk = `${String(done.outcome).replace(/_/g, " ")} in ${done.touchdowns} steps${off}`;
+  } else {
+    const left = plan.length ? `${plan.length + 1} steps planned${fs.reaches ? "" : ", goal not in reach yet"}` : "last step";
+    walk = `${fs.mode} · on the ${fs.support} foot · ${left}`;
+  }
+  $("f-walk").textContent = walk;
+  $("f-walk").className = done ? (done.outcome === "reached" || done.outcome === "done" ? "in" : "warn") : "";
+  $("f-landings").textContent = steps
+    ? `${steps} · mean miss ${mm(missSum / steps)} · worst ${mm(worst)}` : "none yet";
 }
 
 // ── link quality ───────────────────────────────────────────────────────────────
