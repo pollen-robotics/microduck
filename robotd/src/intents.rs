@@ -192,6 +192,11 @@ pub struct Intents {
     /// A pending laser-tracking switch, with the theremin's encoding: an edge, so the loop's own
     /// `[laser] enabled` at boot is not overridden by a level nobody wrote.
     laser: AtomicU8,
+    /// The newest `robot.object` ask the loop has not taken yet. A slot, not a queue: each ask
+    /// is the whole of what is asked, so only the last one matters.
+    object: Mutex<Option<duck_ipc_proto::ObjectAskParams>>,
+    /// The newest `robot.fetch` the loop has not taken yet: start one, or stop.
+    fetch: Mutex<Option<FetchRequest>>,
     /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
     /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
     /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
@@ -248,6 +253,13 @@ pub struct Intents {
     /// lives in the shared params crate that owns the config keys it names, and encoding one as
     /// a number here would only move the parse somewhere with less to check it against.
     policy_change: ArcSwapOption<PolicyChange>,
+    /// A goal to walk to on planned footsteps (`robot.footstepGoal`), or `None`. Last writer
+    /// wins, like `policy_change`: a second goal in the same tick is the one somebody waits for.
+    footstep_goal: ArcSwapOption<duck_ipc_proto::FootstepGoalParams>,
+    /// A footstep pattern to walk (`robot.footsteps`), or `None`. Last writer wins.
+    footsteps: ArcSwapOption<Vec<duck_ipc_proto::Footstep>>,
+    /// `robot.footstepStop`: end the walk on footsteps. Taken once.
+    footstep_stop: AtomicBool,
     /// Pending one-shot sound tags, a bitmask taken once per tick like the skills.
     sounds: std::sync::atomic::AtomicU32,
     /// The wheee hold, as a stamped level: `padd` re-notifies while the trigger is down,
@@ -288,6 +300,14 @@ pub enum PowerRequest {
     Init,
     /// Torque off. The robot collapses if nothing holds it.
     Relax,
+}
+
+/// What `robot.fetch` asked of the loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FetchRequest {
+    /// Start one, with `[fetch]` as it was read when it was asked.
+    Start(Box<robotd_params::FetchParams>),
+    Stop,
 }
 
 /// What the loop reads at the top of a tick.
@@ -340,6 +360,8 @@ impl Intents {
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
+            object: Mutex::new(None),
+            fetch: Mutex::new(None),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
@@ -352,6 +374,9 @@ impl Intents {
             rest: AtomicBool::new(false),
             mode_switch: AtomicU8::new(MODE_NONE),
             policy_change: ArcSwapOption::empty(),
+            footstep_goal: ArcSwapOption::empty(),
+            footsteps: ArcSwapOption::empty(),
+            footstep_stop: AtomicBool::new(false),
             sounds: std::sync::atomic::AtomicU32::new(0),
             reboot_motors: Mutex::new(None),
             wheee: ArcSwap::from_pointee(Stamped {
@@ -567,6 +592,36 @@ impl Intents {
             .map(|change| PolicyChange::clone(&change))
     }
 
+    /// Queue a footstep goal for the loop.
+    pub fn request_footstep_goal(&self, goal: duck_ipc_proto::FootstepGoalParams) {
+        self.footstep_goal.store(Some(Arc::new(goal)));
+    }
+
+    /// Take the pending footstep goal, once.
+    pub fn take_footstep_goal(&self) -> Option<duck_ipc_proto::FootstepGoalParams> {
+        self.footstep_goal.swap(None).map(|g| *g)
+    }
+
+    /// Queue a footstep pattern for the loop.
+    pub fn request_footsteps(&self, steps: Vec<duck_ipc_proto::Footstep>) {
+        self.footsteps.store(Some(Arc::new(steps)));
+    }
+
+    /// Take the pending footstep pattern, once.
+    pub fn take_footsteps(&self) -> Option<Arc<Vec<duck_ipc_proto::Footstep>>> {
+        self.footsteps.swap(None)
+    }
+
+    /// Ask for the walk on footsteps to end.
+    pub fn request_footstep_stop(&self) {
+        self.footstep_stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Take the pending footstep stop, once.
+    pub fn take_footstep_stop(&self) -> bool {
+        self.footstep_stop.swap(false, Ordering::Relaxed)
+    }
+
     /// Ask for the sit-then-power-off sequence.
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
@@ -708,6 +763,26 @@ impl Intents {
             THEREMIN_DOWN => Some(false),
             _ => None,
         }
+    }
+
+    /// Ask for the object's position (`robot.object`): the loop takes it on its next tick.
+    pub fn request_object(&self, ask: duck_ipc_proto::ObjectAskParams) {
+        *self.object.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask);
+    }
+
+    /// The pending `robot.object` ask, cleared by the read.
+    pub fn take_object_request(&self) -> Option<duck_ipc_proto::ObjectAskParams> {
+        self.object.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Ask for a fetch to start or stop (`robot.fetch`): the loop takes it on its next tick.
+    pub fn request_fetch(&self, request: FetchRequest) {
+        *self.fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    }
+
+    /// The pending `robot.fetch`, cleared by the read.
+    pub fn take_fetch(&self) -> Option<FetchRequest> {
+        self.fetch.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.

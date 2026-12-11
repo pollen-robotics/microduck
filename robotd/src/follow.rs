@@ -608,6 +608,7 @@ mod tests {
             box_px,
             ray: [foot_ray[0], foot_ray[1] - 0.2],
             foot_ray,
+            edge_rays: None,
             clipped: false,
         }
     }

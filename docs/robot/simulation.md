@@ -166,6 +166,10 @@ Environment variables, all optional:
 | `DUCK_SIM_DUCK` | `duck-a` | Which duck `ctl` and `monitor` talk to. |
 | `DUCK_SIM_KEYFRAME` | `SIT` | Where a duck starts: `SIT` folded on the floor (the standing policy rises from it), `HOME`, `STAND`, `FOLD`. |
 | `DUCK_SIM_VIEWER` | `1` | `0` runs MuJoCo headless. |
+| `DUCK_SIM_FOOTSTEPS` | none | A footstep policy file: switches `footstep_control` on, so `duck-sim ctl robot goto 0.3 0 0` walks ([`footsteps.md`](footsteps.md)). Start with `DUCK_SIM_KEYFRAME=STAND`. |
+| `DUCK_SIM_FOOTSTEP_PLANNER` | the test fixture | The FootstepNet planner that goes with it. |
+| `DUCK_SIM_GRASP` | none | An object-grasp policy file: adds the `object-grasp-v2` skill with a command range, and a simulated object in the detector's place, so `duck-sim ctl robot fetch` and `scripts/fetch-sim` run ([`fetch.md`](fetch.md)). Needs `DUCK_SIM_FOOTSTEPS`. |
+| `DUCK_SIM_OBJECT` | `object` in the state directory | The file that says where the simulated object is. |
 | `DUCK_SIM_PORT` | `7801` | The first duck's body port; +1 per duck. |
 | `DUCK_SIM_FRAME_PORT` | `7901` | The first camera's frame port; +1 per camera. |
 

@@ -5287,6 +5287,8 @@ mod tests {
 
     fn a_state() -> proto::RobotState {
         proto::RobotState {
+            footsteps: None,
+            fetch: None,
             t: 1.0,
             movement: proto::MoveState {
                 requested: [0.0; 3],
@@ -5318,6 +5320,7 @@ mod tests {
             laser: None,
             soccer: None,
             follow: None,
+            object: None,
             autonomous: false,
             chorale: None,
             t_ns: 0,

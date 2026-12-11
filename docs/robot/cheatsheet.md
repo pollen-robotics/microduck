@@ -217,7 +217,7 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]`, `[person_detector]` and `[object_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
 `[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
@@ -299,18 +299,18 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### The detectors (ducks, people)
+#### The detectors (ducks, people, objects)
 
 The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
 (`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
 version on their own lines:
 
 ```
-robotctl detector check [duck|person]
+robotctl detector check [duck|person|object]
 ```
 
 ```
-sudo robotctl detector update [duck|person]
+sudo robotctl detector update [duck|person|object]
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
@@ -319,10 +319,36 @@ the Hub a minute after it starts** — after each install of a release and each 
 person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
 camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
 with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
-the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
+the OS instead. `update` prints how far the download has got and restarts `mediad` at once, which drops the console's video for a moment. Interrupting it does not stop the install: `updaterd` finishes it, and until then any other update command is refused with what is running, since when and how far it is ("busy: installing the object detector, started 40 s ago (downloading …)"). Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
+
+**The object detector** finds small things on the floor the duck could pick up — a bottle cap, a
+pen, a lighter — as one class, `object`. `robot object` and `robot fetch` are what act on its boxes
+([`fetch.md`](fetch.md)); enabled, it is also drawn in the console. It is the one detector `updaterd` does **not** fetch on its own. Its
+repo (`apirrone/microduck-object-detector`) is private, so the robot must be
+[signed in](#the-hugging-face-account-updaterd) to a Hugging Face account that can read it; a robot
+that is not gets a 401 from `update`, and nothing else changes for it. To try it:
+
+```
+sudo robotctl account login
+```
+
+```
+sudo robotctl detector update object
+```
+
+```
+sudo robotctl configure
+```
+
+In `configure`, set `[object_detector] enabled` to true and save; it offers to restart `mediad`.
+Open the console: objects are boxed in blue over the video (ducks are green, people amber), each
+box labelled with its score, and the `seen` line under the video counts them. To ask for more or
+less confidence, set `[object_detector] threshold` (unset is the model's own, 0.6) and restart
+`mediad` again. To stop, set `enabled` back to false. Once installed, the detector follows its
+repo's newest version tag at each start of `updaterd`, like the other two.
 
 #### Trying your own file
 
@@ -409,6 +435,18 @@ sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 
 ```
 robotctl robot do object-grasp --command 0.11,-0.02,0
 ```
+
+Where the object is, in those same two numbers, as the robot sees it:
+
+```
+robotctl robot object --watch --head track
+```
+
+It prints `x y`, how sure it is, whether that is inside the grasp's range, and the same place
+from the toes. It only looks and prints: nothing walks and no grasp starts. It needs the `object`
+detector (`sudo robotctl detector update object`). Checking it against a ruler, and correcting a
+camera that points a few degrees off, is
+[object-position.md](../design/object-position.md) §6.
 
 Without `--command` the skill runs on what `policy add --command` stored, as a pad button always
 does. `ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a
@@ -1227,6 +1265,40 @@ boxes it is acting on, dashed — ducks green, people amber. `clipped` means the
 below the picture: its distance is then only an upper bound, so the robot turns to it but does not
 walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
 `k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
+
+### Walk to a place
+
+Off until its two networks are installed — [`footsteps.md`](footsteps.md) says how, and what
+ends a walk.
+
+```
+robotctl robot goto 0.3 0 0      # 30 cm ahead
+robotctl robot goto 0 0.15 0     # 15 cm to the left
+robotctl robot goto 0 0 90       # a quarter turn to the left
+robotctl robot goto stop
+```
+
+`X Y THETA` — metres forward, metres left, degrees left, from where the robot stands. It plans
+footsteps, replans at every touchdown, and prints how far off it ended by its own odometry.
+Ctrl-C stops the walk as well as the wait, and so does the stick. The web console draws the plan
+from above while it runs.
+
+```
+sudo robotctl policy footsteps   # fetch the two networks from the Hub
+```
+
+### Fetch an object
+
+```
+robotctl robot fetch
+robotctl robot fetch stop
+```
+
+Looks for a small object on the floor, walks to it, picks it up with the beak and checks that
+it holds it; prints each phase and how it ended. It needs the footstep walk, the `object`
+detector and a grasp skill added with a command range, and says which is missing.
+[`fetch.md`](fetch.md) has the setup, every ending and the `[fetch]` keys. The stick, Ctrl-C or
+`fetch stop` end it at once.
 
 ### Play soccer
 

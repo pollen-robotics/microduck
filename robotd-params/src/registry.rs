@@ -270,6 +270,31 @@ pub const REGISTRY: &[Entry] = &[
         "Low-pass on leg targets; walking default 0.7",
     ),
     entry(
+        "policy.footstep_control",
+        Kind::Bool,
+        "Walk on planned footsteps (robotctl robot goto); needs its two networks, docs/robot/footsteps.md",
+    ),
+    entry(
+        "policy.footsteps",
+        Kind::OptionalPath,
+        "Footstep policy file; unset = apirrone/microduck-footsteps-v2 in the library",
+    ),
+    entry(
+        "policy.footstep_planner",
+        Kind::OptionalPath,
+        "FootstepNet planner file; unset = apirrone/microduck-footsteps-v2 in the library",
+    ),
+    entry(
+        "policy.footsteps_action_scale",
+        Kind::OptionalFloat,
+        "Footstep policy output scale; unset = 1.0 (trained to be applied whole)",
+    ),
+    entry(
+        "policy.footsteps_legs_lowpass",
+        Kind::OptionalFloat,
+        "Low-pass on leg targets under the footstep policy; unset = none (trained unfiltered)",
+    ),
+    entry(
         "policy.ground_pick_period",
         Kind::OptionalFloat,
         "One ground-pick cycle, seconds; unset resolves per mode",
@@ -449,6 +474,27 @@ pub const REGISTRY: &[Entry] = &[
     ),
     entry(
         "person_detector.threshold",
+        Kind::OptionalFloat,
+        "Confidence a detection needs; unset = the model's own",
+    ),
+    // ── [object_detector] ──────────────────────────────────────────────────────
+    feature(
+        "object_detector.enabled",
+        Kind::Bool,
+        "Look for small things on the floor all the time, for the console's overlay (mediad; needs a restart)",
+    ),
+    entry(
+        "object_detector.model",
+        Kind::OptionalPath,
+        "Model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
+    ),
+    entry(
+        "object_detector.hz",
+        Kind::OptionalFloat,
+        "Overlay looks per second; unset = 2, a thermal limit — flat out cooks the board",
+    ),
+    entry(
+        "object_detector.threshold",
         Kind::OptionalFloat,
         "Confidence a detection needs; unset = the model's own",
     ),
@@ -974,6 +1020,198 @@ pub const REGISTRY: &[Entry] = &[
         "follow.floor_offset_m",
         Kind::Float,
         "Raises the floor under the trunk, metres — for distances consistently off",
+    ),
+    // ── [object] ─────────────────────────────────────────────────────────────
+    entry(
+        "object.socket",
+        Kind::Text,
+        "mediad's local socket, where media.detect is served",
+    ),
+    entry(
+        "object.search_hz",
+        Kind::Float,
+        "Looks per second with no object in sight",
+    ),
+    entry(
+        "object.track_hz",
+        Kind::Float,
+        "Looks per second while an object is in sight",
+    ),
+    entry(
+        "object.height_m",
+        Kind::Float,
+        "How tall the object is taken to be, metres — its box centre sits at half this",
+    ),
+    entry(
+        "object.camera_yaw_deg",
+        Kind::Float,
+        "The camera looks this far left of the head model, degrees — from `robotctl robot object --truth`",
+    ),
+    entry(
+        "object.camera_pitch_deg",
+        Kind::Float,
+        "The camera looks this far further down than the head model, degrees",
+    ),
+    entry(
+        "object.latency_ms",
+        Kind::Integer,
+        "How old a frame is when the detector starts on it, milliseconds",
+    ),
+    entry(
+        "object.angle_sigma_deg",
+        Kind::Float,
+        "What is not known about where the camera points, degrees — what the uncertainty is made of",
+    ),
+    entry(
+        "object.gate_m",
+        Kind::Float,
+        "How far from the estimate a box may land and still be the same object, metres",
+    ),
+    entry(
+        "object.memory_ms",
+        Kind::Integer,
+        "How long an object out of sight is remembered, milliseconds",
+    ),
+    entry(
+        "object.close_memory_ms",
+        Kind::Integer,
+        "The same within close_m, where it goes under the beak, milliseconds",
+    ),
+    entry(
+        "object.close_m",
+        Kind::Float,
+        "Within this of the trunk an object is remembered for close_memory_ms, metres",
+    ),
+    entry(
+        "object.max_range_m",
+        Kind::Float,
+        "Ignore a box that lands farther than this, metres",
+    ),
+    entry(
+        "object.floor_offset_m",
+        Kind::Float,
+        "Raises the floor under the trunk, metres — for positions consistently off",
+    ),
+    entry(
+        "object.down_m",
+        Kind::Float,
+        "Head mode down: the floor point looked at, metres ahead of the trunk",
+    ),
+    entry(
+        "object.search_m",
+        Kind::Float,
+        "Head mode track with nothing in sight: the floor point looked at, metres ahead",
+    ),
+    // ── [fetch] ──────────────────────────────────────────────────────────────
+    entry(
+        "fetch.skill",
+        Kind::Text,
+        "The grasp skill the fetch triggers — it must declare a command range",
+    ),
+    entry(
+        "fetch.aim_x_m",
+        Kind::Float,
+        "Where the object should be when the grasp is triggered, metres ahead of the trunk",
+    ),
+    entry(
+        "fetch.aim_y_m",
+        Kind::Float,
+        "And metres to the left of it (negative is right)",
+    ),
+    entry(
+        "fetch.accept_x_m",
+        Kind::Float,
+        "How far from the aim along x the grasp is still triggered, metres",
+    ),
+    entry(
+        "fetch.accept_y_m",
+        Kind::Float,
+        "How far from the aim along y the grasp is still triggered, metres",
+    ),
+    entry(
+        "fetch.max_tries",
+        Kind::Integer,
+        "How many times a fetch tries before giving up",
+    ),
+    entry(
+        "fetch.max_corrections",
+        Kind::Integer,
+        "Corrective walks one try may take when the last look is outside the box",
+    ),
+    entry(
+        "fetch.leg_m",
+        Kind::Float,
+        "The longest single footstep goal of the approach, metres (at most 1)",
+    ),
+    entry(
+        "fetch.find_timeout_ms",
+        Kind::Integer,
+        "How long it looks for an object before giving up, milliseconds",
+    ),
+    entry(
+        "fetch.turn_deg",
+        Kind::Float,
+        "How far it turns in place when the head sweep found nothing, degrees — 0 never turns",
+    ),
+    entry(
+        "fetch.settle_ms",
+        Kind::Integer,
+        "How long it stands after a walk before believing a look, milliseconds",
+    ),
+    entry(
+        "fetch.look_ms",
+        Kind::Integer,
+        "How long the last look waits for fresh sightings, milliseconds",
+    ),
+    entry(
+        "fetch.looks_min",
+        Kind::Integer,
+        "How many fresh sightings the last look needs",
+    ),
+    entry(
+        "fetch.sigma_max_m",
+        Kind::Float,
+        "The estimate's uncertainty above which no grasp is triggered, metres",
+    ),
+    entry(
+        "fetch.remembered_max_ms",
+        Kind::Integer,
+        "Unseen at the last look, the remembered place is used if seen less than this ago, milliseconds",
+    ),
+    entry(
+        "fetch.reaim_m",
+        Kind::Float,
+        "While walking, re-aim when the estimate has moved the goal by more than this, metres",
+    ),
+    entry(
+        "fetch.ready_ms",
+        Kind::Integer,
+        "How long the head is given to reach a pose the grasp starts from, milliseconds",
+    ),
+    entry(
+        "fetch.grasp_timeout_ms",
+        Kind::Integer,
+        "The longest a grasp may take, milliseconds",
+    ),
+    entry(
+        "fetch.check_ms",
+        Kind::Integer,
+        "After the grasp, how long the beak and the floor are watched, milliseconds",
+    ),
+    entry(
+        "fetch.held_mouth_deg",
+        Kind::Float,
+        "Beak opening at or above which it holds something, degrees — check it on the robot",
+    ),
+    entry(
+        "fetch.retry_back_m",
+        Kind::Float,
+        "After a grasp that missed, the step back before the next try, metres (0 for none)",
+    ),
+    entry(
+        "fetch.timeout_ms",
+        Kind::Integer,
+        "The longest a whole fetch may take, milliseconds",
     ),
     // ── [head_imu] ───────────────────────────────────────────────────────────
     feature(
@@ -1790,6 +2028,7 @@ mod tests {
                 "safety.limp_fall",
                 "duck_detector.enabled",
                 "person_detector.enabled",
+                "object_detector.enabled",
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",

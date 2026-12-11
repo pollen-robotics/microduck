@@ -295,9 +295,78 @@ fn files_in_manifest(bytes: &[u8]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Where an install of a set has got to, for whoever is waiting on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetProgress {
+    /// `bytes` of file `index` (from 0) of `of` have arrived; `total` when the server said.
+    Downloading {
+        file: String,
+        index: usize,
+        of: usize,
+        bytes: u64,
+        total: Option<u64>,
+    },
+    /// The files are in place and `unit` is being restarted onto them.
+    Restarting { unit: &'static str },
+}
+
+impl SetProgress {
+    /// The whole install as 0–100: files count equally, since the sizes of the ones not started
+    /// are not known. `None` once the downloads are over.
+    pub fn percent(&self) -> Option<u8> {
+        match self {
+            Self::Downloading {
+                index,
+                of,
+                bytes,
+                total,
+                ..
+            } => {
+                let within = match total {
+                    Some(total) if *total > 0 => (*bytes as f64 / *total as f64).min(1.0),
+                    _ => 0.0,
+                };
+                Some((((*index as f64 + within) / (*of).max(1) as f64) * 100.0) as u8)
+            }
+            Self::Restarting { .. } => None,
+        }
+    }
+
+    /// One phrase for a person: which file, how far.
+    pub fn describe(&self) -> String {
+        const MB: f64 = 1024.0 * 1024.0;
+        match self {
+            Self::Downloading {
+                file,
+                index,
+                of,
+                bytes,
+                total,
+            } => match total {
+                Some(total) => format!(
+                    "downloading {file} ({} of {of}), {:.1} of {:.1} MB",
+                    index + 1,
+                    *bytes as f64 / MB,
+                    *total as f64 / MB
+                ),
+                None => format!(
+                    "downloading {file} ({} of {of}), {:.1} MB so far",
+                    index + 1,
+                    *bytes as f64 / MB
+                ),
+            },
+            Self::Restarting { unit } => format!("restarting {unit}"),
+        }
+    }
+}
+
+/// Where [`install_set`] reports to. Unbounded and never awaited: nobody watching is not a
+/// reason for a download to wait.
+pub type SetProgressSink = tokio::sync::mpsc::UnboundedSender<SetProgress>;
+
 /// Download one revision of the official policy set into `root`, and point `current` at it.
 pub async fn install(root: &Path, version: Option<&str>) -> Result<Installed, Error> {
-    install_set(root, version, Contents::Manifest).await
+    install_set(root, version, Contents::Manifest, None).await
 }
 
 /// Download one revision of a repo into `root`, and point `current` at it.
@@ -309,6 +378,7 @@ pub async fn install_set(
     root: &Path,
     version: Option<&str>,
     contents: Contents<'_>,
+    watcher: Option<&SetProgressSink>,
 ) -> Result<Installed, Error> {
     let live = installed(root);
     let source = match (&live, contents) {
@@ -382,20 +452,53 @@ pub async fn install_set(
     // one-megabyte ceiling with the message "implausibly large for metadata" — which a policy is
     // not, and which today's are only just under. A retrain that produced a slightly larger
     // network would have failed to install with a sentence about metadata.
-    let (progress, mut drain) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move { while drain.recv().await.is_some() {} });
-    for name in &files {
+    //
+    // **Every file is said twice in the journal, when it starts and when it is whole.** A set is
+    // megabytes over a robot's wifi; a download that logged nothing until it finished was
+    // indistinguishable, from the journal, from one that never would.
+    for (index, name) in files.iter().enumerate() {
         let url = format!(
             "https://huggingface.co/{}/resolve/{version}/{name}",
             source.repo
         );
-        http::download_to(&client, &url, &staging.join(name), None, &progress)
+        tracing::info!(repo = %source.repo, %version, file = %name, "set: downloading");
+        let started = std::time::Instant::now();
+        // Per file, so each forwarder ends with its file's download.
+        let (progress, mut chunks) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<u64>)>();
+        let forward = {
+            let watcher = watcher.cloned();
+            let (file, of) = (name.clone(), files.len());
+            tokio::spawn(async move {
+                while let Some((bytes, total)) = chunks.recv().await {
+                    if let Some(watcher) = &watcher {
+                        let _ = watcher.send(SetProgress::Downloading {
+                            file: file.clone(),
+                            index,
+                            of,
+                            bytes,
+                            total,
+                        });
+                    }
+                }
+            })
+        };
+        let downloaded = http::download_to(&client, &url, &staging.join(name), None, &progress)
             .await
-            .inspect_err(|_| {
+            .inspect_err(|error| {
+                tracing::warn!(repo = %source.repo, %version, file = %name, %error, "set: download failed");
                 // Half a set is worse than none: leaving it would make the next attempt look
                 // like a resume of something that was never coherent.
                 let _ = std::fs::remove_dir_all(&staging);
-            })?;
+            });
+        drop(progress);
+        let _ = forward.await;
+        let bytes = downloaded?;
+        tracing::info!(
+            file = %name,
+            bytes,
+            seconds = format!("{:.1}", started.elapsed().as_secs_f64()),
+            "set: downloaded"
+        );
     }
 
     // **The manifest is installed with the set, not just read to build the list.** `robotd`
@@ -500,13 +603,19 @@ pub enum Refresh {
     Leave(&'static str),
 }
 
-pub fn refresh_of(root: &Path, repo: &str) -> Refresh {
+///
+/// `on_demand` is the row's (`robotd_params::DetectorKind::on_demand`): such a detector is not
+/// fetched for the first time here, only kept current once somebody has installed it.
+pub fn refresh_of(root: &Path, repo: &str, on_demand: bool) -> Refresh {
     let link = match std::fs::read_link(root.join("current")) {
         Ok(link) => link,
         // No `current` at all is a detector never installed: the ordinary state of every one but
         // the duck's before this existed.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !root.join("current").exists() => {
-            return Refresh::Follow;
+            return match on_demand {
+                true => Refresh::Leave("not installed, and fetched only when asked for"),
+                false => Refresh::Follow,
+            };
         }
         Err(_) => return Refresh::Leave("current is not a symlink"),
     };
@@ -551,31 +660,76 @@ mod tests {
         let fork = "repo=someone/their-ducks\nversion=v9\n";
 
         assert_eq!(
-            refresh_of(detector_root(None, None).path(), repo),
+            refresh_of(detector_root(None, None).path(), repo, false),
             Refresh::Follow
         );
         assert_eq!(
             refresh_of(
                 detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
-                repo
+                repo,
+                false
+            ),
+            Refresh::Follow
+        );
+        // An on-demand detector is not fetched unasked, and follows its repo once installed.
+        assert!(matches!(
+            refresh_of(detector_root(None, None).path(), repo, true),
+            Refresh::Leave(_)
+        ));
+        assert_eq!(
+            refresh_of(
+                detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
+                repo,
+                true
             ),
             Refresh::Follow
         );
         assert!(matches!(
             refresh_of(
                 detector_root(Some("releases/seed-v9"), Some(fork)).path(),
-                repo
+                repo,
+                false
             ),
             Refresh::Leave(_)
         ));
         assert!(matches!(
-            refresh_of(detector_root(Some("releases/seed-v1"), None).path(), repo),
+            refresh_of(
+                detector_root(Some("releases/seed-v1"), None).path(),
+                repo,
+                false
+            ),
             Refresh::Leave(_)
         ));
         assert!(matches!(
-            refresh_of(detector_root(Some("mine"), Some(&ours)).path(), repo),
+            refresh_of(detector_root(Some("mine"), Some(&ours)).path(), repo, false),
             Refresh::Leave(_)
         ));
+    }
+
+    /// The percentage `robotctl` prints runs once from 0 to 100 over the whole set, not once per
+    /// file, and what `BUSY` says names the file.
+    #[test]
+    fn set_progress_is_one_run_over_the_whole_set() {
+        let at = |index, bytes| SetProgress::Downloading {
+            file: "object_detect.onnx".into(),
+            index,
+            of: 2,
+            bytes,
+            total: Some(10 * 1024 * 1024),
+        };
+        assert_eq!(at(0, 0).percent(), Some(0));
+        assert_eq!(at(0, 5 * 1024 * 1024).percent(), Some(25));
+        assert_eq!(at(1, 0).percent(), Some(50));
+        assert_eq!(at(1, 10 * 1024 * 1024).percent(), Some(100));
+        assert_eq!(
+            at(1, 5 * 1024 * 1024).describe(),
+            "downloading object_detect.onnx (2 of 2), 5.0 of 10.0 MB"
+        );
+        let restarting = SetProgress::Restarting {
+            unit: "mediad.service",
+        };
+        assert_eq!(restarting.percent(), None);
+        assert_eq!(restarting.describe(), "restarting mediad.service");
     }
 
     #[test]

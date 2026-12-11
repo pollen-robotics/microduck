@@ -671,6 +671,106 @@ mode = "walk"
 # floor_offset_m = 0.0
 # socket = "/run/mediad/media.sock"
 
+[object]
+# Where the small object on the floor is, in the frame the grasp is asked in: x ahead of the trunk
+# origin, y to its left, metres. **Nothing here switches it on**: it runs while somebody asks
+# (`robotctl robot object`, the console) and stops a few seconds after. While it runs, mediad runs
+# the `object` detector for it — `sudo robotctl detector update object` fetches that once.
+# **Everything here applies live.** docs/design/object-position.md says what each number is for,
+# and how to measure the two that matter on a robot.
+
+# Where the real camera points, against the head model: degrees to the LEFT, and degrees further
+# DOWN. Zero until measured: `robotctl robot object --watch --head down --truth-from-toes X,Y`
+# prints the two values to write here. One degree is 3 mm on the floor at grasp distance.
+# camera_yaw_deg = 0.0
+# camera_pitch_deg = 0.0
+
+# How tall the object is taken to be, metres.
+# height_m = 0.02
+
+# Looks per second, with nothing in sight and with an object in sight.
+# search_hz = 2.0
+# track_hz = 8.0
+
+# How old a frame already is when the detector starts on it, milliseconds. Matters only while the
+# head or the robot moves.
+# latency_ms = 60
+
+# What is not known about where the camera points, degrees, one standard deviation. It sets the
+# uncertainty printed, not the position.
+# angle_sigma_deg = 2.0
+
+# How far a box may be from the tracked object and still be it, metres (on top of both
+# uncertainties); how long an object out of sight is remembered, milliseconds — longer when it is
+# within close_m, where it goes under the beak and cannot be seen at all.
+# gate_m = 0.08
+# memory_ms = 2000
+# close_memory_ms = 30000
+# close_m = 0.30
+# max_range_m = 1.0
+
+# Where `--head down` and `--head track` (with nothing in sight) look, metres ahead on the floor.
+# down_m = 0.10
+# search_m = 0.35
+
+# Raises the floor under the trunk, metres.
+# floor_offset_m = 0.0
+# socket = "/run/mediad/media.sock"
+
+[fetch]
+# Fetch: `robotctl robot fetch` finds the small object on the floor, walks to it on footsteps,
+# places the feet, picks it up with the grasp skill and checks the beak holds it. Nothing here
+# starts it. It needs [policy] footstep_control with its two networks, the `object` detector
+# (`sudo robotctl detector update object`) and the grasp skill added with a command range.
+# Read each time a fetch starts. docs/robot/fetch.md says what each number is for.
+
+# The grasp skill, by the name it was added under (`robotctl policy add NAME ... --command-min
+# ... --command-max ...`). The fetch never sends it a position outside the range it declares.
+# skill = "object-grasp-v2"
+
+# Where the object should be when the grasp is triggered, metres ahead of the trunk origin and to
+# its left, and how far from there, along each, the grasp is still triggered.
+# aim_x_m = 0.10
+# aim_y_m = -0.01
+# accept_x_m = 0.03
+# accept_y_m = 0.03
+
+# Tries before giving up; corrective walks within one try; the longest footstep goal, metres.
+# max_tries = 3
+# max_corrections = 3
+# leg_m = 0.6
+
+# Looking for an object: how long before giving up, and the turn in place when the head sweep
+# found nothing (0 never turns).
+# find_timeout_ms = 30000
+# turn_deg = 60.0
+
+# The last look, standing in front of the object: the wait after the walk, how long it waits for
+# fresh sightings and how many it needs, the uncertainty above which nothing is triggered, and
+# how old a remembered place may be when the object cannot be seen any more.
+# settle_ms = 700
+# look_ms = 2500
+# looks_min = 3
+# sigma_max_m = 0.015
+# remembered_max_ms = 6000
+
+# While walking, re-aim when the estimate has moved the goal by more than this, metres.
+# reaim_m = 0.03
+
+# Time for the head to reach a pose the grasp starts from; the longest a grasp may take; how long
+# the beak and the floor are watched after it; the beak opening that means "holding", degrees.
+# ready_ms = 600
+# grasp_timeout_ms = 10000
+# check_ms = 1500
+# held_mouth_deg = 6.0
+
+# After a grasp that missed, the step back before the next try, metres: the grasp leaves the
+# robot standing over where the object was, which the camera cannot see. 0 for none.
+# retry_back_m = 0.10
+
+# The longest a whole fetch may take, milliseconds.
+# timeout_ms = 120000
+
 [duck_detector]
 # Finding other Microducks in the head camera, all the time, for the console's overlay. Read by
 # `mediad`, not `robotd` — the frames are on `mediad`'s pipeline and perception belongs next to the
@@ -710,6 +810,20 @@ mode = "walk"
 
 # Unset is the model's own, 0.45: a distant duck scores up to ~0.66 as a person, real people 0.6-0.9.
 # threshold = 0.45
+
+[object_detector]
+# The same, for small things on the floor the duck could pick up (a bottle cap, a pen, a lighter):
+# one class, `object`. Nothing on the robot acts on its boxes yet; they are for the console.
+# Not in the release and **not fetched on its own**: its repo (apirrone/microduck-object-detector)
+# is private, so the robot must be signed in to a Hugging Face account that can read it
+# (`robotctl account`), then `sudo robotctl detector update object`. From then on `updaterd` keeps
+# it on the newest version like the others. Off by default.
+# enabled = true
+# model = "/home/microduck/my_object_detector.rknn"
+# hz = 2.0
+
+# Unset is the model's own, 0.6 — from the float model on one room's frames, not tuned on a board.
+# threshold = 0.6
 
 [head_imu]
 # The IMU in the robot's head, served as `head_imu.stream`: gyro, acceleration and an

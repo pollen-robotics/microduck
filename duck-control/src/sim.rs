@@ -93,6 +93,30 @@ struct SensorFrame {
     #[serde(default)]
     currents_ma: Option<[f64; NUM_JOINTS]>,
     imu: ImuFrame,
+    /// Where the trunk is in the simulator's world, metres. Not a sensor — see [`truth`].
+    #[serde(default)]
+    trunk: Option<[f64; 3]>,
+}
+
+/// Where the simulated robot really is: the trunk's position in MuJoCo's world, metres, and its
+/// attitude, trunk → world `[w, x, y, z]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Truth {
+    pub trunk: [f64; 3],
+    pub quat: [f64; 4],
+}
+
+static TRUTH: std::sync::Mutex<Option<Truth>> = std::sync::Mutex::new(None);
+
+/// The last frame's ground truth, when the simulator sent one.
+///
+/// **No robot knows this, and nothing that drives the robot may read it.** It is here for the
+/// one thing a simulated robot cannot have otherwise: a camera detection of something that is
+/// not in the simulator's scene, which has to be computed from where the robot really is
+/// (`robotd`'s simulated object, `DUCK_SIM_OBJECT`). A side door rather than a field of
+/// [`Sensors`], so that no code path a robot runs can come to depend on it.
+pub fn truth() -> Option<Truth> {
+    *TRUTH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +297,10 @@ impl RobotIo for RemoteIo {
     fn read(&mut self) -> Result<Sensors> {
         let frame: SensorFrame = self.call(&Request::Read)?;
         self.load_reported = frame.currents_ma.is_some();
+        *TRUTH.lock().unwrap_or_else(|e| e.into_inner()) = frame.trunk.map(|trunk| Truth {
+            trunk,
+            quat: frame.imu.quat,
+        });
         Ok(Sensors {
             positions: frame.positions,
             velocities: frame.velocities,

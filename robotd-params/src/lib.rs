@@ -69,7 +69,7 @@ pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
 /// entries — the completeness tests name whichever of the last two is missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectorKind {
-    /// What it finds, and the label on every box: `duck`, `person`.
+    /// What it finds, and the label on every box: `duck`, `person`, `object`.
     pub name: &'static str,
     /// The Hub model repo its sets come from. It holds `<name>_detect.rknn` and `.onnx` under
     /// version tags (`v1`, …); `pollen-robotics/duck_detector`'s `model push` writes them.
@@ -77,6 +77,12 @@ pub struct DetectorKind {
     /// The confidence a detection needs when its section leaves `threshold` unset — a property
     /// of the model, so it lives with the model.
     pub threshold: f32,
+    /// Fetched only when somebody asks (`robotctl detector update <name>`), never by `updaterd`'s
+    /// unattended refresh while it is not installed. For a model not every robot can or should
+    /// have: a robot that cannot read the repo would otherwise fail its refresh at every start,
+    /// and a failed refresh does not restart `mediad` onto the detectors that did move. Once
+    /// installed it follows its repo like the others.
+    pub on_demand: bool,
 }
 
 impl DetectorKind {
@@ -107,7 +113,8 @@ impl DetectorKind {
 /// `[workspace.metadata.detector]`), as a floor for a board that has never been online: the
 /// postinstall hook runs under a timeout the policies already spend most of. Every row is then
 /// kept on its repo's newest version by `updaterd` at each start (`Engine::refresh_detectors`),
-/// which is how the others arrive at all.
+/// which is how the person's arrives at all. An [`DetectorKind::on_demand`] row — the object's —
+/// arrives only when asked for, and is refreshed from then on.
 pub const DETECTORS: &[DetectorKind] = &[
     DetectorKind {
         name: "duck",
@@ -115,6 +122,7 @@ pub const DETECTORS: &[DetectorKind] = &[
         // From v3 the .rknn carries its boxes as fractions of the input and its scores keep
         // their 0..1 range (`docs/project/npu-bringup.md`).
         threshold: 0.35,
+        on_demand: false,
     },
     DetectorKind {
         name: "person",
@@ -122,6 +130,20 @@ pub const DETECTORS: &[DetectorKind] = &[
         // Higher than the duck's: COCO's person class calls a distant Microduck a person at up
         // to ~0.66, and real people from a duck's height score 0.6–0.9.
         threshold: 0.45,
+        on_demand: false,
+    },
+    DetectorKind {
+        // One class: a small thing on the floor the duck could pick up — a bottle cap, a pen, a
+        // lighter. Nothing on the robot acts on its boxes yet; it is here to be looked at in the
+        // console.
+        name: "object",
+        // Private while the model is a first try (v1, trained in one room): only a robot signed
+        // in to an account that can read the repo can fetch it, which is why it is on demand.
+        repo: "apirrone/microduck-object-detector",
+        // From the float .onnx on a held-out session (P 95 %, R 88 %); not yet tuned on a board
+        // against the quantised .rknn.
+        threshold: 0.6,
+        on_demand: true,
     },
 ];
 
@@ -141,6 +163,21 @@ pub fn detector_kind(name: Option<&str>) -> Option<&'static DetectorKind> {
 /// which is what makes the path in `robotd.toml` say where a policy came from without anything
 /// having to look it up. `updater::policy::LIBRARY_ROOT` is the same string on the writing side.
 pub const POLICY_LIBRARY: &str = "/var/lib/robot/policies";
+
+/// The Hub repo `[policy] footstep_control` runs from by default: the footstep policy and its
+/// FootstepNet planner, fetched into the library with `robotctl policy fetch` (`docs/robot/footsteps.md`).
+pub const FOOTSTEPS_REPO: &str = "apirrone/microduck-footsteps-v2";
+/// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
+pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
+
+/// Where [`FOOTSTEPS_REPO`]'s `file` lands in the library — `policy.fetch`'s
+/// `<org>/<name>/<revision>/` layout.
+pub fn footsteps_library_path(file: &str) -> PathBuf {
+    PathBuf::from(POLICY_LIBRARY)
+        .join(FOOTSTEPS_REPO)
+        .join("main")
+        .join(file)
+}
 
 /// Where a provisioned robot keeps it, alongside the updater's own config.
 ///
@@ -282,6 +319,12 @@ pub struct Params {
     /// Following another duck or a person: the head on it, and walking after it to a distance.
     /// Re-read live while it is on — see [`FollowParams`].
     pub follow: FollowParams,
+    /// Where the small object on the floor is, for the grasp. Read by `robotd` while somebody is
+    /// asking (`robot.object`), and re-read live — see [`ObjectParams`].
+    pub object: ObjectParams,
+    /// The fetch: find the object, walk to it on footsteps, pick it up. Read by `robotd` each
+    /// time a fetch starts (`robot.fetch`) — see [`FetchParams`].
+    pub fetch: FetchParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -297,6 +340,8 @@ pub struct Params {
     pub duck_detector: DetectorParams,
     /// `[person_detector]` — the same switches, for people. See [`DETECTORS`].
     pub person_detector: DetectorParams,
+    /// `[object_detector]` — the same switches, for small things on the floor. See [`DETECTORS`].
+    pub object_detector: DetectorParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -932,6 +977,52 @@ pub struct CameraIntrinsics {
 }
 
 impl CameraIntrinsics {
+    /// Where the direction `[x, y]` (of `[x, y, 1]`, cv2 axes) lands, in pixels of the frame
+    /// these were measured at: the distortion model applied forwards, which is exact — the
+    /// inverse of what `mediad` does to turn a pixel into a ray.
+    pub fn pixel_of(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let d = &self.distortion;
+        let (xd, yd) = if d.len() < 4 {
+            (x, y)
+        } else {
+            let (k1, k2, p1, p2) = (d[0], d[1], d[2], d[3]);
+            let k3 = d.get(4).copied().unwrap_or(0.0);
+            let r2 = x * x + y * y;
+            let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+            (
+                x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+                y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+            )
+        };
+        [self.fx * xd + self.cx, self.fy * yd + self.cy]
+    }
+
+    /// How far from the optical axis the model can be turned back into a direction, as the
+    /// radius of `[x, y]`: the distorted radius stops growing there, so past it two directions
+    /// share a pixel. Infinite with no distortion model. On the beta solve this is ~58° off
+    /// axis, which is *inside the picture's corners* — the polynomial was fitted on views that
+    /// did not reach them, and a pixel out there has no trustworthy direction.
+    pub fn invertible_radius(&self) -> f64 {
+        let d = &self.distortion;
+        if d.len() < 4 {
+            return f64::INFINITY;
+        }
+        let (k1, k2) = (d[0], d[1]);
+        let k3 = d.get(4).copied().unwrap_or(0.0);
+        let radius = |r: f64| {
+            let r2 = r * r;
+            r * (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        let mut r = 0.0;
+        while r < 10.0 {
+            if radius(r + 0.01) <= radius(r) {
+                return r;
+            }
+            r += 0.01;
+        }
+        f64::INFINITY
+    }
+
     /// The beta family's camera calibration: the GC2093 on Seeed's main board and its lens, one part across
     /// the family like the alpha's, so one solve is every unit's.
     ///
@@ -1038,7 +1129,7 @@ impl MediaParams {
     }
 }
 
-/// `[duck_detector]`, `[person_detector]` — one neural detector each, running on the camera all
+/// `[duck_detector]`, `[person_detector]`, `[object_detector]` — one neural detector each, running on the camera all
 /// the time so the console can draw what it finds.
 ///
 /// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
@@ -1123,6 +1214,7 @@ impl Params {
         match name {
             "duck" => Some(&self.duck_detector),
             "person" => Some(&self.person_detector),
+            "object" => Some(&self.object_detector),
             _ => None,
         }
     }
@@ -1700,6 +1792,282 @@ impl FollowParams {
         }
         if !self.floor_offset_m.is_finite() {
             return Some(("floor_offset_m", "must be a number"));
+        }
+        None
+    }
+}
+
+/// `[object]` — where the small object on the floor is (`robotd/src/object.rs`).
+///
+/// Nothing here switches it on: it runs while somebody asks (`robot.object`, `robotctl robot
+/// object`) and stops by itself. While it runs, `mediad` runs the `object` detector for it
+/// (`media.detect`) at `search_hz`, and at `track_hz` while one is in sight. Everything applies
+/// live. `docs/design/object-position.md` says what each number is for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ObjectParams {
+    /// `mediad`'s local socket, where `media.detect` is served.
+    pub socket: PathBuf,
+    /// Looks per second while nothing is in sight.
+    pub search_hz: f64,
+    /// Looks per second while an object is in sight.
+    pub track_hz: f64,
+    /// How tall the object is taken to be, metres. The box's bottom edge is projected onto the
+    /// floor, its top edge onto the plane at this height, its sides at half of it.
+    pub height_m: f64,
+    /// The real camera looks this far to the LEFT of where the head model puts it, degrees.
+    /// Zero until measured on the robot (`robotctl robot object --truth`).
+    pub camera_yaw_deg: f64,
+    /// The real camera looks this far further DOWN than the head model puts it, degrees.
+    pub camera_pitch_deg: f64,
+    /// How old a frame already is when the detector starts on it, milliseconds: exposure,
+    /// readout and the pipeline. The head and trunk pose used for a look are the ones from this
+    /// long, plus the inference time, before the look arrived.
+    pub latency_ms: u64,
+    /// One standard deviation of what is not known about where the camera points, degrees —
+    /// mount, neck backlash, calibration. What `sigma_m` is mostly made of.
+    pub angle_sigma_deg: f64,
+    /// How far from the estimate a box may land and still be the same object, metres (widened by
+    /// the estimate's own uncertainty).
+    pub gate_m: f64,
+    /// How long an object out of sight is remembered, milliseconds.
+    pub memory_ms: u64,
+    /// The same within `close_m` of the trunk, where it goes under the beak and out of the
+    /// picture exactly when the grasp needs it.
+    pub close_memory_ms: u64,
+    /// See `close_memory_ms`, metres.
+    pub close_m: f64,
+    /// Ignore a box that lands farther than this from the trunk, metres.
+    pub max_range_m: f64,
+    /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
+    pub floor_offset_m: f64,
+    /// Head mode `down`: the point of the floor looked at, metres ahead of the trunk.
+    pub down_m: f64,
+    /// Head mode `track` with nothing in sight: the point of the floor looked at, metres ahead.
+    pub search_m: f64,
+}
+
+impl Default for ObjectParams {
+    fn default() -> Self {
+        let detect = duck_ipc_proto::DetectParams::default();
+        Self {
+            socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
+            search_hz: detect.search_hz,
+            track_hz: detect.track_hz,
+            height_m: 0.02,
+            camera_yaw_deg: 0.0,
+            camera_pitch_deg: 0.0,
+            latency_ms: 60,
+            angle_sigma_deg: 2.0,
+            gate_m: 0.08,
+            memory_ms: 2000,
+            close_memory_ms: 30_000,
+            close_m: 0.30,
+            max_range_m: 1.0,
+            floor_offset_m: 0.0,
+            down_m: 0.10,
+            search_m: 0.35,
+        }
+    }
+}
+
+impl ObjectParams {
+    /// The half of this section `mediad` needs, as the wire carries it.
+    pub fn detect(&self) -> duck_ipc_proto::DetectParams {
+        duck_ipc_proto::DetectParams {
+            detectors: vec!["object".to_owned()],
+            search_hz: self.search_hz,
+            track_hz: self.track_hz,
+        }
+    }
+
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if !positive(self.search_hz) || self.search_hz > 15.0 {
+            return Some(("search_hz", "must be above 0 and at most 15"));
+        }
+        if !positive(self.track_hz) || self.track_hz > 15.0 {
+            return Some(("track_hz", "must be above 0 and at most 15"));
+        }
+        for (key, v) in [
+            ("angle_sigma_deg", self.angle_sigma_deg),
+            ("gate_m", self.gate_m),
+            ("close_m", self.close_m),
+            ("max_range_m", self.max_range_m),
+            ("down_m", self.down_m),
+            ("search_m", self.search_m),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=0.2).contains(&self.height_m) {
+            return Some(("height_m", "must be between 0 and 0.2"));
+        }
+        for (key, v) in [
+            ("camera_yaw_deg", self.camera_yaw_deg),
+            ("camera_pitch_deg", self.camera_pitch_deg),
+        ] {
+            if !(-20.0..=20.0).contains(&v) {
+                return Some((key, "must be between -20 and 20"));
+            }
+        }
+        if self.latency_ms > 500 {
+            return Some(("latency_ms", "must be at most 500"));
+        }
+        if !self.floor_offset_m.is_finite() {
+            return Some(("floor_offset_m", "must be a number"));
+        }
+        None
+    }
+}
+
+/// `[fetch]` — find the small object on the floor, walk to it on footsteps, pick it up
+/// (`robotd/src/fetch.rs`, `docs/robot/fetch.md`).
+///
+/// Nothing here starts it: `robot.fetch` does (`robotctl robot fetch`). The section is read each
+/// time one starts, so an edit applies to the next fetch without a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FetchParams {
+    /// The grasp skill it triggers — a `[[policy.skill]]` entry that declares a command range.
+    pub skill: String,
+    /// Where the object should be when the grasp is triggered: metres ahead of the trunk origin
+    /// and metres to its left. The middle of what the grasp reaches.
+    pub aim_x_m: f64,
+    pub aim_y_m: f64,
+    /// How far from the aim the object may be, along x and along y, and the grasp still be
+    /// triggered, metres. The box is cut to the range the skill declares besides.
+    pub accept_x_m: f64,
+    pub accept_y_m: f64,
+    /// How many times it tries — find, walk, grasp, check — before giving up.
+    pub max_tries: u32,
+    /// How many corrective walks one try may take when the last look finds the object outside
+    /// the box.
+    pub max_corrections: u32,
+    /// The longest single footstep goal of the approach, metres. FootstepNet plans up to 1 m.
+    pub leg_m: f64,
+    /// How long it looks for an object before giving up, milliseconds — head sweep and turns
+    /// included.
+    pub find_timeout_ms: u64,
+    /// How far it turns in place when the head sweep found nothing, degrees. 0 never turns.
+    pub turn_deg: f64,
+    /// How long it stands after a walk before believing a look, milliseconds.
+    pub settle_ms: u64,
+    /// How long the last look waits for fresh sightings, milliseconds: the first half with the
+    /// head tracking, the second with the head down.
+    pub look_ms: u64,
+    /// How many fresh sightings the last look needs.
+    pub looks_min: u32,
+    /// The estimate's uncertainty above which no grasp is triggered, metres.
+    pub sigma_max_m: f64,
+    /// With no fresh sighting at the last look, the remembered estimate is used when it was
+    /// last seen less than this long ago, milliseconds (and is under `sigma_max_m`).
+    pub remembered_max_ms: u64,
+    /// While walking, a new footstep goal is sent when the object's estimate has moved the goal
+    /// by more than this, metres.
+    pub reaim_m: f64,
+    /// How long the head is given to come inside the poses the grasp was trained to start from,
+    /// milliseconds.
+    pub ready_ms: u64,
+    /// The longest a grasp may take before it is given up on, milliseconds.
+    pub grasp_timeout_ms: u64,
+    /// After the grasp, how long the beak and the floor are watched to decide, milliseconds.
+    pub check_ms: u64,
+    /// The beak's opening, degrees, at or above which it is holding something. An empty beak
+    /// closes to about zero; this has to be checked on the robot.
+    pub held_mouth_deg: f64,
+    /// How far the robot steps back before another try, metres, after a grasp that missed:
+    /// the grasp leaves it standing over where the object was, which the camera cannot see.
+    /// 0 for no step back.
+    pub retry_back_m: f64,
+    /// The longest a whole fetch may take, milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for FetchParams {
+    fn default() -> Self {
+        Self {
+            skill: "object-grasp-v2".to_owned(),
+            aim_x_m: 0.10,
+            aim_y_m: -0.01,
+            accept_x_m: 0.03,
+            accept_y_m: 0.03,
+            max_tries: 3,
+            max_corrections: 3,
+            leg_m: 0.6,
+            find_timeout_ms: 30_000,
+            turn_deg: 60.0,
+            settle_ms: 700,
+            look_ms: 2500,
+            looks_min: 3,
+            sigma_max_m: 0.015,
+            remembered_max_ms: 6000,
+            reaim_m: 0.03,
+            ready_ms: 600,
+            grasp_timeout_ms: 10_000,
+            check_ms: 1500,
+            held_mouth_deg: 6.0,
+            retry_back_m: 0.10,
+            timeout_ms: 120_000,
+        }
+    }
+}
+
+impl FetchParams {
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if self.skill.trim().is_empty() {
+            return Some(("skill", "must name a skill"));
+        }
+        if !(self.aim_x_m.is_finite() && self.aim_y_m.is_finite()) {
+            return Some(("aim_x_m", "and aim_y_m must be numbers"));
+        }
+        if !(0.02..=0.3).contains(&self.aim_x_m) || self.aim_y_m.abs() > 0.15 {
+            return Some((
+                "aim_x_m",
+                "must be 0.02 to 0.3 and aim_y_m within 0.15: the beak reaches no farther",
+            ));
+        }
+        for (key, v) in [
+            ("accept_x_m", self.accept_x_m),
+            ("accept_y_m", self.accept_y_m),
+            ("sigma_max_m", self.sigma_max_m),
+            ("reaim_m", self.reaim_m),
+            ("held_mouth_deg", self.held_mouth_deg),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=0.3).contains(&self.retry_back_m) {
+            return Some(("retry_back_m", "must be between 0 and 0.3"));
+        }
+        if !(0.1..=1.0).contains(&self.leg_m) {
+            return Some(("leg_m", "must be 0.1 to 1: FootstepNet plans up to 1 m"));
+        }
+        if !self.turn_deg.is_finite() || self.turn_deg.abs() > 180.0 {
+            return Some(("turn_deg", "must be within 180"));
+        }
+        if !(1..=10).contains(&self.max_tries) {
+            return Some(("max_tries", "must be 1 to 10"));
+        }
+        if self.max_corrections > 10 {
+            return Some(("max_corrections", "must be at most 10"));
+        }
+        if self.looks_min == 0 {
+            return Some(("looks_min", "must be at least 1"));
+        }
+        for (key, v) in [
+            ("find_timeout_ms", self.find_timeout_ms),
+            ("look_ms", self.look_ms),
+            ("grasp_timeout_ms", self.grasp_timeout_ms),
+            ("check_ms", self.check_ms),
+            ("timeout_ms", self.timeout_ms),
+        ] {
+            if v == 0 {
+                return Some((key, "must be above 0"));
+            }
         }
         None
     }
@@ -2288,6 +2656,21 @@ pub struct PolicyParams {
     pub head_lowpass: Option<f64>,
     /// Same, for the ten leg joints. Walking default 0.7.
     pub legs_lowpass: Option<f64>,
+    /// Walk on planned footsteps: `robot.footstepGoal` (`robotctl robot goto`) and
+    /// `robot.footsteps`. Off by default. On, `robotd` loads the footstep policy and its planner —
+    /// [`FOOTSTEPS_REPO`]'s two files in the library unless `footsteps` / `footstep_planner` name
+    /// others — and walks without them, saying so, when they are not there. Walk mode only.
+    pub footstep_control: bool,
+    /// The footstep policy file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
+    pub footsteps: Option<PathBuf>,
+    /// The FootstepNet planner file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
+    pub footstep_planner: Option<PathBuf>,
+    /// The footstep policy's output scale. Unset is 1.0, whatever `action_scale` says: the
+    /// policy is trained to be applied whole, and scaled down it lands every step short.
+    pub footsteps_action_scale: Option<f64>,
+    /// Low-pass on the leg targets while the footstep policy drives, `1.0` = pass-through. Unset
+    /// is pass-through, whatever `legs_lowpass` says: the policy is trained on unfiltered actions.
+    pub footsteps_legs_lowpass: Option<f64>,
     /// One ground-pick cycle, seconds. The move ends at the set's `end_phase` (70% of the
     /// cycle, as the prototype does). Absent resolves from the installed set's phase-encoded
     /// entry for this mode, else 4.0 walking, 3.0 roller (the crouch).
@@ -3116,6 +3499,10 @@ pub struct ResolvedPolicy {
     pub gain: u16,
     pub head_lowpass: Option<f64>,
     pub legs_lowpass: Option<f64>,
+    pub footsteps: Option<PathBuf>,
+    pub footstep_planner: Option<PathBuf>,
+    pub footsteps_action_scale: f64,
+    pub footsteps_legs_lowpass: Option<f64>,
     pub ground_pick_period: f64,
     /// Fraction of the cycle at which the ground pick hands back.
     pub ground_pick_end_phase: f64,
@@ -3300,6 +3687,17 @@ impl PolicyParams {
             ),
         };
 
+        let footstep_path = |field: &Option<PathBuf>, file: &str| -> Option<PathBuf> {
+            if !self.footstep_control || self.mode != Mode::Walk {
+                return None;
+            }
+            match field {
+                Some(p) if is_none_sentinel(p) => None,
+                Some(p) => Some(p.clone()),
+                None => Some(footsteps_library_path(file)),
+            }
+        };
+
         // What each skill slot reports is what the skill of that name will run — derived from the
         // list rather than resolved beside it, so `robot.policies` cannot name a file the robot is
         // not running.
@@ -3346,6 +3744,12 @@ impl PolicyParams {
             gain: self.gain,
             head_lowpass: Some(self.head_lowpass.unwrap_or(0.5)).filter(|a| *a < 1.0),
             legs_lowpass: Some(self.legs_lowpass.unwrap_or(0.7)).filter(|a| *a < 1.0),
+            // Opt-in, and the roller has no feet to place. Default files: the Hub repo's, in
+            // the library.
+            footsteps: footstep_path(&self.footsteps, FOOTSTEPS_FILES[0]),
+            footstep_planner: footstep_path(&self.footstep_planner, FOOTSTEPS_FILES[1]),
+            footsteps_action_scale: self.footsteps_action_scale.unwrap_or(1.0),
+            footsteps_legs_lowpass: self.footsteps_legs_lowpass.filter(|a| *a < 1.0),
             ground_pick_period: self
                 .ground_pick_period
                 .or(pick.map(|t| t.period_s))
@@ -3475,6 +3879,11 @@ impl Default for PolicyParams {
             gain: 200,
             head_lowpass: None,
             legs_lowpass: None,
+            footstep_control: false,
+            footsteps: None,
+            footstep_planner: None,
+            footsteps_action_scale: None,
+            footsteps_legs_lowpass: None,
             ground_pick_period: None,
             ground_pick_action_scale: None,
             ground_pick_gain_ratio: 1.0,
@@ -3827,6 +4236,18 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: object.{key} {reason}")]
+    Object {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
+    #[error("{path}: fetch.{key} {reason}")]
+    Fetch {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -4024,6 +4445,20 @@ impl Params {
         }
         if let Some((key, reason)) = self.follow.check() {
             return Err(ParamsError::Follow {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.object.check() {
+            return Err(ParamsError::Object {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.fetch.check() {
+            return Err(ParamsError::Fetch {
                 path: path.display().to_string(),
                 key,
                 reason,
@@ -4470,6 +4905,47 @@ pub fn alsa_card_ids(proc_asound_cards: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// `footstep_control` is the one switch: off (the default) is a robot without footsteps
+    /// whatever the paths say; on resolves both files to the Hub repo's place in the library; a
+    /// path overrides; the roller never footsteps. And the footstep policy's scale and filter are
+    /// its own — 1.0 and none — not the gait's 0.9 and 0.7, which is what October ran it with.
+    #[test]
+    fn footstep_control_resolves_to_the_library_files() {
+        let mut p = PolicyParams {
+            footsteps: Some(PathBuf::from("/tmp/f.onnx")),
+            ..Default::default()
+        };
+        let off = p.resolved_with(None);
+        assert_eq!((off.footsteps, off.footstep_planner), (None, None));
+
+        p.footstep_control = true;
+        p.footsteps = None;
+        let on = p.resolved_with(None);
+        assert_eq!(
+            on.footsteps.as_deref(),
+            Some(std::path::Path::new(
+                "/var/lib/robot/policies/apirrone/microduck-footsteps-v2/main/footsteps.onnx"
+            ))
+        );
+        assert_eq!(
+            on.footstep_planner,
+            Some(footsteps_library_path("footstepnet.onnx"))
+        );
+        assert_eq!(on.action_scale, 0.9);
+        assert_eq!(on.legs_lowpass, Some(0.7));
+        assert_eq!(on.footsteps_action_scale, 1.0);
+        assert_eq!(on.footsteps_legs_lowpass, None);
+
+        p.footsteps = Some(PathBuf::from("/tmp/f.onnx"));
+        p.footsteps_legs_lowpass = Some(0.7);
+        let overridden = p.resolved_with(None);
+        assert_eq!(overridden.footsteps, Some(PathBuf::from("/tmp/f.onnx")));
+        assert_eq!(overridden.footsteps_legs_lowpass, Some(0.7));
+
+        p.mode = Mode::Roller;
+        assert_eq!(p.resolved_with(None).footsteps, None);
+    }
+
     /// [`Slot::as_str`] must be the *serde key*, because `robotctl policy load` writes
     /// `policy.<slot>` into `robotd.toml` with it. A display name that merely reads well —
     /// `sit_stand`, `groundPick` — would write a key `Params` then ignores as unknown, and the
@@ -5527,6 +6003,22 @@ mod tests {
                 .threshold(detector_kind(Some("person")).unwrap()),
             0.45
         );
+        // The object detector is a row like the others, off like the others, and the one a robot
+        // does not fetch unasked.
+        let object = detector_kind(Some("object")).unwrap();
+        assert!(!params.object_detector.enabled);
+        assert!(params.object_detector.models(object).is_empty());
+        assert_eq!(
+            params.object_detector.models_for(object)[0],
+            PathBuf::from("/opt/robot/detector/object/current/object_detect.rknn")
+        );
+        assert_eq!(params.object_detector.threshold(object), 0.6);
+        let on_demand: Vec<&str> = DETECTORS
+            .iter()
+            .filter(|kind| kind.on_demand)
+            .map(|kind| kind.name)
+            .collect();
+        assert_eq!(on_demand, ["object"]);
     }
 
     fn write(dir: &std::path::Path, body: &str) -> std::path::PathBuf {

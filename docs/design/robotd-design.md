@@ -1159,6 +1159,108 @@ the loop's own rate rather than the prototype's separate 100 Hz. That cost is th
 "no odometry" decision in §7 was reversed rather than re-argued: the objection was never the
 arithmetic, it was that nothing read the answer.
 
+The anchor points are the sides of the final-CAD sole, the same sixteen-point set the footstep
+policy's training uses (`odometry/src/anchors.rs`, generated from microduck_rl's
+`odom_anchor_sets.json`; a test pins the copy to that file). They are not a tuning: training and
+runtime have to agree on which point of a rolling foot is "the ground", or a touchdown here is not
+a touchdown there.
+
+#### 4.4.1 Footsteps: walking to a place
+
+Opt-in, walk mode only: `[policy] footstep_control = true`, off by default. On, `robotd` loads a
+**footstep policy** and the **FootstepNet planner** beside the walking set — from
+`policy.footsteps` / `policy.footstep_planner`, or with those unset from the Hub repo
+`apirrone/microduck-footsteps-v2` in the policy library. A pair that is missing or does not load is
+a robot that walks as before and says so in the journal: a try-out switch must not cost a robot
+its gait. Installing them is [`footsteps.md`](../robot/footsteps.md).
+
+**The policy is the walking policy's family, with one slot re-read.** 65 observations in, 15
+actions out, layout `mouth-v1`; head, body and mouth slots are the live commands, as for walking.
+Where the walking policy reads a velocity, this one reads the swing foot's **target pose**
+`(dx, dy, dyaw)` in the support sole's frame — exactly what microduck_rl's `infer_policy.py
+--footsteps` writes there. A footstep policy of the older 61 → 14 family is refused at load.
+Its actions are applied whole and unfiltered: `action_scale` and `legs_lowpass` are the walking
+policy's and do not apply (`footsteps_action_scale`, `footsteps_legs_lowpass` exist for an A/B
+and default to 1.0 and none). October's builds ran it at the walk's 0.9 and 0.7; the low-pass
+was a patch for an older policy's tremor and this one is trained without it.
+
+**The odometry is what makes it work**, which is why it lives here. The support foot is the
+odometry's anchor foot, from the first tick of a walk on, and a change of anchor is a touchdown —
+the rule the policy was trained against (`SWITCH_CONFIRM_TICKS`, `SWITCH_MARGIN`). At every
+touchdown the planner replans from the support sole where it actually landed, and the swing
+foot's target is then fixed for the whole swing. A sole's pose is its *centre*, 7 mm ahead of the
+foot site (`odometry::SOLE_CENTRE_IN_SITE`), as in training; the feet stand 95 mm apart
+(`feet_spacing`, from the planner's metadata, which also carries the step limits: 5 cm, 2 cm,
+30°).
+
+**A walk starts on whichever foot the odometry is anchored on**, with no weight shift first. That
+is the training's start and the reference follower's, so it is kept — and it has a visible
+consequence: standing still, the anchor is whichever sole is a fraction of a millimetre lower, and
+it usually changes within the first 0.1 to 0.2 s as the weight moves. That counts as a touchdown,
+the "swing" foot having barely left the floor, so the first landing of a walk is some centimetres
+short of its target. The next step is planned from where the feet really are and absorbs it.
+`Footfall::swing_s` is there so a reader can tell such a change of support from a step.
+
+**Goals** (`robot.footstepGoal`, `robotctl robot goto X Y THETA`) are a pose for the stance
+centre, or with `foot` for one sole's centre, given in the robot's frame at the moment of asking
+and anchored in the odometry's world (`odom: true` gives it in that world directly). When the
+goal foot stands on the goal within the planner's tolerance (2 cm, 5°) the other foot squares up
+beside it and the gait takes the robot back. A goal more than 1 m from where the robot stands
+is refused, in either frame — FootstepNet was trained on ±1 m, and an odometry-world goal's own
+coordinates say nothing about how far it is. A goal that arrives during a walk replaces it at the
+next touchdown, never mid-swing: the swing foot's target is fixed for the swing, as in training.
+
+**Every target is clipped to the policy's trained envelope**, in one place
+(`Follower::advance`, with `StepEnvelope`), whoever chose it — the planner or a pattern. In the
+training's neutral convention: ±60 mm forward, −15 to +30 mm outward, ±0.52 rad toe-out
+(`POLICY_STEP_RANGE`, from `FOOTSTEP_RANGE_END` in microduck_rl's footsteps env config). The
+planner's own limits are symmetric (20 mm either way), so its inward steps are the ones this
+shortens; a sidestep still converges, in a few more steps.
+
+**Scripted patterns** (`robot.footsteps`, `robotctl robot footsteps pattern.json`) are for
+checking placement against marks on the floor: a list of landings in the start stance frame, one
+per touchdown, ending squared up, each landing's miss in the journal (`footstep mark`). A
+pattern with a mark outside that envelope from the mark before it is refused at the door, by
+number, and not clipped into another pattern. A change of support under 0.125 s — the
+training's shortest step, and what the first weight shift of a walk from rest is — is not a
+landing: the mark it was sent to is sent again.
+
+**What ends a walk**, always at once and never only at a touchdown — a touchdown is exactly
+what a robot with a foot held, or standing on both, does not produce: `robot.footstepStop`; any
+twist above the deadband, whoever sent it (the stick, soccer, follow, autod); a skill, a ground
+pick, a sit, body-pose mode; the policy no longer driving; the fall verdict, with `limp_fall` on
+or off; being picked up; a policy load (the new controller reports the ending); a planner error;
+the odometry going away. And on the clock: no change of support for 1 s, or 30 s of walking
+(`timed_out`); 70 touchdowns without arriving (`gave_up`). `FootstepsDone.reason` says which.
+Whatever takes over takes the robot as it is, like a skill started mid-stride. The ending stays
+in `robot.state` for 3 s counted by the loop, whoever drives. A fallen robot is refused a walk;
+the pick-up classifier does not watch one (it learned the gait), the limp-fall predictor does. Nothing is refused *because* a walk is running: footsteps are
+the lowest-ranked thing that moves the legs.
+
+**The miss a goal reports is the stance centre's distance and the trunk's heading**, the heading
+read 0.6 s after the last touchdown. Not a foot's heading, and not at the touchdown, for two
+measured reasons. A foot lands on its target's heading within a couple of degrees and then pivots
+toe-out under the robot while it is the support — in duck-sim 3° to 10° within one 0.17 s stance,
+its centre not moving 2 mm — so the goal foot's heading read one stance later, when the walk
+ends, is 4° to 9° off whatever the robot did. That reading is what October's builds printed, and
+is the likeliest source of the 12° to 23° they showed on a robot. And the trunk itself yaws a
+few degrees with every step, so at the last touchdown it is mid-sway: 2° to 5° off where it comes
+to rest. Read after it settles, the reported heading agrees with MuJoCo's to a degree or two.
+The journal's `footstep goal reached` line keeps all the foot readings, for telling the pivot
+from a real miss on hardware.
+
+**State out.** `robot.state` carries a `footsteps` block while a walk runs and for 3 s after,
+and not otherwise: the support foot, both soles, the swing target, the planner's rollout to the
+goal (32 steps at most), the goal, the last 16 landings as target and landed pose, and how it
+ended. A few hundred bytes, in the odometry frame, rounded to a tenth of a millimetre. `object`
+is a place for whatever comes to locate something on the floor to say where it is; nothing sets
+it yet and the console already draws it.
+
+Not carried over from October: placing feet with the stick (`stick_step` is still in
+`duck-footstep-control`, unwired), and `robotctl robot goto tag` — an AprilTag on the floor as
+the goal. The second wants the camera's mounting yaw calibrated first: a degree of it is 17 mm of
+goal at a metre.
+
 ### 4.5 What else the loop drives, and why none of it has a design page
 
 `robotd` grew five subsystems after slice 2 that are not control and not safety. They share a

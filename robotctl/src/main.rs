@@ -764,6 +764,110 @@ enum RobotCommand {
         json: bool,
     },
 
+    /// Where the small object on the floor is, in the frame the grasp is asked in.
+    ///
+    /// Prints `x y` in metres — x ahead of the trunk origin, y to its left, the numbers `robot do
+    /// object-grasp-v2 --command X,Y,0` takes — with the estimate's own uncertainty, whether it
+    /// is seen now or remembered, and whether it is inside the range the grasp was trained on.
+    /// The trunk origin is inside the robot, so the same place is also given from the toes.
+    ///
+    /// The robot looks for it only while this runs (the `object` detector on the NPU), and
+    /// stops a few seconds after. It walks nothing. `--head` moves the head, unless something
+    /// else is posing it.
+    Object {
+        /// Keep printing until Ctrl-C, then print the average.
+        #[arg(long)]
+        watch: bool,
+        /// What the head does meanwhile: `off` leaves it alone, `track` looks at the object (and
+        /// at the floor ahead until there is one), `down` looks at the floor under the beak.
+        #[arg(long, default_value = "off", value_parser = ["off", "track", "down"])]
+        head: String,
+        /// Where the object really is, measured by hand: `X,Y` metres in the grasp frame. The
+        /// error is printed, with the `[object] camera_yaw_deg` and `camera_pitch_deg` that
+        /// would cancel it.
+        #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+        truth: Option<String>,
+        /// The same, measured from the robot's toes: `X,Y` metres, X ahead of the front of the
+        /// toes and Y to the left of the midline between the feet.
+        #[arg(
+            long,
+            value_name = "X,Y",
+            allow_hyphen_values = true,
+            conflicts_with = "truth"
+        )]
+        truth_from_toes: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Walk to a pose on planned footsteps: `goto X Y THETA`, X forward and Y left in metres,
+    /// THETA in degrees (left positive), in the robot's frame right now — origin midway between
+    /// its feet, up to 1 m away. `goto stop` ends the walk at once.
+    ///
+    /// `robotctl robot goto 0.3 0 0` walks 30 cm ahead, `goto 0 0.1 0` steps 10 cm to the left,
+    /// `goto 0 0 90` turns left in place. FootstepNet replans at every touchdown, the other foot
+    /// squares up at the end, and the gait takes the robot back. This waits for the walk and
+    /// prints how far off it ended; Ctrl-C stops the walk as well as the
+    /// wait. `--foot left` puts the left sole's centre on the goal instead of the robot's centre.
+    ///
+    /// Needs `[policy] footstep_control` and its two networks — `docs/robot/footsteps.md`. Any twist
+    /// (the stick, soccer, follow), a skill, a sit or body-pose mode ends the walk at once. The
+    /// web console draws the plan while it runs.
+    #[command(allow_negative_numbers = true)]
+    Goto {
+        /// `X Y THETA`, or `stop`.
+        #[arg(num_args = 1..=3, required = true)]
+        target: Vec<String>,
+        #[arg(long, value_enum)]
+        foot: Option<GotoFoot>,
+        /// X Y THETA are in the odometry's world frame (`robot.state`'s `odom`), not the robot's.
+        #[arg(long)]
+        odom: bool,
+        /// Return as soon as the robot has accepted the goal.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Fetch: find the small object on the floor, walk to it, pick it up with the beak.
+    ///
+    /// `robotctl robot fetch` starts it and follows it to the end, a line per phase; `fetch stop`
+    /// ends one, and so does Ctrl-C. The robot looks for an `object`, walks to it on footsteps,
+    /// places its feet so the object is where the grasp reaches, looks once more, triggers the
+    /// grasp skill with the object's place, and checks that the beak holds something — up to
+    /// `[fetch] max_tries` times.
+    ///
+    /// It is refused, saying what is missing, without: the policy driving (Start), `[policy]
+    /// footstep_control` and its two networks, the grasp skill added with a command range, and
+    /// the `object` detector. `docs/robot/fetch.md` is the setup, the reasons it gives and the
+    /// settings.
+    Fetch {
+        /// `stop` ends the fetch that is running.
+        #[arg(value_parser = ["stop"])]
+        stop: Option<String>,
+        /// Return as soon as the robot has accepted.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Walk a scripted footstep pattern, to check where the feet land against marks on the floor.
+    ///
+    /// `pattern.json` comes with its 1:1 A4 sheet from microduck_rl `scripts/footsteps_patterns.py`:
+    /// stand the robot on the two start soles and run this. Each landing's miss goes to the
+    /// journal (`robotctl logs robotd | grep footstep`). Same needs and same ways out as `goto`.
+    Footsteps {
+        /// The pattern (`{"steps": [{"foot": "left", "x": .., "y": .., "yaw": ..}, ..]}`, metres
+        /// and radians in the start stance frame).
+        file: PathBuf,
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Which drive mode this robotd runs: walk or roller. Changes nothing.
     Mode {
         #[arg(long)]
@@ -1100,6 +1204,265 @@ fn run_laser_track(socket: &Path, state: Option<&str>) -> Result<(), Failure> {
     }
     println!();
     Ok(())
+}
+
+/// Where `robot object --truth…` says the object is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ObjectTruth {
+    /// In the grasp frame.
+    Grasp([f64; 2]),
+    /// From the front of the toes and the midline between the feet.
+    Toes([f64; 2]),
+}
+
+/// How long one ask keeps the estimator running, and how often the watch renews it.
+const OBJECT_HOLD: Duration = Duration::from_secs(3);
+const OBJECT_RENEW: Duration = Duration::from_secs(1);
+/// How long the one-shot waits for a first estimate: the detector's first look is a model load.
+const OBJECT_WAIT: Duration = Duration::from_secs(6);
+
+/// `robotctl robot object` — ask where the object on the floor is, and read the answer out of
+/// `robot.state` for as long as asked.
+///
+/// The asking is a lease (`robot.object`): this renews it every second while it watches and
+/// lets it lapse on the way out, so nothing is left looking.
+fn run_object(
+    socket: &Path,
+    watch: bool,
+    head: &str,
+    truth: Option<ObjectTruth>,
+    json: bool,
+) -> Result<(), Failure> {
+    let mut client = Client::connect_to("robotd", socket)?;
+    client.hello()?;
+    let ask = |client: &mut Client, truth_m: Option<[f64; 2]>, hold: Duration| {
+        let outcome: proto::IntentResult = decode(&result_of(client.call(
+            &proto::Call::RobotObject(proto::ObjectAskParams {
+                hold_ms: Some(hold.as_millis() as u64),
+                head: Some(head.to_owned()),
+                truth_m,
+            }),
+        )?)?)?;
+        if outcome.accepted {
+            Ok(())
+        } else {
+            let reason = outcome.reason.unwrap_or_else(|| "refused".to_owned());
+            Err(Failure::new(exit::REFUSED, reason))
+        }
+    };
+    // A truth in the grasp frame is known now; one from the toes needs the first state.
+    let mut truth_m = match truth {
+        Some(ObjectTruth::Grasp(at)) => Some(at),
+        _ => None,
+    };
+    ask(&mut client, truth_m, OBJECT_HOLD)?;
+
+    // SAFETY: as in `run_theremin` — a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10) }),
+    ))?;
+    if watch && !json {
+        println!("x ahead, y left of the trunk origin, metres · Ctrl-C to stop");
+    }
+
+    let started = Instant::now();
+    let mut renewed = Instant::now();
+    let mut line = String::new();
+    let mut last: Option<proto::ObjectState> = None;
+    // Sums over the looks that saw it, for the average on the way out.
+    let mut sums = ObjectSums::default();
+    while !INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => break,
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        if let (Some(ObjectTruth::Toes(from)), None, Some(toes)) =
+            (truth, truth_m, state.object.as_ref().and_then(|o| o.toes_m))
+        {
+            truth_m = Some([toes[0] + from[0], toes[1] + from[1]]);
+            ask(&mut client, truth_m, OBJECT_HOLD)?;
+        }
+        if renewed.elapsed() >= OBJECT_RENEW {
+            renewed = Instant::now();
+            ask(&mut client, truth_m, OBJECT_HOLD)?;
+        }
+        let Some(object) = state.object else {
+            continue;
+        };
+        if object.seen {
+            sums.add(&object);
+        }
+        if watch {
+            if json {
+                println!("{}", serde_json::to_string(&object).unwrap_or_default());
+            } else {
+                print!("\r\x1b[K  {}", object_line(&object));
+                let _ = std::io::stdout().flush();
+            }
+        }
+        let found = object.target_m.is_some();
+        last = Some(object);
+        if !watch && (found || started.elapsed() >= OBJECT_WAIT) {
+            break;
+        }
+    }
+    if watch {
+        // Let go now rather than in three seconds: nothing else is asking from this terminal.
+        let _ = ask(&mut client, None, Duration::ZERO);
+        if !json {
+            println!();
+            if let Some(summary) = sums.line() {
+                println!("{summary}");
+            }
+        }
+        return Ok(());
+    }
+    match last {
+        Some(object) if json => {
+            println!("{}", serde_json::to_string(&object).unwrap_or_default());
+        }
+        Some(object) => println!("{}", object_line(&object)),
+        None => {
+            return Err(Failure::new(
+                exit::REFUSED,
+                "this robotd says nothing about an object — it predates `robot object`; update \
+                 the robot"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a watch adds up, over the states in which the object was seen.
+#[derive(Default)]
+struct ObjectSums {
+    n: u32,
+    target: [f64; 2],
+    error: (u32, [f64; 2]),
+    suggest: (u32, [f64; 2]),
+}
+
+impl ObjectSums {
+    fn add(&mut self, object: &proto::ObjectState) {
+        let Some(target) = object.target_m else {
+            return;
+        };
+        self.n += 1;
+        self.target = [self.target[0] + target[0], self.target[1] + target[1]];
+        for (sum, value) in [
+            (&mut self.error, object.error_m),
+            (&mut self.suggest, object.suggest_deg),
+        ] {
+            if let Some(v) = value {
+                sum.0 += 1;
+                sum.1 = [sum.1[0] + v[0], sum.1[1] + v[1]];
+            }
+        }
+    }
+
+    /// The average, as the line to write down. `None` when the object was never seen.
+    fn line(&self) -> Option<String> {
+        if self.n == 0 {
+            return None;
+        }
+        let mean = |(n, sum): (u32, [f64; 2])| {
+            (n > 0).then(|| [sum[0] / f64::from(n), sum[1] / f64::from(n)])
+        };
+        let [x, y] = mean((self.n, self.target))?;
+        let mut line = format!("average while seen: x {x:+.3} y {y:+.3} m");
+        if let Some([ex, ey]) = mean(self.error) {
+            line.push_str(&format!(
+                " · error x {:+.1} y {:+.1} cm",
+                ex * 100.0,
+                ey * 100.0
+            ));
+        }
+        if let Some([yaw, pitch]) = mean(self.suggest) {
+            line.push_str(&format!(
+                " · to cancel it: [object] camera_yaw_deg = {yaw:.1}, camera_pitch_deg = {pitch:.1}"
+            ));
+        }
+        Some(line)
+    }
+}
+
+/// One readout line for [`run_object`].
+fn object_line(object: &proto::ObjectState) -> String {
+    let Some([x, y]) = object.target_m else {
+        return format!(
+            "no object ({} box{}) · {}",
+            object.boxes,
+            if object.boxes == 1 { "" } else { "es" },
+            object.camera
+        );
+    };
+    let mut line = format!("x {x:+.3} y {y:+.3} m");
+    if let Some(sigma) = object.sigma_m {
+        line.push_str(&format!(" ±{:.1} cm", sigma * 100.0));
+    }
+    line.push_str(if object.in_range {
+        " · IN RANGE"
+    } else {
+        " · out of range"
+    });
+    match (object.seen, object.age_ms) {
+        (true, _) => line.push_str(" · seen"),
+        (false, Some(age)) => {
+            line.push_str(&format!(" · remembered {:.1} s", age as f64 / 1e3));
+        }
+        (false, None) => {}
+    }
+    if object.clipped {
+        line.push_str(" · cut by the picture");
+    }
+    if object.boxes > 1 {
+        line.push_str(&format!(" · {} boxes", object.boxes));
+    }
+    if let Some(score) = object.score {
+        line.push_str(&format!(" · {score:.2}"));
+    }
+    if let Some([front, mid]) = object.toes_m {
+        let (ahead, side) = ((x - front) * 100.0, (y - mid) * 100.0);
+        line.push_str(&format!(
+            " · from the toes {ahead:.1} cm ahead, {:.1} cm {}",
+            side.abs(),
+            if side >= 0.0 { "left" } else { "right" }
+        ));
+    }
+    if let Some([ex, ey]) = object.error_m {
+        line.push_str(&format!(
+            " · error x {:+.1} y {:+.1} cm",
+            ex * 100.0,
+            ey * 100.0
+        ));
+    }
+    if let Some([yaw, pitch]) = object.suggest_deg {
+        line.push_str(&format!(" → yaw {yaw:.1}° pitch {pitch:.1}°"));
+    }
+    line
 }
 
 /// One readout line for [`run_laser_track`]: the dot, the colour it was judged on, where it is,
@@ -1882,6 +2245,17 @@ enum PolicyCommand {
     Reset {
         /// Which slot. Omit to reset all seven.
         slot: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Fetch the footstep policy and its FootstepNet planner into the policy library — the two
+    /// files `[policy] footstep_control` runs from when nothing else is named.
+    ///
+    /// Then switch `policy.footstep_control` on in `sudo robotctl configure` and take the
+    /// reload; `robotctl robot goto 0.2 0 0` walks. Files of your own instead: `policy.footsteps`
+    /// and `policy.footstep_planner` in the same editor. `docs/robot/footsteps.md`.
+    Footsteps {
         #[arg(long)]
         json: bool,
     },
@@ -4172,6 +4546,31 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
         ));
     }
 
+    if let RobotCommand::Object {
+        watch,
+        head,
+        truth,
+        truth_from_toes,
+        json,
+    } = &command
+    {
+        let pair = |text: &str| -> Result<[f64; 2], Failure> {
+            let parts: Vec<f64> = text
+                .split(',')
+                .map(|part| part.trim().parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| Failure::new(exit::USAGE, format!("{text:?} is not X,Y in metres")))?;
+            <[f64; 2]>::try_from(parts)
+                .map_err(|_| Failure::new(exit::USAGE, format!("{text:?} is not X,Y in metres")))
+        };
+        let truth = match (truth, truth_from_toes) {
+            (Some(text), _) => Some(ObjectTruth::Grasp(pair(text)?)),
+            (None, Some(text)) => Some(ObjectTruth::Toes(pair(text)?)),
+            (None, None) => None,
+        };
+        return run_object(socket, *watch, head, truth, *json);
+    }
+
     let mut client = Client::connect_to("robotd", socket)?;
     client.hello()?;
 
@@ -4200,7 +4599,40 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             }),
             *json,
         ),
+        RobotCommand::Goto { target, json, .. } if target == &["stop"] => {
+            (proto::Call::RobotFootstepStop, *json)
+        }
+        RobotCommand::Goto {
+            target,
+            foot,
+            odom,
+            json,
+            ..
+        } => (
+            proto::Call::RobotFootstepGoal(proto::FootstepGoalParams {
+                x: goto_number(target, 0)?,
+                y: goto_number(target, 1)?,
+                yaw: goto_number(target, 2)?.to_radians(),
+                foot: foot.map(|f| match f {
+                    GotoFoot::Left => proto::FootSide::Left,
+                    GotoFoot::Right => proto::FootSide::Right,
+                }),
+                odom: *odom,
+            }),
+            *json,
+        ),
+        RobotCommand::Footsteps { file, json, .. } => (
+            proto::Call::RobotFootsteps(read_footstep_pattern(file)?),
+            *json,
+        ),
+        RobotCommand::Fetch { stop, json, .. } => (
+            proto::Call::RobotFetch(proto::FetchParams {
+                stop: stop.is_some(),
+            }),
+            *json,
+        ),
         RobotCommand::Mode { json } => (proto::Call::RobotMode, *json),
+        RobotCommand::Object { .. } => unreachable!("answered above"),
         RobotCommand::Look {
             x,
             y,
@@ -4282,9 +4714,362 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             ..
         } => println!("{skill:?} queued, command {command}"),
         RobotCommand::Do { skill, .. } => println!("{skill:?} queued"),
-        RobotCommand::Mode { .. } | RobotCommand::Look { .. } => unreachable!("answered above"),
+        RobotCommand::Goto { target, .. } if *target == ["stop"] => {
+            println!("stopping the walk")
+        }
+        RobotCommand::Goto { no_wait: true, .. }
+        | RobotCommand::Footsteps { no_wait: true, .. } => {
+            println!("walking — the console draws it, and the miss is in `robotctl logs robotd`")
+        }
+        RobotCommand::Goto { .. } | RobotCommand::Footsteps { .. } => {
+            return wait_for_footsteps(socket, &mut client);
+        }
+        RobotCommand::Fetch { stop: Some(_), .. } => println!("stopping the fetch"),
+        RobotCommand::Fetch { no_wait: true, .. } => {
+            println!(
+                "fetching — the console shows it, and each try is a `fetch: try` line in `robotctl logs robotd`"
+            )
+        }
+        RobotCommand::Fetch { .. } => return wait_for_fetch(socket, &mut client),
+        RobotCommand::Mode { .. } | RobotCommand::Look { .. } | RobotCommand::Object { .. } => {
+            unreachable!("answered above")
+        }
     }
     Ok(())
+}
+
+/// Which foot `robot goto` places on the goal.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum GotoFoot {
+    Left,
+    Right,
+}
+
+/// `goto X Y THETA`'s `i`th number.
+fn goto_number(target: &[String], i: usize) -> Result<f64, Failure> {
+    target
+        .get(i)
+        .filter(|_| target.len() == 3)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            Failure::new(
+                exit::USAGE,
+                "usage: goto X Y THETA (metres, metres, degrees), or goto stop".into(),
+            )
+        })
+}
+
+/// A footstep pattern file: its `steps`, whatever else it carries (name, start soles, the
+/// sheet's notes).
+fn read_footstep_pattern(file: &Path) -> Result<proto::FootstepsParams, Failure> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| Failure::new(exit::USAGE, format!("{}: {e}", file.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Failure::new(exit::USAGE, format!("{}: {e}", file.display())))?;
+    let steps = value
+        .get("steps")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(serde_json::json!({ "steps": steps })).map_err(|e| {
+        Failure::new(
+            exit::USAGE,
+            format!("{}: not a footstep pattern ({e})", file.display()),
+        )
+    })
+}
+
+/// Follow a walk on footsteps the robot has just accepted, to its end, and say how it ended.
+///
+/// `robot.state`'s `footsteps` block is there while the walk runs and for a moment after, with
+/// `done` on it once it has ended. Ctrl-C asks the robot to stop and keeps
+/// following until it has: leaving a duck walking because the terminal lost interest is the
+/// wrong default for the one command that makes it walk by itself.
+fn wait_for_footsteps(socket: &Path, client: &mut Client) -> Result<(), Failure> {
+    // SAFETY: a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(15) }),
+    ))?;
+
+    let started = std::time::Instant::now();
+    let mut walking = false;
+    let mut stop_sent = false;
+    let mut line = String::new();
+    loop {
+        if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) && !stop_sent {
+            stop_sent = true;
+            let _ = client.call(&proto::Call::RobotFootstepStop);
+            eprintln!("\nstopping the walk…");
+        }
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            // An interrupted read is the Ctrl-C above arriving; go round and send the stop.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    "robotd closed the state stream".into(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        match state.footsteps {
+            // The previous walk's ending, still lingering on the stream: not this one's.
+            Some(fs) if fs.done.is_some() && !walking => {}
+            Some(fs) => match fs.done {
+                None => {
+                    walking = true;
+                    let left = if fs.plan.is_empty() {
+                        "last step".to_owned()
+                    } else {
+                        format!("{} steps planned", fs.plan.len() + 1)
+                    };
+                    print!("\r  {} landed, {left}          ", fs.trail.len());
+                    let _ = std::io::stdout().flush();
+                }
+                // The heading it reports is read once the trunk has stopped swaying.
+                Some(done) if done.settling => {}
+                Some(done) => {
+                    println!();
+                    return footsteps_verdict(&done);
+                }
+            },
+            None if walking => {
+                println!();
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the walk ended without saying how — `robotctl logs robotd | grep footstep`"
+                        .into(),
+                ));
+            }
+            None if started.elapsed() > std::time::Duration::from_secs(3) => {
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the robot accepted the walk and did not start it — \
+                     `robotctl logs robotd | grep footstep` says why"
+                        .into(),
+                ));
+            }
+            None => {}
+        }
+    }
+}
+
+/// Follow a fetch on the state stream to its end, a line per change of phase. Ctrl-C stops the
+/// fetch as well as the wait.
+fn wait_for_fetch(socket: &Path, client: &mut Client) -> Result<(), Failure> {
+    // SAFETY: a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(15) }),
+    ))?;
+
+    let started = std::time::Instant::now();
+    let mut running = false;
+    let mut stop_sent = false;
+    let mut said = String::new();
+    let mut line = String::new();
+    loop {
+        if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) && !stop_sent {
+            stop_sent = true;
+            let _ = client.call(&proto::Call::RobotFetch(proto::FetchParams { stop: true }));
+            eprintln!("\nstopping the fetch…");
+        }
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    "robotd closed the state stream".into(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        match state.fetch {
+            // The fetch before this one, still on the stream: not this one's ending.
+            Some(fetch) if !fetch.running && !running => {}
+            Some(fetch) if fetch.running => {
+                running = true;
+                let now = fetch_line(&fetch);
+                if now != said {
+                    println!("{now}");
+                    said = now;
+                }
+            }
+            Some(fetch) => return fetch_verdict(&fetch),
+            None if running => {
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the fetch ended without saying how — `robotctl logs robotd | grep fetch`"
+                        .into(),
+                ));
+            }
+            None if started.elapsed() > std::time::Duration::from_secs(3) => {
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the robot accepted the fetch and did not start it — `robotctl logs robotd \
+                     | grep fetch` says why"
+                        .into(),
+                ));
+            }
+            None => {}
+        }
+    }
+}
+
+/// One line for what a running fetch is doing: the try, the phase, and what it is waiting on.
+fn fetch_line(fetch: &proto::FetchState) -> String {
+    let mut line = format!("try {}/{} · {}", fetch.tries, fetch.max_tries, fetch.phase);
+    if !fetch.detail.is_empty() {
+        line.push_str(&format!(" — {}", fetch.detail));
+    }
+    if let Some([x, y]) = fetch.command_m.filter(|_| fetch.phase == "grasping") {
+        line.push_str(&format!(" at x {x:+.3} y {y:+.3} m"));
+    }
+    if let Some(reason) = fetch.reason.as_deref().filter(|_| fetch.phase == "finding") {
+        line.push_str(&format!(" (last try: {reason})"));
+    }
+    line
+}
+
+fn fetch_verdict(fetch: &proto::FetchState) -> Result<(), Failure> {
+    let reason = fetch.reason.as_deref().unwrap_or("no reason given");
+    let tries = if fetch.tries == 1 { "try" } else { "tries" };
+    match fetch.phase.as_str() {
+        "held" => {
+            match (fetch.command_m, fetch.mouth_deg) {
+                (Some([x, y]), Some(mouth)) => println!(
+                    "holding it — grasped at x {x:+.3} y {y:+.3} m on try {}, beak open by \
+                     {mouth:.1}°, {:.0} s",
+                    fetch.tries, fetch.elapsed_s
+                ),
+                _ => println!("holding it — try {}, {:.0} s", fetch.tries, fetch.elapsed_s),
+            }
+            Ok(())
+        }
+        "failed" => Err(Failure::new(
+            exit::FAILED,
+            format!("not fetched after {} {tries}: {reason}", fetch.tries),
+        )),
+        _ => Err(Failure::new(
+            exit::FAILED,
+            format!("the fetch was aborted on try {}: {reason}", fetch.tries),
+        )),
+    }
+}
+
+fn footsteps_verdict(done: &proto::FootstepsDone) -> Result<(), Failure> {
+    match (done.outcome.as_str(), done.miss_mm, done.miss_deg) {
+        ("reached", Some(mm), Some(deg)) => {
+            println!(
+                "reached in {} steps — {mm:.0} mm and {deg:.1}° off, by the robot's own odometry",
+                done.touchdowns
+            );
+            Ok(())
+        }
+        ("done", _, _) => {
+            println!(
+                "pattern walked in {} steps — each mark's miss is in `robotctl logs robotd`",
+                done.touchdowns
+            );
+            Ok(())
+        }
+        (outcome, _, _) => Err(Failure::new(
+            exit::FAILED,
+            match &done.reason {
+                Some(reason) => format!(
+                    "{} after {} steps: {reason}",
+                    outcome.replace('_', " "),
+                    done.touchdowns
+                ),
+                None => format!(
+                    "{} after {} steps — `robotctl logs robotd | grep footstep` says why",
+                    outcome.replace('_', " "),
+                    done.touchdowns
+                ),
+            },
+        )),
+    }
+}
+
+#[cfg(test)]
+mod goto_parse_tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `goto` takes negative numbers and flags in any position, and `stop` alone.
+    #[test]
+    fn goto_arguments_parse_in_any_order() {
+        let target = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.namespace) {
+            Ok(Namespace::Robot {
+                command:
+                    RobotCommand::Goto {
+                        target,
+                        foot,
+                        no_wait,
+                        ..
+                    },
+            }) => (target, foot.is_some(), no_wait),
+            other => panic!("{args:?}: {other:?}"),
+        };
+        assert_eq!(
+            target(&[
+                "robotctl", "robot", "goto", "-0.1", "0", "-90", "--foot", "left"
+            ]),
+            (vec!["-0.1".into(), "0".into(), "-90".into()], true, false)
+        );
+        assert!(target(&["robotctl", "robot", "goto", "--no-wait", "0.3", "0", "0"]).2);
+        assert_eq!(
+            target(&["robotctl", "robot", "goto", "stop"]).0,
+            vec!["stop".to_owned()]
+        );
+        assert!(goto_number(&["0.3".into(), "0".into()], 0).is_err());
+        assert_eq!(
+            goto_number(&["0.3".into(), "0".into(), "-90".into()], 2).unwrap(),
+            -90.0
+        );
+    }
 }
 
 /// The unit paused while a pad bonds. See [`BtdPaused`].
@@ -4597,6 +5382,9 @@ fn run_policy(
         PolicyCommand::Search { query, json } => {
             return run_policy_search(updater_socket, query, *json);
         }
+        PolicyCommand::Footsteps { json } => {
+            return fetch_footsteps(updater_socket, *json);
+        }
         PolicyCommand::Add { .. } | PolicyCommand::Remove { .. } => {
             return run_policy_skill(updater_socket, robot_socket, config, &command);
         }
@@ -4672,6 +5460,7 @@ fn run_policy(
         PolicyCommand::Check { .. }
         | PolicyCommand::Update { .. }
         | PolicyCommand::Search { .. }
+        | PolicyCommand::Footsteps { .. }
         | PolicyCommand::Add { .. }
         | PolicyCommand::Remove { .. } => {
             unreachable!("updaterd serves these, and they returned before this point")
@@ -4782,6 +5571,40 @@ fn run_policy(
             ),
         )),
     }
+}
+
+/// `policy footsteps`: both of `[policy] footstep_control`'s networks into the library, through
+/// `updaterd`, and where they landed — the paths `robotd` resolves the switch to.
+///
+/// Nothing is loaded or switched on here. `robotd` checks the pair when it loads it, and walks
+/// without footsteps, saying why, if a file is not what it runs.
+fn fetch_footsteps(updater_socket: &Path, json: bool) -> Result<(), Failure> {
+    let mut client = Client::connect_to("updaterd", updater_socket)?;
+    client.hello()?;
+    let mut paths = Vec::new();
+    for file in robotd_params::FOOTSTEPS_FILES {
+        let result = result_of(client.call(&proto::Call::PolicyFetch(
+            proto::PolicyFetchParams {
+                repo: robotd_params::FOOTSTEPS_REPO.to_owned(),
+                revision: None,
+                file: Some(file.to_owned()),
+            },
+        ))?)?;
+        let fetched: proto::PolicyFetchResult = decode(&result)?;
+        paths.push(fetched.path);
+    }
+    if json {
+        println!("{}", compact(&serde_json::json!({ "fetched": paths })));
+    } else {
+        for path in &paths {
+            println!("fetched {path}");
+        }
+        println!(
+            "now switch policy.footstep_control on in `sudo robotctl configure` and take the \
+             reload — or, if it is on already, `sudo systemctl restart robotd`"
+        );
+    }
+    Ok(())
 }
 
 /// Fetch a policy named as `org/name[@revision][:file]`, and say what arrived.

@@ -519,15 +519,17 @@ impl Looker {
             }
             for found in decode(&self.raw, fit, model.threshold, 0.5) {
                 let [x0, y0, x1, y1] = found.box_.map(f64::from);
-                let cx = (x0 + x1) / 2.0;
+                let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
                 objects.push(proto::SeenObject {
                     label: model.label.to_owned(),
                     score: found.score,
                     box_px: [x0, y0, x1, y1],
-                    ray: self
-                        .geometry
-                        .ray_upright(cx, (y0 + y1) / 2.0, width, height),
+                    ray: self.geometry.ray_upright(cx, cy, width, height),
                     foot_ray: self.geometry.ray_upright(cx, y1, width, height),
+                    edge_rays: Some(
+                        [[x0, cy], [cx, y0], [x1, cy], [cx, y1]]
+                            .map(|[x, y]| self.geometry.ray_upright(x, y, width, height)),
+                    ),
                     clipped: y1 >= upright_h as f64 - CLIPPED_PX,
                 });
             }

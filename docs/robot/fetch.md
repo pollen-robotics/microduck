@@ -1,0 +1,308 @@
+# Fetching an object
+
+`robotctl robot fetch` has the robot look for a small object on the floor, walk to it, place its
+feet, pick it up with its beak and check that it holds it. One command, and it ends by itself.
+
+It strings together three things that each have their own page, and owns none of them:
+
+| | | |
+|---|---|---|
+| where the object is | `robot.state.object`, the estimator | [`object-position.md`](../design/object-position.md) |
+| walking to a place | footstep goals | [`footsteps.md`](footsteps.md) |
+| picking it up | a skill that takes `[x, y, 0]` | [cheat sheet](cheatsheet.md), *Skills* |
+
+This page is how to set those up for a fetch, how to run one, what each ending means, and what
+to tune.
+
+**None of this has been measured on a robot yet.** The walk, the estimate and the decision are
+exercised in the simulator (below); the beak closing on a real object, and the check that it
+holds it, are not.
+
+## What it needs
+
+Four things, and `robot fetch` refuses to start with the name of the one that is missing.
+
+**1. This build.** Fetch is API 80. On a dev board:
+
+```
+sudo robotctl update apply --ref autonomous-object-grasping daemon
+```
+
+**2. The footstep walk**, loaded and switched on ([`footsteps.md`](footsteps.md), *Installing
+them*):
+
+```
+sudo robotctl policy footsteps
+```
+
+then `policy.footstep_control` set to `true` in `sudo robotctl configure`.
+
+**3. The object detector** ([cheat sheet](cheatsheet.md), *The detectors*):
+
+```
+sudo robotctl detector update object
+```
+
+It does not have to be enabled in `[object_detector]`: the estimator asks for it while something
+is looking, and a fetch is.
+
+**4. The grasp skill, with the range it takes.** The fetch triggers the skill named by
+`[fetch] skill` — `object-grasp-v2` unless you change it — and reads the range that skill was
+given when it was added. A skill with no range is refused: the range is what stops a grasp
+being asked somewhere it was never trained.
+
+```
+sudo robotctl policy add object-grasp-v2 FILE_OR_REPO --command 0.10,0,0 --command-min 0.07,-0.06,0 --command-max 0.13,0.04,0
+```
+
+`FILE_OR_REPO` is the grasp network: a file on the robot or a Hub repo. The range above is the
+one the grasp was measured to work in ([`object-position.md`](../design/object-position.md) §1);
+give the one that goes with the network you install.
+
+Then check each on its own before the first fetch, standing and driving:
+
+```
+robotctl robot goto 0.2 0 0
+```
+
+```
+robotctl robot object --watch --head track
+```
+
+```
+robotctl robot do object-grasp-v2 --command 0.10,-0.01,0
+```
+
+The middle one, with an object 10 cm ahead of the toes, should print about `x 0.10` and
+`in range`. `in range` now follows the range the fetch's skill declares (it was two constants
+before API 80), and falls back to the old rectangle when the skill has none. A camera that reads
+consistently off is corrected in [`object-position.md`](../design/object-position.md) §6 —
+do that first: the fetch grasps where the estimate says.
+
+## Running it
+
+The robot standing and driving (Start on the pad), in walk mode, the object on the floor within
+a couple of metres, on a floor it stands out from.
+
+```
+robotctl robot fetch
+```
+
+It prints each phase as it changes and ends with one line:
+
+```
+finding — looking ahead
+placing
+looking — head tracking
+grasping
+checking — is it in the beak?
+holding it — grasped at x +0.102 y -0.013 m on try 1, beak open by 11.4°, 14 s
+```
+
+```
+robotctl robot fetch stop
+```
+
+stops one, from anywhere; **Ctrl-C** on a `fetch` that is waiting does too. `--no-wait` returns
+at once, and `--json` prints the state blocks as they come.
+
+The web console has a **fetch** section with the same two buttons and the phase, the try, where
+the grasp was sent and the last reason. While a fetch runs the **footsteps** panel stays up
+between walks and draws the box the grasp is triggered in — dashed with the stance goal while the
+robot is walking there, solid once it stands, green when the object is inside it — and the
+object as a small diamond.
+
+The same is `fetch` in `robot.state`, present while a fetch runs and for ten seconds after.
+
+## What it does
+
+| phase | what happens | what ends it |
+|---|---|---|
+| `finding` | Head on the floor ahead, then left, right, and at its feet; then a turn in place of `turn_deg`, and the sweep again. An object half out of the picture gets the head turned to it, and no walk until it is seen whole. | An object seen whole, twice since the search began. Nothing after `find_timeout_ms`: the try fails. |
+| `approaching` | A footstep goal `leg_m` towards the object, when it is farther than that. Re-aimed from fresh sightings while walking. | The walk ending, or the standing place coming within one goal. |
+| `placing` | The footstep goal that puts the object at the aim, `aim_x_m` ahead and `aim_y_m` to the left of the trunk, with the robot facing along the line it walked. Re-aimed while walking when the estimate moves by more than `reaim_m`. | The walk ending. |
+| `settling` | Stands for `settle_ms`. | Time. |
+| `looking` | The last look: head tracking the object for half of `look_ms`, then head down. | `looks_min` fresh sightings of the whole object, or `look_ms`. |
+| `readying` | Brings the head inside the poses the grasp was trained to start from. | The head there, or `ready_ms`. |
+| `grasping` | The skill, with the object's place as its command. | The skill ending. |
+| `checking` | Stands again, the beak commanded shut, and measures how open it stays, while looking at the floor where the object was. | `check_ms`. |
+
+### The decision after the last look
+
+A grasp starts in one place only. The object's position in the grasp frame must be
+
+- **inside the box**: within `accept_x_m` and `accept_y_m` of the aim, cut to the range the skill
+  declares, and
+- **sure**: `sigma_m` at most `sigma_max_m`, from a sighting of the whole object now — or, when it
+  is hidden (under the beak), from a remembered place no older than `remembered_max_ms`.
+
+Inside and sure: grasp, with the position as it is on the tick the grasp is sent, checked again
+against the skill's range as it is on that tick. A position outside the range is never sent —
+not moved to the edge, not sent.
+
+Outside the box: a short corrective walk and another look, up to `max_corrections` times in a
+try.
+
+Not seen and not sure: a 6 cm step back and another look; and when that shows nothing either,
+the object is not where it was remembered and the search starts again. Both count as corrections.
+
+### Did it get it?
+
+After the grasp the walking policy takes the robot back up and commands the beak shut. Something
+between the pads keeps it open: an opening of `held_mouth_deg` or more, averaged over
+`check_ms`, counts as holding. The floor is looked at too: an object seen where the grasped one
+was is a miss whatever the beak says.
+
+A miss is another try, up to `max_tries`. The grasp leaves the robot standing over where the
+object was, which the camera cannot see, so a try after a grasp begins with a step back of
+`retry_back_m` and the last look from there; and it grasps again only on an object it sees — a
+place remembered from before the beak was at it is not trusted.
+
+**This check is a guess until it has been measured.** Nobody has yet read the beak's opening on a
+robot holding an object against one holding nothing. Every try's opening is in its journal line
+(`mouth_deg`) so that `held_mouth_deg` can be set from a few fetches. Two known ways it can be
+wrong: a thin object that lets the beak close under the threshold reads as a miss, and an object
+held in the beak can be seen by the camera and placed on the floor near where it was, which
+reads as "still on the floor".
+
+## How it ends
+
+`holding it` (exit 0), or one of two kinds of failure, each with its reason. A **failed** fetch
+ran out of tries; the reason is the last try's. An **aborted** one was stopped by something, at
+once, whatever the phase: its walk is stopped and the robot is left standing on its walking
+gait. The object estimate stops a second or two after either.
+
+### Refused at the start
+
+| it says | what to do |
+|---|---|
+| the footstep walk's own refusal — networks not loaded, `footstep_control` off, not standing, not driving, a move running | [`footsteps.md`](footsteps.md); `robotctl robot goto 0.1 0 0` gives the same answer |
+| `this robot has no skill named "object-grasp-v2" ([fetch] skill)` | add the skill (above), or point `[fetch] skill` at the one you have |
+| `…: it declares no command range` | add it again with `--command-min` and `--command-max` |
+| `…: its command range's third slot … does not take the 0 a grasp is sent` | the range's third slot must include 0 |
+| `… takes x … and y …, and [fetch] aims at (…): move the aim inside the range` | `aim_x_m` / `aim_y_m` are outside what the skill takes |
+| `the object detector is not installed` | `sudo robotctl detector update object` |
+| `autonomous soccer is on — switch it off first` | `robotctl soccer off` |
+| `the configuration will not load` | `robotctl configure` names the key |
+
+### Failed
+
+| reason | what it means |
+|---|---|
+| `no object found in 30 s` | Nothing seen through the sweeps and turns. Watch `robotctl robot object --watch` and the console's boxes: is the detector seeing it at all? |
+| `the object is at (x, y), outside the box, after 3 corrections` | The walk keeps ending off. Read the `fetch: outside the box` lines for by how much; a constant offset is the aim or the camera calibration, a scatter is the walk. |
+| `cannot see the object well enough to grasp it: ±N cm, last seen N s ago` | Standing over it, it is out of the picture or only half in it, and the memory is too old or too vague. |
+| `the beak closed to N°: nothing in it` | The grasp ran and missed; the object is not where it was (pushed away). |
+| `the beak closed to N° and the object is still on the floor` | The grasp ran and missed; the object is still there. |
+| `the beak is open by N° but an object is still on the floor where it was` | The two checks disagree. See *Did it get it?* |
+
+### Aborted
+
+| reason | what took it |
+|---|---|
+| `stopped` | `robot fetch stop`, the console's button, or Ctrl-C |
+| `a stick took over` | a stick on the pad, or anything else sending a twist |
+| `the robot fell` | a fall — except during the grasp and the first moments after, when the trunk is meant to be pitched over |
+| `the policy stopped driving` | Start on the pad, a pick-up, a relax |
+| `soccer took over`, `following took over`, `laser tracking took over`, `body-pose mode took over`, `the seat took over`, `an emotion took over` | another behaviour started |
+| `another move started` | a skill that is not the fetch's own grasp |
+| `the walk was cancelled: …` | `robot goto stop`, the console's *stop the walk* |
+| `the footstep goal was refused: …`, `the footstep goal was not taken` | the walk said no mid-fetch; the reason is the walk's |
+| `the grasp was refused 6 times: …`, `the grasp was not taken` | the skill would not start; the reason is `robot do`'s |
+| `the grasp did not end`, `a walk did not end` | a phase ran past its limit (`grasp_timeout_ms`; 40 s for a walk) |
+| `14 walks in one try` | it kept walking without getting to a grasp |
+| `the camera is not looking: …`, `the object detector is not running: …` | the estimator's own line for why it has no pictures |
+| `object-grasp-v2: …` | the skill lost its range mid-fetch (re-added, or policies reloaded) |
+| `not done after 120 s, while …` | the whole fetch's limit, `timeout_ms` |
+
+## In the journal
+
+One line a try, for a table of many fetches:
+
+```
+robotctl logs robotd | grep "fetch: try"
+```
+
+```
+fetch: try n=1 of=3 outcome="held" reason="" start_cm=41.2 walks=1 steps=11 corrections=0 target_x=0.102 target_y=-0.013 sigma_cm=0.6 seen=true cmd_x=0.102 cmd_y=-0.013 mouth_deg=11.4 floor=false secs=13.8
+```
+
+| field | |
+|---|---|
+| `outcome`, `reason` | `held`, `failed` or `aborted`, and why |
+| `start_cm` | how far the object was from the trunk when it was found |
+| `walks`, `steps`, `corrections` | footstep goals started, touchdowns, and corrective walks after a last look |
+| `target_x`, `target_y`, `sigma_cm`, `seen` | the last look: the place, its uncertainty, and whether it was seen or remembered |
+| `cmd_x`, `cmd_y` | what the grasp was sent — absent when none was |
+| `mouth_deg`, `floor` | the check: the beak's mean opening, and whether an object was seen where the grasped one was |
+| `truth_x`, `truth_y` | the true place when the grasp was sent — the simulator only |
+| `secs` | the try's length |
+
+`fetch: started`, `fetch: found it`, `fetch: outside the box at the last look; correcting` and
+`fetch: the grasp was refused` are there too, at each event.
+
+## Tuning
+
+`[fetch]` in `robotctl configure`. It is read each time a fetch starts: an edit applies to the
+next one, with no restart.
+
+| key | default | |
+|---|---|---|
+| `skill` | `object-grasp-v2` | the grasp |
+| `aim_x_m`, `aim_y_m` | 0.10, −0.01 | where the feet are placed to put the object, in the grasp frame |
+| `accept_x_m`, `accept_y_m` | 0.03, 0.03 | half the box round the aim a grasp is triggered in; it is cut to the skill's range |
+| `max_tries` | 3 | tries a fetch |
+| `max_corrections` | 3 | corrective walks a try, after a last look outside the box or blind |
+| `leg_m` | 0.6 | the longest one footstep goal (the walk refuses over 1 m) |
+| `find_timeout_ms` | 30000 | how long a try searches |
+| `turn_deg` | 60 | the turn between sweeps; negative turns right, 0 never turns |
+| `settle_ms` | 700 | standing before the last look |
+| `look_ms` | 2500 | the last look |
+| `looks_min` | 3 | fresh sightings the last look wants |
+| `sigma_max_m` | 0.015 | the most uncertainty a grasp is triggered on |
+| `remembered_max_ms` | 6000 | the oldest remembered place a grasp is triggered on |
+| `reaim_m` | 0.03 | how far the goal must move for a walk to be re-aimed |
+| `ready_ms` | 600 | the most spent bringing the head to a start pose |
+| `grasp_timeout_ms` | 10000 | the most a grasp may run |
+| `check_ms` | 1500 | how long the beak is measured |
+| `held_mouth_deg` | 6 | the opening that counts as holding |
+| `retry_back_m` | 0.10 | the step back before a try that follows a missed grasp; 0 for none |
+| `timeout_ms` | 120000 | the whole fetch |
+
+What to reach for:
+
+- **Grasps land consistently short, long or to a side** — move `aim_x_m` / `aim_y_m`, if the
+  estimate itself checks out against a ruler; otherwise the camera calibration.
+- **Too many corrective walks** — the box is tighter than the walk can place. Widen
+  `accept_*_m` (never past the skill's range: it is cut to it).
+- **Grasps triggered on a poor estimate** — lower `sigma_max_m`, raise `looks_min`.
+- **It says held and holds nothing, or the reverse** — `held_mouth_deg`, from the `mouth_deg` of
+  a few tries of each kind.
+
+## In the simulator
+
+```
+DUCK_SIM_KEYFRAME=STAND DUCK_SIM_FOOTSTEPS=/path/to/footsteps.onnx DUCK_SIM_GRASP=/path/to/object_grasp.onnx scripts/duck-sim
+```
+
+```
+scripts/fetch-sim 20
+```
+
+`DUCK_SIM_GRASP` adds the grasp skill, with a range, and switches on a **simulated object**: a
+file (`DUCK_SIM_OBJECT`, by default `object` in the simulator's state directory) holding
+`X Y` in MuJoCo's world, optionally followed by a camera mount error `YAW_DEG PITCH_DEG` and a
+shape (`cap`, `cube`, `pen`, `pen45`, `pen90`). `robotd` computes the box a detector would give
+from where the robot really is — with pixel noise, a loose box, and the camera's delay — and
+feeds it to the estimator in the detector's place. `fetch-sim` puts the object somewhere, runs a
+fetch, and tabulates the journal lines: how many reached a grasp, with the object truly inside
+the skill's range, and how far the position sent was from the true one.
+
+What that covers: the search, the walk and its misses, the odometry's drift, the estimator, the
+decision, the grasp network running. What it does not:
+
+- **the object is not in the scene.** The beak closes on nothing, so every try ends
+  `the beak closed … still on the floor`, and `held` never happens;
+- **the detector.** The boxes are geometry, not a network looking at pixels: no missed
+  detections, no false ones, no other objects;
+- the camera's real calibration, the floor's friction, the servos' real backlash.

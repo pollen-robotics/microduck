@@ -259,6 +259,10 @@ fn permits(call: &proto::Call) -> bool {
         // about the stream, not about any one of them.
         RobotMove(_) | RobotHead(_) | RobotLook(_) | RobotPose(_) | RobotMouth(_) => false,
 
+        // Walking on planned footsteps is asked for from `robotctl` on the robot, or by a daemon
+        // there. Nothing a phone does yet.
+        RobotFootstepGoal(_) | RobotFootsteps(_) | RobotFootstepStop => false,
+
         // **Not teleop either, and it sat in that group for the same reason a skill did**: it was
         // next to them in a match arm rather than because anybody argued it belonged. It is one
         // request — start driving, or stop — not fifty a second, so the notification budget and
@@ -310,6 +314,12 @@ fn permits(call: &proto::Call) -> bool {
         // screen is now that: Sing beside Quack, which without this needed the video connection,
         // and so wifi, for an instrument whose whole input is a hand ten centimetres from the beak.
         RobotTheremin(_) => true,
+        // Where the object on the floor is: a measurement somebody reads off a terminal or the
+        // console's picture, and there is neither on this link.
+        RobotObject(_) => false,
+        // Fetching walks the robot to something and bites it. It is started by somebody watching
+        // it — a terminal, the console — and the app has no screen for it yet.
+        RobotFetch(_) => false,
         // The chorale stays refused: it starts the robot listening for other ducks, and the
         // animation that follows was asked for by none of the people in the room.
         RobotChorale(_) => false,

@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Fetches in the simulator, counted.
+
+    DUCK_SIM_KEYFRAME=STAND DUCK_SIM_FOOTSTEPS=footsteps.onnx DUCK_SIM_GRASP=object_grasp.onnx \\
+        scripts/duck-sim
+    scripts/fetch-sim 20
+
+For each fetch this puts a simulated object somewhere in front of (or behind) the duck in MuJoCo,
+runs `robotctl robot fetch`, and reads the `fetch: try` line robotd wrote. At the end: how many
+grasps were triggered, how many of those with the object really inside the range the skill
+declares, and how far the place given to the grasp was from the true one.
+
+What is real: robotd, the estimator, the odometry and its drift, the footstep policy and planner,
+the fetch, the grasp network. What is not: the detector (boxes are computed from where the robot
+really is, with 3 px of noise and 20 % of looseness — robotd/src/object_synth.rs) and the object
+itself, which is not in MuJoCo's scene: the beak closes on nothing, so every try ends `failed` on
+the beak check, and "held" is never exercised here. docs/robot/fetch.md says the same.
+
+Options: --near/--far (metres, default 0.2..0.8), --spread (degrees either side, default 50),
+--behind N (every Nth object goes behind the duck, default 5, 0 for never), --mount YAW,PITCH
+(a camera mount error the estimator is not told about, degrees), --shape cap|cube|pen|pen45|pen90,
+--seed.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.environ.get("DUCK_SIM_STATE", os.path.expanduser("~/.cache/duck-sim"))
+PORT = int(os.environ.get("DUCK_SIM_PORT", "7801"))
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def truth():
+    """The duck's true pose in MuJoCo: x, y, yaw."""
+    with socket.create_connection(("127.0.0.1", PORT), timeout=2) as link:
+        stream = link.makefile("rw")
+        stream.write(json.dumps({"op": "read"}) + "\n")
+        stream.flush()
+        frame = json.loads(stream.readline())
+    x, y, _ = frame["trunk"]
+    w, qx, qy, qz = frame["imu"]["quat"]
+    return x, y, math.atan2(2 * (w * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+
+
+def tries_logged(log, since):
+    """The `fetch: try` lines written after byte `since`, as dicts."""
+    with open(log, "rb") as f:
+        f.seek(since)
+        text = ANSI.sub("", f.read().decode("utf-8", "replace"))
+    out = []
+    for line in text.splitlines():
+        if "fetch: try" not in line:
+            continue
+        fields = {}
+        for key, quoted, bare in re.findall(r'(\w+)=(?:"([^"]*)"|(\S+))', line):
+            fields[key] = quoted if quoted or not bare else bare
+        out.append(fields)
+    return out
+
+
+def number(fields, key):
+    try:
+        return float(fields[key])
+    except (KeyError, ValueError):
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("count", type=int, nargs="?", default=20)
+    parser.add_argument("--near", type=float, default=0.2)
+    parser.add_argument("--far", type=float, default=0.8)
+    parser.add_argument("--spread", type=float, default=50.0)
+    parser.add_argument("--behind", type=int, default=5)
+    parser.add_argument("--mount", default="0,0")
+    parser.add_argument("--shape", default="cube")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--range-x", default="0.05,0.15")
+    parser.add_argument("--range-y", default="-0.06,0.05")
+    args = parser.parse_args()
+
+    obj = os.environ.get("DUCK_SIM_OBJECT", os.path.join(STATE, "object"))
+    log = os.path.join(STATE, "duck-a.log")
+    if not os.path.exists(obj):
+        sys.exit(f"no {obj}: start the simulator with DUCK_SIM_GRASP set (see the top of this file)")
+    rng = random.Random(args.seed)
+    mount = args.mount.replace(",", " ")
+    rx = [float(v) for v in args.range_x.split(",")]
+    ry = [float(v) for v in args.range_y.split(",")]
+
+    rows = []
+    for k in range(1, args.count + 1):
+        x, y, yaw = truth()
+        distance = rng.uniform(args.near, args.far)
+        bearing = math.radians(rng.uniform(-args.spread, args.spread))
+        if args.behind and k % args.behind == 0:
+            bearing += math.pi
+        ox = x + distance * math.cos(yaw + bearing)
+        oy = y + distance * math.sin(yaw + bearing)
+        with open(obj, "w") as f:
+            f.write(f"{ox:.4f} {oy:.4f} {mount} {args.shape}\n")
+        time.sleep(1.2)  # robotd looks at the file twice a second
+        since = os.path.getsize(log)
+        started = time.time()
+        run = subprocess.run(
+            [os.path.join(HERE, "duck-sim"), "ctl", "robot", "fetch"],
+            capture_output=True,
+            text=True,
+            timeout=400,
+        )
+        took = time.time() - started
+        said = (run.stdout.strip().splitlines() or run.stderr.strip().splitlines() or [""])[-1]
+        if run.returncode != 0 and run.stderr.strip():
+            said = run.stderr.strip().splitlines()[-1]
+        tries = tries_logged(log, since)
+        print(
+            f"#{k:<2} object {distance:.2f} m at {math.degrees(bearing):+5.0f}° · "
+            f"{len(tries)} tries · {took:4.0f} s · {said}"
+        )
+        for t in tries:
+            cmd = (number(t, "cmd_x"), number(t, "cmd_y"))
+            true = (number(t, "truth_x"), number(t, "truth_y"))
+            triggered = None not in cmd
+            err = math.hypot(cmd[0] - true[0], cmd[1] - true[1]) if triggered and None not in true else None
+            inside = (
+                triggered
+                and None not in true
+                and rx[0] <= true[0] <= rx[1]
+                and ry[0] <= true[1] <= ry[1]
+            )
+            rows.append(dict(t, fetch=k, triggered=triggered, err=err, inside=inside))
+            where = (
+                f"cmd ({cmd[0]:+.3f}, {cmd[1]:+.3f}) true ({true[0]:+.3f}, {true[1]:+.3f}) "
+                f"err {err * 1000:4.1f} mm {'in range' if inside else 'OUT OF RANGE'}"
+                if err is not None
+                else "no grasp"
+            )
+            print(
+                f"     try {t.get('n')}: {t.get('outcome'):8} walks {t.get('walks')} steps {t.get('steps')} "
+                f"corrections {t.get('corrections')} · {where} · {t.get('reason', '')}"
+            )
+        # A robot that is down is no robot to go on with.
+        if "fell" in said:
+            print("     waiting for the robot to be up again")
+            time.sleep(8)
+
+    fetches = args.count
+    triggered = [r for r in rows if r["triggered"]]
+    measured = [r for r in triggered if r["err"] is not None]
+    reached = {r["fetch"] for r in triggered}
+    print()
+    print(f"{fetches} fetches, {len(rows)} tries, {len(triggered)} grasps triggered "
+          f"({len(reached)} of {fetches} fetches got to a grasp)")
+    if measured:
+        errs = sorted(r["err"] for r in measured)
+        inside = sum(1 for r in measured if r["inside"])
+        print(f"object truly inside the declared range at the trigger: {inside} of {len(measured)}")
+        print(f"place given to the grasp against the true one: mean {1000 * sum(errs) / len(errs):.1f} mm, "
+              f"median {1000 * errs[len(errs) // 2]:.1f} mm, worst {1000 * errs[-1]:.1f} mm")
+        off = [math.hypot(float(r["truth_x"]) - 0.10, float(r["truth_y"]) + 0.01) for r in measured]
+        print(f"true place against the aim (0.10, -0.01): mean {1000 * sum(off) / len(off):.1f} mm, "
+              f"worst {1000 * max(off):.1f} mm")
+        for key, label in (("walks", "walks"), ("steps", "steps"), ("corrections", "corrections"), ("secs", "seconds")):
+            values = [float(r[key]) for r in triggered if key in r]
+            if values:
+                print(f"{label} a try that grasped: mean {sum(values) / len(values):.1f}, most {max(values):.0f}")
+    reasons = {}
+    for r in rows:
+        if not r["triggered"]:
+            reasons[r.get("reason", "?")] = reasons.get(r.get("reason", "?"), 0) + 1
+    for reason, n in sorted(reasons.items(), key=lambda kv: -kv[1]):
+        print(f"no grasp, {n}×: {reason}")
+
+
+if __name__ == "__main__":
+    main()
