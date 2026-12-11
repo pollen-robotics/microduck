@@ -10,7 +10,7 @@ import traits
 def book(**life):
     base = {"powered_s": 360_000, "walking_s": 72_000, "distance_m": 500, "falls": 10}
     base.update(life)
-    return {"opened": 1_755_000_000, "life": base, "motors": [], "share": {"robot": "duck", "owner": "u", "shared_at": 1_760_000_000}}
+    return {"opened": 1_795_000_000, "life": base, "motors": [], "share": {"robot": "duck", "owner": "u", "shared_at": 1_800_000_000}}
 
 
 def mood(**life):
@@ -65,6 +65,18 @@ def test_only_a_listed_book_is_in_the_gallery():
     e = gallery.entry(b, "u", "duck")
     assert e["owner"] == "u" and e["robot"] == "duck" and e["mood"] == "healthy"
     assert e["stats"]["distance_m"] == 1234 and e["stats"]["cuddles"] == 7 and e["walked"] == "1.2 km"
+
+
+def test_a_book_opened_on_an_unset_clock_counts_from_its_first_real_date():
+    real = cards.FIRST_BOOK + 30 * 86400
+    b = book()
+    b["opened"] = 1_750_000_000  # systemd's build epoch: the clock was not set yet
+    b["events"] = [{"at": 1_750_000_000, "kind": "opened"}, {"at": real, "kind": "update"}]
+    b["share"]["shared_at"] = real + 4 * 86400
+    assert cards.opened_at(b, b["share"]["shared_at"]) == real
+    # Nothing real in the book: the share's own date, day 1.
+    b["events"] = []
+    assert cards.opened_at(b, b["share"]["shared_at"]) == b["share"]["shared_at"]
 
 
 def test_gallery_repo_names():

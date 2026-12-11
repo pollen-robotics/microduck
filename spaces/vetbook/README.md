@@ -1,18 +1,23 @@
 ---
-title: microduck vet book
+title: DuckStagram
 emoji: 🦆
 colorFrom: pink
 colorTo: purple
 sdk: docker
 app_port: 7860
 pinned: false
-short_description: Shareable cards for microducks, drawn from their vet books.
+short_description: Microducks show off their vet books, as shareable cards.
 ---
 
-# microduck vet book
+# DuckStagram
+
+The microduck vet book Space, rebranded. Its address stays `pollen-robotics/microduck-vetbook`
+(`pollen-robotics-microduck-vetbook.hf.space`): robots already shipped build their card links on it
+(`SPACE_URL` in `updater/src/vetbook.rs`), so only the name people see changed.
 
 Every microduck keeps a vet book: hours awake, metres walked, cuddles, falls, tricks, and every
-servo it has been through. On the robot, `robotctl vetbook` shows it, and `s` shares it:
+servo it has been through. The Microduck app shows it (Vet book, then Share on DuckStagram), as
+does `robotctl vetbook` on the robot, where `s` shares it:
 `updaterd` publishes it to a public dataset on the owner's Hugging Face account,
 `<user>/<duck>-vetbook`, and this Space turns it into a card.
 

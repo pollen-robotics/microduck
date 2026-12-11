@@ -73,10 +73,10 @@ footer a { color: inherit; }
 <body>
 <main>
   <header>
-    <h1><img src="/sticker.webp" alt="">Microduck <span>vet books</span></h1>
+    <h1><img src="/sticker.webp" alt="">Duck<span>Stagram</span></h1>
     <p class="lede">Every microduck keeps a vet book: hours awake, distance walked, cuddles, falls and every servo it has
-      been through. These are the ducks whose owners chose to show theirs. On yours, <code>robotctl vetbook</code> and
-      <kbd>s</kbd> shares it — say yes to the gallery and it shows up here.</p>
+      been through. These are the ducks whose owners chose to show theirs. In the Microduck app, open the vet book and
+      tap <b>Share on DuckStagram</b> (or <code>robotctl vetbook</code> and <kbd>s</kbd>) — say yes to the gallery and it shows up here.</p>
   </header>
 
   {% if ducks %}
@@ -111,8 +111,8 @@ footer a { color: inherit; }
   <ul class="grid" id="grid"></ul>
   {% else %}
   <div class="empty"><img src="/sticker.webp" alt="A microduck head">
-    <p>No duck in the gallery yet. Be the first: on a microduck signed in to Hugging Face, open <code>robotctl vetbook</code>,
-      press <kbd>s</kbd> and say yes to the gallery.</p></div>
+    <p>No duck on DuckStagram yet. Be the first: with your microduck signed in to Hugging Face, open its vet book in the
+      Microduck app, tap <b>Share on DuckStagram</b> and list it.</p></div>
   {% endif %}
 
   <footer>Every book here is a public dataset on its owner's Hugging Face account. Sharing again without listing takes a duck back out.</footer>

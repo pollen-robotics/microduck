@@ -63,14 +63,23 @@ pub const GALLERY_TAG: &str = "microduck-vetbook-gallery";
 /// How long `robotd` and `configd` each get to answer. Both answer from memory.
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One Hugging Face round trip.
-const HUB_TIMEOUT: Duration = Duration::from_secs(30);
+/// Creating the dataset: a small call, quick when the Hub is well.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long to wait for the Hub to say the book is saved. Not how long the upload may take: the
+/// request is a few kilobytes, and the Hub can take most of a minute to answer it (49 s seen on a
+/// new dataset) while it saves it anyway. Past this the share is answered as
+/// [`proto::VetbookShareResult::pending`]. Short enough that the whole share fits the app's
+/// 60-second Bluetooth budget: two asks of 5 s, the create, and this.
+pub const COMMIT_WAIT: Duration = Duration::from_secs(25);
 
 /// Who to ask for the book and the name.
 #[derive(Debug, Clone)]
 pub struct Sources {
     pub robot_socket: PathBuf,
     pub config_socket: PathBuf,
+    /// [`COMMIT_WAIT`], shorter in tests.
+    pub commit_wait: Duration,
 }
 
 impl Default for Sources {
@@ -78,8 +87,25 @@ impl Default for Sources {
         Self {
             robot_socket: PathBuf::from(proto::socket::ROBOT),
             config_socket: PathBuf::from(proto::socket::CONFIG),
+            commit_wait: COMMIT_WAIT,
         }
     }
+}
+
+/// A request error with its causes: reqwest's own words are "error sending request for url",
+/// and the reason — a timeout, a refused connection, a TLS failure — is in the chain under it.
+fn why(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let text = c.to_string();
+        if !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        cause = c.source();
+    }
+    out
 }
 
 /// `vetbook.share`.
@@ -158,7 +184,7 @@ pub async fn share(
         &format!("{slug}-vetbook"),
     )
     .await?;
-    commit(
+    let committed = commit(
         &client,
         &endpoint,
         &stored.access_token,
@@ -171,16 +197,19 @@ pub async fn share(
             ),
             ("README.md", readme.into_bytes()),
         ],
+        sources.commit_wait,
     )
     .await?;
+    let pending = committed == Committed::Pending;
 
-    tracing::info!(%repo, card, listed, "vet book shared");
+    tracing::info!(%repo, card, listed, pending, "vet book shared");
     Ok(proto::VetbookShareResult {
         image,
         url,
         dataset: repo,
         card: card.to_owned(),
         listed,
+        pending,
     })
 }
 
@@ -296,15 +325,23 @@ async fn create_dataset(
     let response = client
         .post(&url)
         .bearer_auth(token)
-        .timeout(HUB_TIMEOUT)
+        .timeout(CREATE_TIMEOUT)
         .json(&serde_json::json!({ "type": "dataset", "name": name, "private": false }))
         .send()
         .await
-        .map_err(|e| Error::Network(format!("creating the dataset: {e}")))?;
+        .map_err(|e| Error::Network(format!("creating the dataset: {}", why(&e))))?;
     match response.status().as_u16() {
         200..=299 | 409 => Ok(()),
         status => Err(refused("creating the dataset", status, response).await),
     }
+}
+
+/// What became of a commit that was not refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    Saved,
+    /// Sent; the answer did not come in time. See [`COMMIT_WAIT`].
+    Pending,
 }
 
 async fn commit(
@@ -314,7 +351,8 @@ async fn commit(
     repo: &str,
     summary: &str,
     files: &[(&str, Vec<u8>)],
-) -> Result<()> {
+    wait: Duration,
+) -> Result<Committed> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut body = serde_json::to_string(&serde_json::json!({
         "key": "header",
@@ -332,18 +370,32 @@ async fn commit(
         );
     }
     let url = format!("{endpoint}/api/datasets/{repo}/commit/main");
-    let response = client
+    let response = match client
         .post(&url)
         .bearer_auth(token)
-        .timeout(HUB_TIMEOUT)
+        .timeout(wait)
         .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
         .body(body)
         .send()
         .await
-        .map_err(|e| Error::Network(format!("uploading the vet book: {e}")))?;
+    {
+        Ok(response) => response,
+        // Connected, sent, and still waiting for the answer: the Hub is saving it, slowly. Not a
+        // failure — it lands a minute later — so not reported as one.
+        Err(e) if e.is_timeout() && !e.is_connect() => {
+            tracing::warn!(%repo, error = %why(&e), "vet book: no answer from the Hub yet; it is likely still saving");
+            return Ok(Committed::Pending);
+        }
+        Err(e) => {
+            return Err(Error::Network(format!(
+                "uploading the vet book: {}",
+                why(&e)
+            )));
+        }
+    };
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
-        Ok(())
+        Ok(Committed::Saved)
     } else {
         Err(refused("uploading the vet book", status, response).await)
     }

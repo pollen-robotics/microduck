@@ -4478,6 +4478,11 @@ pub struct VetbookShareResult {
     /// Whether the duck is in the gallery after this share. `false` from an `updaterd` predating
     /// v45, which never lists.
     pub listed: bool,
+    /// The book was sent, but Hugging Face had not said it was saved when `updaterd` stopped
+    /// waiting. It almost always lands a minute or so later, so this is a share, not a failure; the
+    /// card's link shows "no vet book here yet" until it does. Additive: `false` from an `updaterd`
+    /// that predates it, which reported the same case as a network error.
+    pub pending: bool,
 }
 
 // ── os.* ─────────────────────────────────────────────────────────────────────
