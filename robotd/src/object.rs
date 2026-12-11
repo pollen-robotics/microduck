@@ -277,7 +277,11 @@ pub struct Object {
 
 impl Object {
     /// Start the reader thread. It holds no connection while nobody is asking.
-    pub fn spawn(params: ObjectParams, intrinsics: Option<CameraIntrinsics>, config: PathBuf) -> Self {
+    pub fn spawn(
+        params: ObjectParams,
+        intrinsics: Option<CameraIntrinsics>,
+        config: PathBuf,
+    ) -> Self {
         let object = Self::new(params, intrinsics);
         let shared = object.shared.clone();
         if std::thread::Builder::new()
@@ -410,10 +414,9 @@ impl Object {
             // The pose the frame was taken with: an inference and a pipeline before it arrived.
             let late = Duration::from_secs_f64((s.seen.took_ms.max(0.0)) / 1e3)
                 + Duration::from_millis(params.latency_ms);
-            let then = s
-                .at
-                .checked_sub(late)
-                .map_or(*pose, |at| self.pose_at(at).unwrap_or(*pose));
+            let then =
+                s.at.checked_sub(late)
+                    .map_or(*pose, |at| self.pose_at(at).unwrap_or(*pose));
             let then_floor = floor_z(&then, self.trunk_height) + params.floor_offset_m;
             let found: Vec<Measure> = s
                 .seen
@@ -473,6 +476,7 @@ impl Object {
                 s.seen.objects.iter().filter(|o| o.label == LABEL).count() as u32
             }),
             toes_m: self.feet.as_ref().map(|feet| feet.toes(joints, pose)),
+            odom_m: self.track.as_ref().map(|track| track.at),
             truth_m: self.truth,
             ..Default::default()
         };
@@ -647,23 +651,14 @@ pub fn in_grasp_range([x, y]: [f64; 2]) -> bool {
 /// `k` of the way from `a` to `b`.
 fn blend(a: &Pose, b: &Pose, k: f64) -> Pose {
     let lerp = |x: f64, y: f64| x + k * (y - x);
-    let mut head = [0.0; 4];
-    let mut odom = [0.0; 3];
-    for i in 0..4 {
-        head[i] = lerp(a.head[i], b.head[i]);
-    }
-    for i in 0..3 {
-        odom[i] = lerp(a.odom[i], b.odom[i]);
-    }
+    let head = std::array::from_fn(|i| lerp(a.head[i], b.head[i]));
+    let odom = std::array::from_fn(|i| lerp(a.odom[i], b.odom[i]));
     // The short way round, for the heading and for the attitude.
     let turn = (b.yaw - a.yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
         - std::f64::consts::PI;
     let dot: f64 = a.imu.iter().zip(b.imu).map(|(x, y)| x * y).sum();
     let sign = if dot < 0.0 { -1.0 } else { 1.0 };
-    let mut imu = [0.0; 4];
-    for i in 0..4 {
-        imu[i] = lerp(a.imu[i], sign * b.imu[i]);
-    }
+    let imu = std::array::from_fn(|i| lerp(a.imu[i], sign * b.imu[i]));
     Pose {
         head,
         imu,
@@ -1122,7 +1117,10 @@ mod tests {
         let sigma = drive.state.sigma_m.unwrap();
         assert!(sigma > 0.002 && sigma < 0.01, "{sigma}");
         let [u, v] = drive.state.px.expect("in the picture");
-        assert!(u > 0.5 && (0.2..0.8).contains(&v), "right of centre: {u},{v}");
+        assert!(
+            u > 0.5 && (0.2..0.8).contains(&v),
+            "right of centre: {u},{v}"
+        );
         assert_eq!(drive.head, None, "head mode off moves nothing");
     }
 
@@ -1145,11 +1143,17 @@ mod tests {
         assert!(!o.shared.active.load(Ordering::Relaxed));
 
         o.ask(Some(Duration::from_secs(1)), HeadMode::Off, None, t);
-        assert!(o.shared.active.load(Ordering::Relaxed), "the reader subscribes");
+        assert!(
+            o.shared.active.load(Ordering::Relaxed),
+            "the reader subscribes"
+        );
         assert!(o.tick(&pose, &JOINTS, 0.0, t).is_some());
         let later = t + Duration::from_millis(1100);
         assert_eq!(o.tick(&pose, &JOINTS, 0.0, later), None, "the hold ran out");
-        assert!(!o.shared.active.load(Ordering::Relaxed), "and the reader lets go");
+        assert!(
+            !o.shared.active.load(Ordering::Relaxed),
+            "and the reader lets go"
+        );
 
         o.ask(None, HeadMode::Track, None, later);
         o.ask(Some(Duration::ZERO), HeadMode::Track, None, later);
@@ -1168,7 +1172,12 @@ mod tests {
         let mut pose = then;
         for i in 0..=10u32 {
             pose.head[2] = 0.5 * 0.02 * f64::from(i);
-            o.tick(&pose, &JOINTS, 0.0, t0 + Duration::from_millis(20 * u64::from(i)));
+            o.tick(
+                &pose,
+                &JOINTS,
+                0.0,
+                t0 + Duration::from_millis(20 * u64::from(i)),
+            );
         }
         // A look of the frame at t0, arriving 200 ms later: 140 ms of inference, 60 of pipeline.
         let arrives = t0 + Duration::from_millis(200);
@@ -1212,7 +1221,10 @@ mod tests {
         let t1 = t + Duration::from_millis(125);
         push(
             &o,
-            vec![seen_at(&pose, [0.18, -0.04]), seen_at(&pose, [0.302, 0.049])],
+            vec![
+                seen_at(&pose, [0.18, -0.04]),
+                seen_at(&pose, [0.302, 0.049]),
+            ],
             t1,
         );
         let drive = o.tick(&pose, &JOINTS, 0.0, t1).unwrap();
@@ -1242,7 +1254,12 @@ mod tests {
         for look in 1..=3 {
             t += Duration::from_millis(125);
             push(&o, vec![seen_at(&pose, [0.45, 0.15])], t);
-            let target = o.tick(&pose, &JOINTS, 0.0, t).unwrap().state.target_m.unwrap();
+            let target = o
+                .tick(&pose, &JOINTS, 0.0, t)
+                .unwrap()
+                .state
+                .target_m
+                .unwrap();
             if look < 3 {
                 assert!(close(target, [0.20, 0.0], 1e-3), "look {look}: {target:?}");
             } else {
@@ -1277,13 +1294,23 @@ mod tests {
         let drive = o.tick(&moved, &JOINTS, 0.0, later).unwrap();
         let target = drive.state.target_m.expect("still remembered");
         assert!(close(target, [0.12, 0.02], 1e-6), "{target:?}");
+        // In the odometry's frame it has not moved at all, and that is what a walk is aimed at.
+        assert_eq!(drive.state.odom_m, first.state.odom_m);
+        assert_eq!(drive.world, drive.state.odom_m);
+        assert!(close(drive.state.odom_m.unwrap(), [0.20, 0.02], 1e-6));
         assert!(!drive.state.seen && drive.state.in_range);
         assert!(drive.state.age_ms.unwrap() >= p.memory_ms);
-        assert!(drive.state.sigma_m.unwrap() > sure, "less sure after walking");
+        assert!(
+            drive.state.sigma_m.unwrap() > sure,
+            "less sure after walking"
+        );
 
         let gone = t0 + Duration::from_millis(p.close_memory_ms + 100);
         o.ask(None, HeadMode::Off, None, gone);
-        assert_eq!(o.tick(&moved, &JOINTS, 0.0, gone).unwrap().state.target_m, None);
+        assert_eq!(
+            o.tick(&moved, &JOINTS, 0.0, gone).unwrap().state.target_m,
+            None
+        );
 
         // Far away, the ordinary memory.
         let mut o = object();
@@ -1291,7 +1318,10 @@ mod tests {
         push(&o, vec![seen_at(&far, [0.60, 0.0])], t0);
         o.tick(&far, &JOINTS, 0.0, t0);
         o.ask(None, HeadMode::Off, None, later);
-        assert_eq!(o.tick(&far, &JOINTS, 0.0, later).unwrap().state.target_m, None);
+        assert_eq!(
+            o.tick(&far, &JOINTS, 0.0, later).unwrap().state.target_m,
+            None
+        );
     }
 
     /// The robot turning does not move the object, only where it is from the robot.
@@ -1309,8 +1339,16 @@ mod tests {
             ..pose
         };
         let t1 = t + Duration::from_millis(20);
-        let target = o.tick(&turned, &JOINTS, 0.0, t1).unwrap().state.target_m.unwrap();
-        assert!(close(target, [0.0, -0.20], 1e-6), "now on the right: {target:?}");
+        let target = o
+            .tick(&turned, &JOINTS, 0.0, t1)
+            .unwrap()
+            .state
+            .target_m
+            .unwrap();
+        assert!(
+            close(target, [0.0, -0.20], 1e-6),
+            "now on the right: {target:?}"
+        );
     }
 
     /// **Far is vaguer than near, and along the line of sight more than across it** — which is
@@ -1386,8 +1424,15 @@ mod tests {
                 ray: real_ray,
                 ..seen_at(&pose, truth)
             };
-            let raw = measure(&fk, &seen, [1280, 720], &pose, 0.0, &ObjectParams::default())
-                .unwrap();
+            let raw = measure(
+                &fk,
+                &seen,
+                [1280, 720],
+                &pose,
+                0.0,
+                &ObjectParams::default(),
+            )
+            .unwrap();
             if yaw > 0.0 {
                 assert!(raw.at[1] < truth[1] - 0.005, "reads right: {:?}", raw.at);
             }
@@ -1399,7 +1444,9 @@ mod tests {
                 camera_pitch_deg: pitch,
                 ..Default::default()
             };
-            let at = measure(&fk, &seen, [1280, 720], &pose, 0.0, &fixed).unwrap().at;
+            let at = measure(&fk, &seen, [1280, 720], &pose, 0.0, &fixed)
+                .unwrap()
+                .at;
             assert!(close(at, truth, 1e-6), "{yaw},{pitch}: {at:?}");
         }
     }
@@ -1423,7 +1470,10 @@ mod tests {
         let error = state.error_m.expect("an error against the truth");
         assert!(error[1] < -0.005, "reads right of the truth: {error:?}");
         let [yaw, pitch] = state.suggest_deg.expect("a correction");
-        assert!((yaw - 5.0).abs() < 0.01 && (pitch + 2.0).abs() < 0.01, "{yaw},{pitch}");
+        assert!(
+            (yaw - 5.0).abs() < 0.01 && (pitch + 2.0).abs() < 0.01,
+            "{yaw},{pitch}"
+        );
     }
 
     /// The head modes: `down` looks at the floor under the beak whatever is seen, `track` at the
@@ -1444,13 +1494,21 @@ mod tests {
         assert!((head[1] - pitch_at(0.10)).abs() < 1e-3 && head[2].abs() < 1e-2);
 
         o.ask(None, HeadMode::Track, None, t);
-        let head = o.tick(&level, &JOINTS, 0.0, t).unwrap().head.expect("searching");
+        let head = o
+            .tick(&level, &JOINTS, 0.0, t)
+            .unwrap()
+            .head
+            .expect("searching");
         assert!((head[1] - pitch_at(0.35)).abs() < 1e-3);
 
         let pose = looking_at(0.25);
         let t = t + Duration::from_millis(20);
         push(&o, vec![seen_at(&pose, [0.25, -0.10])], t);
-        let head = o.tick(&pose, &JOINTS, 0.0, t).unwrap().head.expect("tracking");
+        let head = o
+            .tick(&pose, &JOINTS, 0.0, t)
+            .unwrap()
+            .head
+            .expect("tracking");
         assert!(head[2] < -0.2, "head yaw to the right: {head:?}");
         assert!(head[1] > 0.5, "and down: {head:?}");
     }

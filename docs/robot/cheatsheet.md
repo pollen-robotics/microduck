@@ -436,6 +436,18 @@ sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 
 robotctl robot do object-grasp --command 0.11,-0.02,0
 ```
 
+Where the object is, in those same two numbers, as the robot sees it:
+
+```
+robotctl robot object --watch --head track
+```
+
+It prints `x y`, how sure it is, whether that is inside the grasp's range, and the same place
+from the toes. It only looks and prints: nothing walks and no grasp starts. It needs the `object`
+detector (`sudo robotctl detector update object`). Checking it against a ruler, and correcting a
+camera that points a few degrees off, is
+[object-position.md](../design/object-position.md) §6.
+
 Without `--command` the skill runs on what `policy add --command` stored, as a pad button always
 does. `ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a
 robot on this release or later; an older one refuses the request naming `command`.

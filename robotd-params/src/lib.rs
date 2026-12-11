@@ -1809,8 +1809,8 @@ pub struct ObjectParams {
     pub search_hz: f64,
     /// Looks per second while an object is in sight.
     pub track_hz: f64,
-    /// How tall the object is taken to be, metres. The box centre is projected onto the plane at
-    /// half this height, where the middle of a low object is.
+    /// How tall the object is taken to be, metres. The box's bottom edge is projected onto the
+    /// floor, its top edge onto the plane at this height, its sides at half of it.
     pub height_m: f64,
     /// The real camera looks this far to the LEFT of where the head model puts it, degrees.
     /// Zero until measured on the robot (`robotctl robot object --truth`).

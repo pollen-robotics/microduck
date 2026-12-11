@@ -128,7 +128,12 @@ fn look(
     rng: &mut Rng,
 ) -> Option<proto::SeenObject> {
     let limit = 0.98 * k.invertible_radius();
-    let mut edges = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut edges = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let mut inside = 0;
     for point in shape.surface(at) {
         // The real camera: the model's, turned by the mount error.
@@ -149,14 +154,20 @@ fn look(
         if (0.0..FRAME[0]).contains(&u) && (0.0..FRAME[1]).contains(&v) {
             inside += 1;
         }
-        edges = [edges[0].min(u), edges[1].min(v), edges[2].max(u), edges[3].max(v)];
+        edges = [
+            edges[0].min(u),
+            edges[1].min(v),
+            edges[2].max(u),
+            edges[3].max(v),
+        ];
     }
     if inside == 0 {
         return None;
     }
     let (w, h) = (edges[2] - edges[0], edges[3] - edges[1]);
     let mut out = |edge: f64, size: f64, outward: f64| {
-        edge + outward * spoil.loose * size * (rng.unit() + 1.0) / 2.0 + spoil.jitter_px * rng.unit()
+        edge + outward * spoil.loose * size * (rng.unit() + 1.0) / 2.0
+            + spoil.jitter_px * rng.unit()
     };
     let x0 = out(edges[0], w, -1.0).clamp(0.0, FRAME[0]);
     let y0 = out(edges[1], h, -1.0).clamp(0.0, FRAME[1]);
@@ -170,8 +181,13 @@ fn look(
         ray: ray_of(k, centre),
         foot_ray: ray_of(k, [centre[0], y1]),
         edge_rays: Some(
-            [[x0, centre[1]], [centre[0], y0], [x1, centre[1]], [centre[0], y1]]
-                .map(|at| ray_of(k, at)),
+            [
+                [x0, centre[1]],
+                [centre[0], y0],
+                [x1, centre[1]],
+                [centre[0], y1],
+            ]
+            .map(|at| ray_of(k, at)),
         ),
         clipped: y1 >= FRAME[1] - 2.0,
     })
@@ -223,7 +239,11 @@ impl Cell {
     }
 
     fn mean(&self) -> f64 {
-        if self.n == 0 { f64::NAN } else { self.sum / f64::from(self.n) }
+        if self.n == 0 {
+            f64::NAN
+        } else {
+            self.sum / f64::from(self.n)
+        }
     }
 
     fn cm(&self) -> String {
@@ -513,7 +533,11 @@ fn object_error_map() {
     // A perfect box is the object to half a centimetre when it is compact, and to a centimetre
     // and a half when it is a pen at an angle — whose ends the box's corners only bracket.
     let compact_perfect = row(Gaze::Track, compact, none, Point::Edges, false, false);
-    assert!(compact_perfect[0].worst < 0.008, "{}", compact_perfect[0].worst);
+    assert!(
+        compact_perfect[0].worst < 0.008,
+        "{}",
+        compact_perfect[0].worst
+    );
     assert!(perfect[0].worst < 0.015, "{}", perfect[0].worst);
     // The edges beat the centre, and the bottom of the box is not the object at all.
     assert!(centre[0].mean() > 1.2 * perfect[0].mean());
@@ -566,7 +590,14 @@ fn the_filter_beats_one_look_on_box_noise() {
                 let Some(seen) = look(&k, Shape::Cap, at, &pose, spoil, &mut rng) else {
                     continue;
                 };
-                if let Some(m) = measure(&fk, &seen, [1280, 720], &pose, 0.0, &ObjectParams::default()) {
+                if let Some(m) = measure(
+                    &fk,
+                    &seen,
+                    [1280, 720],
+                    &pose,
+                    0.0,
+                    &ObjectParams::default(),
+                ) {
                     single += (m.at[0] - at[0]).hypot(m.at[1] - at[1]);
                     n += 1;
                 }
@@ -579,7 +610,9 @@ fn the_filter_beats_one_look_on_box_noise() {
                     at: t,
                     seq,
                 })));
-                last = o.tick(&pose, &[0.0; 15], 0.0, t).and_then(|d| d.state.target_m);
+                last = o
+                    .tick(&pose, &[0.0; 15], 0.0, t)
+                    .and_then(|d| d.state.target_m);
                 t += Duration::from_millis(125);
             }
             let target = last.expect("a cap in the grasp range is seen");
@@ -587,7 +620,11 @@ fn the_filter_beats_one_look_on_box_noise() {
         }
     }
     let (single, filtered) = (single / f64::from(n), filtered / 42.0);
-    println!("cap in the grasp range: one look {:.2} mm, eight looks filtered {:.2} mm", single * 1e3, filtered * 1e3);
+    println!(
+        "cap in the grasp range: one look {:.2} mm, eight looks filtered {:.2} mm",
+        single * 1e3,
+        filtered * 1e3
+    );
     assert!(filtered < single, "{filtered} vs {single}");
     assert!(filtered < 0.004, "{filtered}");
 }

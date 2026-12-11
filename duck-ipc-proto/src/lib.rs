@@ -3511,6 +3511,12 @@ pub struct ObjectState {
     /// Absent when it is out of the picture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub px: Option<[f64; 2]>,
+    /// The same estimate in the contact odometry's world frame, `[x, y]` metres — the frame of
+    /// [`RobotState::odom`] and of a footstep goal given with `odom` — so that a walk can be
+    /// aimed at it. It does not move as the robot does; `sigma_m` and `age_ms` are its
+    /// uncertainty and age too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub odom_m: Option<[f64; 2]>,
     /// Something to measure from: `[x of the front of the toes, y of the midline between the
     /// feet]` in the grasp frame, metres, from the leg joints as they are now. The trunk origin
     /// is inside the robot; the toes are where a tape measure can start.

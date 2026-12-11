@@ -671,6 +671,52 @@ mode = "walk"
 # floor_offset_m = 0.0
 # socket = "/run/mediad/media.sock"
 
+[object]
+# Where the small object on the floor is, in the frame the grasp is asked in: x ahead of the trunk
+# origin, y to its left, metres. **Nothing here switches it on**: it runs while somebody asks
+# (`robotctl robot object`, the console) and stops a few seconds after. While it runs, mediad runs
+# the `object` detector for it — `sudo robotctl detector update object` fetches that once.
+# **Everything here applies live.** docs/design/object-position.md says what each number is for,
+# and how to measure the two that matter on a robot.
+
+# Where the real camera points, against the head model: degrees to the LEFT, and degrees further
+# DOWN. Zero until measured: `robotctl robot object --watch --head down --truth-from-toes X,Y`
+# prints the two values to write here. One degree is 3 mm on the floor at grasp distance.
+# camera_yaw_deg = 0.0
+# camera_pitch_deg = 0.0
+
+# How tall the object is taken to be, metres.
+# height_m = 0.02
+
+# Looks per second, with nothing in sight and with an object in sight.
+# search_hz = 2.0
+# track_hz = 8.0
+
+# How old a frame already is when the detector starts on it, milliseconds. Matters only while the
+# head or the robot moves.
+# latency_ms = 60
+
+# What is not known about where the camera points, degrees, one standard deviation. It sets the
+# uncertainty printed, not the position.
+# angle_sigma_deg = 2.0
+
+# How far a box may be from the tracked object and still be it, metres (on top of both
+# uncertainties); how long an object out of sight is remembered, milliseconds — longer when it is
+# within close_m, where it goes under the beak and cannot be seen at all.
+# gate_m = 0.08
+# memory_ms = 2000
+# close_memory_ms = 30000
+# close_m = 0.30
+# max_range_m = 1.0
+
+# Where `--head down` and `--head track` (with nothing in sight) look, metres ahead on the floor.
+# down_m = 0.10
+# search_m = 0.35
+
+# Raises the floor under the trunk, metres.
+# floor_offset_m = 0.0
+# socket = "/run/mediad/media.sock"
+
 [duck_detector]
 # Finding other Microducks in the head camera, all the time, for the console's overlay. Read by
 # `mediad`, not `robotd` — the frames are on `mediad`'s pipeline and perception belongs next to the

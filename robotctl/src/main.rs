@@ -1275,11 +1275,9 @@ fn run_object(
         else {
             continue;
         };
-        if let (Some(ObjectTruth::Toes(from)), None, Some(toes)) = (
-            truth,
-            truth_m,
-            state.object.as_ref().and_then(|o| o.toes_m),
-        ) {
+        if let (Some(ObjectTruth::Toes(from)), None, Some(toes)) =
+            (truth, truth_m, state.object.as_ref().and_then(|o| o.toes_m))
+        {
             truth_m = Some([toes[0] + from[0], toes[1] + from[1]]);
             ask(&mut client, truth_m, OBJECT_HOLD)?;
         }
