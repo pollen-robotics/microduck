@@ -1,4 +1,4 @@
-//! The seven functions of Rockchip's NPU runtime this needs, and nothing else.
+//! The functions of Rockchip's NPU runtime this needs, and nothing else.
 //!
 //! **`dlopen`, not link.** `librknnrt.so` is a vendor blob: it is not in any Debian suite, not on a
 //! laptop, and not needed to *build* — a daemon that linked it could not be cross-compiled in CI at
@@ -11,9 +11,14 @@
 //! * `rknn_query` answers with fixed-size structs whose layout is the ABI. They are reproduced
 //!   below field for field; a mismatch is silent nonsense rather than an error, which is why the
 //!   sizes are asserted at startup rather than trusted.
+//! * Any model: every output is read, and described by [`Model::outputs`]. What the numbers mean
+//!   (a YOLO head, stock or split) is the decoder's business ([`crate::Head`]).
 //! * A quantised model's tensors are **int8 with a scale and a zero point**, and
 //!   `rknn_outputs_get` will dequantise for you if asked (`want_float`). Asked, here: the alternative
 //!   is carrying the scale into the decoder and getting it wrong once.
+//! * A frame already in a dmabuf (the RGA's output) is handed over by its fd:
+//!   `rknn_create_mem_from_fd` wraps it and `rknn_set_io_mem` makes it the input, so the NPU reads
+//!   the RGA's pixels with no CPU copy. [`Model::infer_fd`].
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
@@ -105,6 +110,18 @@ struct RknnOutput {
     size: c_uint,
 }
 
+/// `rknn_tensor_mem`: what `rknn_create_mem_from_fd` hands back.
+#[repr(C)]
+struct RknnTensorMem {
+    virt_addr: *mut c_void,
+    phys_addr: u64,
+    fd: i32,
+    offset: i32,
+    size: u32,
+    flags: u32,
+    priv_data: *mut c_void,
+}
+
 #[repr(C)]
 struct RknnSdkVersion {
     api_version: [c_char; 256],
@@ -120,6 +137,19 @@ type RknnRunFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
 type RknnOutputsGetFn =
     unsafe extern "C" fn(*mut c_void, c_uint, *mut RknnOutput, *const c_void) -> c_int;
 type RknnOutputsReleaseFn = unsafe extern "C" fn(*mut c_void, c_uint, *mut RknnOutput) -> c_int;
+type RknnCreateMemFromFdFn =
+    unsafe extern "C" fn(*mut c_void, i32, *mut c_void, u32, i32) -> *mut RknnTensorMem;
+type RknnDestroyMemFn = unsafe extern "C" fn(*mut c_void, *mut RknnTensorMem) -> c_int;
+type RknnSetIoMemFn =
+    unsafe extern "C" fn(*mut c_void, *mut RknnTensorMem, *mut RknnTensorAttr) -> c_int;
+
+/// One output tensor: its name in the model and its dimensions (NCHW, as the runtime reports
+/// them for float output). Its floats are `dims.iter().product()` long.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub name: String,
+    pub dims: Vec<usize>,
+}
 
 /// A loaded `librknnrt.so`, and the model running on it.
 pub struct Model {
@@ -132,11 +162,17 @@ pub struct Model {
     run: RknnRunFn,
     outputs_get: RknnOutputsGetFn,
     outputs_release: RknnOutputsReleaseFn,
+    create_mem_from_fd: RknnCreateMemFromFdFn,
+    destroy_mem: RknnDestroyMemFn,
+    set_io_mem: RknnSetIoMemFn,
+    /// The input tensor as the model declares it, with the type and layout [`Model::infer_fd`]
+    /// hands it: uint8 NHWC, normalised by the runtime.
+    input_attr: Box<RknnTensorAttr>,
     /// What the model wants fed to it: `[height, width, channels]`, from the model itself rather
     /// than from a constant that can disagree with it.
     pub input: (usize, usize, usize),
-    /// How many floats come back, so the caller can size its own buffer once.
-    pub output_len: usize,
+    /// Every output, in order: what [`Model::infer`] concatenates into its buffer.
+    pub outputs: Vec<Output>,
     pub api_version: String,
     pub driver_version: String,
 }
@@ -226,6 +262,15 @@ impl Model {
             let outputs_release = *library
                 .get::<RknnOutputsReleaseFn>(b"rknn_outputs_release\0")
                 .context("rknn_outputs_release")?;
+            let create_mem_from_fd = *library
+                .get::<RknnCreateMemFromFdFn>(b"rknn_create_mem_from_fd\0")
+                .context("rknn_create_mem_from_fd")?;
+            let destroy_mem = *library
+                .get::<RknnDestroyMemFn>(b"rknn_destroy_mem\0")
+                .context("rknn_destroy_mem")?;
+            let set_io_mem = *library
+                .get::<RknnSetIoMemFn>(b"rknn_set_io_mem\0")
+                .context("rknn_set_io_mem")?;
 
             let mut context: *mut c_void = std::ptr::null_mut();
             let code = init(
@@ -268,11 +313,10 @@ impl Model {
                 destroy(context);
                 bail!("rknn_query(IN_OUT_NUM) failed ({code})");
             }
-            if counts.n_input != 1 || counts.n_output != 1 {
+            if counts.n_input != 1 || counts.n_output == 0 {
                 destroy(context);
                 bail!(
-                    "expected one input and one output, got {} and {} — this decoder only knows \
-                     the single-tensor YOLO head",
+                    "expected one input and some outputs, got {} and {}",
                     counts.n_input,
                     counts.n_output
                 );
@@ -293,8 +337,18 @@ impl Model {
                 Ok(attr)
             };
 
-            let input = attr(RKNN_QUERY_INPUT_ATTR, 0)?;
-            let output = attr(RKNN_QUERY_OUTPUT_ATTR, 0)?;
+            let mut input = attr(RKNN_QUERY_INPUT_ATTR, 0)?;
+            let outputs = (0..counts.n_output)
+                .map(|index| {
+                    attr(RKNN_QUERY_OUTPUT_ATTR, index).map(|o| Output {
+                        name: c_str(&o.name),
+                        dims: o.dims[..o.n_dims as usize]
+                            .iter()
+                            .map(|&d| d as usize)
+                            .collect(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
 
             // NHWC as the model declares it, which is also what the RGA and a JPEG decoder produce
             // — the one layout that needs no transpose on the way in.
@@ -312,7 +366,16 @@ impl Model {
                 }
             };
 
+            // What `rknn_inputs_set` is told per call, said once for `rknn_set_io_mem`.
+            input.type_ = RKNN_TENSOR_UINT8;
+            input.fmt = RKNN_TENSOR_NHWC;
+            input.pass_through = 0;
+
             Ok(Self {
+                create_mem_from_fd,
+                destroy_mem,
+                set_io_mem,
+                input_attr: Box::new(input),
                 context,
                 destroy,
                 inputs_set,
@@ -320,7 +383,7 @@ impl Model {
                 outputs_get,
                 outputs_release,
                 input: shape,
-                output_len: output.n_elems as usize,
+                outputs,
                 api_version: c_str(&version.api_version),
                 driver_version: c_str(&version.drv_version),
                 _library: library,
@@ -328,7 +391,7 @@ impl Model {
         }
     }
 
-    /// One frame in, the raw head out as floats.
+    /// One frame in, every output out as floats, one after the other.
     ///
     /// `frame` is `height × width × channels` of uint8 in the model's own layout — exactly what
     /// [`Model::input`] describes. The runtime does the normalisation the conversion baked in
@@ -348,36 +411,97 @@ impl Model {
             type_: RKNN_TENSOR_UINT8,
             fmt: RKNN_TENSOR_NHWC,
         };
-        let mut output = RknnOutput {
-            // **Dequantised by the runtime.** A quantised model's output is int8 with a scale and
-            // a zero point; asking for floats here keeps that arithmetic in one place — the vendor's
-            // — instead of in a decoder that would get it wrong once and be believed.
-            want_float: 1,
-            is_prealloc: 0,
-            index: 0,
-            buf: std::ptr::null_mut(),
-            size: 0,
-        };
+        // SAFETY: the context is live and the input buffer outlives the call.
+        let code = unsafe { (self.inputs_set)(self.context, 1, &mut input) };
+        if code != 0 {
+            bail!("rknn_inputs_set failed ({code})");
+        }
+        self.run_and_read(out)
+    }
 
-        // SAFETY: the context is live, the input buffer outlives the call, and the output buffer is
-        // the runtime's own until `outputs_release`.
+    /// The same, from a frame in a dmabuf: `size` bytes at `offset` in `fd`, packed NHWC uint8.
+    ///
+    /// The NPU reads the buffer itself, so nothing is copied — the reason to hand it the RGA's
+    /// output rather than a mapped one. `virt` is the buffer's CPU mapping: the runtime refuses a
+    /// null one (`rknn_set_io_mem` fails with -4, measured).
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be a live dmabuf and `virt` its mapping, both valid and unmodified until this
+    /// returns.
+    pub unsafe fn infer_fd(
+        &mut self,
+        fd: i32,
+        offset: usize,
+        size: usize,
+        virt: *mut c_void,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        let (height, width, channels) = self.input;
+        let wanted = height * width * channels;
+        if size < wanted {
+            bail!("dmabuf holds {size} bytes, the model wants {wanted}");
+        }
+        // The runtime may want the rows padded; a packed frame would then be read skewed.
+        let stride = self.input_attr.w_stride as usize;
+        if stride != 0 && stride != width {
+            bail!("the model wants rows of {stride} pixels, the frame has {width}");
+        }
+
+        // Wrapped per frame, not cached by fd: `rgavideoconvert` allocates a fresh dmabuf for every
+        // frame, the next one usually gets the freed fd number, and a cached wrapper would have the
+        // NPU read the old buffer.
+        // SAFETY: the caller's contract above; the wrapper is destroyed before this returns.
+        let mem = unsafe {
+            (self.create_mem_from_fd)(self.context, fd, virt, wanted as u32, offset as i32)
+        };
+        if mem.is_null() {
+            bail!("rknn_create_mem_from_fd refused fd {fd}");
+        }
+        // SAFETY: `mem` is a live wrapper from this context, and the attr is the model's own.
+        let code = unsafe { (self.set_io_mem)(self.context, mem, &mut *self.input_attr) };
+        let result = if code != 0 {
+            Err(anyhow!("rknn_set_io_mem failed ({code})"))
+        } else {
+            self.run_and_read(out)
+        };
+        // SAFETY: created above from this context, destroyed once.
+        unsafe { (self.destroy_mem)(self.context, mem) };
+        result
+    }
+    /// Every output, as floats, one after the other in the model's order.
+    fn run_and_read(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        let count = self.outputs.len() as c_uint;
+        let mut outputs: Vec<RknnOutput> = (0..count)
+            .map(|index| RknnOutput {
+                // **Dequantised by the runtime.** A quantised model's output is int8 with a scale
+                // and a zero point; asking for floats here keeps that arithmetic in one place — the
+                // vendor's — instead of in a decoder that would get it wrong once and be believed.
+                want_float: 1,
+                is_prealloc: 0,
+                index,
+                buf: std::ptr::null_mut(),
+                size: 0,
+            })
+            .collect();
+        // SAFETY: the context is live and its input is set; the output buffer is the runtime's
+        // own until `outputs_release`.
         unsafe {
-            let code = (self.inputs_set)(self.context, 1, &mut input);
-            if code != 0 {
-                bail!("rknn_inputs_set failed ({code})");
-            }
             let code = (self.run)(self.context, std::ptr::null());
             if code != 0 {
                 bail!("rknn_run failed ({code})");
             }
-            let code = (self.outputs_get)(self.context, 1, &mut output, std::ptr::null());
+            let code =
+                (self.outputs_get)(self.context, count, outputs.as_mut_ptr(), std::ptr::null());
             if code != 0 {
                 bail!("rknn_outputs_get failed ({code})");
             }
-            let count = output.size as usize / std::mem::size_of::<f32>();
             out.clear();
-            out.extend_from_slice(std::slice::from_raw_parts(output.buf as *const f32, count));
-            (self.outputs_release)(self.context, 1, &mut output);
+            for output in &outputs {
+                let floats = output.size as usize / std::mem::size_of::<f32>();
+                out.extend_from_slice(std::slice::from_raw_parts(output.buf as *const f32, floats));
+            }
+            (self.outputs_release)(self.context, count, outputs.as_mut_ptr());
         }
         Ok(())
     }
@@ -444,6 +568,11 @@ mod tests {
         // `want_float` and `is_prealloc` are bytes, `index` is a u32, and the pointer that follows
         // is 8-aligned — so 8, not 16.
         assert_eq!(std::mem::offset_of!(RknnOutput, buf), 8);
+        // `rknn_tensor_mem`: virt_addr 0, phys_addr 8, fd 16, offset 20, size 24, flags 28,
+        // priv_data 32 → 40.
+        assert_eq!(std::mem::offset_of!(RknnTensorMem, fd), 16);
+        assert_eq!(std::mem::offset_of!(RknnTensorMem, priv_data), 32);
+        assert_eq!(std::mem::size_of::<RknnTensorMem>(), 40);
     }
 
     /// A missing runtime must say what to run, not "cannot open shared object file".

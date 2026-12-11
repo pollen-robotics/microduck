@@ -64,7 +64,78 @@ impl Detector {
             self.seen.load(Ordering::Relaxed),
         )
     }
+
+    /// A detector whose looks come from elsewhere — the pipeline's NPU branch, `rknninference !
+    /// yolotensordec` ([`crate::pipeline::NpuBranch`]) — and the function that publishes each one.
+    ///
+    /// Same counters and the same heartbeat line as [`spawn`]'s thread, every
+    /// [`REPORT_EVERY`] rather than every [`REPORT_LOOKS`]: at 20 Hz, 20 looks is one second.
+    pub fn fed(label: &'static str) -> (Self, Publish) {
+        let (sightings, _) = broadcast::channel(8);
+        let detector = Self {
+            sightings: sightings.clone(),
+            looks: Arc::new(AtomicU64::new(0)),
+            seen: Arc::new(AtomicU64::new(0)),
+        };
+        let (looks, seen) = (Arc::clone(&detector.looks), Arc::clone(&detector.seen));
+        let reported = std::sync::Mutex::new((Instant::now(), 0u64, 0u64));
+        let publish = move |sighting: Sighting| {
+            let looked = looks.fetch_add(1, Ordering::Relaxed) + 1;
+            let found = if sighting.found.is_empty() {
+                seen.load(Ordering::Relaxed)
+            } else {
+                seen.fetch_add(1, Ordering::Relaxed) + 1
+            };
+            let mut reported = reported.lock().unwrap();
+            if reported.0.elapsed() >= REPORT_EVERY {
+                // Since the last line, totals on the end: see the thread's heartbeat in `spawn`.
+                tracing::info!(
+                    detector = label,
+                    looks = looked - reported.1,
+                    seen = found - reported.2,
+                    took_ms = format!("{:.1}", sighting.took_ms),
+                    total_looks = looked,
+                    total_seen = found,
+                    "detector (npu branch)"
+                );
+                *reported = (Instant::now(), looked, found);
+            }
+            drop(reported);
+            // Nobody watching is the ordinary state of a robot with no console open.
+            let _ = sightings.send(Arc::new(sighting));
+        };
+        (detector, Box::new(publish))
+    }
 }
+
+/// Hands one look to a [`Detector::fed`]'s subscribers.
+pub type Publish = Box<dyn Fn(Sighting) + Send + Sync>;
+
+/// How often a [`Detector::fed`] says what it is seeing.
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// The model for the pipeline's NPU branch, if one of `models` can take the RGA's output.
+///
+/// That is a non-square `.rknn` within [`STRETCH`] of the picture's aspect: the RGA scales but
+/// cannot pad, so a square model stays on [`spawn`]'s thread. Either the letterbox is inside the
+/// graph (`pad_onnx.py` in duck_detector, exact aspect), or the RGA stretches the picture a little
+/// (320x192 for 16:9, `rk_head_onnx.py`: on landscape frames it found as many ducks as the
+/// letterbox, and a pad costs 2.6 ms of CPU per look whatever its size, measured). `upright` is the
+/// picture the boxes are reported in. Opening the model is the only way to read its input, and
+/// costs a context for a moment.
+pub fn npu_model(models: &[PathBuf], upright: (u32, u32)) -> Option<(PathBuf, (u32, u32))> {
+    let model = models
+        .iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "rknn"))?;
+    let (height, width, channels) = duck_detect::rknn::Model::open(model).ok()?.input;
+    let (width, height) = (width as u32, height as u32);
+    let ratio = (width as f64 / height as f64) / (upright.0 as f64 / upright.1 as f64);
+    let near = (1.0 - STRETCH..=1.0 + STRETCH).contains(&ratio);
+    (channels == 3 && width != height && near).then(|| (model.clone(), (width, height)))
+}
+
+/// How far the RGA may stretch the picture into an NPU model: 320x192 from 16:9 is 6.7%.
+const STRETCH: f64 = 0.1;
 
 /// How often to say out loud what the detector is seeing. 20 looks is ten seconds at 2 Hz.
 ///
@@ -176,6 +247,15 @@ pub fn spawn(
         channels == 3 && width == height,
         "this detector wants a square RGB model, got {width}×{height}×{channels}"
     );
+    // The thread reads the stock head; anything else only runs on the pipeline's NPU branch.
+    if let Backend::Npu(npu) = &backend {
+        let dims: Vec<&[usize]> = npu.outputs.iter().map(|o| o.dims.as_slice()).collect();
+        anyhow::ensure!(
+            duck_detect::Head::of(&dims) == Ok(duck_detect::Head::Stock),
+            "{} is not the stock one-tensor head, which only the npu branch decodes",
+            model.display()
+        );
+    }
 
     let (sightings, _) = broadcast::channel(8);
     let detector = Detector {

@@ -131,7 +131,139 @@ pub fn decode(raw: &[f32], letterbox: Letterbox, threshold: f32, iou_limit: f32)
             ],
         });
     }
+    suppress(found, iou_limit)
+}
 
+/// Which YOLO head a model ends in, read from its outputs' shapes. One class only, so far.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Head {
+    /// The stock export: one `[1, 5, N]` tensor, decoded by [`decode`].
+    Stock,
+    /// Rockchip's: six tensors, each stride's `(h, w)` grid. Decoded by [`decode_split`].
+    Split([(usize, usize); 3]),
+}
+
+impl Head {
+    /// From the outputs' dims, in the model's order. Anything else is an error that says what it
+    /// saw, because a model with another head decodes to nonsense rather than failing.
+    pub fn of(outputs: &[&[usize]]) -> Result<Self, String> {
+        match outputs {
+            [[1, 5, _]] => Ok(Self::Stock),
+            [[1, rows, _]] if *rows > 5 => Err(format!(
+                "a {}-class YOLO head: only one class is decoded so far",
+                rows - 4
+            )),
+            [_, _, _, _, _, _] => split_grids(outputs).map(Self::Split).ok_or_else(|| {
+                format!("six outputs {outputs:?}, but not one-class box/score pairs per stride")
+            }),
+            other => Err(format!("not a YOLO head this decodes: outputs {other:?}")),
+        }
+    }
+
+    /// The `(width, height)` the boxes are in: the model's input before any pad in its graph.
+    pub fn inner(&self, raw_len: usize) -> (usize, usize) {
+        match self {
+            Self::Stock => (square_side(raw_len), square_side(raw_len)),
+            Self::Split(grids) => (grids[0].1 * SPLIT_STRIDES[0], grids[0].0 * SPLIT_STRIDES[0]),
+        }
+    }
+
+    pub fn decode(
+        &self,
+        raw: &[f32],
+        letterbox: Letterbox,
+        threshold: f32,
+        iou_limit: f32,
+    ) -> Vec<Detection> {
+        match self {
+            Self::Stock => decode(raw, letterbox, threshold, iou_limit),
+            Self::Split(grids) => decode_split(raw, grids, letterbox, threshold, iou_limit),
+        }
+    }
+}
+
+/// A split head's grids: outputs alternate `[1, 64, h, w]` boxes and `[1, 1, h, w]` scores,
+/// stride 8 first, each grid half the last.
+fn split_grids(outputs: &[&[usize]]) -> Option<[(usize, usize); 3]> {
+    let mut grids = [(0, 0); 3];
+    for (k, pair) in outputs.chunks(2).enumerate() {
+        let ([1, 64, h, w], [1, 1, sh, sw]) = (pair[0], pair[1]) else {
+            return None;
+        };
+        if (h, w) != (sh, sw) {
+            return None;
+        }
+        grids[k] = (*h, *w);
+    }
+    let halves =
+        |a: (usize, usize), b: (usize, usize)| a.0.div_ceil(2) == b.0 && a.1.div_ceil(2) == b.1;
+    (halves(grids[0], grids[1]) && halves(grids[1], grids[2])).then_some(grids)
+}
+
+/// The strides of YOLO11's three scales, in the order the split head emits them.
+pub const SPLIT_STRIDES: [usize; 3] = [8, 16, 32];
+/// Bins per box side in the DFL: each side is a softmax over 0..16 grid cells.
+const DFL_BINS: usize = 16;
+
+/// Rockchip's YOLO11 head (`rk_head_onnx.py` in duck_detector), decoded on the CPU.
+///
+/// **Why a second head.** The stock head ends in the DFL softmax over all 2100 candidates, and the
+/// RK3566 runtime runs that softmax on the CPU, every look: measured, 6.4 of the 14 ms of CPU a
+/// look cost. This head stops before it: per stride, `[1, 64, h, w]` box logits then `[1, 1, h, w]`
+/// scores after the sigmoid, back to back in `raw` (NCHW, the runtime's float output). The scores
+/// are thresholded first, and the softmax runs only on the few cells that pass.
+///
+/// `grids` is each stride's `(h, w)`. Boxes come out in the model's input pixels (the grid times
+/// the stride), then through `letterbox` as [`decode`]'s do.
+pub fn decode_split(
+    raw: &[f32],
+    grids: &[(usize, usize); 3],
+    letterbox: Letterbox,
+    threshold: f32,
+    iou_limit: f32,
+) -> Vec<Detection> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for (&(h, w), stride) in grids.iter().zip(SPLIT_STRIDES) {
+        let cells = h * w;
+        let boxes = &raw[start..start + 4 * DFL_BINS * cells];
+        let scores = &raw[start + 4 * DFL_BINS * cells..start + (4 * DFL_BINS + 1) * cells];
+        start += (4 * DFL_BINS + 1) * cells;
+        for (cell, &score) in scores.iter().enumerate() {
+            if score < threshold {
+                continue;
+            }
+            // Left, top, right, bottom: how far each side is from the cell's centre, in cells.
+            let side = |s: usize| {
+                let logit = |b: usize| boxes[(s * DFL_BINS + b) * cells + cell];
+                let top = (0..DFL_BINS).map(logit).fold(f32::MIN, f32::max);
+                let (mut sum, mut weighted) = (0.0, 0.0);
+                for b in 0..DFL_BINS {
+                    let p = (logit(b) - top).exp();
+                    sum += p;
+                    weighted += p * b as f32;
+                }
+                weighted / sum
+            };
+            let (cx, cy) = ((cell % w) as f32 + 0.5, (cell / w) as f32 + 0.5);
+            let s = stride as f32;
+            let unpad = |value: f32, pad: f32| (value - pad) / letterbox.scale;
+            found.push(Detection {
+                score,
+                box_: [
+                    unpad((cx - side(0)) * s, letterbox.pad_x),
+                    unpad((cy - side(1)) * s, letterbox.pad_y),
+                    unpad((cx + side(2)) * s, letterbox.pad_x),
+                    unpad((cy + side(3)) * s, letterbox.pad_y),
+                ],
+            });
+        }
+    }
+    suppress(found, iou_limit)
+}
+
+/// Best first, and a box overlapping a better one by more than `iou_limit` is the same duck.
+fn suppress(mut found: Vec<Detection>, iou_limit: f32) -> Vec<Detection> {
     found.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut kept: Vec<Detection> = Vec::new();
     for detection in found {
@@ -166,7 +298,14 @@ fn box_unit(raw: &[f32], candidates: usize) -> f32 {
     if widest > 4.0 {
         return 1.0;
     }
-    ((candidates as f32) * 1024.0 / 21.0).sqrt().round()
+    square_side(raw.len()) as f32
+}
+
+/// The side of the square the model's boxes are in, from the length of its raw output — the same
+/// arithmetic as [`box_unit`]. For a model with its letterbox inside it (a 320x180 input padded to
+/// 320), this is the 320 its boxes still live in.
+pub fn square_side(raw_len: usize) -> usize {
+    (((raw_len / STRIDE) as f32) * 1024.0 / 21.0).sqrt().round() as usize
 }
 
 fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
@@ -183,6 +322,13 @@ fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_candidate_count_gives_the_square() {
+        // 2100 candidates of 5 rows: the 320 model, padded from 320x180 or not.
+        assert_eq!(square_side(2100 * 5), 320);
+        assert_eq!(square_side(8400 * 5), 640);
+    }
 
     /// A tall frame fits inside the square with grey left and right, and nothing stretches.
     ///
@@ -329,6 +475,71 @@ mod tests {
         assert_eq!(from_fractions.len(), 1);
         for (a, b) in from_pixels[0].box_.iter().zip(from_fractions[0].box_) {
             assert!((a - b).abs() < 1e-3, "{a} against {b}");
+        }
+    }
+
+    /// The head is recognised from the shapes, and a multi-class one is refused by name.
+    #[test]
+    fn the_head_is_read_from_the_output_shapes() {
+        assert_eq!(Head::of(&[&[1, 5, 2100]]), Ok(Head::Stock));
+        let split: [&[usize]; 6] = [
+            &[1, 64, 24, 40],
+            &[1, 1, 24, 40],
+            &[1, 64, 12, 20],
+            &[1, 1, 12, 20],
+            &[1, 64, 6, 10],
+            &[1, 1, 6, 10],
+        ];
+        let head = Head::of(&split).unwrap();
+        assert_eq!(head, Head::Split([(24, 40), (12, 20), (6, 10)]));
+        assert_eq!(head.inner(0), (320, 192));
+        assert!(
+            Head::of(&[&[1, 84, 2100]])
+                .unwrap_err()
+                .contains("80-class")
+        );
+        let mut two_class = split;
+        two_class[1] = &[1, 2, 24, 40];
+        assert!(Head::of(&two_class).is_err());
+    }
+
+    /// The split head: planar NCHW logits, the right stride per scale, sides measured from the
+    /// cell's centre, and the box taken out of the pad.
+    #[test]
+    fn the_split_head_decodes_one_cell_of_the_middle_scale() {
+        // Grids of 2x4, 1x2, 1x1 cells: not square, so rows and columns cannot swap unnoticed.
+        let grids = [(2, 4), (1, 2), (1, 1)];
+        let len: usize = grids.iter().map(|(h, w)| 65 * h * w).sum();
+        let mut raw = vec![0.0f32; len];
+        // Stride 16, cell (row 0, column 1): centre (1.5, 0.5) cells = (24, 8) px.
+        let start = 65 * 2 * 4;
+        let cells = 2;
+        let cell = 1;
+        // A peaked softmax on bins 1, 0, 2, 1: left 1, top 0, right 2, bottom 1 cells.
+        for (side, bin) in [1, 0, 2, 1].into_iter().enumerate() {
+            raw[start + (side * 16 + bin) * cells + cell] = 30.0;
+        }
+        raw[start + 64 * cells + cell] = 0.8;
+        let fit = Letterbox {
+            scale: 1.0,
+            pad_x: 0.0,
+            pad_y: 2.0,
+        };
+        let found = decode_split(&raw, &grids, fit, 0.5, 0.5);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].score, 0.8);
+        let expected = [
+            (1.5 - 1.0) * 16.0,
+            0.5 * 16.0 - 2.0,
+            (1.5 + 2.0) * 16.0,
+            1.5 * 16.0 - 2.0,
+        ];
+        for (a, b) in found[0].box_.iter().zip(expected) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "{:?} against {expected:?}",
+                found[0].box_
+            );
         }
     }
 }

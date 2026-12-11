@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use duck_detect::{decode, letterbox_rgb, rknn::Model};
+use duck_detect::{Head, letterbox_rgb, rknn::Model};
 
 #[derive(Parser)]
 #[command(about = "Run the duck detector on this board and report what it costs")]
@@ -155,13 +155,15 @@ fn main() -> Result<()> {
         width,
         height,
         channels,
-        model.output_len,
+        model.outputs.len(),
         paths.len(),
         args.passes
     );
     if channels != 3 || width != height {
         bail!("this bench only knows a square RGB model, got {width}×{height}×{channels}");
     }
+    let dims: Vec<&[usize]> = model.outputs.iter().map(|o| o.dims.as_slice()).collect();
+    let head = Head::of(&dims).map_err(anyhow::Error::msg)?;
 
     // Decoded once, up front: JPEG decoding is not what is being measured, and doing it inside the
     // timed loop would hide the inference behind it.
@@ -186,7 +188,7 @@ fn main() -> Result<()> {
             &mut square,
         );
         model.infer(&square, &mut raw)?;
-        let _ = decode(&raw, fit, args.threshold, 0.5);
+        let _ = head.decode(&raw, fit, args.threshold, 0.5);
     }
 
     let mut latencies: Vec<Duration> = Vec::with_capacity(frames.len() * args.passes);
@@ -222,7 +224,7 @@ fn main() -> Result<()> {
             );
             let started = Instant::now();
             model.infer(&square, &mut raw)?;
-            let found = decode(&raw, fit, args.threshold, 0.5);
+            let found = head.decode(&raw, fit, args.threshold, 0.5);
             latencies.push(started.elapsed());
 
             if pass == 0 {
