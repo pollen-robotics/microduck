@@ -317,6 +317,9 @@ fn permits(call: &proto::Call) -> bool {
         // Where the object on the floor is: a measurement somebody reads off a terminal or the
         // console's picture, and there is neither on this link.
         RobotObject(_) => false,
+        // Fetching walks the robot to something and bites it. It is started by somebody watching
+        // it — a terminal, the console — and the app has no screen for it yet.
+        RobotFetch(_) => false,
         // The chorale stays refused: it starts the robot listening for other ducks, and the
         // animation that follows was asked for by none of the people in the room.
         RobotChorale(_) => false,

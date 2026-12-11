@@ -790,7 +790,17 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// estimate — [`ObjectState`] — while it runs, and is absent otherwise, so an older client reads
 /// the frame it always did. An older `robotd` answers METHOD_NOT_FOUND. Underneath it is one more
 /// `media.detect` subscription, for the `object` detector, so it needs nothing new of `mediad`.
-pub const API_VERSION: u32 = 79;
+///
+/// # v80 — fetch: find the object, walk to it, pick it up
+///
+/// [`method::ROBOT_FETCH`] starts (or, with `stop`, ends) the behaviour that strings the three
+/// together: the object estimate (v79), a walk on footsteps (v78) and the grasp skill aimed by
+/// `robot.do`'s `command` (v77). [`RobotState::fetch`] ([`FetchState`]) is what it is doing — the
+/// phase, the try, why the last one failed, the footstep goal and the position the grasp was
+/// given — while it runs and for a few seconds after. An older `robotd` answers
+/// METHOD_NOT_FOUND; an older client never sees the block. [`ObjectState::in_range`] now follows
+/// the range the fetch's grasp skill declares, when it declares one.
+pub const API_VERSION: u32 = 80;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1173,6 +1183,13 @@ pub mod method {
     /// subscribes to the `object` detector while somebody keeps asking and lets go when nobody
     /// does. The estimate is [`ROBOT_STATE`]'s `object` block. See [`ObjectAskParams`]. (v79)
     pub const ROBOT_OBJECT: &str = "robot.object";
+    /// Fetch: find the small object on the floor, walk to it on footsteps, place the feet, pick
+    /// it up with the grasp skill and check the beak holds it — or, with `stop`, end that now.
+    /// Refused at the door, with the reason, when something it needs is missing: the policy not
+    /// driving, no footstep networks, no grasp skill or one that declares no command range, no
+    /// `object` detector model. What it is doing is [`ROBOT_STATE`]'s `fetch` block. See
+    /// [`FetchParams`]. (v80)
+    pub const ROBOT_FETCH: &str = "robot.fetch";
     /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
     /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
     /// The answer comes when a tag has been written and read back, or when none was touched in
@@ -1692,6 +1709,9 @@ pub enum Call {
     /// Keep estimating where the object on the floor is. Discrete; the answer is
     /// [`IntentResult`], and the estimate is in [`RobotState::object`].
     RobotObject(ObjectAskParams),
+    /// Fetch the object on the floor, or stop fetching. Discrete; the answer is
+    /// [`IntentResult`], and what it is doing is in [`RobotState::fetch`].
+    RobotFetch(FetchParams),
     /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
     RobotSoccer(SoccerParams),
     /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
@@ -1941,6 +1961,7 @@ impl Call {
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
             Call::RobotObject(_) => method::ROBOT_OBJECT,
+            Call::RobotFetch(_) => method::ROBOT_FETCH,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
             Call::NfcHold(_) => method::NFC_HOLD,
@@ -2200,6 +2221,7 @@ impl Call {
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
             | Call::RobotObject(_)
+            | Call::RobotFetch(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -2355,6 +2377,7 @@ impl Call {
             Call::RobotTheremin(p) => encode(p),
             Call::RobotLaserTrack(p) => encode(p),
             Call::RobotObject(p) => encode(p),
+            Call::RobotFetch(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
             Call::NfcHold(p) => encode(p),
@@ -2470,6 +2493,7 @@ impl Call {
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
             method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
             method::ROBOT_OBJECT => Call::RobotObject(decode(params)?),
+            method::ROBOT_FETCH => Call::RobotFetch(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
                 let empty = Value::Object(serde_json::Map::new());
@@ -2719,6 +2743,7 @@ pub mod test_support {
                 head: Some("track".into()),
                 truth_m: None,
             }),
+            Call::RobotFetch(FetchParams { stop: true }),
             Call::RobotMode,
             Call::RobotPolicies,
             Call::RobotModel,
@@ -3488,7 +3513,9 @@ pub struct ObjectState {
     /// The newest look found it. False while it is remembered only.
     #[serde(default, skip_serializing_if = "not")]
     pub seen: bool,
-    /// `target_m` is inside the range the grasp was trained on (`grasp_x_m`, `grasp_y_m`).
+    /// `target_m` is inside the range a grasp may be asked in (`grasp_x_m`, `grasp_y_m`): the
+    /// one the fetch's grasp skill declares when it declares one (v80), and otherwise the range
+    /// the grasp was trained on.
     #[serde(default, skip_serializing_if = "not")]
     pub in_range: bool,
     /// The range `in_range` is judged against: x from/to and y from/to, metres.
@@ -3532,6 +3559,96 @@ pub struct ObjectState {
     /// on `truth_m` — the values to write, not an amount to add. Smoothed over a few looks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggest_deg: Option<[f64; 2]>,
+}
+
+/// See [`method::ROBOT_FETCH`]. (v80)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FetchParams {
+    /// End the fetch now instead of starting one. Always accepted; with none running it does
+    /// nothing.
+    #[serde(skip_serializing_if = "not")]
+    pub stop: bool,
+}
+
+/// The phases [`FetchState::phase`] takes, in the order a fetch that works goes through them.
+/// The last three are endings.
+pub const FETCH_PHASES: &[&str] = &[
+    "finding",
+    "approaching",
+    "placing",
+    "settling",
+    "looking",
+    "readying",
+    "grasping",
+    "checking",
+    "held",
+    "failed",
+    "aborted",
+];
+
+/// What the fetch is doing, in [`RobotState::fetch`]. Present while one runs and for a few
+/// seconds after it ends, absent otherwise. (v80)
+///
+/// Places are metres. `_m` pairs in the **grasp frame** are `[x ahead, y left]` of the trunk
+/// origin, in the robot's heading frame — [`ObjectState::target_m`]'s frame, and the frame of the
+/// grasp skill's `command`. Places in the odometry's world are [`RobotState::odom`]'s frame, the
+/// one [`FootstepsState`] draws in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FetchState {
+    /// One of [`FETCH_PHASES`].
+    pub phase: String,
+    /// False once it has ended: `phase` is then how (`held`, `failed`, `aborted`).
+    #[serde(skip_serializing_if = "not")]
+    pub running: bool,
+    /// What the current phase is waiting for or doing, in a few words — `turning to look
+    /// behind`, `head down`, `correction 2 of 3`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The try this is, from 1, and how many it may take.
+    pub tries: u32,
+    pub max_tries: u32,
+    /// Why the last try failed, or why the fetch was aborted. Kept while the next try runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The grasp skill it triggers.
+    pub skill: String,
+    /// Where it wants the object when it triggers the grasp: `[fetch] aim_x_m`, `aim_y_m`.
+    pub aim_m: [f64; 2],
+    /// The box the object must be in for the grasp to be triggered, `[x from, x to]` and
+    /// `[y from, y to]` in the grasp frame: `[fetch] accept_x_m` / `accept_y_m` round the aim,
+    /// cut to the range the skill declares.
+    pub box_x_m: [f64; 2],
+    pub box_y_m: [f64; 2],
+    /// The range the grasp skill declares for its command, the same way. Nothing outside it is
+    /// ever sent.
+    pub range_x_m: [f64; 2],
+    pub range_y_m: [f64; 2],
+    /// The footstep goal last sent: the stance centre's pose `[x, y, yaw]` in the odometry's
+    /// world (m, m, rad).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<[f64; 3]>,
+    /// The four corners of the acceptance box as it will lie on the floor once the robot stands
+    /// on `goal`, in the odometry's world — for drawing it where the walk is drawn. While the
+    /// robot is not walking, the box as it lies now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_odom: Option<[[f64; 2]; 4]>,
+    /// The object, in the odometry's world, as last known to the fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_odom: Option<[f64; 2]>,
+    /// The position the grasp was given on this try: its `command`'s x and y.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_m: Option<[f64; 2]>,
+    /// Footstep walks started on this try, and how many of them were corrections after a last
+    /// look that found the object outside the box.
+    pub walks: u32,
+    pub corrections: u32,
+    /// The beak's opening measured after the grasp, degrees — what `held` is decided from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mouth_deg: Option<f64>,
+    /// Seconds since the fetch started.
+    pub elapsed_s: f64,
 }
 
 /// See [`method::NFC_WRITE`].
@@ -6160,6 +6277,10 @@ pub struct RobotState {
     /// Absent otherwise — see [`ObjectState`]. (v79)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<ObjectState>,
+    /// What the fetch is doing ([`method::ROBOT_FETCH`]), while it runs and for a few seconds
+    /// after it ends. Absent otherwise — see [`FetchState`]. (v80)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<FetchState>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
@@ -8628,7 +8749,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            100,
+            101,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -9615,6 +9736,7 @@ mod tests {
     fn a_state() -> RobotState {
         RobotState {
             footsteps: None,
+            fetch: None,
             t: 1.5,
             movement: MoveState {
                 requested: [0.0; 3],

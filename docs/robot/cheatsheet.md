@@ -325,8 +325,8 @@ console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
 
 **The object detector** finds small things on the floor the duck could pick up — a bottle cap, a
-pen, a lighter — as one class, `object`. Nothing on the robot acts on its boxes yet: it is there to
-be looked at in the console. It is the one detector `updaterd` does **not** fetch on its own. Its
+pen, a lighter — as one class, `object`. `robot object` and `robot fetch` are what act on its boxes
+([`fetch.md`](fetch.md)); enabled, it is also drawn in the console. It is the one detector `updaterd` does **not** fetch on its own. Its
 repo (`apirrone/microduck-object-detector`) is private, so the robot must be
 [signed in](#the-hugging-face-account-updaterd) to a Hugging Face account that can read it; a robot
 that is not gets a 401 from `update`, and nothing else changes for it. To try it:
@@ -1286,6 +1286,19 @@ from above while it runs.
 ```
 sudo robotctl policy footsteps   # fetch the two networks from the Hub
 ```
+
+### Fetch an object
+
+```
+robotctl robot fetch
+robotctl robot fetch stop
+```
+
+Looks for a small object on the floor, walks to it, picks it up with the beak and checks that
+it holds it; prints each phase and how it ended. It needs the footstep walk, the `object`
+detector and a grasp skill added with a command range, and says which is missing.
+[`fetch.md`](fetch.md) has the setup, every ending and the `[fetch]` keys. The stick, Ctrl-C or
+`fetch stop` end it at once.
 
 ### Play soccer
 

@@ -30,9 +30,10 @@ the feet. The estimator computes the toe line from the leg joints at each tick a
 (`toes_m`), and `robotctl robot object` prints the position from the toes beside the position
 from the trunk. That is the reference a measurement by hand uses (§6).
 
-The grasp works for x in 0.07..0.13 and y in −0.06..+0.04. `in_range` is that rectangle; it is
-two constants in `robotd/src/object.rs` and not read from the skill's declared range, which a
-robot may have been given differently (see `docs/robot/cheatsheet.md`).
+The grasp works for x in 0.07..0.13 and y in −0.06..+0.04. `in_range` is the range the fetch's
+grasp skill declares (`[fetch] skill`, [`fetch.md`](../robot/fetch.md)) — and that rectangle,
+two constants in `robotd/src/object.rs`, on a robot whose skill declares none. Since API 80;
+before, it was the constants.
 
 ## 2. Asking
 

@@ -157,6 +157,9 @@ struct Shared {
     camera: ArcSwap<String>,
     params: ArcSwap<ObjectParams>,
     seq: AtomicU64,
+    /// The looks come from a simulated object ([`synth::SimObject`]), not from `mediad`: the
+    /// reader holds no subscription.
+    simulated: AtomicBool,
 }
 
 /// A symmetric 2×2 matrix `[[a, b], [b, d]]` as `[a, b, d]`.
@@ -273,6 +276,12 @@ pub struct Object {
     projected: u64,
     /// Where the trunk was last tick, for the distance walked.
     last_tick: Option<([f64; 2], Instant)>,
+    /// The range `in_range` is judged against: x from/to and y from/to. The fetch's grasp
+    /// skill's declared range when the loop knows one ([`Object::set_grasp_range`]), and
+    /// [`GRASP_X`] / [`GRASP_Y`] otherwise.
+    grasp: ([f64; 2], [f64; 2]),
+    /// The detector of a robot in MuJoCo, when `DUCK_SIM_OBJECT` names one.
+    sim: Option<synth::SimObject>,
 }
 
 impl Object {
@@ -282,7 +291,12 @@ impl Object {
         intrinsics: Option<CameraIntrinsics>,
         config: PathBuf,
     ) -> Self {
-        let object = Self::new(params, intrinsics);
+        let mut object = Self::new(params, intrinsics);
+        object.sim = synth::SimObject::from_env(&object.intrinsics);
+        object
+            .shared
+            .simulated
+            .store(object.sim.is_some(), Ordering::Relaxed);
         let shared = object.shared.clone();
         if std::thread::Builder::new()
             .name("object-reader".into())
@@ -303,6 +317,7 @@ impl Object {
                 camera: ArcSwap::from_pointee("off".to_owned()),
                 params: ArcSwap::from_pointee(params),
                 seq: AtomicU64::new(0),
+                simulated: AtomicBool::new(false),
             }),
             fk: HeadFk::alpha(),
             feet: Feet::new(Model::alpha()),
@@ -318,7 +333,15 @@ impl Object {
             track: None,
             projected: 0,
             last_tick: None,
+            grasp: (GRASP_X, GRASP_Y),
+            sim: None,
         }
+    }
+
+    /// The range `in_range` follows: what the grasp skill the fetch triggers declares for its
+    /// command's x and y, or `None` for the range the grasp was trained on.
+    pub fn set_grasp_range(&mut self, range: Option<([f64; 2], [f64; 2])>) {
+        self.grasp = range.unwrap_or((GRASP_X, GRASP_Y));
     }
 
     /// Somebody asks: keep estimating for `hold` from `now` (`None` is the default, zero stops
@@ -400,6 +423,19 @@ impl Object {
         }
         self.last_tick = Some((here, now));
 
+        // A robot in MuJoCo: its looks are computed, and it knows where the object really is.
+        if let Some(sim) = self.sim.as_mut() {
+            let latency = Duration::from_millis(params.latency_ms);
+            let (seen, truth) = sim.tick(pose.head, latency, now);
+            self.truth = truth;
+            if let Some(seen) = seen {
+                let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                self.shared
+                    .latest
+                    .store(Some(Arc::new(Sighting { seen, at: now, seq })));
+            }
+        }
+
         let sighting = self.shared.latest.load_full();
         let fresh = sighting
             .as_ref()
@@ -470,8 +506,8 @@ impl Object {
         let mut state = proto::ObjectState {
             camera: self.shared.camera.load().as_ref().clone(),
             head: self.head.name().to_owned(),
-            grasp_x_m: GRASP_X,
-            grasp_y_m: GRASP_Y,
+            grasp_x_m: self.grasp.0,
+            grasp_y_m: self.grasp.1,
             boxes: fresh.map_or(0, |s| {
                 s.seen.objects.iter().filter(|o| o.label == LABEL).count() as u32
             }),
@@ -486,7 +522,7 @@ impl Object {
             state.sigma_m = Some(sigma(track.cov));
             state.age_ms = Some(now.saturating_duration_since(track.seen).as_millis() as u64);
             state.seen = fresh.is_some_and(|s| s.seq == track.seq);
-            state.in_range = in_grasp_range(target);
+            state.in_range = in_range(target, self.grasp);
             state.clipped = track.clipped;
             state.score = Some(track.score);
             state.looks = track.looks;
@@ -643,9 +679,9 @@ impl Object {
     }
 }
 
-/// Whether a place in the grasp frame is one the grasp was trained on.
-pub fn in_grasp_range([x, y]: [f64; 2]) -> bool {
-    (GRASP_X[0]..=GRASP_X[1]).contains(&x) && (GRASP_Y[0]..=GRASP_Y[1]).contains(&y)
+/// Whether a place in the grasp frame is inside `range`, x from/to and y from/to.
+fn in_range([x, y]: [f64; 2], range: ([f64; 2], [f64; 2])) -> bool {
+    (range.0[0]..=range.0[1]).contains(&x) && (range.1[0]..=range.1[1]).contains(&y)
 }
 
 /// `k` of the way from `a` to `b`.
@@ -865,6 +901,19 @@ fn read(shared: &Shared, config: &Path) {
     let mut checked = Instant::now();
     loop {
         reload(shared, config, &mut stamp, &mut checked);
+        if shared.simulated.load(Ordering::Relaxed) {
+            // The loop fills the slot itself; this thread only keeps `[object]` live.
+            let line = if shared.active.load(Ordering::Relaxed) {
+                "looking at a simulated object"
+            } else {
+                "off"
+            };
+            if **shared.camera.load() != line {
+                shared.camera.store(Arc::new(line.to_owned()));
+            }
+            std::thread::sleep(WAKE);
+            continue;
+        }
         if !shared.active.load(Ordering::Relaxed) {
             shared.latest.store(None);
             shared.camera.store(Arc::new("off".to_owned()));
@@ -1020,13 +1069,21 @@ fn subscribe(
     }
 }
 
+#[path = "object_synth.rs"]
+mod synth;
+
 #[cfg(test)]
 #[path = "object_sim.rs"]
 mod sim;
 
 #[cfg(test)]
 mod tests {
+    use super::synth::ray_to;
     use super::*;
+
+    fn trained(at: [f64; 2]) -> bool {
+        in_range(at, (GRASP_X, GRASP_Y))
+    }
 
     /// Asked for, and with no latency: a test's look is of the pose it is pushed with.
     pub(super) fn object() -> Object {
@@ -1051,20 +1108,6 @@ mod tests {
             odom: [0.0, 0.0, height],
             yaw: 0.0,
         }
-    }
-
-    /// The ray a point of the floor plane at `plane` is seen along from `pose`.
-    pub(super) fn ray_to(pose: &Pose, world: [f64; 3]) -> [f64; 2] {
-        let fk = HeadFk::alpha();
-        let camera = fk.camera_in_trunk_cv2(pose.head);
-        let origin = camera_origin(&fk, pose);
-        let rel = [
-            world[0] - origin[0],
-            world[1] - origin[1],
-            world[2] - origin[2],
-        ];
-        let seen = camera.quat.conjugate().rotate(in_trunk(pose, rel));
-        [seen[0] / seen[2], seen[1] / seen[2]]
     }
 
     fn seen_at(pose: &Pose, world: [f64; 2]) -> proto::SeenObject {
@@ -1127,9 +1170,9 @@ mod tests {
     /// Outside the trained range says so: too far, and too far left.
     #[test]
     fn the_range_flag_is_the_grasps_range() {
-        assert!(in_grasp_range([0.07, -0.06]) && in_grasp_range([0.13, 0.04]));
-        assert!(!in_grasp_range([0.14, 0.0]) && !in_grasp_range([0.10, 0.05]));
-        assert!(!in_grasp_range([0.06, 0.0]) && !in_grasp_range([0.10, -0.07]));
+        assert!(trained([0.07, -0.06]) && trained([0.13, 0.04]));
+        assert!(!trained([0.14, 0.0]) && !trained([0.10, 0.05]));
+        assert!(!trained([0.06, 0.0]) && !trained([0.10, -0.07]));
     }
 
     /// **Nobody asking is nothing running.** The estimator starts off, an ask is good for its

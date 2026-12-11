@@ -830,6 +830,29 @@ enum RobotCommand {
         json: bool,
     },
 
+    /// Fetch: find the small object on the floor, walk to it, pick it up with the beak.
+    ///
+    /// `robotctl robot fetch` starts it and follows it to the end, a line per phase; `fetch stop`
+    /// ends one, and so does Ctrl-C. The robot looks for an `object`, walks to it on footsteps,
+    /// places its feet so the object is where the grasp reaches, looks once more, triggers the
+    /// grasp skill with the object's place, and checks that the beak holds something — up to
+    /// `[fetch] max_tries` times.
+    ///
+    /// It is refused, saying what is missing, without: the policy driving (Start), `[policy]
+    /// footstep_control` and its two networks, the grasp skill added with a command range, and
+    /// the `object` detector. `docs/robot/fetch.md` is the setup, the reasons it gives and the
+    /// settings.
+    Fetch {
+        /// `stop` ends the fetch that is running.
+        #[arg(value_parser = ["stop"])]
+        stop: Option<String>,
+        /// Return as soon as the robot has accepted.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Walk a scripted footstep pattern, to check where the feet land against marks on the floor.
     ///
     /// `pattern.json` comes with its 1:1 A4 sheet from microduck_rl `scripts/footsteps_patterns.py`:
@@ -4602,6 +4625,12 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             proto::Call::RobotFootsteps(read_footstep_pattern(file)?),
             *json,
         ),
+        RobotCommand::Fetch { stop, json, .. } => (
+            proto::Call::RobotFetch(proto::FetchParams {
+                stop: stop.is_some(),
+            }),
+            *json,
+        ),
         RobotCommand::Mode { json } => (proto::Call::RobotMode, *json),
         RobotCommand::Object { .. } => unreachable!("answered above"),
         RobotCommand::Look {
@@ -4695,6 +4724,13 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
         RobotCommand::Goto { .. } | RobotCommand::Footsteps { .. } => {
             return wait_for_footsteps(socket, &mut client);
         }
+        RobotCommand::Fetch { stop: Some(_), .. } => println!("stopping the fetch"),
+        RobotCommand::Fetch { no_wait: true, .. } => {
+            println!(
+                "fetching — the console shows it, and each try is a `fetch: try` line in `robotctl logs robotd`"
+            )
+        }
+        RobotCommand::Fetch { .. } => return wait_for_fetch(socket, &mut client),
         RobotCommand::Mode { .. } | RobotCommand::Look { .. } | RobotCommand::Object { .. } => {
             unreachable!("answered above")
         }
@@ -4836,6 +4872,130 @@ fn wait_for_footsteps(socket: &Path, client: &mut Client) -> Result<(), Failure>
             }
             None => {}
         }
+    }
+}
+
+/// Follow a fetch on the state stream to its end, a line per change of phase. Ctrl-C stops the
+/// fetch as well as the wait.
+fn wait_for_fetch(socket: &Path, client: &mut Client) -> Result<(), Failure> {
+    // SAFETY: a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(15) }),
+    ))?;
+
+    let started = std::time::Instant::now();
+    let mut running = false;
+    let mut stop_sent = false;
+    let mut said = String::new();
+    let mut line = String::new();
+    loop {
+        if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) && !stop_sent {
+            stop_sent = true;
+            let _ = client.call(&proto::Call::RobotFetch(proto::FetchParams { stop: true }));
+            eprintln!("\nstopping the fetch…");
+        }
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    "robotd closed the state stream".into(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        match state.fetch {
+            // The fetch before this one, still on the stream: not this one's ending.
+            Some(fetch) if !fetch.running && !running => {}
+            Some(fetch) if fetch.running => {
+                running = true;
+                let now = fetch_line(&fetch);
+                if now != said {
+                    println!("{now}");
+                    said = now;
+                }
+            }
+            Some(fetch) => return fetch_verdict(&fetch),
+            None if running => {
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the fetch ended without saying how — `robotctl logs robotd | grep fetch`"
+                        .into(),
+                ));
+            }
+            None if started.elapsed() > std::time::Duration::from_secs(3) => {
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the robot accepted the fetch and did not start it — `robotctl logs robotd \
+                     | grep fetch` says why"
+                        .into(),
+                ));
+            }
+            None => {}
+        }
+    }
+}
+
+/// One line for what a running fetch is doing: the try, the phase, and what it is waiting on.
+fn fetch_line(fetch: &proto::FetchState) -> String {
+    let mut line = format!("try {}/{} · {}", fetch.tries, fetch.max_tries, fetch.phase);
+    if !fetch.detail.is_empty() {
+        line.push_str(&format!(" — {}", fetch.detail));
+    }
+    if let Some([x, y]) = fetch.command_m.filter(|_| fetch.phase == "grasping") {
+        line.push_str(&format!(" at x {x:+.3} y {y:+.3} m"));
+    }
+    if let Some(reason) = fetch.reason.as_deref().filter(|_| fetch.phase == "finding") {
+        line.push_str(&format!(" (last try: {reason})"));
+    }
+    line
+}
+
+fn fetch_verdict(fetch: &proto::FetchState) -> Result<(), Failure> {
+    let reason = fetch.reason.as_deref().unwrap_or("no reason given");
+    let tries = if fetch.tries == 1 { "try" } else { "tries" };
+    match fetch.phase.as_str() {
+        "held" => {
+            match (fetch.command_m, fetch.mouth_deg) {
+                (Some([x, y]), Some(mouth)) => println!(
+                    "holding it — grasped at x {x:+.3} y {y:+.3} m on try {}, beak open by \
+                     {mouth:.1}°, {:.0} s",
+                    fetch.tries, fetch.elapsed_s
+                ),
+                _ => println!("holding it — try {}, {:.0} s", fetch.tries, fetch.elapsed_s),
+            }
+            Ok(())
+        }
+        "failed" => Err(Failure::new(
+            exit::FAILED,
+            format!("not fetched after {} {tries}: {reason}", fetch.tries),
+        )),
+        _ => Err(Failure::new(
+            exit::FAILED,
+            format!("the fetch was aborted on try {}: {reason}", fetch.tries),
+        )),
     }
 }
 

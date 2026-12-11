@@ -257,6 +257,27 @@ footsteps = \"$DUCK_SIM_FOOTSTEPS\"
 footstep_planner = \"$planner\""
     fi
 
+    # The fetch (docs/robot/fetch.md): DUCK_SIM_GRASP is the object grasp's network (a
+    # microduck_rl Mjlab-ObjectGrasp-* export). It is added as the skill the fetch triggers, with
+    # the command range a robot gives it, and robotd is told where its simulated object is
+    # written: this simulator has no detector and its scene has no object, so `$STATE/object`
+    # holds one line, "X Y", the object's place in MuJoCo's world (scripts/fetch-sim writes it).
+    GRASP_TOML=""
+    if [ -n "${DUCK_SIM_GRASP:-}" ]; then
+        [ -f "$DUCK_SIM_GRASP" ] || die "DUCK_SIM_GRASP=$DUCK_SIM_GRASP is not a file."
+        [ -n "$FOOTSTEPS_TOML" ] || die "DUCK_SIM_GRASP needs DUCK_SIM_FOOTSTEPS: the fetch walks on footsteps."
+        GRASP_TOML="[[policy.skill]]
+name = \"object-grasp-v2\"
+path = \"$DUCK_SIM_GRASP\"
+duration = ${DUCK_SIM_GRASP_S:-3.0}
+command = [0.10, 0.0, 0.0]
+command_min = [0.05, -0.06, 0.0]
+command_max = [0.15, 0.05, 0.0]"
+        DUCK_SIM_OBJECT="${DUCK_SIM_OBJECT:-$STATE/object}"
+        export DUCK_SIM_OBJECT
+        : > "$DUCK_SIM_OBJECT"
+    fi
+
     # Every policy named explicitly: `RELEASE_DIR` is /opt/robot/daemon/current, which exists on a
     # robot and not here, and `PolicyParams::resolved` uses a named path verbatim when it has one.
     cat > "$STATE/robotd.toml" <<TOML
@@ -273,6 +294,8 @@ kick_left = "$POLICIES/ball_kick_left.onnx"
 kick_right = "$POLICIES/ball_kick_right.onnx"
 roulade = "$POLICIES/roulade.onnx"
 $FOOTSTEPS_TOML
+
+$GRASP_TOML
 
 # Singing is opt-in, and a room full of ducks that will not sing together is a poor demonstration
 # of a room full of ducks. On a real robot this is a decision someone makes; here it is the point.

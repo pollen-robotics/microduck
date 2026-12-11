@@ -237,6 +237,10 @@
   #floor .miss.far { stroke: var(--bad); }
   #floor .shuffle { opacity: .35; }
   #floor .object { fill: none; stroke: var(--warn); stroke-width: 2; }
+  #floor .reach { fill: color-mix(in srgb, var(--warn) 12%, transparent); stroke: var(--warn);
+                  stroke-width: 1.5; }
+  #floor .reach.has { fill: color-mix(in srgb, var(--in) 25%, transparent); stroke: var(--in); }
+  #floor .stand { fill: none; stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 3 3; }
   .key { display: flex; gap: .25rem .75rem; flex-wrap: wrap; font-size: 12px; margin-top: .4rem; }
   .key i { display: inline-block; width: .8em; height: .8em; margin-right: .3em;
            vertical-align: -1px; border: 1.5px solid currentColor; border-radius: 2px; }
@@ -384,6 +388,25 @@
       <p class="hint"><b class="gate-hint">Connect to a robot to use these.</b>
         One request is one skill; holding <b>play</b> on <b>wheee</b> keeps the ride
         going, and letting go releases it.</p>
+    </section>
+    <!-- The fetch: one button, and what `robot.state.fetch` says while one runs and for a few
+         seconds after. Where it will stand and the box it grasps in are drawn on the floor below. -->
+    <section id="s-fetch">
+      <h2>fetch</h2>
+      <div class="row">
+        <button data-needs-channel data-call="robot.fetch">fetch</button>
+        <button data-needs-channel data-call="robot.fetch" data-params='{"stop":true}'>stop</button>
+      </div>
+      <table id="fetch-table" hidden>
+        <tr><th>phase</th><td id="fe-phase">–</td></tr>
+        <tr><th>try</th><td id="fe-try">–</td></tr>
+        <tr><th>grasp at</th><td id="fe-command">–</td></tr>
+        <tr><th>last reason</th><td id="fe-reason">–</td></tr>
+      </table>
+      <p class="hint"><b class="gate-hint">Connect to a robot to use these.</b>
+        Finds the small object on the floor, walks to it and picks it up
+        (<code>robotctl robot fetch</code>). A stick, a stop or anything else that takes the
+        robot ends it.</p>
     </section>
     <!-- Hidden until the robot walks on footsteps: `robot.state` carries a `footsteps` block only
          then, and for a few seconds after, so a robot that never does shows nothing here. -->
@@ -1573,8 +1596,37 @@ function onState(state) {
   const limited = (move.limited_by || []).join(", ");
   $("t-applied").textContent = limited ? `${twist(move.applied)} — ${limited}` : twist(move.applied);
   $("t-applied").className = limited ? "warn" : "";
-  onFootsteps(state.footsteps);
+  onFetch(state.fetch);
+  // A fetch stands still between its walks: the floor stays up, with the last walk's feet, so
+  // that the box it grasps in can be seen while it looks.
+  const fetching = state.fetch && state.fetch.running;
+  if (state.footsteps) lastFootsteps = state.footsteps;
+  else if (!fetching) lastFootsteps = null;
+  onFootsteps(state.footsteps || lastFootsteps, state.fetch);
   drawObject(state.object);
+}
+
+// ── the fetch ──────────────────────────────────────────────────────────────────
+//
+// `state.fetch` is there while a fetch runs and for ten seconds after it ended; the phase of an
+// ended one is its outcome (`held`, `failed`, `aborted`).
+let lastFootsteps = null;
+
+function onFetch(fetch) {
+  $("fetch-table").hidden = !fetch;
+  if (!fetch) return;
+  const detail = fetch.detail ? ` — ${fetch.detail}` : "";
+  $("fe-phase").textContent = `${fetch.phase}${detail} · ${fetch.elapsed_s.toFixed(0)} s`;
+  $("fe-phase").className = fetch.running ? "" : (fetch.phase === "held" ? "in" : "warn");
+  const walks = `${fetch.walks} walk${fetch.walks === 1 ? "" : "s"}`
+    + (fetch.corrections ? `, ${fetch.corrections} corrected` : "");
+  $("fe-try").textContent = `${fetch.tries} of ${fetch.max_tries} · ${walks}`;
+  const at = fetch.command_m;
+  const beak = fetch.mouth_deg === undefined ? "" : ` · beak ${fetch.mouth_deg.toFixed(1)}°`;
+  $("fe-command").textContent = at
+    ? `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)} (${fetch.skill})${beak}`
+    : `not yet · box x ${fetch.box_x_m.map((v) => v.toFixed(2)).join("–")} y ${fetch.box_y_m.map((v) => v.toFixed(2)).join("–")}`;
+  $("fe-reason").textContent = fetch.reason || "–";
 }
 
 // ── footsteps, from above ──────────────────────────────────────────────────────
@@ -1600,7 +1652,7 @@ function setStateHz(hz) {
   call("robot.subscribe", { hz }, true).catch(() => {});
 }
 
-function onFootsteps(fs) {
+function onFootsteps(fs, fetch) {
   $("s-footsteps").hidden = !fs;
   setStateHz(fs && !fs.done ? 10 : 2);
   if (!fs) { floorBounds = null; floorLanded = 0; return; }
@@ -1613,6 +1665,11 @@ function onFootsteps(fs) {
                   ...trail.flatMap((f) => [f.target, f.landed])];
   if (fs.goal) points.push(fs.goal.pose);
   if (fs.object) points.push(fs.object);
+  // A fetch's box and what it believes it is fetching, in the same frame.
+  const reach = fetch && fetch.running ? fetch.box_odom : null;
+  const fetched = fetch && fetch.running ? fetch.object_odom : null;
+  if (reach) points.push(...reach);
+  if (fetched) points.push(fetched);
   const b = floorBounds || { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
   for (const [x, y] of points) {
     b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x);
@@ -1680,6 +1737,24 @@ function onFootsteps(fs) {
   if (fs.object) {
     const ox = X(fs.object), oy = Y(fs.object);
     svg += `<path class="object" d="M${n(ox)} ${n(oy - 7)}L${n(ox + 7)} ${n(oy)}L${n(ox)} ${n(oy + 7)}L${n(ox - 7)} ${n(oy)}Z"/>`;
+  }
+  // The fetch: the box a grasp is triggered in, where the robot will stand (dashed until it
+  // stands there), and the object — the box turns to the "in" colour with the object inside.
+  if (reach) {
+    const [a, bb, , d] = reach;
+    const u = [bb[0] - a[0], bb[1] - a[1]], v = [d[0] - a[0], d[1] - a[1]];
+    const inside = fetched && (() => {
+      const w = [fetched[0] - a[0], fetched[1] - a[1]];
+      const s = (w[0] * u[0] + w[1] * u[1]) / (u[0] * u[0] + u[1] * u[1]);
+      const t = (w[0] * v[0] + w[1] * v[1]) / (v[0] * v[0] + v[1] * v[1]);
+      return s >= 0 && s <= 1 && t >= 0 && t <= 1;
+    })();
+    svg += `<polygon class="reach${inside ? " has" : ""}${fetch.goal ? " stand" : ""}" points="${reach.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+    if (fetch.goal) svg += sole(fetch.goal, "stand");
+  }
+  if (fetched && !fs.object) {
+    const ox = X(fetched), oy = Y(fetched);
+    svg += `<path class="object" d="M${n(ox)} ${n(oy - 5)}L${n(ox + 5)} ${n(oy)}L${n(ox)} ${n(oy + 5)}L${n(ox - 5)} ${n(oy)}Z"/>`;
   }
   // The feet last, on top of everything they stand on.
   fs.soles.forEach((pose, i) => {

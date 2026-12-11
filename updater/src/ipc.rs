@@ -1129,6 +1129,7 @@ impl Server {
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
             | Call::RobotObject(_)
+            | Call::RobotFetch(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)

@@ -17,6 +17,7 @@ docs give the reasoning and point at it.
 |---|---|
 | [`cheatsheet.md`](robot/cheatsheet.md) | Every `robotctl` command. |
 | [`footsteps.md`](robot/footsteps.md) | Walking to a place: `robotctl robot goto`, installing the footstep policy and its planner, stopping a walk, and the console's view from above. |
+| [`fetch.md`](robot/fetch.md) | Fetching an object: `robotctl robot fetch`, what it needs installed, what it does phase by phase, every way it ends, the `[fetch]` keys, and running it in the simulator. |
 | [`pair-a-gamepad.md`](robot/pair-a-gamepad.md) | Once per pad: pairing mode, `pad pair`, and what to do when it will not bond. |
 | [`nfc-tags.md`](robot/nfc-tags.md) | NFC tags: the pairing tag, the mode tags (walk, roller, laser, soccer), which tags work, writing one with `nfc-flash`, reading one with `nfc-read`, holding them off with `nfc.hold`, and reading the journal. |
 | [`udp-pad.md`](robot/udp-pad.md) | A pad on the LAN over UDP: turning it on, `duckctl udp-pad`, and the wire format for writing your own sender. |

@@ -195,6 +195,8 @@ pub struct Intents {
     /// The newest `robot.object` ask the loop has not taken yet. A slot, not a queue: each ask
     /// is the whole of what is asked, so only the last one matters.
     object: Mutex<Option<duck_ipc_proto::ObjectAskParams>>,
+    /// The newest `robot.fetch` the loop has not taken yet: start one, or stop.
+    fetch: Mutex<Option<FetchRequest>>,
     /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
     /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
     /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
@@ -300,6 +302,14 @@ pub enum PowerRequest {
     Relax,
 }
 
+/// What `robot.fetch` asked of the loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FetchRequest {
+    /// Start one, with `[fetch]` as it was read when it was asked.
+    Start(Box<robotd_params::FetchParams>),
+    Stop,
+}
+
 /// What the loop reads at the top of a tick.
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
@@ -351,6 +361,7 @@ impl Intents {
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
             object: Mutex::new(None),
+            fetch: Mutex::new(None),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
@@ -762,6 +773,16 @@ impl Intents {
     /// The pending `robot.object` ask, cleared by the read.
     pub fn take_object_request(&self) -> Option<duck_ipc_proto::ObjectAskParams> {
         self.object.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Ask for a fetch to start or stop (`robot.fetch`): the loop takes it on its next tick.
+    pub fn request_fetch(&self, request: FetchRequest) {
+        *self.fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    }
+
+    /// The pending `robot.fetch`, cleared by the read.
+    pub fn take_fetch(&self) -> Option<FetchRequest> {
+        self.fetch.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.

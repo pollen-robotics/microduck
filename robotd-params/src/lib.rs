@@ -322,6 +322,9 @@ pub struct Params {
     /// Where the small object on the floor is, for the grasp. Read by `robotd` while somebody is
     /// asking (`robot.object`), and re-read live — see [`ObjectParams`].
     pub object: ObjectParams,
+    /// The fetch: find the object, walk to it on footsteps, pick it up. Read by `robotd` each
+    /// time a fetch starts (`robot.fetch`) — see [`FetchParams`].
+    pub fetch: FetchParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -1914,6 +1917,157 @@ impl ObjectParams {
         }
         if !self.floor_offset_m.is_finite() {
             return Some(("floor_offset_m", "must be a number"));
+        }
+        None
+    }
+}
+
+/// `[fetch]` — find the small object on the floor, walk to it on footsteps, pick it up
+/// (`robotd/src/fetch.rs`, `docs/robot/fetch.md`).
+///
+/// Nothing here starts it: `robot.fetch` does (`robotctl robot fetch`). The section is read each
+/// time one starts, so an edit applies to the next fetch without a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FetchParams {
+    /// The grasp skill it triggers — a `[[policy.skill]]` entry that declares a command range.
+    pub skill: String,
+    /// Where the object should be when the grasp is triggered: metres ahead of the trunk origin
+    /// and metres to its left. The middle of what the grasp reaches.
+    pub aim_x_m: f64,
+    pub aim_y_m: f64,
+    /// How far from the aim the object may be, along x and along y, and the grasp still be
+    /// triggered, metres. The box is cut to the range the skill declares besides.
+    pub accept_x_m: f64,
+    pub accept_y_m: f64,
+    /// How many times it tries — find, walk, grasp, check — before giving up.
+    pub max_tries: u32,
+    /// How many corrective walks one try may take when the last look finds the object outside
+    /// the box.
+    pub max_corrections: u32,
+    /// The longest single footstep goal of the approach, metres. FootstepNet plans up to 1 m.
+    pub leg_m: f64,
+    /// How long it looks for an object before giving up, milliseconds — head sweep and turns
+    /// included.
+    pub find_timeout_ms: u64,
+    /// How far it turns in place when the head sweep found nothing, degrees. 0 never turns.
+    pub turn_deg: f64,
+    /// How long it stands after a walk before believing a look, milliseconds.
+    pub settle_ms: u64,
+    /// How long the last look waits for fresh sightings, milliseconds: the first half with the
+    /// head tracking, the second with the head down.
+    pub look_ms: u64,
+    /// How many fresh sightings the last look needs.
+    pub looks_min: u32,
+    /// The estimate's uncertainty above which no grasp is triggered, metres.
+    pub sigma_max_m: f64,
+    /// With no fresh sighting at the last look, the remembered estimate is used when it was
+    /// last seen less than this long ago, milliseconds (and is under `sigma_max_m`).
+    pub remembered_max_ms: u64,
+    /// While walking, a new footstep goal is sent when the object's estimate has moved the goal
+    /// by more than this, metres.
+    pub reaim_m: f64,
+    /// How long the head is given to come inside the poses the grasp was trained to start from,
+    /// milliseconds.
+    pub ready_ms: u64,
+    /// The longest a grasp may take before it is given up on, milliseconds.
+    pub grasp_timeout_ms: u64,
+    /// After the grasp, how long the beak and the floor are watched to decide, milliseconds.
+    pub check_ms: u64,
+    /// The beak's opening, degrees, at or above which it is holding something. An empty beak
+    /// closes to about zero; this has to be checked on the robot.
+    pub held_mouth_deg: f64,
+    /// How far the robot steps back before another try, metres, after a grasp that missed:
+    /// the grasp leaves it standing over where the object was, which the camera cannot see.
+    /// 0 for no step back.
+    pub retry_back_m: f64,
+    /// The longest a whole fetch may take, milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for FetchParams {
+    fn default() -> Self {
+        Self {
+            skill: "object-grasp-v2".to_owned(),
+            aim_x_m: 0.10,
+            aim_y_m: -0.01,
+            accept_x_m: 0.03,
+            accept_y_m: 0.03,
+            max_tries: 3,
+            max_corrections: 3,
+            leg_m: 0.6,
+            find_timeout_ms: 30_000,
+            turn_deg: 60.0,
+            settle_ms: 700,
+            look_ms: 2500,
+            looks_min: 3,
+            sigma_max_m: 0.015,
+            remembered_max_ms: 6000,
+            reaim_m: 0.03,
+            ready_ms: 600,
+            grasp_timeout_ms: 10_000,
+            check_ms: 1500,
+            held_mouth_deg: 6.0,
+            retry_back_m: 0.10,
+            timeout_ms: 120_000,
+        }
+    }
+}
+
+impl FetchParams {
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if self.skill.trim().is_empty() {
+            return Some(("skill", "must name a skill"));
+        }
+        if !(self.aim_x_m.is_finite() && self.aim_y_m.is_finite()) {
+            return Some(("aim_x_m", "and aim_y_m must be numbers"));
+        }
+        if !(0.02..=0.3).contains(&self.aim_x_m) || self.aim_y_m.abs() > 0.15 {
+            return Some((
+                "aim_x_m",
+                "must be 0.02 to 0.3 and aim_y_m within 0.15: the beak reaches no farther",
+            ));
+        }
+        for (key, v) in [
+            ("accept_x_m", self.accept_x_m),
+            ("accept_y_m", self.accept_y_m),
+            ("sigma_max_m", self.sigma_max_m),
+            ("reaim_m", self.reaim_m),
+            ("held_mouth_deg", self.held_mouth_deg),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=0.3).contains(&self.retry_back_m) {
+            return Some(("retry_back_m", "must be between 0 and 0.3"));
+        }
+        if !(0.1..=1.0).contains(&self.leg_m) {
+            return Some(("leg_m", "must be 0.1 to 1: FootstepNet plans up to 1 m"));
+        }
+        if !self.turn_deg.is_finite() || self.turn_deg.abs() > 180.0 {
+            return Some(("turn_deg", "must be within 180"));
+        }
+        if !(1..=10).contains(&self.max_tries) {
+            return Some(("max_tries", "must be 1 to 10"));
+        }
+        if self.max_corrections > 10 {
+            return Some(("max_corrections", "must be at most 10"));
+        }
+        if self.looks_min == 0 {
+            return Some(("looks_min", "must be at least 1"));
+        }
+        for (key, v) in [
+            ("find_timeout_ms", self.find_timeout_ms),
+            ("look_ms", self.look_ms),
+            ("grasp_timeout_ms", self.grasp_timeout_ms),
+            ("check_ms", self.check_ms),
+            ("timeout_ms", self.timeout_ms),
+        ] {
+            if v == 0 {
+                return Some((key, "must be above 0"));
+            }
         }
         None
     }
@@ -4088,6 +4242,12 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: fetch.{key} {reason}")]
+    Fetch {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -4292,6 +4452,13 @@ impl Params {
         }
         if let Some((key, reason)) = self.object.check() {
             return Err(ParamsError::Object {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.fetch.check() {
+            return Err(ParamsError::Fetch {
                 path: path.display().to_string(),
                 key,
                 reason,

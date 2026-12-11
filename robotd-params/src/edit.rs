@@ -2006,6 +2006,7 @@ mod tests {
                 "soccer",
                 "follow",
                 "object",
+                "fetch",
                 "head_imu",
                 "map",
                 "audio",

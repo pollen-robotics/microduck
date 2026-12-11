@@ -83,6 +83,9 @@ fn permits(call: &proto::Call) -> bool {
         // Where the object on the floor is: it walks nothing, the most it moves is the head —
         // which this peer may already pose — and the picture is where its answer is drawn.
         RobotObject(_) => true,
+        // Fetching the object walks the robot as the ball game does, from the same person, who
+        // is watching it through this peer's picture.
+        RobotFetch(_) => true,
         // Somebody watching through the camera is who wants the room lit.
         RobotFlashlight(_) => true,
 

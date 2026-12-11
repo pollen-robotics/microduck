@@ -1102,6 +1102,117 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Head mode track with nothing in sight: the floor point looked at, metres ahead",
     ),
+    // ── [fetch] ──────────────────────────────────────────────────────────────
+    entry(
+        "fetch.skill",
+        Kind::Text,
+        "The grasp skill the fetch triggers — it must declare a command range",
+    ),
+    entry(
+        "fetch.aim_x_m",
+        Kind::Float,
+        "Where the object should be when the grasp is triggered, metres ahead of the trunk",
+    ),
+    entry(
+        "fetch.aim_y_m",
+        Kind::Float,
+        "And metres to the left of it (negative is right)",
+    ),
+    entry(
+        "fetch.accept_x_m",
+        Kind::Float,
+        "How far from the aim along x the grasp is still triggered, metres",
+    ),
+    entry(
+        "fetch.accept_y_m",
+        Kind::Float,
+        "How far from the aim along y the grasp is still triggered, metres",
+    ),
+    entry(
+        "fetch.max_tries",
+        Kind::Integer,
+        "How many times a fetch tries before giving up",
+    ),
+    entry(
+        "fetch.max_corrections",
+        Kind::Integer,
+        "Corrective walks one try may take when the last look is outside the box",
+    ),
+    entry(
+        "fetch.leg_m",
+        Kind::Float,
+        "The longest single footstep goal of the approach, metres (at most 1)",
+    ),
+    entry(
+        "fetch.find_timeout_ms",
+        Kind::Integer,
+        "How long it looks for an object before giving up, milliseconds",
+    ),
+    entry(
+        "fetch.turn_deg",
+        Kind::Float,
+        "How far it turns in place when the head sweep found nothing, degrees — 0 never turns",
+    ),
+    entry(
+        "fetch.settle_ms",
+        Kind::Integer,
+        "How long it stands after a walk before believing a look, milliseconds",
+    ),
+    entry(
+        "fetch.look_ms",
+        Kind::Integer,
+        "How long the last look waits for fresh sightings, milliseconds",
+    ),
+    entry(
+        "fetch.looks_min",
+        Kind::Integer,
+        "How many fresh sightings the last look needs",
+    ),
+    entry(
+        "fetch.sigma_max_m",
+        Kind::Float,
+        "The estimate's uncertainty above which no grasp is triggered, metres",
+    ),
+    entry(
+        "fetch.remembered_max_ms",
+        Kind::Integer,
+        "Unseen at the last look, the remembered place is used if seen less than this ago, milliseconds",
+    ),
+    entry(
+        "fetch.reaim_m",
+        Kind::Float,
+        "While walking, re-aim when the estimate has moved the goal by more than this, metres",
+    ),
+    entry(
+        "fetch.ready_ms",
+        Kind::Integer,
+        "How long the head is given to reach a pose the grasp starts from, milliseconds",
+    ),
+    entry(
+        "fetch.grasp_timeout_ms",
+        Kind::Integer,
+        "The longest a grasp may take, milliseconds",
+    ),
+    entry(
+        "fetch.check_ms",
+        Kind::Integer,
+        "After the grasp, how long the beak and the floor are watched, milliseconds",
+    ),
+    entry(
+        "fetch.held_mouth_deg",
+        Kind::Float,
+        "Beak opening at or above which it holds something, degrees — check it on the robot",
+    ),
+    entry(
+        "fetch.retry_back_m",
+        Kind::Float,
+        "After a grasp that missed, the step back before the next try, metres (0 for none)",
+    ),
+    entry(
+        "fetch.timeout_ms",
+        Kind::Integer,
+        "The longest a whole fetch may take, milliseconds",
+    ),
     // ── [head_imu] ───────────────────────────────────────────────────────────
     feature(
         "head_imu.enabled",
