@@ -1483,6 +1483,7 @@ impl Engine {
         &self,
         kind: &robotd_params::DetectorKind,
         version: Option<&str>,
+        watcher: Option<&crate::policy::SetProgressSink>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
         let files = kind.files();
         let installed = crate::policy::install_set(
@@ -1492,11 +1493,21 @@ impl Engine {
                 files: &files,
                 repo: kind.repo,
             },
+            watcher,
         )
         .await?;
         let reloaded = if installed.changed() {
+            if let Some(watcher) = watcher {
+                let _ = watcher.send(crate::policy::SetProgress::Restarting { unit: MEDIAD_UNIT });
+            }
+            // Said before and after: `systemctl restart` waits for the old process to stop, which
+            // is up to twice [`APPLY_ACTION_TIMEOUT`] of a journal that otherwise shows nothing.
+            tracing::info!(detector = kind.name, version = %installed.version, "detector installed; restarting mediad onto it");
             match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
-                Ok(()) => true,
+                Ok(()) => {
+                    tracing::info!(detector = kind.name, "mediad restarted");
+                    true
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "mediad did not restart onto the new detector");
                     false
@@ -1541,7 +1552,7 @@ impl Engine {
                 files: &files,
                 repo: kind.repo,
             };
-            match crate::policy::install_set(&root, None, contents).await {
+            match crate::policy::install_set(&root, None, contents, None).await {
                 Ok(installed) if installed.changed() => {
                     tracing::warn!(
                         detector = kind.name,
@@ -1574,9 +1585,19 @@ impl Engine {
     /// impose. So it waits for the last viewer to leave, however long that is; the files are in
     /// place meanwhile and any other restart picks them up first.
     pub async fn restart_mediad_when_idle() {
+        let mut said = false;
         loop {
             match crate::proto::read_webrtc_peers() {
                 Some(peers) if peers > 0 => {
+                    // Once: this can wait for as long as a console stays open, and a wait nobody
+                    // can see is a detector that "did not update" for no reason in the journal.
+                    if !said {
+                        tracing::info!(
+                            peers,
+                            "detectors refreshed; mediad restarts onto them once nobody is watching the camera"
+                        );
+                        said = true;
+                    }
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
                 _ => break,
