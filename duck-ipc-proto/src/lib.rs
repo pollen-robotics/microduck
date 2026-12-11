@@ -933,8 +933,8 @@ pub const JOINT_NAMES: [&str; 15] = [
 /// Each joint's Dynamixel ID, indexed as [`JOINT_NAMES`].
 ///
 /// Protocol for the same reason the names are: [`BusHealth::missing`] carries IDs, because the ID
-/// is what is printed on the servo a person has to go and find, and a client has to be able to
-/// say which joint that is. `duck-control` re-exports it, so the IDs the bus is driven with and
+/// is what the bus answers to, and a client has to be able to say which joint that is — nothing
+/// on the servo itself shows it. `duck-control` re-exports it, so the IDs the bus is driven with and
 /// the ones a client names are one table.
 pub const JOINT_IDS: [u8; 15] = [
     20, 21, 22, 23, 24, // left leg

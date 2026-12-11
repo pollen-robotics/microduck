@@ -16,6 +16,7 @@ docs give the reasoning and point at it.
 | | |
 |---|---|
 | [`cheatsheet.md`](robot/cheatsheet.md) | Every `robotctl` command. |
+| [`hardware.md`](robot/hardware.md) | What is inside a duck: the board, the sensors, the servos and their IDs, the lights and the button, the battery and charging. |
 | [`pair-a-gamepad.md`](robot/pair-a-gamepad.md) | Once per pad: pairing mode, `pad pair`, and what to do when it will not bond. |
 | [`nfc-tags.md`](robot/nfc-tags.md) | NFC tags: the pairing tag, the mode tags (walk, roller, laser, soccer), which tags work, writing one with `nfc-flash`, reading one with `nfc-read`, holding them off with `nfc.hold`, and reading the journal. |
 | [`udp-pad.md`](robot/udp-pad.md) | A pad on the LAN over UDP: turning it on, `duckctl udp-pad`, and the wire format for writing your own sender. |
