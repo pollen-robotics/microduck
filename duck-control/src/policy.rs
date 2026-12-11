@@ -18,12 +18,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use duck_footstep_control::Planner;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::tensor::TensorElementType;
 use ort::value::{Tensor, Value, ValueType};
 use sha2::{Digest, Sha256};
 
+use crate::footsteps::{OnnxStepNet, load_planner};
 use crate::obs::{ACTION_LEN, Action, Family, MOUTH_ACTION_LEN, MouthOwner, Observation};
 
 /// Below this velocity magnitude the standing policy takes over. The prototype's value.
@@ -213,6 +215,9 @@ pub enum Net {
     SitStand,
     /// Phase-scripted ground pick; the twist slots carry `[cos φ, sin φ, 0]`.
     GroundPick,
+    /// Footstep tracking: the twist slots carry the swing foot's target `(dx, dy, dyaw)` in the
+    /// support sole frame, from the planner (see [`crate::footsteps`]).
+    Footsteps,
     /// A one-shot skill, by its index in [`PolicyPaths::skills`].
     ///
     /// Kicks and roulade used to be variants here. They were the same thing three times over —
@@ -230,6 +235,10 @@ pub struct PolicyPaths {
     pub stand: Option<PathBuf>,
     pub sitstand: Option<PathBuf>,
     pub ground_pick: Option<PathBuf>,
+    /// Footstep-tracking policy and the FootstepNet planner that feeds it. Both or neither: one
+    /// without the other is a half-installed capability, refused at load like any broken bundle.
+    pub footsteps: Option<PathBuf>,
+    pub footstep_planner: Option<PathBuf>,
     /// One-shot skills, in the priority order the caller wants them considered. Each is
     /// selected only by an explicit request, so an empty list is a robot with no tricks rather
     /// than a robot missing something.
@@ -246,6 +255,8 @@ pub struct Policy {
     stand: Option<Network>,
     sitstand: Option<Network>,
     ground_pick: Option<Network>,
+    footsteps: Option<Network>,
+    planner: Option<Planner<OnnxStepNet>>,
     skills: Vec<Network>,
     standing_threshold: f64,
     active: Option<Net>,
@@ -290,11 +301,53 @@ impl Policy {
                 path.as_deref().map(open_warm).transpose()
             }
 
+            // The footstep pair is fetched, not shipped in the release, and nothing but a walk
+            // on footsteps needs it: a pair that will not load is a robot without that walk,
+            // said loudly, and not a robot that cannot walk at all.
+            let (footsteps, planner) = match open_footsteps(paths) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::error!(error = %e, "footstep networks not loaded; walking without them");
+                    (None, None)
+                }
+            };
+            fn open_footsteps(
+                paths: &PolicyPaths,
+            ) -> Result<(Option<Network>, Option<Planner<OnnxStepNet>>), PolicyError> {
+                let (policy, planner) = match (&paths.footsteps, &paths.footstep_planner) {
+                    (None, None) => return Ok((None, None)),
+                    (Some(policy), Some(planner)) => (policy, planner),
+                    (one, other) => {
+                        return Err(shape_error(
+                            one.as_deref().or(other.as_deref()).unwrap_or(Path::new("")),
+                            "footstep slots",
+                            "`footsteps` and `footstep_planner` together",
+                            "one of the two".into(),
+                        ));
+                    }
+                };
+                let network = open_warm(policy)?;
+                // The October footstep policy is a 61 -> 14 network for the robot before the
+                // final CAD, and it is what the public Hub repo still holds: it has the shape of
+                // a legacy gait, loads as one, and would walk this robot on another robot's
+                // legs. Only the mouth family is a footstep policy here.
+                if !network.family.has_mouth() {
+                    return Err(shape_error(
+                        policy,
+                        "footstep policy family",
+                        "65 -> 15 (layout mouth-v1), trained on the final-CAD robot",
+                        format!("{}", network.family),
+                    ));
+                }
+                Ok((Some(network), Some(load_planner(planner)?)))
+            }
             Ok(Self {
                 walk: open_warm(&paths.walk)?,
                 stand: open_opt(&paths.stand)?,
                 sitstand: open_opt(&paths.sitstand)?,
                 ground_pick: open_opt(&paths.ground_pick)?,
+                footsteps,
+                planner,
                 skills: paths
                     .skills
                     .iter()
@@ -335,6 +388,16 @@ impl Policy {
         self.ground_pick.is_some()
     }
 
+    /// The footstep policy and its planner, both loaded ([`PolicyPaths::footsteps`]).
+    pub fn has_footsteps(&self) -> bool {
+        self.footsteps.is_some() && self.planner.is_some()
+    }
+
+    /// The footstep planner, when [`Self::has_footsteps`].
+    pub fn planner_mut(&mut self) -> Option<&mut Planner<OnnxStepNet>> {
+        self.planner.as_mut()
+    }
+
     /// How many one-shot skills are loaded. A caller's index is valid below this.
     pub fn skill_count(&self) -> usize {
         self.skills.len()
@@ -348,6 +411,7 @@ impl Policy {
             Net::Stand if self.stand.is_none() => Net::Walk,
             Net::SitStand if self.sitstand.is_none() => Net::Walk,
             Net::GroundPick if self.ground_pick.is_none() => Net::Walk,
+            Net::Footsteps if self.footsteps.is_none() => Net::Walk,
             Net::Skill(i) if i >= self.skills.len() => Net::Walk,
             net => net,
         }
@@ -359,6 +423,7 @@ impl Policy {
             Net::Stand => self.stand.as_ref().unwrap(),
             Net::SitStand => self.sitstand.as_ref().unwrap(),
             Net::GroundPick => self.ground_pick.as_ref().unwrap(),
+            Net::Footsteps => self.footsteps.as_ref().unwrap(),
             Net::Skill(i) => &self.skills[i],
         }
     }
@@ -391,6 +456,7 @@ impl Policy {
             Net::Stand => self.stand.as_mut().unwrap(),
             Net::SitStand => self.sitstand.as_mut().unwrap(),
             Net::GroundPick => self.ground_pick.as_mut().unwrap(),
+            Net::Footsteps => self.footsteps.as_mut().unwrap(),
             Net::Skill(i) => &mut self.skills[i],
         };
         if changed {
@@ -420,6 +486,7 @@ impl Policy {
             Net::Stand => self.stand.as_mut(),
             Net::SitStand => self.sitstand.as_mut(),
             Net::GroundPick => self.ground_pick.as_mut(),
+            Net::Footsteps => self.footsteps.as_mut(),
             Net::Skill(i) => self.skills.get_mut(i),
         };
         let source = match net {
@@ -427,6 +494,7 @@ impl Policy {
             Net::Stand => from.stand.as_ref(),
             Net::SitStand => from.sitstand.as_ref(),
             Net::GroundPick => from.ground_pick.as_ref(),
+            Net::Footsteps => from.footsteps.as_ref(),
             Net::Skill(i) => from.skills.get(i),
         };
         if let (Some(target), Some(source)) = (target, source)
@@ -458,6 +526,7 @@ impl Policy {
             .iter_mut()
             .chain(self.sitstand.iter_mut())
             .chain(self.ground_pick.iter_mut())
+            .chain(self.footsteps.iter_mut())
             .chain(self.skills.iter_mut())
         {
             network.reset();
@@ -621,7 +690,7 @@ pub(crate) fn tensor_shape(
     }
 }
 
-fn outlet<'a>(
+pub(crate) fn outlet<'a>(
     path: &Path,
     outlets: &'a [ort::value::Outlet],
     name: &str,
@@ -637,7 +706,7 @@ fn outlet<'a>(
 }
 
 /// A `[batch, width]` matrix whose width is one of `widths`, which it returns.
-fn check_matrix(
+pub(crate) fn check_matrix(
     path: &Path,
     outlet: &ort::value::Outlet,
     widths: &[usize],
