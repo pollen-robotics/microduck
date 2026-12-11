@@ -1,14 +1,10 @@
 # Hardware
 
-What a microduck is made of, part by part. This page owns the hardware: what is in the robot,
-where it is, and the figures that come from the parts rather than from the software. What a part
-*does* in software belongs to the page that owns that mechanism, and this page links to it rather
-than saying it again. That matters most for the numbers the code sets, like the LED thresholds,
-the servo IDs and the camera calibration: the link is the authority, not a copy here.
+What is inside a microduck and where. Where a value is set by the code rather than by the part
+(an LED threshold, a servo ID), the table links to that code.
 
-It describes the production robot: Seeed's RK3566 main board with the V1.0 face board,
-`face-board-v1` in `robotd.toml`. The two boards before it, `zero3` and `beta`, are in
-[`robotd-params/src/board.rs`](../../robotd-params/src/board.rs), which says what each one carries.
+This is the production robot, `face-board-v1` in `robotd.toml`. The earlier boards, `zero3` and
+`beta`, are in [`robotd-params/src/board.rs`](../../robotd-params/src/board.rs).
 
 ## At a glance
 
@@ -51,19 +47,14 @@ The NPU runs the duck detector: [`project/npu-bringup.md`](../project/npu-bringu
 | Part | Where | Notes |
 |---|---|---|
 | Camera: GalaxyCore GC2093 | Front of the head | 1920×1080 at 30 fps, the sensor's only mode. Streamed at 1280×720, same field. |
-| Camera lens | | M12 × P0.5, F2.0, 2.9 mm. Field of view 116° horizontal, 60° vertical, 142° diagonal, through strong barrel distortion. |
+| Camera lens | | M12 × P0.5, F2.0, 2.9 mm. Field of view 116° horizontal, 60° vertical, 142° diagonal (supplier's figures). |
 | ToF: ST VL53L8CX | Front of the head | 8×8 zones over 45° × 45°, about 4 m. |
 | IMU: ST LSM6DSV16X | Head, on the face board | Fuses its own orientation. `[head_imu]` in `robotd.toml`. |
 | IMU: ST LSM6DSV16X | Trunk, on the `imu_to_dxl` board | On the servo bus, read in the control loop's tick. |
 | NFC reader: ST ST25R100 | Head | Two antennas, each under a zone marked NFC: the top of the head, for tags, and the beak, for accessories like the e-ink display. [`nfc-tags.md`](nfc-tags.md) |
 | Microphone | Front of the head, below the ToF | Mono. |
 
-The camera calibration is a solve of one unit that every robot shares,
-[`CameraIntrinsics::beta`](../../robotd-params/src/lib.rs). Its focal length alone reads as an
-85° field, because that is the field a lens with no distortion would have. The real lens covers
-116°, and the distortion coefficients are what account for the difference. A consumer that
-undistorts the frame before measuring angles gets the right answer. One that takes the focal
-length at face value is wrong near the edges, and most wrong in the outer columns.
+The camera calibration every robot shares is [`CameraIntrinsics::beta`](../../robotd-params/src/lib.rs).
 
 The sensor frames, and how the head's pose moves them, are
 [`design/robotd-design.md`](../design/robotd-design.md).
@@ -71,11 +62,12 @@ The sensor frames, and how the head's pose moves them, are
 ## Servos
 
 Fifteen Robotis Dynamixel [XL330-M288-T](https://emanual.robotis.com/docs/en/dxl/x/xl330-m288/)
-on one daisy-chained half-duplex UART, with the trunk IMU board as a sixteenth device. The control
-loop runs at 50 Hz. The bus, firmware (v46 or newer), and what a swapped-in servo goes through
-are [`design/robotd-design.md`](../design/robotd-design.md).
+on one daisy-chained half-duplex UART. Five of them have **metal gears**: both hip pitches (12,
+22), both knees (13, 23) and the neck pitch (30). The bus also carries the trunk IMU board, as a
+sixteenth device. The control loop runs at 50 Hz. The bus, firmware (v46 or newer), and what a
+swapped-in servo goes through are [`design/robotd-design.md`](../design/robotd-design.md).
 
-| XL330-M288-T, Robotis' figures | |
+| XL330-M288-T, Robotis' figures for the standard servo | |
 |---|---|
 | Rated supply | 5 V |
 | Stall torque | 0.52 N·m at 5 V |
@@ -84,8 +76,8 @@ are [`design/robotd-design.md`](../design/robotd-design.md).
 | Position sensor | Contactless absolute encoder, 4096 steps a turn |
 | Weight | 18 g |
 
-The ID of each joint is [`JOINT_IDS`](../../duck-ipc-proto/src/lib.rs), and it is printed on the
-servo:
+The ID of each joint is [`JOINT_IDS`](../../duck-ipc-proto/src/lib.rs). Nothing on the servo shows
+it, so a servo is found by its joint:
 
 | | Hip yaw | Hip roll | Hip pitch | Knee | Ankle |
 |---|---|---|---|---|---|
@@ -150,7 +142,7 @@ software reads or writes it:
 
 | Pack | Contents |
 |---|---|
-| Microduck | The robot, assembled. A battery, a USB-C cable, a Bluetooth gamepad. |
+| Microduck | The robot, assembled. A battery, a USB-C cable, a Bluetooth gamepad, spare parts. |
 | Accessory | A laser, two roller skates, a ball, an NFC e-ink polaroid, ten NFC tags. |
 | Charger | A two-slot charger and two batteries. |
 | Dev | Three spare XL330-M288-T, two batteries, a two-slot charger, ten NFC tags, a screwdriver, five servo cables. |

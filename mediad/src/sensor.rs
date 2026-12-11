@@ -128,9 +128,8 @@ pub const IMX219: Sensor = Sensor {
 /// Analogue gain is 64 for 1x — read off the driver, `min=64 max=8192`. The ceiling is kept at the
 /// IMX219's 11x rather than the driver's, so the loop spends noise the same way on both.
 ///
-/// The geometry is the family solve, [`robotd_params::CameraIntrinsics::beta`] (unit *sky-gtc*). Its
-/// focal length is ~85° of *pinhole* field across the 16:9 frame; the lens itself covers ~116° × 60°,
-/// the difference being its barrel distortion — the solve's doc works it through.
+/// The geometry is the family solve, [`robotd_params::CameraIntrinsics::beta`] (unit *sky-gtc*): ~85°
+/// across the 16:9 frame.
 pub const GC2093: Sensor = Sensor {
     id: CameraSensor::Gc2093,
     mode: SensorMode {
@@ -149,8 +148,7 @@ pub const GC2093: Sensor = Sensor {
     // The beta image installs rkaiq with Seeed's IQ file, whose AE keeps converging — the one
     // thing the alpha's engine does not do.
     metering: Metering::Rkaiq,
-    // 2·atan(640 / fx) on the 1280-wide solve: the pinhole field that gives the solve's focal length,
-    // which is what `nominal_focal_px` turns this back into — not the lens's ~116°.
+    // 2·atan(640 / fx) on the 1280-wide solve.
     hfov_deg: Some(85.2),
     family: Some(robotd_params::CameraIntrinsics::beta),
 };
