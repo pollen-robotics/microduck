@@ -750,10 +750,13 @@ enum RobotCommand {
         /// its `policy add --command` stored.
         ///
         /// For a policy whose command says where: `robot do object-grasp --command 0.11,-0.02,0`
-        /// is an object 11 cm ahead and 2 cm to the right. What the three numbers mean, and the
-        /// range they were trained on, is in the policy's README — the robot clamps nothing.
-        /// Only a `[[policy.skill]]` takes one; `ground_pick`, `sit_toggle` and the emotions
-        /// refuse it.
+        /// is an object 11 cm ahead and 2 cm to the right. What the three numbers mean is in the
+        /// policy's README.
+        ///
+        /// The skill must have been given a range — `policy add --command-min … --command-max
+        /// …` — and the twist must be inside it: outside is refused, naming the slot, never
+        /// moved to the nearest allowed value, and a skill with no range takes no `--command`.
+        /// `ground_pick`, `sit_toggle` and the emotions refuse it too.
         // `allow_hyphen_values`, or `--command -0.02,0,0` reads the value as a flag.
         #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
         command: Option<String>,
@@ -1793,8 +1796,9 @@ enum PolicyCommand {
         command: Option<String>,
         /// The least `robot do --command` may give on each axis, with `--command-max` the most —
         /// both or neither. A request outside is refused, never clamped. For a policy whose
-        /// twist says where: `--command-min 0.05,-0.05,0 --command-max 0.15,0.05,0`. Without
-        /// them any finite twist is taken.
+        /// twist says where: `--command-min 0.05,-0.05,0 --command-max 0.15,0.05,0`. A skill
+        /// with no range takes no `robot do --command` at all; one that already has a range
+        /// keeps it when these are left out (`--no-command-range` removes it).
         #[arg(
             long,
             value_name = "X,Y,Z",
@@ -1810,6 +1814,10 @@ enum PolicyCommand {
             requires = "command_min"
         )]
         command_max: Option<String>,
+        /// Take the command range off a skill that has one, so it takes no `robot do --command`
+        /// at all. Without this, re-adding a skill keeps the range it already has.
+        #[arg(long, conflicts_with_all = ["command_min", "command_max"])]
+        no_command_range: bool,
         /// The twist fed while it unwinds. Zeros unless given.
         #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
         unwind_command: Option<String>,
@@ -4872,6 +4880,86 @@ fn command_range_of(
     Ok(Some(range))
 }
 
+/// The command range `policy add` writes, and where it came from — which is what it tells the
+/// person, since two of the four are things they did not type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RangeForAdd {
+    /// `--command-min` and `--command-max`.
+    Given(robotd_params::CommandRange),
+    /// Neither flag, and the entry being replaced had one: it stays.
+    Kept(robotd_params::CommandRange),
+    /// `--no-command-range`, on an entry that had one.
+    Removed,
+    /// None given, none to keep.
+    Absent,
+}
+
+impl RangeForAdd {
+    fn range(&self) -> Option<robotd_params::CommandRange> {
+        match self {
+            RangeForAdd::Given(range) | RangeForAdd::Kept(range) => Some(*range),
+            RangeForAdd::Removed | RangeForAdd::Absent => None,
+        }
+    }
+}
+
+/// The range a `policy add` leaves the skill with.
+///
+/// **Re-adding a skill does not take its range off.** `policy add` replaces the whole entry, and
+/// pointing a skill at a new file is the ordinary reason to run it twice; a range that vanished
+/// because two flags were not retyped would turn a guarded skill into one that takes nothing —
+/// or, before a missing range refused, anything — without a word. So the flags replace it,
+/// `--no-command-range` removes it, and silence keeps it and says so. A kept range still has to
+/// contain the new stored twist, and one that is malformed in the file is not kept blind.
+fn range_for_add(
+    min: Option<&str>,
+    max: Option<&str>,
+    remove: bool,
+    existing: Option<&robotd_params::SkillDef>,
+    stored: [f64; 3],
+) -> Result<RangeForAdd, Failure> {
+    if let Some(range) = command_range_of(min, max, stored)? {
+        return Ok(RangeForAdd::Given(range));
+    }
+    let had_one = existing.is_some_and(|s| s.command_min.is_some() || s.command_max.is_some());
+    if remove {
+        return Ok(if had_one {
+            RangeForAdd::Removed
+        } else {
+            RangeForAdd::Absent
+        });
+    }
+    let Some(existing) = existing.filter(|_| had_one) else {
+        return Ok(RangeForAdd::Absent);
+    };
+    const WAY_OUT: &str =
+        "give --command-min and --command-max again, or --no-command-range to remove it";
+    let range = match existing.command_range() {
+        Ok(Some(range)) => range,
+        Ok(None) => return Ok(RangeForAdd::Absent),
+        Err(reason) => {
+            return Err(Failure::new(
+                exit::USAGE,
+                format!(
+                    "{} already has a command range and it is malformed ({reason}): {WAY_OUT}",
+                    existing.name
+                ),
+            ));
+        }
+    };
+    if let Some(reason) = range.refusal(stored) {
+        return Err(Failure::new(
+            exit::USAGE,
+            format!(
+                "{} keeps the command range it already has, {:?} to {:?}, and the skill's own \
+                 --command is outside it: {reason}. Give --command inside it, or {WAY_OUT}",
+                existing.name, range.min, range.max
+            ),
+        ));
+    }
+    Ok(RangeForAdd::Kept(range))
+}
+
 /// `robotctl policy add` / `remove` — the one-shot skills a robot can be asked to do.
 ///
 /// The config half of `robot.do`. Writing the entry is all it takes: the daemon resolves the
@@ -4906,6 +4994,7 @@ fn run_policy_skill(
         command: command_spec,
         command_min,
         command_max,
+        no_command_range,
         unwind_command,
         entry_pose,
         json,
@@ -4921,7 +5010,19 @@ fn run_policy_skill(
         .map(twist_of)
         .transpose()?
         .unwrap_or_default();
-    let range = command_range_of(command_min.as_deref(), command_max.as_deref(), stored)?;
+    // The entry this replaces, if there is one: the range it carries is kept unless this
+    // command says otherwise. A config that cannot be read has no entry to keep anything from,
+    // and says so itself when the skill is written.
+    let existing = robotd_params::Params::load(config, true)
+        .ok()
+        .and_then(|p| p.policy.skills.iter().find(|s| s.name == *name).cloned());
+    let range = range_for_add(
+        command_min.as_deref(),
+        command_max.as_deref(),
+        *no_command_range,
+        existing.as_ref(),
+        stored,
+    )?;
 
     // Before the fetch, so a change that could never be written fails before anything is
     // downloaded — the same order `policy load` uses.
@@ -4996,8 +5097,8 @@ fn run_policy_skill(
         chain: from_manifest.as_ref().is_some_and(|m| m.chain),
         entry_pose: pose.resolved(),
         command: stored,
-        command_min: range.map(|r| r.min),
-        command_max: range.map(|r| r.max),
+        command_min: range.range().map(|r| r.min),
+        command_max: range.range().map(|r| r.max),
         // The manifest knows how to stop: `command.idle` is the twist that means "stop doing
         // the thing", and `unwind_s` is how long the policy needs to get there. A flag on the
         // command line wins, because a person watching the robot is a better judge than a
@@ -5028,11 +5129,20 @@ fn run_policy_skill(
     if let Some(note) = pose.note() {
         println!("  {note}");
     }
-    if let Some(range) = range {
-        println!(
+    match range {
+        RangeForAdd::Given(range) => println!(
             "  `robot do {name} --command` is taken from {:?} to {:?}, and refused outside",
             range.min, range.max
-        );
+        ),
+        RangeForAdd::Kept(range) => println!(
+            "  kept its command range: `robot do {name} --command` is taken from {:?} to {:?} \
+             (`--no-command-range` removes it)",
+            range.min, range.max
+        ),
+        RangeForAdd::Removed => {
+            println!("  command range removed: `robot do {name} --command` is now refused")
+        }
+        RangeForAdd::Absent => {}
     }
     if skill.unwind_s > 0.0 {
         println!(
@@ -6811,6 +6921,106 @@ mod tests {
     }
 
     // ── robotctl policy add ──────────────────────────────────────────────
+
+    /// **Re-adding a skill keeps the range it has.** The scenario this pins: object-grasp added
+    /// with a range, then pointed at a new repo with `policy add object-grasp <repo> --command
+    /// 0.10,0,0` and no range flags — which used to write the entry back without one.
+    #[test]
+    fn re_adding_a_skill_keeps_its_command_range_unless_told_otherwise() {
+        let range = robotd_params::CommandRange {
+            min: [0.05, -0.05, 0.0],
+            max: [0.15, 0.05, 0.0],
+        };
+        let ranged = robotd_params::SkillDef {
+            name: "object-grasp".into(),
+            duration: 3.0,
+            command: [0.10, 0.0, 0.0],
+            command_min: Some(range.min),
+            command_max: Some(range.max),
+            ..Default::default()
+        };
+        let plain = robotd_params::SkillDef {
+            command_min: None,
+            command_max: None,
+            ..ranged.clone()
+        };
+        let stored = [0.10, 0.0, 0.0];
+
+        // No flags: kept from the entry, absent when there is nothing to keep.
+        assert_eq!(
+            must(range_for_add(None, None, false, Some(&ranged), stored)),
+            RangeForAdd::Kept(range)
+        );
+        assert_eq!(
+            must(range_for_add(None, None, false, Some(&plain), stored)),
+            RangeForAdd::Absent
+        );
+        assert_eq!(
+            must(range_for_add(None, None, false, None, stored)),
+            RangeForAdd::Absent
+        );
+
+        // Flags replace it; the explicit flag removes it, and only says so when there was one.
+        let wider = must(range_for_add(
+            Some("0.04,-0.06,0"),
+            Some("0.16,0.06,0"),
+            false,
+            Some(&ranged),
+            stored,
+        ));
+        assert_eq!(wider.range().map(|r| r.min), Some([0.04, -0.06, 0.0]));
+        assert!(matches!(wider, RangeForAdd::Given(_)));
+        assert_eq!(
+            must(range_for_add(None, None, true, Some(&ranged), stored)),
+            RangeForAdd::Removed
+        );
+        assert_eq!(
+            must(range_for_add(None, None, true, Some(&plain), stored)),
+            RangeForAdd::Absent
+        );
+
+        // A kept range still has to contain the new stored twist — re-adding without --command
+        // stores zeros, which this range refuses — and a malformed one is not kept blind.
+        let outside = range_for_add(None, None, false, Some(&ranged), [0.0; 3]).unwrap_err();
+        assert_eq!(outside.code, exit::USAGE);
+        assert!(
+            outside.message.contains("--no-command-range"),
+            "{}",
+            outside.message
+        );
+        let half = robotd_params::SkillDef {
+            command_max: None,
+            ..ranged.clone()
+        };
+        let malformed = range_for_add(None, None, false, Some(&half), stored).unwrap_err();
+        assert!(
+            malformed.message.contains("malformed"),
+            "{}",
+            malformed.message
+        );
+        assert_eq!(
+            must(range_for_add(None, None, true, Some(&half), stored)),
+            RangeForAdd::Removed
+        );
+
+        // And the flag is one or the other at the prompt.
+        let add = |extra: &[&str]| {
+            let mut args = vec!["robotctl", "policy", "add", "object-grasp", "g.onnx"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(add(&["--no-command-range"]).is_ok());
+        assert!(
+            add(&[
+                "--no-command-range",
+                "--command-min",
+                "0.05,-0.05,0",
+                "--command-max",
+                "0.15,0.05,0"
+            ])
+            .is_err()
+        );
+    }
 
     /// `--command-min` and `--command-max` are one range: both or neither, at clap and again
     /// where it is built; `min <= max` on every axis; and the skill's own `--command` inside it.

@@ -3270,9 +3270,23 @@ async fn control_loop<T: RobotIo>(
                                 None => tracing::warn!(skill = %name, "skill started"),
                             },
                             Ok(false) => {}
-                            Err(reason) => {
-                                tracing::debug!(skill = %name, reason, "skill refused");
-                            }
+                            // A request that came with a twist is one somebody is waiting on,
+                            // not a held button: said out loud, with why the twist was not
+                            // taken when that is the reason. It does not run on the stored
+                            // constant instead.
+                            Err(reason) => match aimed {
+                                Some(command) => {
+                                    let detail = controller.aim_refusal(index, command);
+                                    tracing::warn!(
+                                        skill = %name,
+                                        ?command,
+                                        reason,
+                                        detail = detail.as_deref().unwrap_or(""),
+                                        "aimed skill refused"
+                                    );
+                                }
+                                None => tracing::debug!(skill = %name, reason, "skill refused"),
+                            },
                         }
                     }
                 }
@@ -6217,9 +6231,6 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
 /// answer, which is the more useful one.
 fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<String> {
     let command = params.command?;
-    if !command.iter().all(|v| v.is_finite()) {
-        return Some(format!("command {command:?} is not three finite numbers"));
-    }
     let skill = params.skill.as_str();
     let policies = state.policies.load();
     match skill {
@@ -6229,24 +6240,24 @@ fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<Strin
         "sit_toggle" if policies.sitstand.is_some() => {
             Some("sit_toggle takes no command: its twist slots carry the sit/stand flag".to_owned())
         }
-        // The skill's own range, when its entry gives one. Refused, not clamped: an aim that is
-        // off by more than the policy can reach is not an aim at the edge of its reach.
+        // The skill's own range, which it must have: a skill that declares none was trained on
+        // its one constant and takes no command. Refused, not clamped: an aim that is off by
+        // more than the policy can reach is not an aim at the edge of its reach.
+        //
+        // The loop asks again when the skill starts, against the controller's own definition
+        // (`Controller::start_skill`); this is the answer the caller gets to hear.
         name if policies.skills.iter().any(|s| s == name) => {
             let index = policies.skills.iter().position(|s| s == name)?;
-            match policies.command_ranges.get(index)? {
-                Ok(None) => None,
-                Ok(Some(range)) => range
-                    .refusal(command)
-                    .map(|reason| format!("{name}: {reason}")),
-                Err(reason) => Some(format!(
-                    "{name} takes no command until its config entry is fixed: {reason}"
-                )),
-            }
+            let range = policies.command_ranges.get(index)?;
+            params::command_refusal(range, command).map(|reason| format!("{name}: {reason}"))
         }
         name if state.emotions.index(name).is_some() => Some(format!(
             "{name:?} is an emotion, which takes no command; only a policy skill does"
         )),
-        _ => None,
+        // No such move: the caller's own "no skill named" is the better answer — unless the
+        // numbers are not numbers, which is wrong whatever they were for.
+        _ => (!command.iter().all(|v| v.is_finite()))
+            .then(|| format!("command {command:?} is not three finite numbers")),
     }
 }
 
@@ -8296,6 +8307,15 @@ mod tests {
         .unwrap();
         let mut params = Params::default();
         params.emotions.dir = dir.path().to_owned();
+        // The one skill here that says what it may be asked: a twist needs a range to be in.
+        params.policy.skills = vec![params::SkillDef {
+            name: "grasp".into(),
+            path: Some(PathBuf::from("/test/grasp.onnx")),
+            duration: 3.0,
+            command_min: Some([0.0, -0.1, 0.0]),
+            command_max: Some([0.2, 0.1, 0.0]),
+            ..Default::default()
+        }];
         let s = RobotState::new(
             &params,
             std::path::Path::new("/test/robotd.toml"),
@@ -8318,26 +8338,26 @@ mod tests {
             .result_as()
             .unwrap()
         };
-        let roulade = s
+        let grasp = s
             .policies
             .load()
             .skills
             .iter()
-            .position(|name| name == "roulade")
-            .expect("a stock robot has roulade");
+            .position(|name| name == "grasp")
+            .expect("configured above");
 
         // Given a twist, it is queued with the skill it is for.
-        assert!(ask("roulade", Some([0.11, -0.02, 0.0])).accepted);
+        assert!(ask("grasp", Some([0.11, -0.02, 0.0])).accepted);
         let queued = intents.take_skills();
-        assert_eq!(queued.requested().collect::<Vec<_>>(), [roulade]);
-        assert_eq!(queued.command_for(roulade), Some([0.11, -0.02, 0.0]));
-        assert_eq!(queued.command_for(roulade + 1), None, "for that skill only");
+        assert_eq!(queued.requested().collect::<Vec<_>>(), [grasp]);
+        assert_eq!(queued.command_for(grasp), Some([0.11, -0.02, 0.0]));
+        assert_eq!(queued.command_for(grasp + 1), None, "for that skill only");
 
         // Given none, none is queued — and the one before does not linger.
-        assert!(ask("roulade", None).accepted);
+        assert!(ask("grasp", None).accepted);
         let queued = intents.take_skills();
-        assert_eq!(queued.requested().collect::<Vec<_>>(), [roulade]);
-        assert_eq!(queued.command, None);
+        assert_eq!(queued.requested().collect::<Vec<_>>(), [grasp]);
+        assert!(!queued.aimed());
 
         // The moves that write their own encoding, an emotion, and a number that is not one.
         for (skill, command, says) in [
@@ -8348,8 +8368,8 @@ mod tests {
             ),
             ("sit_toggle", [0.1, 0.0, 0.0], "sit_toggle takes no command"),
             ("yes", [0.1, 0.0, 0.0], "emotion"),
-            ("roulade", [f64::NAN, 0.0, 0.0], "finite"),
-            ("roulade", [0.1, f64::INFINITY, 0.0], "finite"),
+            ("grasp", [f64::NAN, 0.0, 0.0], "finite"),
+            ("grasp", [0.1, f64::INFINITY, 0.0], "finite"),
         ] {
             let refused = ask(skill, Some(command));
             assert!(!refused.accepted, "{skill} took {command:?}");
@@ -8357,7 +8377,7 @@ mod tests {
             assert!(reason.contains(says), "{skill}: {reason}");
             let queued = intents.take_skills();
             assert!(!queued.any(), "{skill}: a refusal must not queue");
-            assert_eq!(queued.command, None);
+            assert!(!queued.aimed());
             assert_eq!(intents.take_emotion(), None, "{skill}");
         }
 
@@ -8371,12 +8391,12 @@ mod tests {
             &s,
             &intents,
             &proto::Call::RobotDo(proto::DoParams {
-                skill: "roulade".into(),
+                skill: "grasp".into(),
                 command: Some([0.09, 0.01, 0.0]),
             }),
         );
         assert_eq!(
-            intents.take_skills().command_for(roulade),
+            intents.take_skills().command_for(grasp),
             Some([0.09, 0.01, 0.0])
         );
         apply_intent(
@@ -8393,7 +8413,7 @@ mod tests {
     /// **A skill with a command range refuses a `robot.do` command outside it** — on any axis,
     /// naming the axis, the value and what it may be — and queues nothing, so the move does not
     /// run on the stored constant instead. Refused, never clamped. A skill with no range takes
-    /// any finite twist, as every skill did before ranges existed.
+    /// no command at all.
     #[test]
     fn robot_do_refuses_a_command_outside_the_skills_range() {
         let skill = |name: &str| params::SkillDef {
@@ -8476,19 +8496,41 @@ mod tests {
             assert!(reason.contains("object-grasp"), "{reason}");
             let queued = intents.take_skills();
             assert!(!queued.any(), "a refusal must not queue");
-            assert_eq!(queued.command, None);
+            assert!(!queued.aimed());
         }
 
         // The range is about what a request gives: with no command the skill runs as stored.
         assert!(ask("object-grasp", None).accepted);
         assert!(intents.take_skills().any());
 
-        // No range: any finite twist, as before.
-        assert!(ask("unbounded", Some([1.0, 0.5, 0.3])).accepted);
-        assert_eq!(
-            intents.take_skills().command_for(index("unbounded")),
-            Some([1.0, 0.5, 0.3])
-        );
+        // **No range, no command.** A skill that does not say what it may be asked was trained
+        // on its one constant — the stock roulade and kicks included — and is refused any twist,
+        // its own stored one too, with the way to give it a range. It still runs when asked
+        // plainly.
+        for name in ["unbounded", "roulade", "kick_left"] {
+            for command in [[1.0, 0.5, 0.3], [0.10, 0.0, 0.0], [0.0; 3]] {
+                let refused = ask(name, Some(command));
+                assert!(!refused.accepted, "{name} took {command:?}");
+                let reason = refused.reason.unwrap();
+                assert!(reason.contains("declares no command range"), "{reason}");
+                assert!(reason.contains("--command-min"), "{reason}");
+                assert!(
+                    !intents.take_skills().any(),
+                    "{name}: a refusal must not queue"
+                );
+            }
+            assert!(ask(name, None).accepted, "{name}");
+            let queued = intents.take_skills();
+            assert_eq!(queued.requested().collect::<Vec<_>>(), [index(name)]);
+            assert!(!queued.aimed());
+        }
+
+        // A pinned axis is pinned: minus zero is zero, and nothing else is, however small.
+        assert!(ask("object-grasp", Some([0.10, 0.0, -0.0])).accepted);
+        assert!(intents.take_skills().aimed());
+        let tiny = ask("object-grasp", Some([0.10, 0.0, 1e-9]));
+        assert!(tiny.reason.unwrap().contains("must be exactly 0"));
+        assert!(!intents.take_skills().any());
 
         // A malformed range fails closed for commands, and only for commands.
         let refused = ask("half", Some([0.10, 0.0, 0.0]));

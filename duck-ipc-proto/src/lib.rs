@@ -768,6 +768,10 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// constant, and is not serialised, so an older client asks what it always asked and a v77 client
 /// that names no twist is understood by an older `robotd`. A v77 client naming one to an older
 /// `robotd` is refused for the unknown field, by name — the robot then needs this release.
+///
+/// A twist is taken only inside the range the skill's config entry declares, and a skill that
+/// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
+/// not on the wire.
 pub const API_VERSION: u32 = 77;
 
 /// The observation width of the original policy family, which leaves the mouth out.
@@ -3961,13 +3965,22 @@ pub struct DoParams {
     ///
     /// For a policy whose command says *where* or *which* rather than "go": the object grasp reads
     /// `[x, y, 0]`, the object's place on the floor in metres from the trunk, x ahead and y left.
-    /// What the three slots mean is the policy's own business, and so is the range it was
-    /// trained on: the robot clamps nothing, as with [`PoseParams`].
+    /// What the three slots mean is the policy's own business.
     ///
-    /// **One run.** The next request without it is back on the stored constant, and the unwind
-    /// twist is never touched. Only a configured skill takes one: `ground_pick` and `sit_toggle`
-    /// write their own encoding into the same slots, and an emotion has no network to feed, so
-    /// all three refuse it rather than ignore it. Numbers that are not finite are refused too.
+    /// **Refused unless the skill declares a range, and outside it.** The skill's config entry
+    /// says the least and the most each slot may be (`command_min`, `command_max`, written by
+    /// `robotctl policy add --command-min … --command-max …`). A twist outside that on any axis
+    /// is refused with the axis, the value and the range — never clamped to the nearest allowed
+    /// value — and a skill with no range takes no `command` at all: a kick was trained on one
+    /// constant. Numbers that are not finite are refused too.
+    ///
+    /// **One run, and that run or none.** The next request without it is back on the stored
+    /// constant, and the unwind twist is never touched. An accepted request either starts on
+    /// this twist or does not start: the loop asks the range again when the skill starts, and a
+    /// chaining skill already running refuses a different twist rather than replaying its own.
+    /// Only a configured skill takes one: `ground_pick` and `sit_toggle` write their own
+    /// encoding into the same slots, and an emotion has no network to feed, so all three refuse
+    /// it rather than ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<[f64; 3]>,
 }

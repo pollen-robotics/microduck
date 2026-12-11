@@ -91,16 +91,24 @@ pub struct SkillRequests {
     /// one tick should both arrive, and the priority order decides which wins. A chaining skill
     /// is a *level* in practice — a client holds the button by re-sending every tick.
     pub skills: u32,
-    /// The twist one of those was asked to run on, in place of its stored constant, and which
-    /// one — see [`Intents::request_skill_with`]. `None` for every request a button sends.
-    pub command: Option<(usize, [f64; 3])>,
+    /// The twist each of those was asked to run on, in place of its stored constant, by its
+    /// index — see [`Intents::request_skill_with`]. `None` for every request a button sends.
+    ///
+    /// One slot per skill, so two aimed requests for different skills in one tick both keep
+    /// their twist: with a single slot the first would have started on its stored constant.
+    pub commands: [Option<[f64; 3]>; MAX_SKILLS],
 }
 
 impl SkillRequests {
     /// The twist skill `index` was asked to run on this tick, if its request carried one.
     pub fn command_for(&self, index: usize) -> Option<[f64; 3]> {
-        self.command
-            .and_then(|(for_index, twist)| (for_index == index).then_some(twist))
+        self.commands.get(index).copied().flatten()
+    }
+
+    /// Whether any request this tick carried a twist.
+    #[cfg(test)]
+    pub fn aimed(&self) -> bool {
+        self.commands.iter().any(Option::is_some)
     }
 
     pub fn any(&self) -> bool {
@@ -206,14 +214,14 @@ pub struct Intents {
     /// Pending skill requests, a bitmask taken (swapped to zero) once per tick. A mask
     /// rather than one slot so two different buttons in the same tick both arrive.
     skills: std::sync::atomic::AtomicU32,
-    /// The twist a pending skill request carries, and for which skill. One slot, last writer
-    /// wins: it is a client aiming one move, not a stream.
+    /// The twist each pending skill request carries, by skill index. Per skill, last writer
+    /// wins: a second aim for the same skill before the loop ticks is the same request re-aimed.
     ///
     /// Behind a mutex that [`Self::request_skill_with`] holds across setting the request bit and
     /// [`Self::take_skills`] across taking it, so the pair travels together. Without that, a tick
     /// landing between the two writes would start the skill a tick later on its stored
     /// constant — a grasp aimed at where the object is not.
-    skill_command: std::sync::Mutex<Option<(usize, [f64; 3])>>,
+    skill_command: std::sync::Mutex<[Option<[f64; 3]>; MAX_SKILLS]>,
     /// A pending emotion, by its index in the loaded library, or [`EMOTION_NONE`]. The last
     /// request wins, as with the mode switch.
     emotion: std::sync::atomic::AtomicU32,
@@ -338,7 +346,7 @@ impl Intents {
             chorale_piece: AtomicU8::new(0),
             chorale_heard: std::sync::Mutex::new(Vec::new()),
             skills: std::sync::atomic::AtomicU32::new(0),
-            skill_command: std::sync::Mutex::new(None),
+            skill_command: std::sync::Mutex::new([None; MAX_SKILLS]),
             emotion: std::sync::atomic::AtomicU32::new(EMOTION_NONE),
             shutdown: AtomicBool::new(false),
             rest: AtomicBool::new(false),
@@ -435,15 +443,14 @@ impl Intents {
     /// Queue a configurable one-shot with the twist to feed it for this one run, in place of the
     /// constant in its definition — `robot.do`'s `command`.
     ///
-    /// The caller has checked the numbers are finite. A second one before the loop ticks replaces
-    /// the first, whichever skill it was for; the first skill is then still asked for, on its
-    /// stored constant.
+    /// The caller has checked the twist against the skill's range. A second one for the same
+    /// skill before the loop ticks replaces the first; one for another skill sits beside it.
     pub fn request_skill_with(&self, index: usize, command: [f64; 3]) {
         if index >= MAX_SKILLS {
             return;
         }
-        let mut slot = self.skill_command.lock().expect("skill command lock");
-        *slot = Some((index, command));
+        let mut slots = self.skill_command.lock().expect("skill command lock");
+        slots[index] = Some(command);
         self.request_skill(index);
     }
 
@@ -466,13 +473,13 @@ impl Intents {
 
     /// Take the pending skill requests, leaving none. Once per tick, like the power request.
     pub fn take_skills(&self) -> SkillRequests {
-        let mut slot = self.skill_command.lock().expect("skill command lock");
+        let mut slots = self.skill_command.lock().expect("skill command lock");
         let bits = self.skills.swap(0, std::sync::atomic::Ordering::Relaxed);
         SkillRequests {
             ground_pick: bits & SKILL_GROUND_PICK != 0,
             sit_toggle: bits & SKILL_SIT_TOGGLE != 0,
             skills: bits >> SKILL_BITS,
-            command: slot.take(),
+            commands: std::mem::take(&mut *slots),
         }
     }
 
@@ -783,6 +790,7 @@ mod tests {
         let plain = intents.take_skills();
         assert_eq!(plain.requested().collect::<Vec<_>>(), [1]);
         assert_eq!(plain.command_for(1), None);
+        assert!(!plain.aimed());
 
         intents.request_skill_with(1, [0.11, -0.02, 0.0]);
         intents.request_skill(0);
@@ -792,11 +800,36 @@ mod tests {
         assert_eq!(aimed.command_for(0), None, "the other skill is not aimed");
 
         intents.request_skill(1);
-        assert_eq!(intents.take_skills().command, None, "taken, not kept");
+        assert!(!intents.take_skills().aimed(), "taken, not kept");
 
         // Past the mask there is no request, so there is no twist left behind for one either.
         intents.request_skill_with(MAX_SKILLS, [1.0; 3]);
         assert_eq!(intents.take_skills(), SkillRequests::default());
+    }
+
+    /// **Two aimed requests in one tick both keep their aim**, each for its own skill — a single
+    /// shared slot would start the first on its stored constant, somewhere nobody asked for. For
+    /// the same skill the later one is the request re-aimed, and a plain request beside an aimed
+    /// one does not strip it.
+    #[test]
+    fn two_aimed_skills_in_one_tick_each_keep_their_own_command() {
+        let intents = Intents::new();
+        intents.request_skill_with(0, [0.10, 0.0, 0.0]);
+        intents.request_skill_with(2, [0.12, 0.03, 0.0]);
+        let both = intents.take_skills();
+        assert_eq!(both.requested().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(both.command_for(0), Some([0.10, 0.0, 0.0]));
+        assert_eq!(both.command_for(2), Some([0.12, 0.03, 0.0]));
+        assert_eq!(both.command_for(1), None);
+
+        intents.request_skill_with(0, [0.10, 0.0, 0.0]);
+        intents.request_skill_with(0, [0.07, -0.01, 0.0]);
+        intents.request_skill(0);
+        let again = intents.take_skills();
+        assert_eq!(again.requested().collect::<Vec<_>>(), [0]);
+        assert_eq!(again.command_for(0), Some([0.07, -0.01, 0.0]));
+
+        assert!(!intents.take_skills().any(), "and nothing is left behind");
     }
 
     /// The hold's three states, which the ride's two different exits depend on. A `false`

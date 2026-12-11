@@ -2385,8 +2385,12 @@ pub struct SkillDef {
     pub command: [f64; 3],
 
     /// The least a `robot.do` `command` may be on each axis, with `command_max` the most. Both
-    /// or neither; absent — every skill before these existed — is no range, and any finite
-    /// twist is taken.
+    /// or neither.
+    ///
+    /// **Absent — every skill before these existed — is a skill that takes no `robot.do`
+    /// command at all.** A kick or the roulade was trained on one constant, and a twist it never
+    /// saw is not something to find out about on the robot; a skill says what it can be asked by
+    /// saying its range, and until it does it runs on `command` above and nothing else.
     ///
     /// **A request outside the range is refused, not clamped.** The twist of a policy that reads
     /// it as a place is where the thing is, and a detector that is 40 cm off should not produce
@@ -2594,8 +2598,36 @@ impl CommandRange {
     }
 }
 
+/// [`SkillDef::command_refusal`] for a range already read from the definition — what a caller
+/// holding only [`SkillDef::command_range`]'s answer asks.
+///
+/// Refused when the numbers are not finite, when the skill gives no range (it then takes no
+/// command), when its range is malformed, and when the command is outside it.
+pub fn command_refusal(
+    range: &Result<Option<CommandRange>, String>,
+    command: [f64; 3],
+) -> Option<String> {
+    if !command.iter().all(|v| v.is_finite()) {
+        return Some(format!("command {command:?} is not three finite numbers"));
+    }
+    match range {
+        Ok(Some(range)) => range.refusal(command),
+        Ok(None) => Some(
+            "it declares no command range, so it takes no command: give it one with \
+             `robotctl policy add ... --command-min X,Y,Z --command-max X,Y,Z`"
+                .to_owned(),
+        ),
+        Err(reason) => Some(format!(
+            "it takes no command until its config entry is fixed: {reason}"
+        )),
+    }
+}
+
 impl SkillDef {
     /// The range a `robot.do` `command` must lie in: `Ok(None)` when the entry gives none.
+    ///
+    /// `Ok(None)` is not "anything goes": a skill with no range takes no command, see
+    /// [`Self::command_refusal`].
     ///
     /// `Err` is an entry that gives half a range or an impossible one, with why. **That is not a
     /// reason to refuse the file** — a `robotd` that will not start over a skill nobody pressed
@@ -2609,6 +2641,15 @@ impl SkillDef {
             (Some(_), None) => Err("it has a command_min and no command_max".to_owned()),
             (None, Some(_)) => Err("it has a command_max and no command_min".to_owned()),
         }
+    }
+
+    /// Why a `robot.do` `command` cannot be this skill's twist for a run, or `None` when it can.
+    ///
+    /// **The one rule, asked twice**: by `robot.do` at the door, so the caller hears why, and by
+    /// the control loop when the skill actually starts, against the definition the controller
+    /// then holds — which is the one that counts, since a reload can land between the two.
+    pub fn command_refusal(&self, command: [f64; 3]) -> Option<String> {
+        command_refusal(&self.command_range(), command)
     }
 
     /// What is wrong with this entry's command range, for the journal at startup: a malformed
@@ -5211,6 +5252,68 @@ mod tests {
                 .contains("min 0.2 is above max 0.1")
         );
         assert!(CommandRange::new([0.0; 3], [f64::INFINITY, 0.0, 0.0]).is_err());
+    }
+
+    /// **One rule for whether a skill takes a twist, and it fails closed.** No range is no
+    /// command, a malformed range is no command, numbers that are not numbers are no command —
+    /// and inside a declared range is the only yes. A pinned axis takes minus zero and nothing
+    /// else, however near.
+    #[test]
+    fn a_skill_takes_a_command_only_inside_a_range_it_declares() {
+        let skill = |min: Option<[f64; 3]>, max: Option<[f64; 3]>| SkillDef {
+            name: "object-grasp".into(),
+            duration: 3.0,
+            command: [0.10, 0.0, 0.0],
+            command_min: min,
+            command_max: max,
+            ..Default::default()
+        };
+        let ranged = skill(Some([0.05, -0.05, 0.0]), Some([0.15, 0.05, 0.0]));
+        assert_eq!(ranged.command_refusal([0.11, -0.02, 0.0]), None);
+        assert_eq!(ranged.command_refusal([0.11, -0.02, -0.0]), None);
+        assert!(
+            ranged
+                .command_refusal([0.11, -0.02, 1e-9])
+                .unwrap()
+                .contains("exactly 0")
+        );
+        assert!(
+            ranged
+                .command_refusal([0.11, -0.02, -1e-9])
+                .unwrap()
+                .contains("exactly 0")
+        );
+        assert!(
+            ranged
+                .command_refusal([1.0, 0.0, 0.0])
+                .unwrap()
+                .contains("command x")
+        );
+        assert!(
+            ranged
+                .command_refusal([f64::NAN, 0.0, 0.0])
+                .unwrap()
+                .contains("finite")
+        );
+        assert!(
+            ranged
+                .command_refusal([0.1, f64::NEG_INFINITY, 0.0])
+                .unwrap()
+                .contains("finite")
+        );
+
+        // No range: not even the skill's own stored twist, and never the all-zero one.
+        let plain = skill(None, None);
+        for command in [[0.10, 0.0, 0.0], [0.0; 3], [1.0, 0.5, 0.3]] {
+            let reason = plain.command_refusal(command).expect("refused");
+            assert!(reason.contains("declares no command range"), "{reason}");
+        }
+        let half = skill(Some([0.05, -0.05, 0.0]), None);
+        assert!(
+            half.command_refusal([0.10, 0.0, 0.0])
+                .unwrap()
+                .contains("until its config entry is fixed")
+        );
     }
 
     /// The range is read from a `[[policy.skill]]` entry, absent is none, and half of one is a
