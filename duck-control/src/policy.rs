@@ -339,6 +339,28 @@ impl Policy {
                         format!("{}", network.family),
                     ));
                 }
+                // The shape cannot tell a footstep policy from the gait it shares a family
+                // with: both are 65 -> 15, and a gait reading a foot placement as a velocity
+                // walks off at whatever speed the placement spells. The export says which it
+                // is (`task_id`), and one that names another task is refused. One that names
+                // none — any export before the tag, a hand-made file — is taken on its shape,
+                // with a line saying so: refusing it would refuse every policy older than the
+                // tag for want of a string.
+                match network.task.as_deref() {
+                    Some(task) if !task.contains("Footsteps") => {
+                        return Err(shape_error(
+                            policy,
+                            "footstep policy task (ONNX metadata `task_id`)",
+                            "a Footsteps task",
+                            format!("{task:?}"),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => tracing::warn!(
+                        path = %policy.display(),
+                        "the footstep policy names no task_id: taken as one on its shape alone"
+                    ),
+                }
                 Ok((Some(network), Some(load_planner(planner)?)))
             }
             Ok(Self {
@@ -568,6 +590,8 @@ struct Network {
     family: Family,
     /// Declared in the ONNX metadata, the robot's when it is not — see [`MouthOwner`].
     mouth: MouthOwner,
+    /// The training task the export names (ONNX metadata `task_id`), when it names one.
+    task: Option<String>,
     state: Option<LstmState>,
     action_name: String,
     path: PathBuf,
@@ -884,10 +908,16 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     } else {
         None
     };
+    let task = session
+        .metadata()
+        .ok()
+        .and_then(|m| m.custom("task_id"))
+        .filter(|task| !task.is_empty());
     Ok(Network {
         session,
         family,
         mouth,
+        task,
         state,
         action_name,
         path: path.to_owned(),

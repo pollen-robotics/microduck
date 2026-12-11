@@ -1,7 +1,7 @@
 //! From a plan to the footstep policy's command, replanned at every touchdown.
 
 use crate::planner::{Obstacle, Plan, Planner, PlannerError, PlannerOptions, StepNet};
-use crate::pose::{Foot, Pose2, compose, relative};
+use crate::pose::{Foot, Pose2, StepEnvelope, compose, relative};
 
 /// The joystick's goal: where a constant twist would carry the stance in `horizon_s` seconds.
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +89,8 @@ pub struct Follower {
     switched: bool,
     last_error: Option<(f64, f64)>,
     last_landing: Option<Landing>,
+    /// What every target is clipped to before the policy sees it. Survives [`Self::reset`].
+    envelope: Option<StepEnvelope>,
 }
 
 /// A touchdown: the foot that landed, where it had been sent and where it came down (world).
@@ -106,7 +108,19 @@ impl Follower {
 
     /// Forget the support foot: the next [`Self::update`] replans as if starting.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            envelope: self.envelope,
+            ..Self::default()
+        };
+    }
+
+    /// Clip every target to `envelope` from now on: the one place a landing is held to what the
+    /// footstep policy was trained on, whoever chose it — the planner (whose own limits are a
+    /// little wider inward), a scripted pattern (whose marks are whatever was sent), or a mark
+    /// that became two steps away because a change of support was not a step. `None`, the
+    /// default, passes targets through.
+    pub fn set_envelope(&mut self, envelope: Option<StepEnvelope>) {
+        self.envelope = envelope;
     }
 
     /// One control tick. `support_foot` and `soles` (left, right) come from the contact odometry; `goal` is asked
@@ -175,7 +189,12 @@ impl Follower {
                 });
             }
             self.support = Some(support_foot);
-            (self.target, self.plan) = replan(support)?;
+            let (target, plan) = replan(support)?;
+            self.target = match self.envelope {
+                Some(envelope) => envelope.clip(support, support_foot, target),
+                None => target,
+            };
+            self.plan = plan;
         }
         Ok(relative(support, self.target))
     }

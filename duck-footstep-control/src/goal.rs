@@ -145,3 +145,149 @@ impl GoalRun {
         Ok(Some(command))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::PlannerOptions;
+    use crate::pose::{FEET_SPACING, StepEnvelope};
+
+    fn options() -> PlannerOptions {
+        PlannerOptions {
+            max_dx_forward: 0.05,
+            max_dx_backward: 0.05,
+            max_dy: 0.02,
+            max_dtheta: 30f64.to_radians(),
+            tolerance_distance: 0.02,
+            tolerance_angle: 5f64.to_radians(),
+            obstacle_max_radius: 0.25,
+            foot_length: 0.054,
+            foot_width: 0.041,
+            feet_spacing: FEET_SPACING,
+        }
+    }
+
+    /// A planner that heads straight for the goal, in FootstepNet's own convention (the
+    /// observation is a right support's view, the step relative to neutral): no network, so
+    /// this runs wherever the tests do.
+    struct Greedy;
+    impl StepNet for Greedy {
+        fn step(&mut self, o: &[f32; 8]) -> Result<[f32; 3], PlannerError> {
+            let lateral = if o[4] > 0.5 {
+                o[1]
+            } else {
+                o[1] - FEET_SPACING as f32
+            };
+            Ok([o[0], lateral, o[3].atan2(o[2])])
+        }
+    }
+
+    /// A planner that never gets anywhere.
+    struct Stuck;
+    impl StepNet for Stuck {
+        fn step(&mut self, _: &[f32; 8]) -> Result<[f32; 3], PlannerError> {
+            Ok([0.0; 3])
+        }
+    }
+
+    const START: Pose2 = [1.0, -2.0, 0.6];
+
+    fn soles_at(stance: Pose2) -> [Pose2; 2] {
+        [
+            compose(stance, [0.0, FEET_SPACING / 2.0, 0.0]),
+            compose(stance, [0.0, -FEET_SPACING / 2.0, 0.0]),
+        ]
+    }
+
+    /// Walk `run` with feet that land exactly where they are sent; the outcome and the stance.
+    fn walk<N: StepNet>(mut run: GoalRun, net: N, clip: bool) -> (GoalOutcome, [Pose2; 2], u32) {
+        let mut planner = Planner::new(net, options());
+        let mut follower = Follower::new();
+        if clip {
+            follower.set_envelope(Some(StepEnvelope::trained(FEET_SPACING)));
+        }
+        let mut soles = soles_at(START);
+        let mut support = Foot::Right;
+        for ticks in 0..500 {
+            match run
+                .tick(&mut follower, &mut planner, support, soles)
+                .unwrap()
+            {
+                Some(command) => {
+                    let swing = support.other();
+                    soles[swing.index()] = compose(soles[support.index()], command);
+                    support = swing;
+                }
+                None => return (run.outcome().unwrap(), soles, ticks),
+            }
+        }
+        panic!("the walk never ended");
+    }
+
+    /// **A goal is anchored where the robot stands when it is asked, and ends squared up on
+    /// it.** The stance centre comes to the goal pose in the start stance frame, both feet
+    /// `feet_spacing` apart on its heading — with the policy's envelope clipping every target
+    /// and without, which only costs steps.
+    #[test]
+    fn a_robot_frame_goal_ends_squared_up_on_it() {
+        for goal in [
+            [0.3, 0.0, 0.0],
+            [0.0, 0.15, 0.0],
+            [0.0, -0.15, 0.0],
+            [0.2, 0.1, 1.2],
+        ] {
+            for clip in [false, true] {
+                let (outcome, soles, _) = walk(GoalRun::new(goal, None), Greedy, clip);
+                let GoalOutcome::Reached {
+                    stance_distance,
+                    stance_heading,
+                    ..
+                } = outcome
+                else {
+                    panic!("{goal:?} clip {clip}: {outcome:?}");
+                };
+                assert!(
+                    stance_distance < 0.02 && stance_heading < 0.09,
+                    "{outcome:?}"
+                );
+                let stance = relative(compose(START, goal), stance_frame(soles));
+                assert!(stance[0].hypot(stance[1]) < 0.02, "{goal:?}: {stance:?}");
+                let apart = relative(soles[1], soles[0]);
+                assert!(
+                    apart[0].abs() < 1e-6 && (apart[1] - FEET_SPACING).abs() < 1e-6,
+                    "squared up: {apart:?}"
+                );
+            }
+        }
+    }
+
+    /// A goal given in the world is not moved by where the robot stands, and `foot` puts that
+    /// sole's centre on it rather than the stance's.
+    #[test]
+    fn a_world_goal_for_one_foot_puts_that_sole_on_it() {
+        let goal = compose(START, [0.25, -0.05, -0.5]);
+        let (outcome, soles, _) = walk(GoalRun::in_world(goal, Some(Foot::Right)), Greedy, true);
+        assert!(
+            matches!(outcome, GoalOutcome::Reached { .. }),
+            "{outcome:?}"
+        );
+        let miss = relative(goal, soles[1]);
+        assert!(
+            miss[0].hypot(miss[1]) < 0.02 && miss[2].abs() < 0.09,
+            "{miss:?}"
+        );
+    }
+
+    /// A plan that goes nowhere is given up on after [`MAX_TOUCHDOWNS`], not walked for ever.
+    #[test]
+    fn a_plan_going_nowhere_is_given_up() {
+        let (outcome, _, ticks) = walk(GoalRun::new([0.5, 0.0, 0.0], None), Stuck, true);
+        assert_eq!(
+            outcome,
+            GoalOutcome::GaveUp {
+                touchdowns: MAX_TOUCHDOWNS + 1
+            }
+        );
+        assert_eq!(ticks, MAX_TOUCHDOWNS);
+    }
+}

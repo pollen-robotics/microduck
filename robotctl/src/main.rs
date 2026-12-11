@@ -766,12 +766,12 @@ enum RobotCommand {
 
     /// Walk to a pose on planned footsteps: `goto X Y THETA`, X forward and Y left in metres,
     /// THETA in degrees (left positive), in the robot's frame right now — origin midway between
-    /// its feet. `goto stop` ends the walk at the next touchdown.
+    /// its feet, up to 1 m away. `goto stop` ends the walk at once.
     ///
     /// `robotctl robot goto 0.3 0 0` walks 30 cm ahead, `goto 0 0.1 0` steps 10 cm to the left,
     /// `goto 0 0 90` turns left in place. FootstepNet replans at every touchdown, the other foot
     /// squares up at the end, and the gait takes the robot back. This waits for the walk and
-    /// prints how far off it ended; Ctrl-C stops the walk (at the next touchdown) as well as the
+    /// prints how far off it ended; Ctrl-C stops the walk as well as the
     /// wait. `--foot left` puts the left sole's centre on the goal instead of the robot's centre.
     ///
     /// Needs `[policy] footstep_control` and its two networks — `docs/robot/footsteps.md`. Any twist
@@ -4365,7 +4365,7 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
         } => println!("{skill:?} queued, command {command}"),
         RobotCommand::Do { skill, .. } => println!("{skill:?} queued"),
         RobotCommand::Goto { target, .. } if *target == ["stop"] => {
-            println!("stopping at the next touchdown")
+            println!("stopping the walk")
         }
         RobotCommand::Goto { no_wait: true, .. }
         | RobotCommand::Footsteps { no_wait: true, .. } => {
@@ -4422,7 +4422,7 @@ fn read_footstep_pattern(file: &Path) -> Result<proto::FootstepsParams, Failure>
 /// Follow a walk on footsteps the robot has just accepted, to its end, and say how it ended.
 ///
 /// `robot.state`'s `footsteps` block is there while the walk runs and for a moment after, with
-/// `done` on it once it has ended. Ctrl-C asks the robot to stop at the next touchdown and keeps
+/// `done` on it once it has ended. Ctrl-C asks the robot to stop and keeps
 /// following until it has: leaving a duck walking because the terminal lost interest is the
 /// wrong default for the one command that makes it walk by itself.
 fn wait_for_footsteps(socket: &Path, client: &mut Client) -> Result<(), Failure> {
@@ -4448,7 +4448,7 @@ fn wait_for_footsteps(socket: &Path, client: &mut Client) -> Result<(), Failure>
         if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) && !stop_sent {
             stop_sent = true;
             let _ = client.call(&proto::Call::RobotFootstepStop);
-            eprintln!("\nstopping at the next touchdown…");
+            eprintln!("\nstopping the walk…");
         }
         line.clear();
         match stream.reader.read_line(&mut line) {
@@ -4534,11 +4534,18 @@ fn footsteps_verdict(done: &proto::FootstepsDone) -> Result<(), Failure> {
         }
         (outcome, _, _) => Err(Failure::new(
             exit::FAILED,
-            format!(
-                "{} after {} steps — `robotctl logs robotd | grep footstep` says why",
-                outcome.replace('_', " "),
-                done.touchdowns
-            ),
+            match &done.reason {
+                Some(reason) => format!(
+                    "{} after {} steps: {reason}",
+                    outcome.replace('_', " "),
+                    done.touchdowns
+                ),
+                None => format!(
+                    "{} after {} steps — `robotctl logs robotd | grep footstep` says why",
+                    outcome.replace('_', " "),
+                    done.touchdowns
+                ),
+            },
         )),
     }
 }

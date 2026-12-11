@@ -19,6 +19,11 @@ A footstep policy of the older family (61 in, 14 out — what October's test bui
 when it loads, with a line in the journal, and the robot walks as if footsteps were off. A robot
 never ends up running a footstep policy trained for another body.
 
+So is a file whose export names another training task (`task_id` in its ONNX metadata, which
+must be a `Footsteps` task): the walking policy has the same shape, and would read a foot
+placement as a speed. A file with no `task_id` at all — any export older than the tag — is taken
+on its shape, with a warning in the journal.
+
 ## Installing them
 
 ### From files of your own
@@ -82,7 +87,8 @@ robotctl robot goto 0.25 0.1 45  # all three
 ```
 
 `X Y THETA`: metres forward, metres to the left, degrees to the left — in the robot's own frame
-at the moment you ask, the origin midway between its feet. Up to 1.5 m away.
+at the moment you ask, the origin midway between its feet. Up to 1 m away, which is as far as
+the planner was trained to plan; walk farther in legs.
 
 It waits for the walk and prints how it ended:
 
@@ -95,20 +101,33 @@ and its heading is the IMU's. Measure on the floor to know what it did.
 
 `--foot left` (or `right`) puts that sole's centre on the goal, instead of the middle of the
 stance. `--no-wait` returns at once. `robotctl robot footsteps pattern.json` walks a scripted list
-of landings, for checking placement against marks on the floor.
+of landings, for checking placement against marks on the floor. A mark more than one step from
+the one before it is refused, and the refusal names it.
+
+A second `goto` while the robot is walking replaces the first at the next touchdown, not
+mid-swing.
 
 ## Stopping it
 
 Any of these ends the walk:
 
 - **the stick** — any deflection takes over at once, and the robot is back on its walking gait;
-- `robotctl robot goto stop`, or **Ctrl-C** on a `goto` that is waiting — at the next touchdown;
+- `robotctl robot goto stop`, or **Ctrl-C** on a `goto` that is waiting;
 - **stop the walk** in the web console;
 - a skill, a sit, body-pose mode, soccer or follow starting to drive;
 - **Start** on the pad, which stops the policy driving, as always.
 
-A fall or being picked up ends it like they end everything else. A walk also gives up by itself
-after 70 touchdowns without reaching the goal.
+All of them act at once, whatever the feet are doing, and the walking gait takes the robot as it
+is.
+
+A fall or being picked up ends it too — a fall even with `safety.limp_fall` off — and a robot
+that is down refuses a `goto`. A walk also ends by itself, saying why:
+
+- **timed out** when no foot has come down for a second — a foot is blocked, or the robot is
+  standing on both — or when it is still walking after 30 s;
+- **gave up** after 70 touchdowns without reaching the goal.
+
+Loading another policy ends it as well.
 
 ## Watching it
 

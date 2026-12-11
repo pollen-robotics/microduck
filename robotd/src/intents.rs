@@ -253,7 +253,7 @@ pub struct Intents {
     footstep_goal: ArcSwapOption<duck_ipc_proto::FootstepGoalParams>,
     /// A footstep pattern to walk (`robot.footsteps`), or `None`. Last writer wins.
     footsteps: ArcSwapOption<Vec<duck_ipc_proto::Footstep>>,
-    /// `robot.footstepStop`: end the walk on footsteps at the next touchdown. Taken once.
+    /// `robot.footstepStop`: end the walk on footsteps. Taken once.
     footstep_stop: AtomicBool,
     /// Pending one-shot sound tags, a bitmask taken once per tick like the skills.
     sounds: std::sync::atomic::AtomicU32,
@@ -597,7 +597,7 @@ impl Intents {
         self.footsteps.swap(None)
     }
 
-    /// Ask for the walk on footsteps to end at its next touchdown.
+    /// Ask for the walk on footsteps to end.
     pub fn request_footstep_stop(&self) {
         self.footstep_stop.store(true, Ordering::Relaxed);
     }

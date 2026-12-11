@@ -20,6 +20,9 @@ mod pose;
 
 pub use follower::{CarrotParams, Follower, Landing, carrot_goal, stick_step};
 pub use goal::{GoalOutcome, GoalRun};
-pub use pattern::{Miss, PatternRun, stance_frame};
+pub use pattern::{Miss, PatternRun, out_of_reach, stance_frame};
 pub use planner::{Obstacle, Plan, Planner, PlannerError, PlannerOptions, StepNet};
-pub use pose::{Foot, Pose2, compose, relative, wrap};
+pub use pose::{
+    FEET_SPACING, Foot, MIN_STEP_TIME_S, POLICY_STEP_RANGE, Pose2, StepEnvelope, compose, relative,
+    wrap,
+};

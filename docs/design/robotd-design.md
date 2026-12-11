@@ -1205,18 +1205,36 @@ short of its target. The next step is planned from where the feet really are and
 centre, or with `foot` for one sole's centre, given in the robot's frame at the moment of asking
 and anchored in the odometry's world (`odom: true` gives it in that world directly). When the
 goal foot stands on the goal within the planner's tolerance (2 cm, 5°) the other foot squares up
-beside it and the gait takes the robot back. Goals beyond 1.5 m are refused — FootstepNet was
-trained on ±1 m — and a walk still going after 70 touchdowns gives up.
+beside it and the gait takes the robot back. A goal more than 1 m from where the robot stands
+is refused, in either frame — FootstepNet was trained on ±1 m, and an odometry-world goal's own
+coordinates say nothing about how far it is. A goal that arrives during a walk replaces it at the
+next touchdown, never mid-swing: the swing foot's target is fixed for the swing, as in training.
+
+**Every target is clipped to the policy's trained envelope**, in one place
+(`Follower::advance`, with `StepEnvelope`), whoever chose it — the planner or a pattern. In the
+training's neutral convention: ±60 mm forward, −15 to +30 mm outward, ±0.52 rad toe-out
+(`POLICY_STEP_RANGE`, from `FOOTSTEP_RANGE_END` in microduck_rl's footsteps env config). The
+planner's own limits are symmetric (20 mm either way), so its inward steps are the ones this
+shortens; a sidestep still converges, in a few more steps.
 
 **Scripted patterns** (`robot.footsteps`, `robotctl robot footsteps pattern.json`) are for
 checking placement against marks on the floor: a list of landings in the start stance frame, one
-per touchdown, ending squared up, each landing's miss in the journal (`footstep mark`).
+per touchdown, ending squared up, each landing's miss in the journal (`footstep mark`). A
+pattern with a mark outside that envelope from the mark before it is refused at the door, by
+number, and not clipped into another pattern. A change of support under 0.125 s — the
+training's shortest step, and what the first weight shift of a walk from rest is — is not a
+landing: the mark it was sent to is sent again.
 
-**What ends a walk.** `robot.footstepStop` at the next touchdown — never with a foot in the air.
-At once: any twist above the deadband, whoever sent it (the stick, soccer, follow, autod), a
-skill, a ground pick, a sit, body-pose mode, the policy no longer driving, a fall, being picked
-up, a planner error, or the odometry going away. Whatever takes over takes the robot as it is,
-like a skill started mid-stride. Nothing is refused *because* a walk is running: footsteps are
+**What ends a walk**, always at once and never only at a touchdown — a touchdown is exactly
+what a robot with a foot held, or standing on both, does not produce: `robot.footstepStop`; any
+twist above the deadband, whoever sent it (the stick, soccer, follow, autod); a skill, a ground
+pick, a sit, body-pose mode; the policy no longer driving; the fall verdict, with `limp_fall` on
+or off; being picked up; a policy load (the new controller reports the ending); a planner error;
+the odometry going away. And on the clock: no change of support for 1 s, or 30 s of walking
+(`timed_out`); 70 touchdowns without arriving (`gave_up`). `FootstepsDone.reason` says which.
+Whatever takes over takes the robot as it is, like a skill started mid-stride. The ending stays
+in `robot.state` for 3 s counted by the loop, whoever drives. A fallen robot is refused a walk;
+the pick-up classifier does not watch one (it learned the gait), the limp-fall predictor does. Nothing is refused *because* a walk is running: footsteps are
 the lowest-ranked thing that moves the legs.
 
 **The miss a goal reports is the stance centre's distance and the trunk's heading**, the heading

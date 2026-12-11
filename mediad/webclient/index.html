@@ -1605,9 +1605,15 @@ function onFootsteps(fs) {
   }
   floorBounds = b;
   // Square, a foot's length of margin, and never tighter than 40 cm across: a turn in place
-  // should look like a robot on a floor, not fill the panel with two rectangles.
-  const SIZE = 320, span = Math.max(0.4, b.x1 - b.x0 + 0.12, b.y1 - b.y0 + 0.12);
-  const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, k = SIZE / span;
+  // should look like a robot on a floor, not fill the panel with two rectangles. Never wider
+  // than 3 m either, centred on the robot when the points span more: the robot refuses a goal
+  // past 1 m, but what is drawn — and how many grid lines — must not hang on a number it sent.
+  const SIZE = 320, MAX_SPAN = 3;
+  const wide = Math.max(b.x1 - b.x0, b.y1 - b.y0) + 0.12 > MAX_SPAN;
+  const span = wide ? MAX_SPAN : Math.max(0.4, b.x1 - b.x0 + 0.12, b.y1 - b.y0 + 0.12);
+  const mid = (i) => (fs.soles[0][i] + fs.soles[1][i]) / 2;
+  const cx = wide ? mid(0) : (b.x0 + b.x1) / 2, cy = wide ? mid(1) : (b.y0 + b.y1) / 2;
+  const k = SIZE / span;
   const X = (p) => SIZE / 2 - (p[1] - cy) * k, Y = (p) => SIZE / 2 - (p[0] - cx) * k;
   const n = (v) => v.toFixed(1);
   const [length, width] = fs.sole || [0.054, 0.041];
@@ -1673,7 +1679,8 @@ function onFootsteps(fs) {
   if (done) {
     const off = done.miss_mm === undefined ? ""
       : ` — ${Math.round(done.miss_mm)} mm, ${done.miss_deg.toFixed(1)}° off${done.settling ? " (settling)" : ""}`;
-    walk = `${String(done.outcome).replace(/_/g, " ")} in ${done.touchdowns} steps${off}`;
+    const why = done.reason ? ` — ${done.reason}` : "";
+    walk = `${String(done.outcome).replace(/_/g, " ")} in ${done.touchdowns} steps${off}${why}`;
   } else {
     const left = plan.length ? `${plan.length + 1} steps planned${fs.reaches ? "" : ", goal not in reach yet"}` : "last step";
     walk = `${fs.mode} · on the ${fs.support} foot · ${left}`;

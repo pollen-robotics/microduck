@@ -329,7 +329,16 @@ impl Records {
 fn is_skill(label: &str) -> bool {
     !matches!(
         label,
-        "walk" | "stand" | "ground_pick" | "sit" | "rise" | "held" | "homing" | "rest" | "skill"
+        "walk"
+            | "stand"
+            | "footsteps"
+            | "ground_pick"
+            | "sit"
+            | "rise"
+            | "held"
+            | "homing"
+            | "rest"
+            | "skill"
     ) && !label.starts_with("limp")
         && !label.contains(':')
 }
@@ -381,9 +390,12 @@ impl Tracker {
         // **Walking is a velocity, not a network.** Velstand is one net that walks and stands,
         // and labels every tick `walk`; a robot with a separate stand net labels the still ones
         // `stand`. Either way, what separates the two is whether it was asked to move.
+        //
+        // A walk on footsteps is walking whatever the twist says: its command is a place, the
+        // twist is zero throughout, and that policy never stands still.
         let gait = matches!(f.label, "walk" | "stand");
-        let walking =
-            gait && (f.twist[0].hypot(f.twist[1]) > WALK_SPEED || f.twist[2].abs() > WALK_TURN);
+        let walking = f.label == "footsteps"
+            || gait && (f.twist[0].hypot(f.twist[1]) > WALK_SPEED || f.twist[2].abs() > WALK_TURN);
         match f.label {
             _ if walking => life.walking_s += dt,
             _ if gait => life.standing_s += dt,

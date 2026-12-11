@@ -777,7 +777,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 ///
 /// [`method::ROBOT_FOOTSTEP_GOAL`]: walk to a pose on planned footsteps, FootstepNet replanning at
 /// every touchdown. [`method::ROBOT_FOOTSTEPS`]: walk a scripted pattern of landings.
-/// [`method::ROBOT_FOOTSTEP_STOP`]: give either up at the next touchdown. All three are new routes
+/// [`method::ROBOT_FOOTSTEP_STOP`]: give either up, at once. All three are new routes
 /// on `robotd`: an older one answers METHOD_NOT_FOUND, by name, and needs this release.
 /// [`RobotState::footsteps`] ([`FootstepsState`]) is what the walk is doing — the soles, the swing
 /// target, the plan, the goal and the recent landings — present only while one runs and for a
@@ -1120,8 +1120,9 @@ pub mod method {
     /// where the robot stands — for checking placement against marks on the floor. Same refusals
     /// and the same ways out as [`ROBOT_FOOTSTEP_GOAL`]. (v78)
     pub const ROBOT_FOOTSTEPS: &str = "robot.footsteps";
-    /// Give up the goal or pattern being walked, at the next touchdown — both feet down, never
-    /// mid-swing. Accepted with nothing running: there is then nothing to stop. (v78)
+    /// Give up the goal or pattern being walked, now: the gait has the robot on the next tick,
+    /// whatever the feet are doing — a walk that needs stopping may be one whose next touchdown
+    /// never comes. Accepted with nothing running: there is then nothing to stop. (v78)
     pub const ROBOT_FOOTSTEP_STOP: &str = "robot.footstepStop";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,
@@ -4186,8 +4187,13 @@ pub struct Footfall {
 /// How a walk on footsteps ended, in [`FootstepsState::done`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FootstepsDone {
-    /// `reached`, `gave_up` (too many touchdowns), `done` (a pattern walked) or `cancelled`.
+    /// `reached`, `done` (a pattern walked), `cancelled` (a stop, or anything that took the
+    /// robot), `gave_up` (too many touchdowns) or `timed_out` (a swing that never came down, or
+    /// a walk past its time limit).
     pub outcome: String,
+    /// Why, in a few words, when it was not `reached` or `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The stance centre's distance from where the goal put it, millimetres, and the trunk's
     /// heading error against the turn asked, degrees — after the last foot squared up, by the
     /// robot's own odometry. Absent without a goal.

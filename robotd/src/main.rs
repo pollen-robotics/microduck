@@ -22,6 +22,7 @@ mod chorale;
 mod control;
 mod emotion;
 mod follow;
+mod footsteps;
 mod head_imu;
 mod idle_head;
 mod intents;
@@ -967,6 +968,9 @@ struct RobotState {
     /// The footstep policy and its planner are loaded in the running controller. Published by
     /// the loop every tick, so `robot.footstepGoal` refuses exactly what the loop would drop.
     footsteps_ready: AtomicBool,
+    /// Where the odometry puts the trunk, x and y in metres, as `f64` bits. Published by the
+    /// loop every tick, for `robot.footstepGoal` to measure a goal given in that world from.
+    odom_xy: [AtomicU64; 2],
 
     /// Where the duck is in the sit↔stand cycle, as a [`control::Seat`] byte.
     ///
@@ -1058,6 +1062,7 @@ impl RobotState {
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
             footsteps_ready: AtomicBool::new(false),
+            odom_xy: [AtomicU64::new(0), AtomicU64::new(0)],
             seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
@@ -3992,7 +3997,11 @@ async fn control_loop<T: RobotIo>(
                     && !powered_off
                     && controller
                         .as_ref()
-                        .is_some_and(|c| !c.busy() && !c.is_sitting());
+                        // Not a walk on footsteps either: the classifier learned the gait and
+                        // the stand, and that policy's stepping is neither. It is not `busy()`,
+                        // on purpose — `busy()` is what disarms the limp-fall predictor, and a
+                        // walk on footsteps keeps its fall reflex.
+                        .is_some_and(|c| !c.busy() && !c.is_sitting() && !c.footstepping());
                 let p_held = watch.p_held().map(|p| format!("{p:.2}"));
                 match watch.tick(watching, fresh.as_ref(), period) {
                     Some(pickup::Edge::Pause) => {
@@ -4208,10 +4217,20 @@ async fn control_loop<T: RobotIo>(
                     // The network driving is unchanged, so the robot need not notice: the
                     // new controller takes over the old one's seat, skill and filter state
                     // and the next tick is the same network from the same place.
-                    if !disturbs
-                        && let (Some(new), Some(old)) = (built.as_mut(), controller.as_ref())
-                    {
-                        new.carry_over(old);
+                    //
+                    // A walk on footsteps does not carry across either way — the networks
+                    // under it may be other networks, and half a swing on a plan made for the
+                    // old ones is nobody's training. It is ended here, by name, and the new
+                    // controller takes over its ending so that whoever is waiting on the walk
+                    // hears it stopped instead of watching it vanish.
+                    if let Some(old) = controller.as_mut() {
+                        old.drop_footsteps("a policy was loaded");
+                    }
+                    if let (Some(new), Some(old)) = (built.as_mut(), controller.as_ref()) {
+                        new.inherit_footsteps(old);
+                        if !disturbs {
+                            new.carry_over(old);
+                        }
                     }
                     controller = built;
                     policy_params = candidate;
@@ -4467,9 +4486,26 @@ async fn control_loop<T: RobotIo>(
         // A walk on footsteps does not outlive the policy driving: a fall, a pick-up, a disable
         // or a shutdown each take the robot, and none of them hands it back to a goal. Requests
         // that arrived meanwhile are dropped too, not kept for whenever driving resumes.
-        if !driving || in_limp_fall || pickup_paused || shutdown_rest.is_some() {
+        //
+        // **The fall verdict ends it by itself**, limp-fall or not: with `limp_fall` off the
+        // policy keeps driving a robot that is down, and the gait doing that is the old
+        // behaviour, but a footstep policy stepping towards a goal from its back is not a walk.
+        //
+        // The clock of a walk that ended runs here and not in the policy step, so its ending
+        // leaves the state stream on time whoever has the robot.
+        if let Some(controller) = controller.as_mut() {
+            controller.footsteps_elapsed(dt);
+        }
+        let fell = safety.fallen();
+        if !driving || in_limp_fall || pickup_paused || shutdown_rest.is_some() || fell {
             if let Some(controller) = controller.as_mut() {
-                controller.drop_footsteps("the policy stopped driving");
+                controller.drop_footsteps(if fell || in_limp_fall {
+                    "the robot fell"
+                } else if pickup_paused {
+                    "the robot was picked up"
+                } else {
+                    "the policy stopped driving"
+                });
             }
             let _ = (
                 intents.take_footstep_goal(),
@@ -4542,10 +4578,12 @@ async fn control_loop<T: RobotIo>(
                         odometry.yaw(),
                     )
                 }));
-                let foot = |f: proto::FootSide| match f {
-                    proto::FootSide::Left => duck_footstep_control::Foot::Left,
-                    proto::FootSide::Right => duck_footstep_control::Foot::Right,
-                };
+                let foot = footstep_foot;
+                // The stop first: a stop and a goal that arrive on the same tick are "not that
+                // walk, this one", and the other order would cancel the walk just asked for.
+                if intents.take_footstep_stop() {
+                    controller.stop_footsteps();
+                }
                 if let Some(g) = intents.take_footstep_goal()
                     && let Err(why) =
                         controller.start_goal([g.x, g.y, g.yaw], g.foot.map(foot), g.odom)
@@ -4561,9 +4599,6 @@ async fn control_loop<T: RobotIo>(
                     )
                 {
                     tracing::warn!(why, "footstep pattern dropped");
-                }
-                if intents.take_footstep_stop() {
-                    controller.stop_footsteps();
                 }
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
                     Ok(step) => {
@@ -4600,6 +4635,10 @@ async fn control_loop<T: RobotIo>(
             controller.as_ref().is_some_and(Controller::has_footsteps),
             Ordering::Relaxed,
         );
+        let at = odometry.position();
+        for (slot, v) in state.odom_xy.iter().zip(at) {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
 
         // The theremin: a hand's distance in front of the beak, turned into a note and a
         // mouth opening. Before the mouth is written, because while an instrument is up it
@@ -6299,13 +6338,26 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
     control::pose_blocks(seat_of(state), entry)
 }
 
-/// The farthest goal `robot.footstepGoal` takes in the robot's frame, metres. FootstepNet was
-/// trained on starts and goals within ±1 m of each other.
-const FOOTSTEP_GOAL_MAX_M: f64 = 1.5;
-
 /// Why a walk on footsteps (goal or pattern) cannot start now, if it cannot: the policy not
 /// driving, the robot still homing or in its seat, or no footstep networks — what this side can
 /// know, like a skill. The loop still arbitrates against whatever move is mid-flight.
+fn footstep_foot(side: proto::FootSide) -> duck_footstep_control::Foot {
+    match side {
+        proto::FootSide::Left => duck_footstep_control::Foot::Left,
+        proto::FootSide::Right => duck_footstep_control::Foot::Right,
+    }
+}
+
+/// How far `goal` is from the robot, metres: its norm in the robot's frame, its distance from
+/// the odometry's trunk position in the odometry's world.
+fn footstep_goal_distance(state: &RobotState, goal: &proto::FootstepGoalParams) -> f64 {
+    if !goal.odom {
+        return goal.x.hypot(goal.y);
+    }
+    let [x, y] = [0, 1].map(|i| f64::from_bits(state.odom_xy[i].load(Ordering::Relaxed)));
+    (goal.x - x).hypot(goal.y - y)
+}
+
 fn footstep_refusal(state: &RobotState, intents: &Intents) -> Option<proto::IntentResult> {
     let seat = control::Seat::from_u8(state.seat.load(Ordering::Relaxed));
     if !intents.enabled() {
@@ -6315,6 +6367,12 @@ fn footstep_refusal(state: &RobotState, intents: &Intents) -> Option<proto::Inte
     } else if !state.homed.load(Ordering::Relaxed) {
         Some(proto::IntentResult::refused(
             "the robot is still going to its home pose; try again in a moment",
+        ))
+    } else if state.fallen.load(Ordering::Relaxed) {
+        // Unlike a skill, which a fallen robot is not refused: a skill there is the human's
+        // call, and a walk to a pose from a robot on its back is not one anybody means.
+        Some(proto::IntentResult::refused(
+            "the robot is down — stand it up before walking it somewhere",
         ))
     } else if !state.footsteps_ready.load(Ordering::Relaxed) {
         Some(proto::IntentResult::refused(
@@ -6497,12 +6555,15 @@ fn dispatch(
                 None if !(g.x.is_finite() && g.y.is_finite() && g.yaw.is_finite()) => {
                     proto::IntentResult::refused("the goal is not a number")
                 }
-                // In the robot's frame the goal's norm is its distance; an odometry-world goal
-                // is anywhere in the world, and its client keeps each leg short itself.
-                None if !g.odom && g.x.hypot(g.y) > FOOTSTEP_GOAL_MAX_M => {
+                // In the robot's frame the goal's norm is its distance. In the odometry's world
+                // it is measured from where the odometry has the trunk — a few centimetres from
+                // the stance centre the loop measures from, hence the margin; the loop's answer
+                // is the one that counts (`Footsteps::start_goal`).
+                None if footstep_goal_distance(state, g) > footsteps::GOAL_MAX_M + 0.05 => {
                     proto::IntentResult::refused(format!(
-                        "the goal is {:.2} m away; FootstepNet plans up to {FOOTSTEP_GOAL_MAX_M} m",
-                        g.x.hypot(g.y)
+                        "the goal is {:.2} m from the robot; FootstepNet plans up to {} m",
+                        footstep_goal_distance(state, g),
+                        footsteps::GOAL_MAX_M
                     ))
                 }
                 None => {
@@ -6528,10 +6589,21 @@ fn dispatch(
                 {
                     proto::IntentResult::refused("a step is not a number")
                 }
-                None => {
-                    intents.request_footsteps(p.steps.clone());
-                    proto::IntentResult::accepted()
-                }
+                // A mark more than a step from the one before it: said here, by number, and
+                // not left to be clipped into a pattern that is no longer the one on the floor.
+                None => match footsteps::pattern_refusal(
+                    &p.steps
+                        .iter()
+                        .map(|s| ([s.x, s.y, s.yaw], footstep_foot(s.foot)))
+                        .collect::<Vec<_>>(),
+                    duck_footstep_control::FEET_SPACING,
+                ) {
+                    Some(reason) => proto::IntentResult::refused(reason),
+                    None => {
+                        intents.request_footsteps(p.steps.clone());
+                        proto::IntentResult::accepted()
+                    }
+                },
             };
             proto::Response::ok(Some(id), &result)
         }
@@ -7927,10 +7999,48 @@ mod tests {
         // Past what FootstepNet was trained to plan.
         assert!(!ask(&state, &intents, &goal(3.0, false)).accepted);
         assert!(intents.take_footstep_goal().is_none());
-        // A goal in the odometry's world far from its origin is not far from the robot: the
-        // norm is no distance there.
+        // A goal in the odometry's world is measured from where the robot is, not from the
+        // world's origin: refused from 3 m away, taken by a robot that has walked there.
+        assert!(!ask(&state, &intents, &goal(3.0, true)).accepted);
+        state.odom_xy[0].store(2.8f64.to_bits(), Ordering::Relaxed);
         assert!(ask(&state, &intents, &goal(3.0, true)).accepted);
         assert!(intents.take_footstep_goal().is_some());
+        assert!(
+            !ask(&state, &intents, &goal(0.3, true)).accepted,
+            "the origin is now far"
+        );
+
+        // A pattern whose second mark is two steps from its first is refused, by number.
+        let far = proto::Call::RobotFootsteps(proto::FootstepsParams {
+            steps: vec![
+                proto::Footstep {
+                    foot: proto::FootSide::Left,
+                    x: 0.05,
+                    y: 0.0475,
+                    yaw: 0.0,
+                },
+                proto::Footstep {
+                    foot: proto::FootSide::Right,
+                    x: 0.20,
+                    y: -0.0475,
+                    yaw: 0.0,
+                },
+            ],
+        });
+        let refused = ask(&state, &intents, &far);
+        assert!(
+            refused
+                .reason
+                .unwrap()
+                .starts_with("mark 2 is out of reach")
+        );
+        assert!(intents.take_footsteps().is_none());
+
+        // A robot that is down is not walked anywhere.
+        state.fallen.store(true, Ordering::Relaxed);
+        let refused = ask(&state, &intents, &goal(2.9, true));
+        assert!(refused.reason.unwrap().contains("down"));
+        state.fallen.store(false, Ordering::Relaxed);
 
         // Not driving: refused, whatever is installed. Stopping is never refused.
         intents.set_enabled(false);

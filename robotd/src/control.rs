@@ -40,9 +40,11 @@
 use duck_control::model::{DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS};
 use duck_control::obs::{Action, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError};
-use duck_footstep_control::{Follower, Foot, GoalOutcome, GoalRun, PatternRun, Pose2};
+use duck_footstep_control::{Foot, PlannerOptions, Pose2};
 use duck_ipc_proto as proto;
 use robotd_params::EntryPose;
+
+use crate::footsteps::Footsteps;
 
 /// Where the robot is in the sit↔stand cycle, from outside the controller.
 ///
@@ -135,17 +137,6 @@ const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
 /// request landed within the last few ticks". 150 ms is seven ticks — generous against a
 /// dropped packet, far too short to mistake a fresh press for a hold.
 const CHAIN_WINDOW: f64 = 0.15;
-
-/// How long `robot.state` keeps saying how a walk on footsteps ended, after it ended. Long enough
-/// that a console drawing at a few hertz over a lossy channel sees it; short enough that the
-/// block is gone again, as it is whenever nothing is walking.
-const FOOTSTEP_LINGER_S: f64 = 3.0;
-
-/// How long after a goal's last touchdown its heading miss is read. The trunk yaws a few degrees
-/// with every step, so at the touchdown that ends the walk it is mid-sway; in duck-sim the
-/// reading there is 2° to 5° off where the robot comes to rest, and half a second later it is
-/// the resting one.
-const FOOTSTEP_SETTLE_S: f64 = 0.6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
@@ -423,63 +414,8 @@ pub struct Controller {
     auto_rise: bool,
     /// The network the last [`Self::step`] ran. `None` before the first.
     last_net: Option<Net>,
-    /// Walking on planned footsteps — see [`Footsteps`].
+    /// Walking on planned footsteps — see [`crate::footsteps`].
     footsteps: Footsteps,
-}
-
-/// Walking on planned footsteps: a goal (`robot.footstepGoal`) or a scripted pattern
-/// (`robot.footsteps`), one at a time, and what the state stream says about it.
-///
-/// The footstep policy drives only while one of the two runs. Standing and ordinary walking stay
-/// the gait's: the footstep policy always steps (its gait terms gate on a command that is never
-/// zero), so it has no way to stand still, and it is handed the robot for a walk and takes it
-/// back at a touchdown.
-#[derive(Default)]
-struct Footsteps {
-    /// Support foot and both sole poses from the contact odometry, set every tick by the caller
-    /// ([`Controller::set_odometry`]); `None` while the estimator is not running.
-    odometry: Option<(Foot, [Pose2; 2])>,
-    /// The trunk's heading from the same estimate, and the heading the goal asks of it: the
-    /// trunk's at the start plus the goal's turn, or the goal's own in the world. What the
-    /// final heading miss is measured on — see [`Controller::footstep_command`].
-    trunk_yaw: f64,
-    goal_turn: Option<(f64, bool)>,
-    want_trunk_yaw: Option<f64>,
-    /// Seconds since the last touchdown.
-    swing_s: f64,
-    follower: Follower,
-    goal: Option<GoalRun>,
-    pattern: Option<PatternRun>,
-    /// `robot.footstepStop` arrived: end at the next touchdown.
-    stop: bool,
-    touchdowns: u32,
-    /// What the state stream draws, refreshed at each touchdown. Kept through the linger.
-    view: Option<FootstepView>,
-    trail: std::collections::VecDeque<proto::Footfall>,
-    /// How the last walk ended, and how much longer to say so.
-    done: Option<(proto::FootstepsDone, f64)>,
-}
-
-/// The part of [`proto::FootstepsState`] that only changes at a touchdown.
-struct FootstepView {
-    mode: &'static str,
-    target: Pose2,
-    plan: Vec<proto::PlannedStep>,
-    reaches: bool,
-    goal: Option<proto::PlannedStep>,
-    sole: [f64; 2],
-}
-
-fn side_of(foot: Foot) -> proto::FootSide {
-    match foot {
-        Foot::Left => proto::FootSide::Left,
-        Foot::Right => proto::FootSide::Right,
-    }
-}
-
-/// A pose for the wire: a tenth of a millimetre, a tenth of a milliradian.
-fn rounded(pose: Pose2) -> [f64; 3] {
-    pose.map(|v| (v * 1e4).round() / 1e4)
 }
 
 impl Controller {
@@ -500,13 +436,11 @@ impl Controller {
         }
     }
 
-    /// This tick's contact odometry: the support (anchor) foot, 0 = left, and the left and right
-    /// sole-centre poses `[x, y, yaw]`. `None` while the estimator is not running.
+    /// This tick's contact odometry: the support (anchor) foot, 0 = left, the left and right
+    /// sole-centre poses `[x, y, yaw]`, and the trunk's heading. `None` while the estimator is
+    /// not running.
     pub fn set_odometry(&mut self, odometry: Option<(usize, [Pose2; 2], f64)>) {
-        self.footsteps.odometry = odometry.map(|(foot, soles, _)| (Foot::from_index(foot), soles));
-        if let Some((_, _, trunk_yaw)) = odometry {
-            self.footsteps.trunk_yaw = trunk_yaw;
-        }
+        self.footsteps.set_odometry(odometry);
     }
 
     /// The footstep policy and its planner are loaded.
@@ -516,308 +450,107 @@ impl Controller {
 
     /// A goal or a pattern is being walked.
     pub fn footstepping(&self) -> bool {
-        self.footsteps.goal.is_some() || self.footsteps.pattern.is_some()
+        self.footsteps.walking()
     }
 
     /// Walk to `goal` — `[x, y, yaw]` in the stance frame now, or in the odometry's world with
     /// `in_world` — FootstepNet replanning at every touchdown; `foot` puts that sole centre on
-    /// it, `None` the stance centre. Replaces a goal or pattern in progress.
+    /// it, `None` the stance centre. A walk already in progress is replaced at its next
+    /// touchdown. See [`Footsteps::start_goal`] for what is refused.
     pub fn start_goal(
         &mut self,
         goal: Pose2,
         foot: Option<Foot>,
         in_world: bool,
-    ) -> Result<(), &'static str> {
-        self.footsteps_may_start()?;
+    ) -> Result<(), String> {
+        let options = self.footsteps_may_start()?;
+        let started = self.footsteps.start_goal(&options, goal, foot, in_world)?;
         tracing::info!(
             x = goal[0],
             y = goal[1],
             yaw_deg = goal[2].to_degrees(),
             ?foot,
             in_world,
+            at_next_touchdown = !started,
             "footstep goal"
         );
-        self.begin_footsteps();
-        self.footsteps.goal_turn = Some((goal[2], in_world));
-        self.footsteps.goal = Some(if in_world {
-            GoalRun::in_world(goal, foot)
-        } else {
-            GoalRun::new(goal, foot)
-        });
         Ok(())
     }
 
     /// Walk a scripted pattern from where the robot stands: landings in the start stance frame
-    /// (see [`PatternRun`]). Replaces a goal or pattern in progress.
-    pub fn start_pattern(&mut self, steps: Vec<(Pose2, Foot)>) -> Result<(), &'static str> {
-        self.footsteps_may_start()?;
-        tracing::info!(steps = steps.len(), "footstep pattern");
-        self.begin_footsteps();
-        self.footsteps.pattern = Some(PatternRun::new(steps));
+    /// (see [`duck_footstep_control::PatternRun`]). Replaces a walk in progress at its next touchdown.
+    pub fn start_pattern(&mut self, steps: Vec<(Pose2, Foot)>) -> Result<(), String> {
+        let options = self.footsteps_may_start()?;
+        let marks = steps.len();
+        let started = self.footsteps.start_pattern(&options, steps)?;
+        tracing::info!(
+            steps = marks,
+            at_next_touchdown = !started,
+            "footstep pattern"
+        );
         Ok(())
     }
 
-    /// End the goal or pattern at the next touchdown (`robot.footstepStop`).
+    /// End the walk now (`robot.footstepStop`) — see [`Footsteps::stop`].
     pub fn stop_footsteps(&mut self) {
-        if self.footstepping() {
-            self.footsteps.stop = true;
-        }
+        self.footsteps.stop();
     }
 
-    /// Drop the goal or pattern now, whatever the feet are doing — for when the footstep policy
-    /// has already lost the robot: another move started, the policy stopped driving, a fall.
-    pub fn drop_footsteps(&mut self, why: &'static str) {
-        if self.footstepping() {
-            self.end_footsteps("cancelled", why, None);
-        }
+    /// Drop the walk now, whatever the feet are doing — for when the footstep policy has already
+    /// lost the robot: another move started, the policy stopped driving, a fall.
+    pub fn drop_footsteps(&mut self, why: &str) {
+        self.footsteps.drop(why);
     }
 
-    /// Why a walk on footsteps cannot start now. The loop's rule, which `robot.footstepGoal`
-    /// asks first: networks loaded, on its feet, nothing else in flight.
-    fn footsteps_may_start(&self) -> Result<(), &'static str> {
+    /// `dt` seconds went by: the last walk's ending settles and expires. Every loop tick,
+    /// whoever has the robot — see [`Footsteps::elapsed`].
+    pub fn footsteps_elapsed(&mut self, dt: f64) {
+        self.footsteps.elapsed(dt);
+    }
+
+    /// Why a walk on footsteps cannot start now, or the planner's geometry when it can. The
+    /// loop's rule, which `robot.footstepGoal` asks first: networks loaded, on its feet, nothing
+    /// else in flight.
+    fn footsteps_may_start(&mut self) -> Result<PlannerOptions, String> {
         if !self.policy.has_footsteps() {
-            return Err("no footstep policy is loaded");
+            return Err("no footstep policy is loaded".to_owned());
         }
-        if self.footsteps.odometry.is_none() {
-            return Err("the odometry is not running yet");
+        if !self.footsteps.has_odometry() {
+            return Err("the odometry is not running yet".to_owned());
         }
-        match self.move_blocked(EntryPose::Standing) {
-            Some(why) => Err(why),
-            None => Ok(()),
+        if let Some(why) = self.move_blocked(EntryPose::Standing) {
+            return Err(why.to_owned());
+        }
+        match self.policy.planner_mut() {
+            Some(planner) => Ok(planner.options().clone()),
+            None => Err("no footstep planner is loaded".to_owned()),
         }
     }
 
-    fn begin_footsteps(&mut self) {
-        self.footsteps.goal = None;
-        self.footsteps.pattern = None;
-        self.footsteps.stop = false;
-        self.footsteps.goal_turn = None;
-        self.footsteps.want_trunk_yaw = None;
-        self.footsteps.swing_s = 0.0;
-        self.footsteps.touchdowns = 0;
-        self.footsteps.follower.reset();
-        self.footsteps.view = None;
-        self.footsteps.trail.clear();
-        self.footsteps.done = None;
-    }
-
-    fn end_footsteps(&mut self, outcome: &'static str, why: &str, miss: Option<(f64, f64)>) {
-        if let Some(run) = self.footsteps.pattern.take() {
-            for &(k, distance, heading) in run.misses() {
-                tracing::info!(
-                    step = k + 1,
-                    miss_mm = distance * 1000.0,
-                    miss_deg = heading.to_degrees(),
-                    "footstep mark"
-                );
-            }
-            tracing::info!(
-                landed = run.misses().len(),
-                of = run.len(),
-                "footstep pattern {outcome}: {why}"
-            );
-        } else if outcome != "reached" {
-            tracing::warn!("footstep goal {outcome}: {why}");
-        }
-        self.footsteps.goal = None;
-        self.footsteps.stop = false;
-        self.footsteps.follower.reset();
-        self.footsteps.done = Some((
-            proto::FootstepsDone {
-                outcome: outcome.to_owned(),
-                miss_mm: miss.map(|m| (m.0 * 1e4).round() / 10.0),
-                miss_deg: miss.map(|m| (m.1.to_degrees() * 10.0).round() / 10.0),
-                // The first replan is the start, not a touchdown.
-                touchdowns: self.footsteps.touchdowns.saturating_sub(1),
-                settling: outcome == "reached" && self.footsteps.want_trunk_yaw.is_some(),
-            },
-            FOOTSTEP_LINGER_S,
-        ));
-    }
-
-    /// The footstep policy's command for this tick — the swing foot's target `(dx, dy, dyaw)` in
-    /// the support sole frame, exactly what microduck_rl's follower (`infer_policy.py
-    /// --footsteps`) writes in the twist slot — or `None` to let the gait drive.
-    ///
-    /// The support foot is the odometry's anchor foot at this tick, from the first tick on, and
-    /// the first target is planned from it on that tick: the follower's start, and the training
-    /// command term's. A switch of anchor is a touchdown; the target is replanned there and
-    /// nowhere else. A walk ends at a touchdown, with both feet down. Anything else — a twist
-    /// from any driver, a planner failure, the estimator going away — drops it at once: a robot
-    /// handed back to the gait mid-swing is a robot the gait catches, and one left to a policy
-    /// with no target is not.
-    ///
-    /// **The heading a goal is judged on is the trunk's, not a foot's.** The gait this policy
-    /// grew out of toes out, and it still does: a foot lands on its target's heading within a
-    /// couple of degrees and then pivots outward under the robot while it is the support — in
-    /// duck-sim, 3° to 10° within one 0.16 s stance, its centre not moving 2 mm. So the goal
-    /// foot's heading read one stance after it landed (which is when the walk ends, and what
-    /// October's "goal reached" line printed: 12° to 23° on the robots) says how far that foot
-    /// toed out while the other squared up, not where the robot faces. The trunk's heading
-    /// against the turn that was asked says that, and in duck-sim agrees with MuJoCo's own to a
-    /// degree or two. Both foot readings stay in the journal line for telling the two apart on a
-    /// robot.
+    /// The footstep policy's command for this tick, or `None` to let the gait drive — see
+    /// [`Footsteps::command`], which decides everything; this only finds it its planner.
     fn footstep_command(&mut self, twist: [f64; 3], dt: f64) -> Option<[f64; 3]> {
-        if !self.footstepping() {
-            return None;
-        }
-        let Some((support, soles)) = self.footsteps.odometry else {
-            self.drop_footsteps("the odometry stopped");
-            return None;
-        };
-        if twist.iter().map(|v| v * v).sum::<f64>().sqrt()
-            > duck_control::policy::DEFAULT_STANDING_THRESHOLD
-        {
-            self.drop_footsteps("a twist command took over");
+        if !self.footsteps.walking() {
             return None;
         }
         let Some(planner) = self.policy.planner_mut() else {
-            self.drop_footsteps("no footstep planner");
+            self.footsteps.drop("no footstep planner");
             return None;
         };
-        let options = planner.options().clone();
-        let fs = &mut self.footsteps;
-        if let (None, Some((turn, in_world))) = (fs.want_trunk_yaw, fs.goal_turn) {
-            fs.want_trunk_yaw = Some(if in_world {
-                turn
-            } else {
-                duck_footstep_control::wrap(fs.trunk_yaw + turn)
-            });
-        }
-        fs.swing_s += dt;
-        let command = if let Some(run) = fs.goal.as_mut() {
-            match run.tick(&mut fs.follower, planner, support, soles) {
-                Ok(command) => command,
-                Err(e) => {
-                    tracing::warn!(error = %e, "footstep planner failed");
-                    self.drop_footsteps("the planner failed");
-                    return None;
-                }
-            }
-        } else {
-            let run = fs.pattern.as_mut().expect("footstepping without a goal");
-            run.tick(&mut fs.follower, support, soles, options.feet_spacing)
-        };
-        if fs.follower.switched() {
-            // A touchdown, or the first tick: record the landing, refresh what is drawn.
-            if let Some(landing) = fs.follower.last_landing().filter(|_| fs.touchdowns > 0) {
-                if fs.trail.len() == proto::FootstepsState::TRAIL_MAX {
-                    fs.trail.pop_front();
-                }
-                fs.trail.push_back(proto::Footfall {
-                    foot: side_of(landing.foot),
-                    target: rounded(landing.target),
-                    landed: rounded(landing.landed),
-                    swing_s: (fs.swing_s * 100.0).round() / 100.0,
-                });
-                if let Some((distance, heading)) = fs.follower.last_error() {
-                    tracing::debug!(
-                        foot = ?landing.foot,
-                        miss_mm = distance * 1000.0,
-                        miss_deg = heading.to_degrees(),
-                        "footstep touchdown"
-                    );
-                }
-            }
-            fs.touchdowns += 1;
-            fs.swing_s = 0.0;
-            let plan = fs.follower.plan();
-            fs.view = Some(FootstepView {
-                mode: if fs.goal.is_some() { "goal" } else { "pattern" },
-                target: fs.follower.target(),
-                plan: plan
-                    .steps
-                    .iter()
-                    .skip(1)
-                    .take(proto::FootstepsState::PLAN_MAX)
-                    .map(|(pose, foot)| proto::PlannedStep {
-                        foot: side_of(*foot),
-                        pose: rounded(*pose),
-                    })
-                    .collect(),
-                reaches: plan.reached,
-                goal: fs
-                    .goal
-                    .as_ref()
-                    .and_then(GoalRun::world_goal)
-                    .map(|(pose, foot)| proto::PlannedStep {
-                        foot: side_of(foot),
-                        pose: rounded(pose),
-                    }),
-                sole: [options.foot_length, options.foot_width],
-            });
-        }
-        match command {
-            Some(command) if fs.follower.switched() && fs.stop => {
-                let _ = command;
-                self.end_footsteps("cancelled", "stopped on request", None);
-                None
-            }
-            Some(command) => Some(command),
-            None => {
-                match fs.goal.as_ref().and_then(GoalRun::outcome) {
-                    Some(GoalOutcome::Reached {
-                        distance,
-                        heading,
-                        landed_distance,
-                        landed_heading,
-                        stance_distance,
-                        stance_heading,
-                        touchdowns,
-                    }) => {
-                        // The goal foot's miss twice — when it landed on the goal and after the
-                        // other squared up — because the difference is what the foot did while
-                        // standing there, which is where October's 12-23° heading misses on the
-                        // robot have to be looked for.
-                        let trunk_heading = fs.want_trunk_yaw.map_or(stance_heading, |want| {
-                            duck_footstep_control::wrap(fs.trunk_yaw - want).abs()
-                        });
-                        tracing::info!(
-                            miss_mm = stance_distance * 1000.0,
-                            trunk_miss_deg = trunk_heading.to_degrees(),
-                            stance_miss_deg = stance_heading.to_degrees(),
-                            foot_miss_mm = distance * 1000.0,
-                            foot_miss_deg = heading.to_degrees(),
-                            foot_landed_miss_mm = landed_distance * 1000.0,
-                            foot_landed_miss_deg = landed_heading.to_degrees(),
-                            touchdowns,
-                            "footstep goal reached"
-                        );
-                        self.end_footsteps("reached", "", Some((stance_distance, trunk_heading)));
-                    }
-                    Some(GoalOutcome::GaveUp { .. }) => {
-                        self.end_footsteps("gave_up", "too many touchdowns", None)
-                    }
-                    None => self.end_footsteps("done", "the last mark landed", None),
-                }
-                None
-            }
-        }
+        let twist_over = twist.iter().map(|v| v * v).sum::<f64>().sqrt()
+            > duck_control::policy::DEFAULT_STANDING_THRESHOLD;
+        self.footsteps.command(planner, twist_over, dt)
     }
 
-    /// What walking on footsteps is doing, for `robot.state`: `None` unless a goal or pattern
-    /// runs, or one ended within [`FOOTSTEP_LINGER_S`]. Allocates; the loop asks only when
-    /// somebody is subscribed.
+    /// What walking on footsteps is doing, for `robot.state` — see [`Footsteps::state`].
     pub fn footsteps_state(&self) -> Option<proto::FootstepsState> {
-        let fs = &self.footsteps;
-        let view = fs.view.as_ref()?;
-        if !self.footstepping() && fs.done.is_none() {
-            return None;
-        }
-        let (support, soles) = fs.odometry?;
-        Some(proto::FootstepsState {
-            mode: view.mode.to_owned(),
-            support: side_of(support),
-            soles: soles.map(rounded),
-            target: rounded(view.target),
-            plan: view.plan.clone(),
-            reaches: view.reaches,
-            goal: view.goal,
-            sole: view.sole,
-            trail: fs.trail.iter().copied().collect(),
-            done: fs.done.as_ref().map(|(done, _)| done.clone()),
-            object: None,
-        })
+        self.footsteps.state()
+    }
+
+    /// Take over what `from` has to say about a walk that is over — see [`Footsteps::inherit`].
+    /// For the controller a policy load built, whatever the load changed.
+    pub fn inherit_footsteps(&mut self, from: &Controller) {
+        self.footsteps.inherit(&from.footsteps);
     }
 
     /// The network that drove on the last step, or `None` before there was one.
@@ -1259,29 +992,6 @@ impl Controller {
         } else if body_active {
             self.drop_footsteps("body-pose mode");
         }
-        let (trunk_yaw, want) = (self.footsteps.trunk_yaw, self.footsteps.want_trunk_yaw);
-        if let Some((done, linger)) = self.footsteps.done.as_mut() {
-            *linger -= dt;
-            if let (true, true, Some(want)) = (
-                done.settling,
-                *linger <= FOOTSTEP_LINGER_S - FOOTSTEP_SETTLE_S,
-                want,
-            ) {
-                let miss = duck_footstep_control::wrap(trunk_yaw - want).to_degrees();
-                tracing::info!(
-                    miss_mm = done.miss_mm,
-                    miss_deg = miss.abs(),
-                    signed_deg = miss,
-                    "footstep goal settled"
-                );
-                done.miss_deg = Some((miss.abs() * 10.0).round() / 10.0);
-                done.settling = false;
-            }
-            if *linger <= 0.0 {
-                self.footsteps.done = None;
-                self.footsteps.view = None;
-            }
-        }
 
         // Footsteps sit between the sit/rise and stand-by-magnitude in [`Self::route`]'s chain,
         // and are decided here because following a plan changes state and `route` changes none:
@@ -1480,6 +1190,8 @@ mod tests {
             twist,
             ..Default::default()
         };
+        // As the loop does: the clock, then the policy.
+        controller.footsteps_elapsed(0.02);
         controller
             .step(
                 &duck_control::Sensors::default(),
@@ -1534,11 +1246,11 @@ mod tests {
         assert!(done.miss_mm.unwrap() < 25.0, "{done:?}");
         // The heading is read once the trunk has stopped swaying, and the block then goes away.
         assert!(done.settling);
-        for _ in 0..(FOOTSTEP_SETTLE_S / 0.02) as usize + 2 {
+        for _ in 0..(crate::footsteps::SETTLE_S / 0.02) as usize + 2 {
             footstep_tick(&mut controller, [0.0; 3]);
         }
         assert!(!controller.footsteps_state().unwrap().done.unwrap().settling);
-        for _ in 0..(FOOTSTEP_LINGER_S / 0.02) as usize {
+        for _ in 0..(crate::footsteps::LINGER_S / 0.02) as usize {
             footstep_tick(&mut controller, [0.0; 3]);
         }
         assert!(controller.footsteps_state().is_none());
