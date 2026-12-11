@@ -45,7 +45,8 @@
 //! The field of view and the family solve belong to a sensor behind a lens, so they live on its
 //! [`Sensor`] entry rather than here. The GC2093 on Seeed's main board — `beta` and
 //! `face-board-v1` alike — carries its own family solve, [`robotd_params::CameraIntrinsics::beta`]
-//! (~85°), and is mounted upright. A sensor with neither a solve nor a field of view would publish
+//! (fx ≈ 696 on 1280×720 — ~85° as a pinhole, ~116° through the lens's distortion), and is
+//! mounted upright. A sensor with neither a solve nor a field of view would publish
 //! no geometry unless the robot carries its own `[media.intrinsics]`.
 
 use crate::sensor::Sensor;
@@ -369,7 +370,8 @@ mod tests {
     /// **Each sensor publishes its own lens, never the other family's.** The GC2093 published
     /// nothing until its family was solved (sky-gtc, 2026-10-28) — borrowing the IMX219's 62° and
     /// its solve would have been a plausible geometry that is wrong — and now it serves that solve:
-    /// ~85°, fx ≈ 696 on 1280×720, nowhere near the alpha's 1062. Scaled with the frame, too.
+    /// fx ≈ 696 on 1280×720 (~85° as a pinhole), nowhere near the alpha's 1062. Scaled with the
+    /// frame, too.
     #[test]
     fn each_sensor_borrows_no_other_lens() {
         let family = Intrinsics::family(Some(&GC2093), 1280, 720).expect("beta family solve");

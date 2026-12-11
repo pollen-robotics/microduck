@@ -940,7 +940,11 @@ impl CameraIntrinsics {
     /// every-frame and every-third-frame solves agree within 3 px on the principal point; a slower recording on a
     /// rigid board should bring it under 1), on the 1280×720 frame as `mediad` sends it: a scaled readout of the
     /// sensor's only 1920×1080 mode, so the same field at any size `mediad` streams. Mounted upright
-    /// (`rotate` 0), ~85° horizontal and ~55° vertical field — wider than the alpha's 62°.
+    /// (`rotate` 0). `fx` alone reads as ~85° × ~55°, but that is the pinhole field of this focal
+    /// length, not the lens's: the lens is a strong barrel (`k1` ≈ −0.37) that squeezes the edges,
+    /// and undistorting the frame's edges gives the spec's 60° vertically and ~116° horizontally —
+    /// right where these five coefficients stop being monotonic, so the outer columns are the
+    /// least trustworthy part of this solve. `docs/robot/hardware.md` has the lens.
     /// Re-solve with `duckslam calib intrinsics`; `duckslam calib export-toml` prints this shape.
     pub fn beta() -> Self {
         Self {
