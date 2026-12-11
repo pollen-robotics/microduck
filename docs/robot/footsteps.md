@@ -54,16 +54,15 @@ Set three keys under `policy` and save, taking the reload it offers:
 sudo robotctl policy footsteps
 ```
 
-fetches `footsteps.onnx` and `footstepnet.onnx` from `apirrone/microduck-footsteps` into the
+fetches `footsteps.onnx` and `footstepnet.onnx` from `apirrone/microduck-footsteps-v2` into the
 policy library. Then switch `policy.footstep_control` on in `sudo robotctl configure` — with the
 two path keys left unset, that repo's files are what it runs.
 
 That repo is not `pollen-robotics`', so the robot fetches from it only with
 `policy.allow_community` on ([cheat sheet](cheatsheet.md), *Trying somebody else's*).
 
-> **Not yet.** At the time of writing the repo still holds October's 61 → 14 policy under that
-> file name. Fetching it is harmless — it is refused at load, as above — but it does not give you
-> footsteps. Until the current policy is published there, install from files.
+The repo is private: the robot must be signed in (`sudo robotctl account login`) with an account
+that can read it. It holds the 65 → 15 policy of run `fs1_final_cad` and October's planner.
 
 ### Did it load?
 

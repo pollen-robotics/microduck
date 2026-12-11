@@ -277,12 +277,12 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "policy.footsteps",
         Kind::OptionalPath,
-        "Footstep policy file; unset = apirrone/microduck-footsteps in the library",
+        "Footstep policy file; unset = apirrone/microduck-footsteps-v2 in the library",
     ),
     entry(
         "policy.footstep_planner",
         Kind::OptionalPath,
-        "FootstepNet planner file; unset = apirrone/microduck-footsteps in the library",
+        "FootstepNet planner file; unset = apirrone/microduck-footsteps-v2 in the library",
     ),
     entry(
         "policy.footsteps_action_scale",

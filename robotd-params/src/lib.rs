@@ -144,7 +144,7 @@ pub const POLICY_LIBRARY: &str = "/var/lib/robot/policies";
 
 /// The Hub repo `[policy] footstep_control` runs from by default: the footstep policy and its
 /// FootstepNet planner, fetched into the library with `robotctl policy fetch` (`docs/robot/footsteps.md`).
-pub const FOOTSTEPS_REPO: &str = "apirrone/microduck-footsteps";
+pub const FOOTSTEPS_REPO: &str = "apirrone/microduck-footsteps-v2";
 /// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
 pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
 
@@ -4545,7 +4545,7 @@ mod tests {
         assert_eq!(
             on.footsteps.as_deref(),
             Some(std::path::Path::new(
-                "/var/lib/robot/policies/apirrone/microduck-footsteps/main/footsteps.onnx"
+                "/var/lib/robot/policies/apirrone/microduck-footsteps-v2/main/footsteps.onnx"
             ))
         );
         assert_eq!(

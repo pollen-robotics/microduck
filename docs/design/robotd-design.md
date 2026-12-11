@@ -1170,7 +1170,7 @@ a touchdown there.
 Opt-in, walk mode only: `[policy] footstep_control = true`, off by default. On, `robotd` loads a
 **footstep policy** and the **FootstepNet planner** beside the walking set — from
 `policy.footsteps` / `policy.footstep_planner`, or with those unset from the Hub repo
-`apirrone/microduck-footsteps` in the policy library. A pair that is missing or does not load is
+`apirrone/microduck-footsteps-v2` in the policy library. A pair that is missing or does not load is
 a robot that walks as before and says so in the journal: a try-out switch must not cost a robot
 its gait. Installing them is [`footsteps.md`](../robot/footsteps.md).
 
