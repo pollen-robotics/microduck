@@ -2135,6 +2135,54 @@ fn ramp(ema: &mut f64, target: f64, alpha: f64, accel: Option<f64>, dt: f64) {
     }
 }
 
+/// The `Stopped` variant stores no command, so it can supply only `[0.0; 3]`.
+/// A nonzero target requires `Active`, even if rounding or a direction reversal produces a zero
+/// command during this update.
+#[derive(Default)]
+enum SmoothedTwist {
+    #[default]
+    Stopped,
+    Active([f64; 3]),
+}
+
+impl SmoothedTwist {
+    // These component limits bound only the change from an updated component to zero.
+    // Forward and lateral velocity use m/s; yaw rate uses rad/s.
+    // They do not define a physical safety limit. See robotd-design.md §3.4.1 for the reason.
+    const STOP_BUDGET: [f64; 3] = [1e-6, 1e-6, 1e-6];
+
+    fn command(&self) -> [f64; 3] {
+        match self {
+            Self::Stopped => [0.0; 3],
+            Self::Active(command) => *command,
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+
+    fn update(&mut self, target: [f64; 3], alpha: f64, accel: [Option<f64>; 3], dt: f64) {
+        let mut command = self.command();
+        for ((ema, target), accel) in command.iter_mut().zip(target).zip(accel) {
+            ramp(ema, target, alpha, accel, dt);
+        }
+        // A nonzero target must stay active even if the filtered command is zero.
+        // A squared component can underflow to zero while the component is still nonzero.
+        // Comparison of absolute values avoids that error and rejects NaN and infinity.
+        *self = if target == [0.0; 3]
+            && command
+                .iter()
+                .zip(Self::STOP_BUDGET)
+                .all(|(value, budget)| value.abs() <= budget)
+        {
+            Self::Stopped
+        } else {
+            Self::Active(command)
+        };
+    }
+}
+
 async fn adopt_startup_pose<T: RobotIo>(
     safety: &mut Safety<T>,
     state: &RobotState,
@@ -2631,7 +2679,7 @@ async fn control_loop<T: RobotIo>(
     // setting like the rest of `[control]`, and `robotctl configure` writing the file takes
     // effect on the next start of the daemon, not mid-tick.
     let publish_measurements = params.control.publish_velocity_and_load;
-    let mut twist_ema = [0.0f64; 3];
+    let mut twist = SmoothedTwist::default();
     let mut head_ema = [0.0f64; 4];
     let mut body_ema = [0.0f64; 3];
 
@@ -3997,15 +4045,9 @@ async fn control_loop<T: RobotIo>(
         // body back to nominal rather than gliding, which is its B-button exit.
         let twist_target = if in_limp_fall { [0.0; 3] } else { gated.twist };
         if in_limp_fall {
-            twist_ema = [0.0; 3];
+            twist = SmoothedTwist::Stopped;
         }
-        for ((ema, target), accel) in twist_ema
-            .iter_mut()
-            .zip(twist_target)
-            .zip(policy_cfg.twist_accel)
-        {
-            ramp(ema, target, cmd_alpha, accel, period.as_secs_f64());
-        }
+        twist.update(twist_target, cmd_alpha, policy_cfg.twist_accel, dt);
         let head_rate = snapshot.head_alpha.unwrap_or(head_alpha);
         for (ema, target) in head_ema.iter_mut().zip(gated.head) {
             slew(ema, target, head_rate);
@@ -4027,7 +4069,7 @@ async fn control_loop<T: RobotIo>(
             && !in_limp_fall
             && !pickup_paused
             && twist_target == [0.0; 3]
-            && twist_ema.iter().all(|v| v.abs() < 1e-3)
+            && twist.is_stopped()
             && snapshot.head_age >= idle_head.after()
             && chorale_head.iter().all(|v| v.abs() < 1e-3)
             && controller.as_ref().is_some_and(|c| !c.busy());
@@ -4046,7 +4088,7 @@ async fn control_loop<T: RobotIo>(
         };
         let idle_offset = idle.head;
         let command = PolicyCommand {
-            twist: twist_ema,
+            twist: twist.command(),
             // The chorale's sway rides on top of whatever the head was asked to do, computed
             // last tick (20 ms stale, invisible at sway speed) and slewed to zero when the
             // singing stops so the head settles rather than snaps. The idle look-around takes
@@ -4499,7 +4541,7 @@ async fn control_loop<T: RobotIo>(
                             step.targets,
                             step.gain,
                             // A scripted move is motion whatever the twist says; so is walking.
-                            step.busy || command.twist_magnitude() > 0.0,
+                            step.busy || !twist.is_stopped(),
                             step.label,
                         )
                     }
@@ -12551,5 +12593,88 @@ mod tests {
         // And the filter still works afterwards: the next real command slews as always.
         slew(&mut ema, 1.0, 0.3);
         assert!((ema - 0.65).abs() < 1e-12, "{}", ema);
+    }
+
+    /// The filter must stay active on the preceding update and stop on the expected update.
+    /// An earlier stop can make the change from the EMA result to zero more than the component limit.
+    /// A stop after the expected update takes more time.
+    #[test]
+    fn a_zero_twist_target_completes_the_default_ramp() {
+        let alpha = Params::default().control.cmd_alpha;
+        let dt = 0.02;
+        for (command, accel, ticks) in [
+            ([1.0, -0.15, 0.5], [None; 3], 62),
+            ([0.15, 0.0, 0.0], [None; 3], 54),
+            ([0.6, 0.0, 0.0], [Some(1.0), None, None], 77),
+        ] {
+            let mut twist = SmoothedTwist::Active(command);
+            let mut old_tail = command[0];
+            for _ in 1..ticks {
+                twist.update([0.0; 3], alpha, accel, dt);
+                ramp(&mut old_tail, 0.0, alpha, accel[0], dt);
+            }
+            assert!(
+                !twist.is_stopped(),
+                "the preceding tick is still above 1e-6"
+            );
+            twist.update([0.0; 3], alpha, accel, dt);
+            ramp(&mut old_tail, 0.0, alpha, accel[0], dt);
+            assert!(old_tail > 0.0, "the scalar ramp has no terminal state");
+            assert!(twist.is_stopped());
+            assert_eq!(twist.command(), [0.0; 3]);
+            twist.update([0.0; 3], alpha, accel, dt);
+            assert!(twist.is_stopped(), "a completed stop stays at zero");
+        }
+    }
+
+    /// The expected limits do not depend on `STOP_BUDGET`.
+    /// Thus, a changed constant cannot also change the test's expected result.
+    /// A command with NaN or infinity must not complete a stop.
+    #[test]
+    fn a_twist_stop_requires_every_component_within_its_budget() {
+        for axis in 0..3 {
+            let mut command = [0.0; 3];
+            let above_budget = 1e-6_f64.next_up();
+            command[axis] = -2.0 * above_budget;
+            let mut twist = SmoothedTwist::Active(command);
+            twist.update([0.0; 3], 0.5, [None; 3], 0.02);
+            assert!(!twist.is_stopped());
+            assert_eq!(twist.command()[axis], -above_budget);
+
+            command[axis] = -2e-6;
+            let mut twist = SmoothedTwist::Active(command);
+            twist.update([0.0; 3], 0.5, [None; 3], 0.02);
+            assert!(twist.is_stopped(), "the inclusive boundary completes");
+            assert_eq!(twist.command(), [0.0; 3]);
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut twist = SmoothedTwist::Active([invalid, 0.0, 0.0]);
+            twist.update([0.0; 3], 0.2, [None; 3], 0.02);
+            assert!(!twist.is_stopped());
+        }
+    }
+
+    /// A zero output can occur during a direction reversal or from underflow of a nonzero target.
+    /// Both cases must stay active. A target with NaN or infinity must also stay active.
+    #[test]
+    fn a_live_twist_target_cannot_complete_a_stop() {
+        let mut reversal = SmoothedTwist::Active([-1.0, 0.0, 0.0]);
+        reversal.update([1.0, 0.0, 0.0], 0.5, [None; 3], 0.02);
+        assert_eq!(reversal.command(), [0.0; 3]);
+        assert!(!reversal.is_stopped());
+
+        let mut ramped_reversal = SmoothedTwist::Active([-0.02, 0.0, 0.0]);
+        ramped_reversal.update([1.0, 0.0, 0.0], 0.5, [Some(1.0), None, None], 0.02);
+        assert_eq!(ramped_reversal.command(), [0.0; 3]);
+        assert!(!ramped_reversal.is_stopped());
+
+        for target in [f64::from_bits(1), f64::NAN, f64::INFINITY] {
+            let mut twist = SmoothedTwist::default();
+            twist.update([target, 0.0, 0.0], 0.2, [None; 3], 0.02);
+            assert_eq!(twist.command(), [0.0; 3]);
+            assert!(!twist.is_stopped());
+            twist.update([0.0; 3], 0.2, [None; 3], 0.02);
+            assert!(twist.is_stopped(), "an actual stop can complete afterwards");
+        }
     }
 }
