@@ -122,7 +122,7 @@ does, or `robotctl pad pair` ([`pair-a-gamepad.md`](pair-a-gamepad.md)).
 
 | | |
 |---|---|
-| Battery | Sony NP-F550 form factor: 2S Li-ion, 7.2 V nominal, 2600 mAh. Removable, under the body. |
+| Battery | Sony NP-F550 form factor: 2S Li-ion, 7.2 V nominal, 3200 mAh. Removable, under the body. |
 | Runtime | Up to 3 hours, depending on use. |
 | Charging | In the robot, from USB-C at 5 V ⎓ 2 A; or out of it, in the Charger pack's dual charger. |
 | Gauge | The servos are fed the pack, so the bus voltage is the battery's. Linear from it, 6.6 V empty to 8.2 V full under load: [`battery_percent`](../../duck-control/src/model.rs). |
@@ -142,7 +142,7 @@ software reads or writes it:
 
 | Pack | Contents |
 |---|---|
-| Microduck | The robot, assembled. A battery, a USB-C cable, a Bluetooth gamepad, spare parts. |
+| Microduck | The robot, assembled. A battery, a USB-C cable, a Bluetooth gamepad. Spare parts, contents TBC. |
 | Accessory | A laser, two roller skates, a ball, an NFC e-ink polaroid, ten NFC tags. |
 | Charger | A two-slot charger and two batteries. |
 | Dev | Three spare XL330-M288-T, two batteries, a two-slot charger, ten NFC tags, a screwdriver, five servo cables. |
