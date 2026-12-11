@@ -138,3 +138,31 @@ fn the_mouth_is_the_networks_only_when_its_export_says_so() {
         assert!(why.contains("mouth") && why.contains(says), "{name}: {why}");
     }
 }
+
+/// The footstep slot takes a network whose export says it is a footstep policy. The shape cannot
+/// say so — the gait is 65 → 15 too, and would read a foot placement as a velocity — so a
+/// `task_id` naming another task is not loaded into the slot. A file with no `task_id` (any export older
+/// than the tag) is taken on its shape, with a warning.
+#[test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+fn the_footstep_slot_refuses_another_tasks_policy() {
+    let load = |footsteps: &str| {
+        Policy::load(
+            &PolicyPaths {
+                walk: fixture("feedforward_mouth"),
+                footsteps: Some(fixture(footsteps)),
+                footstep_planner: Some(fixture("footstepnet")),
+                ..Default::default()
+            },
+            0.05,
+        )
+    };
+    assert!(load("task_footsteps").unwrap().has_footsteps());
+    assert!(
+        load("feedforward_mouth").unwrap().has_footsteps(),
+        "untagged"
+    );
+    // Refused as a footstep policy, loudly, and the robot walks without one: the pair is an
+    // extra, and a bad one must not cost the gait (`Policy::load`).
+    assert!(!load("task_velocity").unwrap().has_footsteps());
+}

@@ -319,7 +319,7 @@ the Hub a minute after it starts** — after each install of a release and each 
 person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
 camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
 with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
-the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
+the OS instead. `update` prints how far the download has got and restarts `mediad` at once, which drops the console's video for a moment. Interrupting it does not stop the install: `updaterd` finishes it, and until then any other update command is refused with what is running, since when and how far it is ("busy: installing the object detector, started 40 s ago (downloading …)"). Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
@@ -1253,6 +1253,27 @@ boxes it is acting on, dashed — ducks green, people amber. `clipped` means the
 below the picture: its distance is then only an upper bound, so the robot turns to it but does not
 walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
 `k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
+
+### Walk to a place
+
+Off until its two networks are installed — [`footsteps.md`](footsteps.md) says how, and what
+ends a walk.
+
+```
+robotctl robot goto 0.3 0 0      # 30 cm ahead
+robotctl robot goto 0 0.15 0     # 15 cm to the left
+robotctl robot goto 0 0 90       # a quarter turn to the left
+robotctl robot goto stop
+```
+
+`X Y THETA` — metres forward, metres left, degrees left, from where the robot stands. It plans
+footsteps, replans at every touchdown, and prints how far off it ended by its own odometry.
+Ctrl-C stops the walk as well as the wait, and so does the stick. The web console draws the plan
+from above while it runs.
+
+```
+sudo robotctl policy footsteps   # fetch the two networks from the Hub
+```
 
 ### Play soccer
 

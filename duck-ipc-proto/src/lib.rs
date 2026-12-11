@@ -773,10 +773,17 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
 /// not on the wire.
 ///
-/// # v79 — where the object on the floor is
+/// # v78 — footsteps: `robot.footstepGoal`, `robot.footsteps`, `robot.footstepStop`
 ///
-/// (v78 is footstep walking, on its own branch; the two were written side by side and this one
-/// took the next number so that either can merge first.)
+/// [`method::ROBOT_FOOTSTEP_GOAL`]: walk to a pose on planned footsteps, FootstepNet replanning at
+/// every touchdown. [`method::ROBOT_FOOTSTEPS`]: walk a scripted pattern of landings.
+/// [`method::ROBOT_FOOTSTEP_STOP`]: give either up, at once. All three are new routes
+/// on `robotd`: an older one answers METHOD_NOT_FOUND, by name, and needs this release.
+/// [`RobotState::footsteps`] ([`FootstepsState`]) is what the walk is doing — the soles, the swing
+/// target, the plan, the goal and the recent landings — present only while one runs and for a
+/// moment after; an older client ignores it, an older robot never sends it.
+///
+/// # v79 — where the object on the floor is
 ///
 /// [`method::ROBOT_OBJECT`] asks `robotd` to estimate where the small object the `object` detector
 /// boxes is on the floor, for as long as somebody keeps asking; [`RobotState::object`] carries the
@@ -1111,6 +1118,20 @@ pub mod method {
     /// policy of the original family the robot moves the mouth to it directly; under one that
     /// drives the mouth it is that policy's mouth command (`docs/design/robotd-design.md` §2.2).
     pub const ROBOT_MOUTH: &str = "robot.mouth";
+    /// Walk to a pose ([`FootstepGoalParams`]) on planned footsteps: FootstepNet replans at every
+    /// touchdown and the footstep policy places each foot; the other foot squares up at the end
+    /// and the gait takes the robot back. Refused, with a reason, unless the policy is driving
+    /// and `[policy] footstep_control` has both networks loaded. A twist from any driver, a
+    /// skill, a sit, body-pose mode or [`ROBOT_FOOTSTEP_STOP`] ends it. (v78)
+    pub const ROBOT_FOOTSTEP_GOAL: &str = "robot.footstepGoal";
+    /// Walk a scripted footstep pattern ([`FootstepsParams`]) with the footstep policy, anchored
+    /// where the robot stands — for checking placement against marks on the floor. Same refusals
+    /// and the same ways out as [`ROBOT_FOOTSTEP_GOAL`]. (v78)
+    pub const ROBOT_FOOTSTEPS: &str = "robot.footsteps";
+    /// Give up the goal or pattern being walked, now: the gait has the robot on the next tick,
+    /// whatever the feet are doing — a walk that needs stopping may be one whose next touchdown
+    /// never comes. Accepted with nothing running: there is then nothing to stop. (v78)
+    pub const ROBOT_FOOTSTEP_STOP: &str = "robot.footstepStop";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,
     /// like the mouth) or the ride ends; `hold: false` releases it deliberately. The two
@@ -1654,6 +1675,12 @@ pub enum Call {
     RobotPose(PoseParams),
     /// Mouth opening. Continuous. Send as a notification.
     RobotMouth(MouthParams),
+    /// Walk to a pose with planned footsteps. See [`method::ROBOT_FOOTSTEP_GOAL`].
+    RobotFootstepGoal(FootstepGoalParams),
+    /// Walk a scripted footstep pattern. See [`method::ROBOT_FOOTSTEPS`].
+    RobotFootsteps(FootstepsParams),
+    /// Stop walking on footsteps. See [`method::ROBOT_FOOTSTEP_STOP`].
+    RobotFootstepStop,
     /// Play a voice-bank sound.
     RobotSound(SoundParams),
     /// Switch the flashlight. See [`method::ROBOT_FLASHLIGHT`].
@@ -1906,6 +1933,9 @@ impl Call {
             Call::RobotDo(_) => method::ROBOT_DO,
             Call::RobotPose(_) => method::ROBOT_POSE,
             Call::RobotMouth(_) => method::ROBOT_MOUTH,
+            Call::RobotFootstepGoal(_) => method::ROBOT_FOOTSTEP_GOAL,
+            Call::RobotFootsteps(_) => method::ROBOT_FOOTSTEPS,
+            Call::RobotFootstepStop => method::ROBOT_FOOTSTEP_STOP,
             Call::RobotSound(_) => method::ROBOT_SOUND,
             Call::RobotFlashlight(_) => method::ROBOT_FLASHLIGHT,
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
@@ -2162,6 +2192,9 @@ impl Call {
             | Call::RobotDo(_)
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
+            | Call::RobotFootstepGoal(_)
+            | Call::RobotFootsteps(_)
+            | Call::RobotFootstepStop
             | Call::RobotSound(_)
             | Call::RobotFlashlight(_)
             | Call::RobotTheremin(_)
@@ -2297,6 +2330,8 @@ impl Call {
             Call::RobotRebootMotors(p) => encode(p),
             Call::RobotPose(p) => encode(p),
             Call::RobotMouth(p) => encode(p),
+            Call::RobotFootstepGoal(p) => encode(p),
+            Call::RobotFootsteps(p) => encode(p),
             Call::RobotSetMode(p) => encode(p),
             Call::RobotLoadPolicy(p) => encode(p),
             Call::PolicyInstall(p) => encode(p),
@@ -2364,6 +2399,7 @@ impl Call {
             | Call::OsStatus
             | Call::OsCheck
             | Call::TelemetryStatus
+            | Call::RobotFootstepStop
             | Call::RobotMode => Value::Object(serde_json::Map::new()),
             Call::NetStatus
             | Call::NetScan
@@ -2426,6 +2462,9 @@ impl Call {
             method::ROBOT_DO => Call::RobotDo(decode(params)?),
             method::ROBOT_POSE => Call::RobotPose(decode(params)?),
             method::ROBOT_MOUTH => Call::RobotMouth(decode(params)?),
+            method::ROBOT_FOOTSTEP_GOAL => Call::RobotFootstepGoal(decode(params)?),
+            method::ROBOT_FOOTSTEPS => Call::RobotFootsteps(decode(params)?),
+            method::ROBOT_FOOTSTEP_STOP => Call::RobotFootstepStop,
             method::ROBOT_SOUND => Call::RobotSound(decode(params)?),
             method::ROBOT_FLASHLIGHT => Call::RobotFlashlight(decode(params)?),
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
@@ -2647,6 +2686,22 @@ pub mod test_support {
                 active: true,
             }),
             Call::RobotMouth(MouthParams { open: 0.5 }),
+            Call::RobotFootstepGoal(FootstepGoalParams {
+                x: 0.3,
+                y: -0.1,
+                yaw: 0.5,
+                foot: Some(FootSide::Right),
+                odom: false,
+            }),
+            Call::RobotFootsteps(FootstepsParams {
+                steps: vec![Footstep {
+                    foot: FootSide::Left,
+                    x: 0.05,
+                    y: 0.0475,
+                    yaw: 0.1,
+                }],
+            }),
+            Call::RobotFootstepStop,
             Call::RobotSound(SoundParams {
                 tag: SoundTag::Chirp,
                 hold: None,
@@ -4147,6 +4202,143 @@ impl Default for PoseParams {
             active: true,
         }
     }
+}
+
+/// A goal for [`method::ROBOT_FOOTSTEP_GOAL`], in the robot's frame when asked — the **stance
+/// frame**: origin midway between the two sole centres (7 mm ahead of the foot sites), x along
+/// their mean heading, y left (m, m, rad). With `foot`, that foot's sole centre ends on it;
+/// without, the stance centre does.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootstepGoalParams {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foot: Option<FootSide>,
+    /// The goal is in the contact odometry's world frame — [`RobotState::odom`]'s, and
+    /// [`FootstepsState`]'s — rather than the robot's frame when asked. What a client that located
+    /// something in the world (a tag or an object seen by the camera) sends.
+    #[serde(default, skip_serializing_if = "not")]
+    pub odom: bool,
+}
+
+/// A scripted footstep pattern — see [`method::ROBOT_FOOTSTEPS`].
+///
+/// Landings in the stance frame at the start ([`FootstepGoalParams`]); the start soles themselves
+/// are at `(0, ±spacing/2, 0)` and are not listed. microduck_rl `scripts/footsteps_patterns.py`
+/// writes these with the 1:1 sheet to print.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootstepsParams {
+    pub steps: Vec<Footstep>,
+}
+
+/// One landing of a [`FootstepsParams`] pattern: which foot, and its sole-centre pose (m, m, rad).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Footstep {
+    pub foot: FootSide,
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FootSide {
+    Left,
+    Right,
+}
+
+/// What walking on footsteps is doing, in [`RobotState::footsteps`]. (v78)
+///
+/// Every pose is a planar sole-centre pose `[x, y, yaw]` (m, m, rad) in the contact odometry's
+/// world — the frame of [`RobotState::odom`] — rounded to a tenth of a millimetre and of a
+/// milliradian: this goes out fifty times a second and is for drawing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootstepsState {
+    /// What is being walked: `goal` or `pattern`.
+    pub mode: String,
+    /// The support foot — the contact odometry's anchor foot.
+    pub support: FootSide,
+    /// The left and the right sole, now.
+    pub soles: [[f64; 3]; 2],
+    /// Where the swing foot is being sent. Fixed for the whole swing.
+    pub target: [f64; 3],
+    /// The landings planned after `target`, in order, as far as the planner's rollout goes
+    /// ([`Self::PLAN_MAX`] at most). Empty for a pattern, and at the goal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlannedStep>,
+    /// The planner's rollout reaches the goal. `false` is a plan that ran out of steps first.
+    #[serde(default, skip_serializing_if = "not")]
+    pub reaches: bool,
+    /// The goal: the pose its foot is to land on. Absent for a pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<PlannedStep>,
+    /// Sole length and width, metres — what the planner was trained with, for drawing to scale.
+    pub sole: [f64; 2],
+    /// The last landings, oldest first ([`Self::TRAIL_MAX`] at most): where each was sent and
+    /// where the odometry says it came down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trail: Vec<Footfall>,
+    /// How it ended. Present for a moment after the last touchdown, absent while walking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<FootstepsDone>,
+    /// An object on the floor the walk is about, `[x, y]` in the same frame, when one is known.
+    /// It is [`ObjectState`]'s estimate (v79), in this frame rather than the trunk's, while
+    /// `robot.object` is being asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<[f64; 2]>,
+}
+
+impl FootstepsState {
+    pub const PLAN_MAX: usize = 32;
+    pub const TRAIL_MAX: usize = 16;
+}
+
+/// A landing that is planned, or the goal: which foot, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlannedStep {
+    pub foot: FootSide,
+    pub pose: [f64; 3],
+}
+
+/// A landing that happened, in [`FootstepsState::trail`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Footfall {
+    pub foot: FootSide,
+    pub target: [f64; 3],
+    pub landed: [f64; 3],
+    /// Seconds since the touchdown before it. The policy's steps take about a quarter of a
+    /// second; a "landing" well under that — the first one of a walk from rest usually is, the
+    /// weight shifting off a foot that never left the floor — is a change of support and not a
+    /// step, and its miss says nothing about placement.
+    pub swing_s: f64,
+}
+
+/// How a walk on footsteps ended, in [`FootstepsState::done`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootstepsDone {
+    /// `reached`, `done` (a pattern walked), `cancelled` (a stop, or anything that took the
+    /// robot), `gave_up` (too many touchdowns) or `timed_out` (a swing that never came down, or
+    /// a walk past its time limit).
+    pub outcome: String,
+    /// Why, in a few words, when it was not `reached` or `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The stance centre's distance from where the goal put it, millimetres, and the trunk's
+    /// heading error against the turn asked, degrees — after the last foot squared up, by the
+    /// robot's own odometry. Absent without a goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_deg: Option<f64>,
+    pub touchdowns: u32,
+    /// The heading is still the trunk's at the last touchdown, mid-sway; the settled one
+    /// replaces it a moment later and this goes false. A reader after the verdict waits for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settling: bool,
 }
 
 /// Mouth opening. Continuous intent — see [`method::ROBOT_MOUTH`].
@@ -5954,6 +6146,10 @@ pub struct RobotState {
     /// [`FollowState`]. (v71)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowState>,
+    /// What walking on footsteps is doing, while a goal or pattern runs and for a moment after.
+    /// Absent otherwise — see [`FootstepsState`]. (v78)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footsteps: Option<FootstepsState>,
     /// Where the object on the floor is, while somebody is asking ([`method::ROBOT_OBJECT`]).
     /// Absent otherwise — see [`ObjectState`]. (v79)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8426,7 +8622,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            97,
+            100,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -9412,6 +9608,7 @@ mod tests {
     /// — so an additive field is one line here rather than one line per test.
     fn a_state() -> RobotState {
         RobotState {
+            footsteps: None,
             t: 1.5,
             movement: MoveState {
                 requested: [0.0; 3],

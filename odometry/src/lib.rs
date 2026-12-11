@@ -49,6 +49,11 @@ const SWITCH_CONFIRM_TICKS: u32 = 2;
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
 
+/// The sole centre in the `*_foot` site frame (x forward): the frame footsteps are planned and
+/// tracked in. microduck_rl `src/mjlab_microduck/footsteps.py`, `SOLE_CENTER_IN_SITE`, re-measured
+/// 2026-12-11 on the final-CAD model: (+7.0, 0.0) mm, sole 54.0 x 41.2 mm.
+pub const SOLE_CENTRE_IN_SITE: [f64; 3] = [0.007, 0.0, 0.0];
+
 pub struct Odometry {
     model: &'static Model,
     feet: [SiteId; 2],
@@ -73,6 +78,8 @@ pub struct Odometry {
     /// True until the first update seeds `anchor_xy` from the actual startup
     /// pose, so the trunk starts at (0, 0) instead of offset by the foot.
     needs_init: bool,
+    /// Planar sole-centre poses `[x, y, yaw]` of the left and right foot in the world frame.
+    soles: [[f64; 3]; 2],
 }
 
 impl Odometry {
@@ -97,6 +104,7 @@ impl Odometry {
             pending: None,
             pending_ticks: 0,
             needs_init: true,
+            soles: [[0.0; 3]; 2],
         }
     }
 
@@ -172,6 +180,14 @@ impl Odometry {
         }
 
         self.yaw = rot.yaw();
+        for (sole, pose) in self.soles.iter_mut().zip(&feet) {
+            let centre = rot.rotate(pose.transform_point(SOLE_CENTRE_IN_SITE));
+            *sole = [
+                self.position[0] + centre[0],
+                self.position[1] + centre[1],
+                (rot * pose.quat).yaw(),
+            ];
+        }
     }
 
     /// Trunk position in the world frame, metres. Z is height above the ground
@@ -194,6 +210,13 @@ impl Odometry {
     /// Which foot carries the anchor: 0 = left, 1 = right.
     pub fn anchor_foot(&self) -> usize {
         self.anchor_foot
+    }
+
+    /// Planar pose `[x, y, yaw]` of each sole centre ([`SOLE_CENTRE_IN_SITE`]) in the world frame,
+    /// left then right — what the footstep planner plans from and the footstep policy's targets
+    /// are expressed against.
+    pub fn sole_poses(&self) -> [[f64; 3]; 2] {
+        self.soles
     }
 
     /// Trunk position from the anchor: the contact point sits at
@@ -269,6 +292,75 @@ mod tests {
         }
         assert_eq!(ALPHA4.left.len(), 4);
         assert_eq!(ALPHA16.left.len(), 16);
+    }
+
+    /// The footstep policy was trained with the support foot chosen by this rule on these very
+    /// points (microduck_rl `footsteps.py`: `ODOM_ANCHOR_SET = "alpha16"`, `SWITCH_CONFIRM_TICKS = 2`,
+    /// `SOLE_CENTER_IN_SITE = (0.007, 0.0)`; `infer_policy.py` `PyOdometry.SWITCH_MARGIN = -0.010`).
+    /// The fixture is a copy of microduck_rl `scripts/odom_anchor_sets.json` at 877e19a7
+    /// (2026-12-11, final-CAD sole). A runtime whose points or thresholds drift from training
+    /// switches support at another instant than the policy expects, and every target is then
+    /// expressed in the wrong foot's frame for a few ticks.
+    #[test]
+    fn anchors_are_the_training_sides() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/odom_anchor_sets.json")).unwrap();
+        for set in [&V15, &ALPHA4, &ALPHA16] {
+            for (side, ours) in [("left", set.left), ("right", set.right)] {
+                let theirs: Vec<[f64; 3]> =
+                    serde_json::from_value(fixture["sets"][set.name][side].clone()).unwrap();
+                assert_eq!(ours.len(), theirs.len(), "{} {side}", set.name);
+                for (a, b) in ours.iter().zip(&theirs) {
+                    for k in 0..3 {
+                        // The generated file keeps six decimals: a micrometre.
+                        assert!(
+                            (a[k] - b[k]).abs() < 1e-6,
+                            "{} {side}: {a:?} vs {b:?}",
+                            set.name
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(Odometry::alpha().anchors().name, "alpha16");
+        assert_eq!(SWITCH_CONFIRM_TICKS, 2);
+        assert_eq!(SWITCH_MARGIN, -0.010);
+        assert_eq!(SOLE_CENTRE_IN_SITE, [0.007, 0.0, 0.0]);
+    }
+
+    /// The footstep follower plans from these: at the zero pose the soles sit side by side (left
+    /// on +y) under the trunk, heading where the trunk heads; a yawed IMU turns them with it. A
+    /// wrong sign or frame here sends every footstep target sideways.
+    #[test]
+    fn sole_poses_follow_the_trunk_heading() {
+        for yaw in [0.0, 0.5, -2.0] {
+            let mut odo = Odometry::alpha();
+            odo.update(&[0.0; JOINT_NAMES.len()], yaw_quat(yaw));
+            let [l, r] = odo.sole_poses();
+            let [px, py, _] = odo.position();
+            for s in [l, r] {
+                assert!(
+                    (s[2] - yaw).abs() < 1e-6,
+                    "sole yaw {} vs trunk {yaw}",
+                    s[2]
+                );
+            }
+            let (dx, dy) = (l[0] - r[0], l[1] - r[1]);
+            let (fwd, lat) = (
+                dx * yaw.cos() + dy * yaw.sin(),
+                -dx * yaw.sin() + dy * yaw.cos(),
+            );
+            // All-zero joints, not the home pose: 102 mm apart there (84.9 mm at home).
+            assert!(
+                fwd.abs() < 1e-6 && (lat - 0.102).abs() < 0.002,
+                "fwd {fwd} lat {lat}"
+            );
+            let (mx, my) = ((l[0] + r[0]) / 2.0 - px, (l[1] + r[1]) / 2.0 - py);
+            assert!(
+                (mx * mx + my * my).sqrt() < 0.03,
+                "soles {mx}, {my} from the trunk"
+            );
+        }
     }
 
     /// Reference trajectory for the Python replica in

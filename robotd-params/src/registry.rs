@@ -270,6 +270,31 @@ pub const REGISTRY: &[Entry] = &[
         "Low-pass on leg targets; walking default 0.7",
     ),
     entry(
+        "policy.footstep_control",
+        Kind::Bool,
+        "Walk on planned footsteps (robotctl robot goto); needs its two networks, docs/robot/footsteps.md",
+    ),
+    entry(
+        "policy.footsteps",
+        Kind::OptionalPath,
+        "Footstep policy file; unset = apirrone/microduck-footsteps-v2 in the library",
+    ),
+    entry(
+        "policy.footstep_planner",
+        Kind::OptionalPath,
+        "FootstepNet planner file; unset = apirrone/microduck-footsteps-v2 in the library",
+    ),
+    entry(
+        "policy.footsteps_action_scale",
+        Kind::OptionalFloat,
+        "Footstep policy output scale; unset = 1.0 (trained to be applied whole)",
+    ),
+    entry(
+        "policy.footsteps_legs_lowpass",
+        Kind::OptionalFloat,
+        "Low-pass on leg targets under the footstep policy; unset = none (trained unfiltered)",
+    ),
+    entry(
         "policy.ground_pick_period",
         Kind::OptionalFloat,
         "One ground-pick cycle, seconds; unset resolves per mode",

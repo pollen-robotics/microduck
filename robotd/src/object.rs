@@ -205,6 +205,9 @@ pub struct Drive {
     pub head: Option<[f64; 4]>,
     /// The block for `robot.state`. The loop sets `looking` once it knows whether it took the head.
     pub state: proto::ObjectState,
+    /// The estimate in the odometry's world frame, `[x, y]` metres — where the footstep walk
+    /// draws it ([`proto::FootstepsState::object`]). `None` with no track.
+    pub world: Option<[f64; 2]>,
 }
 
 /// The legs, for the one thing this module wants of them: where the toes are.
@@ -502,7 +505,8 @@ impl Object {
             (HeadMode::Track, Some(track)) => Some(look(track.at, plane)),
             (HeadMode::Track, None) => Some(look(in_front(params.search_m), floor)),
         };
-        Some(Drive { head, state })
+        let world = self.track.as_ref().map(|track| track.at);
+        Some(Drive { head, state, world })
     }
 
     /// The pose at `at`, between the two ticks either side of it. `None` with no history.

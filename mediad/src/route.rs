@@ -62,6 +62,11 @@ fn permits(call: &proto::Call) -> bool {
         // transport". A datachannel is a control transport, so this is the transport those
         // refusals were pointing at.
         RobotMove(_) | RobotHead(_) | RobotLook(_) | RobotPose(_) | RobotMouth(_) => true,
+        // Walking on planned footsteps is started from `robotctl` on the robot; the console only
+        // watches it (`robot.state`'s `footsteps`). Stopping one is another matter: whoever is
+        // watching a walk go wrong is who should be able to end it.
+        RobotFootstepGoal(_) | RobotFootsteps(_) => false,
+        RobotFootstepStop => true,
         // The theremin rides with the sounds: it is one, and a browser that can quack a duck
         // may pick its instrument up too.
         RobotDo(_) | RobotSound(_) | RobotTheremin(_) => true,
