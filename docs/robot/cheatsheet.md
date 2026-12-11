@@ -492,6 +492,13 @@ A keyframe with `"skill": "sit"` sits the robot down (devastated); it stays seat
 toggle stands it up. The directory is read once at startup, so new files need the restart;
 `[emotions] dir` moves it, and in the simulator it is the checkout's `robotd/emotions/`.
 
+Each duck sings them in its own voice. The shipped sounds were made in one duck's voice, and their
+files say so (`"voice_seed": 4145077059` in the json); at startup robotd sings every such sound
+again in this duck's voice (`/run/robotd/emotion-voice/`), same timing and melody, its own pitch
+and timbre. A file of yours without `voice_seed` plays exactly as it is; with one, it is re-voiced
+the same way. To hear one in another voice on a laptop:
+`sounds revoice sad.wav out.wav --from 4145077059 --seed 21`.
+
 #### Putting it all back
 
 ```
