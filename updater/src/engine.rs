@@ -1483,6 +1483,7 @@ impl Engine {
         &self,
         kind: &robotd_params::DetectorKind,
         version: Option<&str>,
+        watcher: Option<&crate::policy::SetProgressSink>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
         let files = kind.files();
         let installed = crate::policy::install_set(
@@ -1492,9 +1493,13 @@ impl Engine {
                 files: &files,
                 repo: kind.repo,
             },
+            watcher,
         )
         .await?;
         let reloaded = if installed.changed() {
+            if let Some(watcher) = watcher {
+                let _ = watcher.send(crate::policy::SetProgress::Restarting { unit: MEDIAD_UNIT });
+            }
             match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
                 Ok(()) => true,
                 Err(e) => {
@@ -1541,7 +1546,7 @@ impl Engine {
                 files: &files,
                 repo: kind.repo,
             };
-            match crate::policy::install_set(&root, None, contents).await {
+            match crate::policy::install_set(&root, None, contents, None).await {
                 Ok(installed) if installed.changed() => {
                     tracing::warn!(
                         detector = kind.name,

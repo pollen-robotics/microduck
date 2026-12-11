@@ -319,7 +319,7 @@ the Hub a minute after it starts** — after each install of a release and each 
 person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
 camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
 with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
-the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
+the OS instead. `update` prints how far the download has got and restarts `mediad` at once, which drops the console's video for a moment. Interrupting it does not stop the install: `updaterd` finishes it, and until then any other update command is refused with what is running, since when and how far it is ("busy: installing the object detector, started 40 s ago (downloading …)"). Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
