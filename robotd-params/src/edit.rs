@@ -1997,6 +1997,7 @@ mod tests {
                 "safety",
                 "duck_detector",
                 "person_detector",
+                "object_detector",
                 "chorale",
                 "idle",
                 "pickup",

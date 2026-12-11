@@ -171,6 +171,8 @@
      acting on is dashed, drawn over the overlay's own boxes rather than instead of them. */
   #boxes rect.person { stroke: #ffb300; }
   #boxes text.person { fill: #ffb300; }
+  #boxes rect.object { stroke: #40c4ff; }
+  #boxes text.object { fill: #40c4ff; }
   #boxes rect.follow { stroke-dasharray: 6 4; }
   /* The laser dot: solid when it passed, dashed amber on the best rejected candidate. */
   #laser circle, #laser line { fill: none; stroke: #ff1744; stroke-width: 2; vector-effect: non-scaling-stroke; }
@@ -1926,9 +1928,12 @@ function sizeVideoBox(uw, uh) {
 // to know nothing about the mount rotation, and neither does `aim` below.
 //
 // **One set of boxes per source.** Each detector sends its own `media.detections` (`source`: `duck`,
-// `person`), and the follower's looks come as `follow`; drawing only the newest message would have
+// `person`, `object`), and the follower's looks come as `follow`; drawing only the newest message would have
 // each erase the others twice a second. A message without a source is an older mediad's duck.
 const detectionSets = new Map();
+
+// The labels drawn in their own colour (`#boxes rect.<label>`): amber people, blue objects.
+const BOX_CLASSES = new Set(["person", "object"]);
 
 // **Boxes expire.** At 2 Hz, two and a half seconds of silence means the detector stopped — turned
 // off in `robotctl configure`, or mediad restarted — and the alternative to clearing is the last
@@ -1968,7 +1973,8 @@ function drawDetections() {
     for (const b of set.boxes) {
       const what = b.label || "duck";
       if (source !== "follow") counts.set(what, (counts.get(what) || 0) + 1);
-      const classes = [what === "person" ? "person" : "", source === "follow" ? "follow" : ""]
+      // A label with its own colour; anything else, the duck's green included, is the default.
+      const classes = [BOX_CLASSES.has(what) ? what : "", source === "follow" ? "follow" : ""]
         .join(" ").trim();
       const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
       rect.setAttribute("x", b.x0);
@@ -1984,7 +1990,8 @@ function drawDetections() {
       // nobody reads.
       label.setAttribute("y", b.y0 > 16 ? b.y0 - 4 : b.y1 + 14);
       if (classes) label.setAttribute("class", classes);
-      label.textContent = what;
+      // With the score, which is what a threshold is tuned against.
+      label.textContent = Number.isFinite(b.score) ? `${what} ${b.score.toFixed(2)}` : what;
       svg.appendChild(label);
     }
   }

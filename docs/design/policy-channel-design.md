@@ -282,7 +282,9 @@ check/update`, a pin in `[workspace.metadata.detector]` — with a fixed file li
 manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). Only the duck's is
 seeded, as a floor for a board that has never been online; `updaterd` then moves every detector
 (`robotd_params::DETECTORS`) to the newest version on the Hub at each start, unless it is a fork or
-a hand-loaded model (`Engine::refresh_detectors`). The pin lives in `[workspace.metadata.policies]`
+a hand-loaded model (`Engine::refresh_detectors`) — or a row marked `on_demand` that nobody has
+installed yet, which is how a detector in a private repo (the object's) stays off robots that
+cannot read it. The pin lives in `[workspace.metadata.policies]`
 and as literals in the script, with a test asserting they agree — `setup-gstreamer.sh`'s trap,
 because a script that runs from inside a release cannot read the manifest.
 

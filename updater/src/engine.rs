@@ -1518,7 +1518,7 @@ impl Engine {
     /// Run by `updaterd` at every start — after each install of a release and each boot — so a
     /// retrain reaches robots without anybody running `robotctl detector update`, and a detector
     /// that was never installed (every one but the duck's, which the release and the image seed)
-    /// arrives on its own. Which sets may move is [`crate::policy::refresh_of`]: a fork or a
+    /// arrives on its own — unless its row is `on_demand`, which waits to be asked for. Which sets may move is [`crate::policy::refresh_of`]: a fork or a
     /// hand-loaded model is left where its owner put it.
     ///
     /// The downloads happen here; restarting `mediad` onto them is [`Self::restart_mediad_when_idle`],
@@ -1530,7 +1530,8 @@ impl Engine {
         let mut failed = None;
         for kind in robotd_params::DETECTORS {
             let root = kind.root();
-            if let crate::policy::Refresh::Leave(why) = crate::policy::refresh_of(&root, kind.repo)
+            if let crate::policy::Refresh::Leave(why) =
+                crate::policy::refresh_of(&root, kind.repo, kind.on_demand)
             {
                 tracing::info!(detector = kind.name, why, "detector left where it is");
                 continue;
