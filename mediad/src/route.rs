@@ -75,6 +75,9 @@ fn permits(call: &proto::Call) -> bool {
         RobotSoccer(_) => true,
         // The duck on its own walks the robot like the ball does, and from the same person.
         RobotAutonomous(_) => true,
+        // Where the object on the floor is: it walks nothing, the most it moves is the head —
+        // which this peer may already pose — and the picture is where its answer is drawn.
+        RobotObject(_) => true,
         // Somebody watching through the camera is who wants the room lit.
         RobotFlashlight(_) => true,
 

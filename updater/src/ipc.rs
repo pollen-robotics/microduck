@@ -1001,6 +1001,7 @@ impl Server {
             | Call::RobotMouth(_)
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
+            | Call::RobotObject(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)

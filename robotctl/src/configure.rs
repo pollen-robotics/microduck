@@ -179,7 +179,7 @@ fn apply_for(key: &str) -> Option<Apply> {
         "laser" => Apply::Live("robotd"),
         // The same, for autonomous soccer's reader and `[soccer]`, and the follower's and
         // `[follow]` — `enabled` switching it there and then, like the laser's.
-        "soccer" | "follow" => Apply::Live("robotd"),
+        "soccer" | "follow" | "object" => Apply::Live("robotd"),
         // The editor writes the mixer as the slider moves, and robotd re-applies the saved level
         // at its next start: nothing to restart for it.
         "audio" if name == "volume" => Apply::Live("the speaker"),

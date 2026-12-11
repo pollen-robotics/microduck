@@ -5318,6 +5318,7 @@ mod tests {
             laser: None,
             soccer: None,
             follow: None,
+            object: None,
             autonomous: false,
             chorale: None,
             t_ns: 0,

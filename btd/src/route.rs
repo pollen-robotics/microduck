@@ -310,6 +310,9 @@ fn permits(call: &proto::Call) -> bool {
         // screen is now that: Sing beside Quack, which without this needed the video connection,
         // and so wifi, for an instrument whose whole input is a hand ten centimetres from the beak.
         RobotTheremin(_) => true,
+        // Where the object on the floor is: a measurement somebody reads off a terminal or the
+        // console's picture, and there is neither on this link.
+        RobotObject(_) => false,
         // The chorale stays refused: it starts the robot listening for other ducks, and the
         // animation that follows was asked for by none of the people in the room.
         RobotChorale(_) => false,

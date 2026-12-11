@@ -764,6 +764,42 @@ enum RobotCommand {
         json: bool,
     },
 
+    /// Where the small object on the floor is, in the frame the grasp is asked in.
+    ///
+    /// Prints `x y` in metres — x ahead of the trunk origin, y to its left, the numbers `robot do
+    /// object-grasp-v2 --command X,Y,0` takes — with the estimate's own uncertainty, whether it
+    /// is seen now or remembered, and whether it is inside the range the grasp was trained on.
+    /// The trunk origin is inside the robot, so the same place is also given from the toes.
+    ///
+    /// The robot looks for it only while this runs (the `object` detector on the NPU), and
+    /// stops a few seconds after. It walks nothing. `--head` moves the head, unless something
+    /// else is posing it.
+    Object {
+        /// Keep printing until Ctrl-C, then print the average.
+        #[arg(long)]
+        watch: bool,
+        /// What the head does meanwhile: `off` leaves it alone, `track` looks at the object (and
+        /// at the floor ahead until there is one), `down` looks at the floor under the beak.
+        #[arg(long, default_value = "off", value_parser = ["off", "track", "down"])]
+        head: String,
+        /// Where the object really is, measured by hand: `X,Y` metres in the grasp frame. The
+        /// error is printed, with the `[object] camera_yaw_deg` and `camera_pitch_deg` that
+        /// would cancel it.
+        #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+        truth: Option<String>,
+        /// The same, measured from the robot's toes: `X,Y` metres, X ahead of the front of the
+        /// toes and Y to the left of the midline between the feet.
+        #[arg(
+            long,
+            value_name = "X,Y",
+            allow_hyphen_values = true,
+            conflicts_with = "truth"
+        )]
+        truth_from_toes: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Which drive mode this robotd runs: walk or roller. Changes nothing.
     Mode {
         #[arg(long)]
@@ -1100,6 +1136,267 @@ fn run_laser_track(socket: &Path, state: Option<&str>) -> Result<(), Failure> {
     }
     println!();
     Ok(())
+}
+
+/// Where `robot object --truth…` says the object is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ObjectTruth {
+    /// In the grasp frame.
+    Grasp([f64; 2]),
+    /// From the front of the toes and the midline between the feet.
+    Toes([f64; 2]),
+}
+
+/// How long one ask keeps the estimator running, and how often the watch renews it.
+const OBJECT_HOLD: Duration = Duration::from_secs(3);
+const OBJECT_RENEW: Duration = Duration::from_secs(1);
+/// How long the one-shot waits for a first estimate: the detector's first look is a model load.
+const OBJECT_WAIT: Duration = Duration::from_secs(6);
+
+/// `robotctl robot object` — ask where the object on the floor is, and read the answer out of
+/// `robot.state` for as long as asked.
+///
+/// The asking is a lease (`robot.object`): this renews it every second while it watches and
+/// lets it lapse on the way out, so nothing is left looking.
+fn run_object(
+    socket: &Path,
+    watch: bool,
+    head: &str,
+    truth: Option<ObjectTruth>,
+    json: bool,
+) -> Result<(), Failure> {
+    let mut client = Client::connect_to("robotd", socket)?;
+    client.hello()?;
+    let ask = |client: &mut Client, truth_m: Option<[f64; 2]>, hold: Duration| {
+        let outcome: proto::IntentResult = decode(&result_of(client.call(
+            &proto::Call::RobotObject(proto::ObjectAskParams {
+                hold_ms: Some(hold.as_millis() as u64),
+                head: Some(head.to_owned()),
+                truth_m,
+            }),
+        )?)?)?;
+        if outcome.accepted {
+            Ok(())
+        } else {
+            let reason = outcome.reason.unwrap_or_else(|| "refused".to_owned());
+            Err(Failure::new(exit::REFUSED, reason))
+        }
+    };
+    // A truth in the grasp frame is known now; one from the toes needs the first state.
+    let mut truth_m = match truth {
+        Some(ObjectTruth::Grasp(at)) => Some(at),
+        _ => None,
+    };
+    ask(&mut client, truth_m, OBJECT_HOLD)?;
+
+    // SAFETY: as in `run_theremin` — a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10) }),
+    ))?;
+    if watch && !json {
+        println!("x ahead, y left of the trunk origin, metres · Ctrl-C to stop");
+    }
+
+    let started = Instant::now();
+    let mut renewed = Instant::now();
+    let mut line = String::new();
+    let mut last: Option<proto::ObjectState> = None;
+    // Sums over the looks that saw it, for the average on the way out.
+    let mut sums = ObjectSums::default();
+    while !INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => break,
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        if let (Some(ObjectTruth::Toes(from)), None, Some(toes)) = (
+            truth,
+            truth_m,
+            state.object.as_ref().and_then(|o| o.toes_m),
+        ) {
+            truth_m = Some([toes[0] + from[0], toes[1] + from[1]]);
+            ask(&mut client, truth_m, OBJECT_HOLD)?;
+        }
+        if renewed.elapsed() >= OBJECT_RENEW {
+            renewed = Instant::now();
+            ask(&mut client, truth_m, OBJECT_HOLD)?;
+        }
+        let Some(object) = state.object else {
+            continue;
+        };
+        if object.seen {
+            sums.add(&object);
+        }
+        if watch {
+            if json {
+                println!("{}", serde_json::to_string(&object).unwrap_or_default());
+            } else {
+                print!("\r\x1b[K  {}", object_line(&object));
+                let _ = std::io::stdout().flush();
+            }
+        }
+        let found = object.target_m.is_some();
+        last = Some(object);
+        if !watch && (found || started.elapsed() >= OBJECT_WAIT) {
+            break;
+        }
+    }
+    if watch {
+        // Let go now rather than in three seconds: nothing else is asking from this terminal.
+        let _ = ask(&mut client, None, Duration::ZERO);
+        if !json {
+            println!();
+            if let Some(summary) = sums.line() {
+                println!("{summary}");
+            }
+        }
+        return Ok(());
+    }
+    match last {
+        Some(object) if json => {
+            println!("{}", serde_json::to_string(&object).unwrap_or_default());
+        }
+        Some(object) => println!("{}", object_line(&object)),
+        None => {
+            return Err(Failure::new(
+                exit::REFUSED,
+                "this robotd says nothing about an object — it predates `robot object`; update \
+                 the robot"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a watch adds up, over the states in which the object was seen.
+#[derive(Default)]
+struct ObjectSums {
+    n: u32,
+    target: [f64; 2],
+    error: (u32, [f64; 2]),
+    suggest: (u32, [f64; 2]),
+}
+
+impl ObjectSums {
+    fn add(&mut self, object: &proto::ObjectState) {
+        let Some(target) = object.target_m else {
+            return;
+        };
+        self.n += 1;
+        self.target = [self.target[0] + target[0], self.target[1] + target[1]];
+        for (sum, value) in [
+            (&mut self.error, object.error_m),
+            (&mut self.suggest, object.suggest_deg),
+        ] {
+            if let Some(v) = value {
+                sum.0 += 1;
+                sum.1 = [sum.1[0] + v[0], sum.1[1] + v[1]];
+            }
+        }
+    }
+
+    /// The average, as the line to write down. `None` when the object was never seen.
+    fn line(&self) -> Option<String> {
+        if self.n == 0 {
+            return None;
+        }
+        let mean = |(n, sum): (u32, [f64; 2])| {
+            (n > 0).then(|| [sum[0] / f64::from(n), sum[1] / f64::from(n)])
+        };
+        let [x, y] = mean((self.n, self.target))?;
+        let mut line = format!("average while seen: x {x:+.3} y {y:+.3} m");
+        if let Some([ex, ey]) = mean(self.error) {
+            line.push_str(&format!(
+                " · error x {:+.1} y {:+.1} cm",
+                ex * 100.0,
+                ey * 100.0
+            ));
+        }
+        if let Some([yaw, pitch]) = mean(self.suggest) {
+            line.push_str(&format!(
+                " · to cancel it: [object] camera_yaw_deg = {yaw:.1}, camera_pitch_deg = {pitch:.1}"
+            ));
+        }
+        Some(line)
+    }
+}
+
+/// One readout line for [`run_object`].
+fn object_line(object: &proto::ObjectState) -> String {
+    let Some([x, y]) = object.target_m else {
+        return format!(
+            "no object ({} box{}) · {}",
+            object.boxes,
+            if object.boxes == 1 { "" } else { "es" },
+            object.camera
+        );
+    };
+    let mut line = format!("x {x:+.3} y {y:+.3} m");
+    if let Some(sigma) = object.sigma_m {
+        line.push_str(&format!(" ±{:.1} cm", sigma * 100.0));
+    }
+    line.push_str(if object.in_range {
+        " · IN RANGE"
+    } else {
+        " · out of range"
+    });
+    match (object.seen, object.age_ms) {
+        (true, _) => line.push_str(" · seen"),
+        (false, Some(age)) => {
+            line.push_str(&format!(" · remembered {:.1} s", age as f64 / 1e3));
+        }
+        (false, None) => {}
+    }
+    if object.clipped {
+        line.push_str(" · cut by the picture");
+    }
+    if object.boxes > 1 {
+        line.push_str(&format!(" · {} boxes", object.boxes));
+    }
+    if let Some(score) = object.score {
+        line.push_str(&format!(" · {score:.2}"));
+    }
+    if let Some([front, mid]) = object.toes_m {
+        let (ahead, side) = ((x - front) * 100.0, (y - mid) * 100.0);
+        line.push_str(&format!(
+            " · from the toes {ahead:.1} cm ahead, {:.1} cm {}",
+            side.abs(),
+            if side >= 0.0 { "left" } else { "right" }
+        ));
+    }
+    if let Some([ex, ey]) = object.error_m {
+        line.push_str(&format!(
+            " · error x {:+.1} y {:+.1} cm",
+            ex * 100.0,
+            ey * 100.0
+        ));
+    }
+    if let Some([yaw, pitch]) = object.suggest_deg {
+        line.push_str(&format!(" → yaw {yaw:.1}° pitch {pitch:.1}°"));
+    }
+    line
 }
 
 /// One readout line for [`run_laser_track`]: the dot, the colour it was judged on, where it is,
@@ -4172,6 +4469,31 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
         ));
     }
 
+    if let RobotCommand::Object {
+        watch,
+        head,
+        truth,
+        truth_from_toes,
+        json,
+    } = &command
+    {
+        let pair = |text: &str| -> Result<[f64; 2], Failure> {
+            let parts: Vec<f64> = text
+                .split(',')
+                .map(|part| part.trim().parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| Failure::new(exit::USAGE, format!("{text:?} is not X,Y in metres")))?;
+            <[f64; 2]>::try_from(parts)
+                .map_err(|_| Failure::new(exit::USAGE, format!("{text:?} is not X,Y in metres")))
+        };
+        let truth = match (truth, truth_from_toes) {
+            (Some(text), _) => Some(ObjectTruth::Grasp(pair(text)?)),
+            (None, Some(text)) => Some(ObjectTruth::Toes(pair(text)?)),
+            (None, None) => None,
+        };
+        return run_object(socket, *watch, head, truth, *json);
+    }
+
     let mut client = Client::connect_to("robotd", socket)?;
     client.hello()?;
 
@@ -4201,6 +4523,7 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             *json,
         ),
         RobotCommand::Mode { json } => (proto::Call::RobotMode, *json),
+        RobotCommand::Object { .. } => unreachable!("answered above"),
         RobotCommand::Look {
             x,
             y,
@@ -4282,7 +4605,9 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             ..
         } => println!("{skill:?} queued, command {command}"),
         RobotCommand::Do { skill, .. } => println!("{skill:?} queued"),
-        RobotCommand::Mode { .. } | RobotCommand::Look { .. } => unreachable!("answered above"),
+        RobotCommand::Mode { .. } | RobotCommand::Look { .. } | RobotCommand::Object { .. } => {
+            unreachable!("answered above")
+        }
     }
     Ok(())
 }

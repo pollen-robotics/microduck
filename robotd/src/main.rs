@@ -22,6 +22,7 @@ mod chorale;
 mod control;
 mod emotion;
 mod follow;
+mod object;
 mod head_imu;
 mod idle_head;
 mod intents;
@@ -2782,6 +2783,13 @@ async fn control_loop<T: RobotIo>(
     // Following a duck or a person, the laser's sibling again: one sleeping thread until `[follow]`
     // is on, and `[follow]` re-read live while it is — `enabled` included.
     let mut follow = follow::Follow::spawn(params.follow.clone(), params_path.clone());
+    // Where the object on the floor is, for the grasp: the follower's sibling, and asleep until
+    // somebody asks (`robot.object`) — it has no `enabled`.
+    let mut object = object::Object::spawn(
+        params.object.clone(),
+        params.media.intrinsics.clone(),
+        params_path.clone(),
+    );
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -3088,6 +3096,48 @@ async fn control_loop<T: RobotIo>(
                     block.walk = true;
                 }
                 follow_state = Some(block);
+            }
+        }
+
+        // Where the object on the floor is, while somebody is asking. It walks nothing; its head
+        // mode takes the head last of all, so the laser, soccer and the follower — which leave a
+        // fresh head pose — and any client keep it.
+        if let Some(ask) = intents.take_object_request() {
+            object.ask(
+                ask.hold_ms.map(Duration::from_millis),
+                ask.head
+                    .as_deref()
+                    .and_then(object::HeadMode::parse)
+                    .unwrap_or_default(),
+                ask.truth_m,
+                tick_start,
+            );
+        }
+        let mut object_state = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            if let Some(drive) = object.tick(
+                &pose,
+                &sample.positions,
+                snapshot.command.head[0],
+                tick_start,
+            ) {
+                let mut block = drive.state;
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.looking = true;
+                }
+                object_state = Some(block);
             }
         }
 
@@ -4819,6 +4869,7 @@ async fn control_loop<T: RobotIo>(
                 laser: laser_state.clone(),
                 soccer: soccer_state.clone(),
                 follow: follow_state.clone(),
+                object: object_state.clone(),
                 autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
@@ -6434,6 +6485,32 @@ fn dispatch(
                 intents.set_soccer(false, false);
             }
             proto::Response::ok(Some(id), &proto::LaserTrackResult::default())
+        }
+
+        // Where the object on the floor is, for the next few seconds. Refused only for a head
+        // mode that does not exist; whether `mediad` answers and whether the model is installed
+        // are circumstances, and the object block in `robot.state` says which.
+        proto::Call::RobotObject(p) => {
+            let result = match p.head.as_deref() {
+                Some(mode) if object::HeadMode::parse(mode).is_none() => proto::IntentResult {
+                    accepted: false,
+                    reason: Some(format!(
+                        "no head mode {mode:?}: {}",
+                        proto::OBJECT_HEAD_MODES.join(", ")
+                    )),
+                },
+                _ if p.truth_m.is_some_and(|t| t.iter().any(|v| !v.is_finite())) => {
+                    proto::IntentResult {
+                        accepted: false,
+                        reason: Some("truth_m must be two numbers, metres".to_owned()),
+                    }
+                }
+                _ => {
+                    intents.request_object(p.clone());
+                    proto::IntentResult::accepted()
+                }
+            };
+            proto::Response::ok(Some(id), &result)
         }
 
         // Soccer mode, and autonomous soccer on it. Nothing to refuse at the door, for the

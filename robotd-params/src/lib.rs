@@ -304,6 +304,9 @@ pub struct Params {
     /// Following another duck or a person: the head on it, and walking after it to a distance.
     /// Re-read live while it is on — see [`FollowParams`].
     pub follow: FollowParams,
+    /// Where the small object on the floor is, for the grasp. Read by `robotd` while somebody is
+    /// asking (`robot.object`), and re-read live — see [`ObjectParams`].
+    pub object: ObjectParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -956,6 +959,52 @@ pub struct CameraIntrinsics {
 }
 
 impl CameraIntrinsics {
+    /// Where the direction `[x, y]` (of `[x, y, 1]`, cv2 axes) lands, in pixels of the frame
+    /// these were measured at: the distortion model applied forwards, which is exact — the
+    /// inverse of what `mediad` does to turn a pixel into a ray.
+    pub fn pixel_of(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let d = &self.distortion;
+        let (xd, yd) = if d.len() < 4 {
+            (x, y)
+        } else {
+            let (k1, k2, p1, p2) = (d[0], d[1], d[2], d[3]);
+            let k3 = d.get(4).copied().unwrap_or(0.0);
+            let r2 = x * x + y * y;
+            let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+            (
+                x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+                y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+            )
+        };
+        [self.fx * xd + self.cx, self.fy * yd + self.cy]
+    }
+
+    /// How far from the optical axis the model can be turned back into a direction, as the
+    /// radius of `[x, y]`: the distorted radius stops growing there, so past it two directions
+    /// share a pixel. Infinite with no distortion model. On the beta solve this is ~58° off
+    /// axis, which is *inside the picture's corners* — the polynomial was fitted on views that
+    /// did not reach them, and a pixel out there has no trustworthy direction.
+    pub fn invertible_radius(&self) -> f64 {
+        let d = &self.distortion;
+        if d.len() < 4 {
+            return f64::INFINITY;
+        }
+        let (k1, k2) = (d[0], d[1]);
+        let k3 = d.get(4).copied().unwrap_or(0.0);
+        let radius = |r: f64| {
+            let r2 = r * r;
+            r * (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        let mut r = 0.0;
+        while r < 10.0 {
+            if radius(r + 0.01) <= radius(r) {
+                return r;
+            }
+            r += 0.01;
+        }
+        f64::INFINITY
+    }
+
     /// The beta family's camera calibration: the GC2093 on Seeed's main board and its lens, one part across
     /// the family like the alpha's, so one solve is every unit's.
     ///
@@ -1722,6 +1771,131 @@ impl FollowParams {
         }
         if !(0.0..=1.0).contains(&self.duck_veto) {
             return Some(("duck_veto", "must be between 0 and 1"));
+        }
+        if !self.floor_offset_m.is_finite() {
+            return Some(("floor_offset_m", "must be a number"));
+        }
+        None
+    }
+}
+
+/// `[object]` — where the small object on the floor is (`robotd/src/object.rs`).
+///
+/// Nothing here switches it on: it runs while somebody asks (`robot.object`, `robotctl robot
+/// object`) and stops by itself. While it runs, `mediad` runs the `object` detector for it
+/// (`media.detect`) at `search_hz`, and at `track_hz` while one is in sight. Everything applies
+/// live. `docs/design/object-position.md` says what each number is for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ObjectParams {
+    /// `mediad`'s local socket, where `media.detect` is served.
+    pub socket: PathBuf,
+    /// Looks per second while nothing is in sight.
+    pub search_hz: f64,
+    /// Looks per second while an object is in sight.
+    pub track_hz: f64,
+    /// How tall the object is taken to be, metres. The box centre is projected onto the plane at
+    /// half this height, where the middle of a low object is.
+    pub height_m: f64,
+    /// The real camera looks this far to the LEFT of where the head model puts it, degrees.
+    /// Zero until measured on the robot (`robotctl robot object --truth`).
+    pub camera_yaw_deg: f64,
+    /// The real camera looks this far further DOWN than the head model puts it, degrees.
+    pub camera_pitch_deg: f64,
+    /// How old a frame already is when the detector starts on it, milliseconds: exposure,
+    /// readout and the pipeline. The head and trunk pose used for a look are the ones from this
+    /// long, plus the inference time, before the look arrived.
+    pub latency_ms: u64,
+    /// One standard deviation of what is not known about where the camera points, degrees —
+    /// mount, neck backlash, calibration. What `sigma_m` is mostly made of.
+    pub angle_sigma_deg: f64,
+    /// How far from the estimate a box may land and still be the same object, metres (widened by
+    /// the estimate's own uncertainty).
+    pub gate_m: f64,
+    /// How long an object out of sight is remembered, milliseconds.
+    pub memory_ms: u64,
+    /// The same within `close_m` of the trunk, where it goes under the beak and out of the
+    /// picture exactly when the grasp needs it.
+    pub close_memory_ms: u64,
+    /// See `close_memory_ms`, metres.
+    pub close_m: f64,
+    /// Ignore a box that lands farther than this from the trunk, metres.
+    pub max_range_m: f64,
+    /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
+    pub floor_offset_m: f64,
+    /// Head mode `down`: the point of the floor looked at, metres ahead of the trunk.
+    pub down_m: f64,
+    /// Head mode `track` with nothing in sight: the point of the floor looked at, metres ahead.
+    pub search_m: f64,
+}
+
+impl Default for ObjectParams {
+    fn default() -> Self {
+        let detect = duck_ipc_proto::DetectParams::default();
+        Self {
+            socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
+            search_hz: detect.search_hz,
+            track_hz: detect.track_hz,
+            height_m: 0.02,
+            camera_yaw_deg: 0.0,
+            camera_pitch_deg: 0.0,
+            latency_ms: 60,
+            angle_sigma_deg: 2.0,
+            gate_m: 0.08,
+            memory_ms: 2000,
+            close_memory_ms: 30_000,
+            close_m: 0.30,
+            max_range_m: 1.0,
+            floor_offset_m: 0.0,
+            down_m: 0.10,
+            search_m: 0.35,
+        }
+    }
+}
+
+impl ObjectParams {
+    /// The half of this section `mediad` needs, as the wire carries it.
+    pub fn detect(&self) -> duck_ipc_proto::DetectParams {
+        duck_ipc_proto::DetectParams {
+            detectors: vec!["object".to_owned()],
+            search_hz: self.search_hz,
+            track_hz: self.track_hz,
+        }
+    }
+
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if !positive(self.search_hz) || self.search_hz > 15.0 {
+            return Some(("search_hz", "must be above 0 and at most 15"));
+        }
+        if !positive(self.track_hz) || self.track_hz > 15.0 {
+            return Some(("track_hz", "must be above 0 and at most 15"));
+        }
+        for (key, v) in [
+            ("angle_sigma_deg", self.angle_sigma_deg),
+            ("gate_m", self.gate_m),
+            ("close_m", self.close_m),
+            ("max_range_m", self.max_range_m),
+            ("down_m", self.down_m),
+            ("search_m", self.search_m),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=0.2).contains(&self.height_m) {
+            return Some(("height_m", "must be between 0 and 0.2"));
+        }
+        for (key, v) in [
+            ("camera_yaw_deg", self.camera_yaw_deg),
+            ("camera_pitch_deg", self.camera_pitch_deg),
+        ] {
+            if !(-20.0..=20.0).contains(&v) {
+                return Some((key, "must be between -20 and 20"));
+            }
+        }
+        if self.latency_ms > 500 {
+            return Some(("latency_ms", "must be at most 500"));
         }
         if !self.floor_offset_m.is_finite() {
             return Some(("floor_offset_m", "must be a number"));
@@ -3852,6 +4026,12 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: object.{key} {reason}")]
+    Object {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -4049,6 +4229,13 @@ impl Params {
         }
         if let Some((key, reason)) = self.follow.check() {
             return Err(ParamsError::Follow {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.object.check() {
+            return Err(ParamsError::Object {
                 path: path.display().to_string(),
                 key,
                 reason,

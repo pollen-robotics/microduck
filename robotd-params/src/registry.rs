@@ -996,6 +996,87 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Raises the floor under the trunk, metres — for distances consistently off",
     ),
+    // ── [object] ─────────────────────────────────────────────────────────────
+    entry(
+        "object.socket",
+        Kind::Text,
+        "mediad's local socket, where media.detect is served",
+    ),
+    entry(
+        "object.search_hz",
+        Kind::Float,
+        "Looks per second with no object in sight",
+    ),
+    entry(
+        "object.track_hz",
+        Kind::Float,
+        "Looks per second while an object is in sight",
+    ),
+    entry(
+        "object.height_m",
+        Kind::Float,
+        "How tall the object is taken to be, metres — its box centre sits at half this",
+    ),
+    entry(
+        "object.camera_yaw_deg",
+        Kind::Float,
+        "The camera looks this far left of the head model, degrees — from `robotctl robot object --truth`",
+    ),
+    entry(
+        "object.camera_pitch_deg",
+        Kind::Float,
+        "The camera looks this far further down than the head model, degrees",
+    ),
+    entry(
+        "object.latency_ms",
+        Kind::Integer,
+        "How old a frame is when the detector starts on it, milliseconds",
+    ),
+    entry(
+        "object.angle_sigma_deg",
+        Kind::Float,
+        "What is not known about where the camera points, degrees — what the uncertainty is made of",
+    ),
+    entry(
+        "object.gate_m",
+        Kind::Float,
+        "How far from the estimate a box may land and still be the same object, metres",
+    ),
+    entry(
+        "object.memory_ms",
+        Kind::Integer,
+        "How long an object out of sight is remembered, milliseconds",
+    ),
+    entry(
+        "object.close_memory_ms",
+        Kind::Integer,
+        "The same within close_m, where it goes under the beak, milliseconds",
+    ),
+    entry(
+        "object.close_m",
+        Kind::Float,
+        "Within this of the trunk an object is remembered for close_memory_ms, metres",
+    ),
+    entry(
+        "object.max_range_m",
+        Kind::Float,
+        "Ignore a box that lands farther than this, metres",
+    ),
+    entry(
+        "object.floor_offset_m",
+        Kind::Float,
+        "Raises the floor under the trunk, metres — for positions consistently off",
+    ),
+    entry(
+        "object.down_m",
+        Kind::Float,
+        "Head mode down: the floor point looked at, metres ahead of the trunk",
+    ),
+    entry(
+        "object.search_m",
+        Kind::Float,
+        "Head mode track with nothing in sight: the floor point looked at, metres ahead",
+    ),
     // ── [head_imu] ───────────────────────────────────────────────────────────
     feature(
         "head_imu.enabled",

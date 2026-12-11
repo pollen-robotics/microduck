@@ -2005,6 +2005,7 @@ mod tests {
                 "laser",
                 "soccer",
                 "follow",
+                "object",
                 "head_imu",
                 "map",
                 "audio",

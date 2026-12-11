@@ -174,6 +174,17 @@
   #boxes rect.object { stroke: #40c4ff; }
   #boxes text.object { fill: #40c4ff; }
   #boxes rect.follow { stroke-dasharray: 6 4; }
+  /* Where robotd puts the object on the floor (`robot.state`'s `object` block), drawn back into
+     the picture: a ring on the floor point, green inside the grasp's range, dashed while it is
+     remembered rather than seen. Percent positions, so it needs no viewBox. */
+  #objectmark { position: absolute; display: none; width: 16px; height: 16px; margin: -8px 0 0 -8px;
+                box-sizing: border-box; border: 2px solid #40c4ff; border-radius: 50%;
+                color: #40c4ff; pointer-events: none; }
+  #objectmark.inrange { border-color: #00e676; color: #00e676; }
+  #objectmark.remembered { border-style: dashed; }
+  #objectmark.out { border: none; }
+  #objectmark > span { position: absolute; left: 20px; top: 0; white-space: nowrap; line-height: 1;
+                       font: 600 11px ui-monospace, monospace; text-shadow: 0 0 3px #000; }
   /* The laser dot: solid when it passed, dashed amber on the best rejected candidate. */
   #laser circle, #laser line { fill: none; stroke: #ff1744; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #laser .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
@@ -248,6 +259,7 @@
       <!-- The boxes, on an SVG whose viewBox is the *upright frame's* own pixels — so the browser
            does the scaling, and neither a resize nor a change of mount rotation needs any code. -->
       <svg id="boxes" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div id="objectmark" aria-hidden="true"><span></span></div>
       <!-- The laser detector's dot, the same way: the upright frame's pixels, scaled by the browser.
            Only while laser tracking is on, since that is the only time anything looks. -->
       <svg id="laser" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -1503,6 +1515,30 @@ function onState(state) {
   const limited = (move.limited_by || []).join(", ");
   $("t-applied").textContent = limited ? `${twist(move.applied)} — ${limited}` : twist(move.applied);
   $("t-applied").className = limited ? "warn" : "";
+  drawObject(state.object);
+}
+
+// ── the object on the floor ────────────────────────────────────────────────────
+//
+// `robotd`'s estimate (`robot object`), not a detector's box: the floor point it believes in, seen
+// through the head as it is now, and the numbers the grasp would be asked with. Absent while
+// nobody is asking, which is the ordinary state.
+function drawObject(object) {
+  const mark = $("objectmark");
+  if (!mark) return;
+  const at = object && object.target_m;
+  if (!at) { mark.style.display = "none"; return; }
+  // Out of the picture — under the beak — the numbers stay, at the bottom edge, without a ring.
+  const px = object.px || [0.5, 0.97];
+  mark.style.display = "block";
+  mark.style.left = `${(px[0] * 100).toFixed(2)}%`;
+  mark.style.top = `${(px[1] * 100).toFixed(2)}%`;
+  mark.className = [object.in_range ? "inrange" : "", object.seen ? "" : "remembered",
+                    object.px ? "" : "out"].join(" ").trim();
+  const sigma = Number.isFinite(object.sigma_m) ? ` ±${(object.sigma_m * 100).toFixed(1)} cm` : "";
+  const age = object.seen ? "" : ` · ${((object.age_ms || 0) / 1000).toFixed(1)} s ago`;
+  mark.firstElementChild.textContent =
+    `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)}${sigma}${object.in_range ? " · in range" : ""}${age}`;
 }
 
 // ── link quality ───────────────────────────────────────────────────────────────

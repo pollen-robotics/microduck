@@ -192,6 +192,9 @@ pub struct Intents {
     /// A pending laser-tracking switch, with the theremin's encoding: an edge, so the loop's own
     /// `[laser] enabled` at boot is not overridden by a level nobody wrote.
     laser: AtomicU8,
+    /// The newest `robot.object` ask the loop has not taken yet. A slot, not a queue: each ask
+    /// is the whole of what is asked, so only the last one matters.
+    object: Mutex<Option<duck_ipc_proto::ObjectAskParams>>,
     /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
     /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
     /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
@@ -340,6 +343,7 @@ impl Intents {
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
+            object: Mutex::new(None),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
@@ -708,6 +712,16 @@ impl Intents {
             THEREMIN_DOWN => Some(false),
             _ => None,
         }
+    }
+
+    /// Ask for the object's position (`robot.object`): the loop takes it on its next tick.
+    pub fn request_object(&self, ask: duck_ipc_proto::ObjectAskParams) {
+        *self.object.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask);
+    }
+
+    /// The pending `robot.object` ask, cleared by the read.
+    pub fn take_object_request(&self) -> Option<duck_ipc_proto::ObjectAskParams> {
+        self.object.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.

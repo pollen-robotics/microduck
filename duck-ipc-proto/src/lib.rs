@@ -772,7 +772,18 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// A twist is taken only inside the range the skill's config entry declares, and a skill that
 /// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
 /// not on the wire.
-pub const API_VERSION: u32 = 77;
+///
+/// # v79 — where the object on the floor is
+///
+/// (v78 is footstep walking, on its own branch; the two were written side by side and this one
+/// took the next number so that either can merge first.)
+///
+/// [`method::ROBOT_OBJECT`] asks `robotd` to estimate where the small object the `object` detector
+/// boxes is on the floor, for as long as somebody keeps asking; [`RobotState::object`] carries the
+/// estimate — [`ObjectState`] — while it runs, and is absent otherwise, so an older client reads
+/// the frame it always did. An older `robotd` answers METHOD_NOT_FOUND. Underneath it is one more
+/// `media.detect` subscription, for the `object` detector, so it needs nothing new of `mediad`.
+pub const API_VERSION: u32 = 79;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1137,6 +1148,10 @@ pub mod method {
     /// of the reddest bright pixel when nothing passed the thresholds, which is what tuning
     /// `[laser]` needs.
     pub const ROBOT_LASER_TRACK: &str = "robot.laserTrack";
+    /// Ask for the position of the small object on the floor, for the next few seconds: `robotd`
+    /// subscribes to the `object` detector while somebody keeps asking and lets go when nobody
+    /// does. The estimate is [`ROBOT_STATE`]'s `object` block. See [`ObjectAskParams`]. (v79)
+    pub const ROBOT_OBJECT: &str = "robot.object";
     /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
     /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
     /// The answer comes when a tag has been written and read back, or when none was touched in
@@ -1647,6 +1662,9 @@ pub enum Call {
     RobotTheremin(ThereminParams),
     /// Switch laser tracking on or off. Discrete; the answer is [`LaserTrackResult`].
     RobotLaserTrack(LaserTrackParams),
+    /// Keep estimating where the object on the floor is. Discrete; the answer is
+    /// [`IntentResult`], and the estimate is in [`RobotState::object`].
+    RobotObject(ObjectAskParams),
     /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
     RobotSoccer(SoccerParams),
     /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
@@ -1892,6 +1910,7 @@ impl Call {
             Call::RobotFlashlight(_) => method::ROBOT_FLASHLIGHT,
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
+            Call::RobotObject(_) => method::ROBOT_OBJECT,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
             Call::NfcHold(_) => method::NFC_HOLD,
@@ -2147,6 +2166,7 @@ impl Call {
             | Call::RobotFlashlight(_)
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
+            | Call::RobotObject(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -2299,6 +2319,7 @@ impl Call {
             Call::RobotSetVolume(p) => encode(p),
             Call::RobotTheremin(p) => encode(p),
             Call::RobotLaserTrack(p) => encode(p),
+            Call::RobotObject(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
             Call::NfcHold(p) => encode(p),
@@ -2409,6 +2430,7 @@ impl Call {
             method::ROBOT_FLASHLIGHT => Call::RobotFlashlight(decode(params)?),
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
             method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
+            method::ROBOT_OBJECT => Call::RobotObject(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
                 let empty = Value::Object(serde_json::Map::new());
@@ -2637,6 +2659,11 @@ pub mod test_support {
             }),
             Call::RobotShutdown,
             Call::RobotAutonomous(AutonomyParams { active: true }),
+            Call::RobotObject(ObjectAskParams {
+                hold_ms: Some(3000),
+                head: Some("track".into()),
+                truth_m: None,
+            }),
             Call::RobotMode,
             Call::RobotPolicies,
             Call::RobotModel,
@@ -3342,6 +3369,110 @@ impl Default for LaserTrackResult {
     }
 }
 
+/// See [`method::ROBOT_OBJECT`]. (v79)
+///
+/// **A lease, not a switch.** Each call says "keep estimating for `hold_ms` from now", and the
+/// estimator — and the detector running on the NPU for it — stops by itself when nobody has asked
+/// for that long. So a watcher that crashes leaves nothing running, and there is no "off" to
+/// forget. Each call is the whole of what is asked: a member left out is its default, not "as it
+/// was".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObjectAskParams {
+    /// How long to keep estimating from now, milliseconds. Absent is 3000; at most 60000; `0`
+    /// stops now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u64>,
+    /// What the head does meanwhile: `off` (nothing — absent means this), `track` (look at the
+    /// object, and at the floor ahead while there is none) or `down` (a fixed look at the floor
+    /// under the beak). A client's own head pose still wins, as over the follower's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Where the object really is, `[x, y]` metres in the grasp frame, when somebody has measured
+    /// it: the estimate's error and the camera correction that would cancel it then come back in
+    /// [`ObjectState`]. For measuring the estimator, not for using it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_m: Option<[f64; 2]>,
+}
+
+/// The head modes [`ObjectAskParams::head`] takes.
+pub const OBJECT_HEAD_MODES: &[&str] = &["off", "track", "down"];
+
+/// Where the object on the floor is, in [`RobotState::object`]. Absent while nobody is asking
+/// ([`method::ROBOT_OBJECT`]). (v79)
+///
+/// **The frame is the grasp's**: origin at the trunk origin, x along the trunk's heading, y to
+/// the left, gravity-aligned (the trunk's yaw only — its pitch and roll are not in it), metres,
+/// the object on the floor. It is the frame `robot.do`'s `command` takes for the grasp skill, so
+/// `target_m` is `[command[0], command[1]]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectState {
+    /// The camera side, as a line — `looking at 8 Hz`, or why it is not: `mediad` not answering,
+    /// the `object` model not installed. The first thing to read when nothing is ever seen.
+    pub camera: String,
+    /// The head mode asked for: `off`, `track` or `down`.
+    pub head: String,
+    /// The head is this estimator's this tick — false while a client's own head pose has it.
+    #[serde(default, skip_serializing_if = "not")]
+    pub looking: bool,
+    /// The centre of the object's footprint on the floor, `[x, y]` in the grasp frame, metres:
+    /// the filtered estimate, carried by odometry while the object is out of the picture. Absent
+    /// with nothing seen or remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// One standard deviation of `target_m` along its worse axis, metres — what the geometry
+    /// says of the looks that made it (it grows with range, towards the picture's edge, on a
+    /// clipped box, and with the distance walked since the object was last seen). A figure to
+    /// compare against the grasp's tolerance, not a measured error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma_m: Option<f64>,
+    /// How long since the object was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// The newest look found it. False while it is remembered only.
+    #[serde(default, skip_serializing_if = "not")]
+    pub seen: bool,
+    /// `target_m` is inside the range the grasp was trained on (`grasp_x_m`, `grasp_y_m`).
+    #[serde(default, skip_serializing_if = "not")]
+    pub in_range: bool,
+    /// The range `in_range` is judged against: x from/to and y from/to, metres.
+    pub grasp_x_m: [f64; 2],
+    pub grasp_y_m: [f64; 2],
+    /// Its box touched an edge of the picture at the last sighting: part of the object was out
+    /// of frame, so the box centre is not the object's.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+    /// The detector's confidence at the last sighting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    /// How many `object` boxes the newest look found. More than one: the estimate follows the
+    /// one nearest to where it already was.
+    pub boxes: u32,
+    /// How many looks have gone into the estimate since it locked on.
+    pub looks: u32,
+    /// Where the estimate is in the picture now — the floor point seen through the head as it
+    /// is this tick — as fractions of the upright picture's width and height, for an overlay.
+    /// Absent when it is out of the picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px: Option<[f64; 2]>,
+    /// Something to measure from: `[x of the front of the toes, y of the midline between the
+    /// feet]` in the grasp frame, metres, from the leg joints as they are now. The trunk origin
+    /// is inside the robot; the toes are where a tape measure can start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toes_m: Option<[f64; 2]>,
+    /// [`ObjectAskParams::truth_m`], echoed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_m: Option<[f64; 2]>,
+    /// `target_m` minus `truth_m`, metres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_m: Option<[f64; 2]>,
+    /// The `[object] camera_yaw_deg` and `camera_pitch_deg` that would have put the last looks
+    /// on `truth_m` — the values to write, not an amount to add. Smoothed over a few looks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggest_deg: Option<[f64; 2]>,
+}
+
 /// See [`method::NFC_WRITE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3873,6 +4004,11 @@ pub struct SeenObject {
     /// The middle of the box's bottom edge, the same way: where a thing standing on the floor
     /// touches it, so the ray a follower projects onto the floor for a distance.
     pub foot_ray: [f64; 2],
+    /// The middles of the box's four edges, the same way: left, top, right, bottom. What a
+    /// consumer placing a small thing on the floor uses instead of `ray` — the centre of a box
+    /// is its middle in bent pixels, not on the floor. Absent from a `mediad` predating it. (v79)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_rays: Option<[[f64; 2]; 4]>,
     /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
     /// it is *nearer* than `foot_ray` lands, never farther.
     #[serde(default, skip_serializing_if = "not")]
@@ -5818,6 +5954,10 @@ pub struct RobotState {
     /// [`FollowState`]. (v71)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowState>,
+    /// Where the object on the floor is, while somebody is asking ([`method::ROBOT_OBJECT`]).
+    /// Absent otherwise — see [`ObjectState`]. (v79)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<ObjectState>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
@@ -8286,7 +8426,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            96,
+            97,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -9302,6 +9442,7 @@ mod tests {
             laser: None,
             soccer: None,
             follow: None,
+            object: None,
             autonomous: false,
             chorale: None,
             t_ns: 0,
