@@ -999,6 +999,9 @@ impl Server {
             | Call::RobotFlashlight(_)
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
+            | Call::RobotFootstepGoal(_)
+            | Call::RobotFootsteps(_)
+            | Call::RobotFootstepStop
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
             | Call::RobotSoccer(_)

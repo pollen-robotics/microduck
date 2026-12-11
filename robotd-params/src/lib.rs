@@ -142,6 +142,21 @@ pub fn detector_kind(name: Option<&str>) -> Option<&'static DetectorKind> {
 /// having to look it up. `updater::policy::LIBRARY_ROOT` is the same string on the writing side.
 pub const POLICY_LIBRARY: &str = "/var/lib/robot/policies";
 
+/// The Hub repo `[policy] footstep_control` runs from by default: the footstep policy and its
+/// FootstepNet planner, fetched into the library with `robotctl policy fetch` (`docs/robot/footsteps.md`).
+pub const FOOTSTEPS_REPO: &str = "apirrone/microduck-footsteps";
+/// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
+pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
+
+/// Where [`FOOTSTEPS_REPO`]'s `file` lands in the library — `policy.fetch`'s
+/// `<org>/<name>/<revision>/` layout.
+pub fn footsteps_library_path(file: &str) -> PathBuf {
+    PathBuf::from(POLICY_LIBRARY)
+        .join(FOOTSTEPS_REPO)
+        .join("main")
+        .join(file)
+}
+
 /// Where a provisioned robot keeps it, alongside the updater's own config.
 ///
 /// The *base* layer: what the image or the installer put there. On a robot that updates its OS
@@ -2288,6 +2303,21 @@ pub struct PolicyParams {
     pub head_lowpass: Option<f64>,
     /// Same, for the ten leg joints. Walking default 0.7.
     pub legs_lowpass: Option<f64>,
+    /// Walk on planned footsteps: `robot.footstepGoal` (`robotctl robot goto`) and
+    /// `robot.footsteps`. Off by default. On, `robotd` loads the footstep policy and its planner —
+    /// [`FOOTSTEPS_REPO`]'s two files in the library unless `footsteps` / `footstep_planner` name
+    /// others — and walks without them, saying so, when they are not there. Walk mode only.
+    pub footstep_control: bool,
+    /// The footstep policy file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
+    pub footsteps: Option<PathBuf>,
+    /// The FootstepNet planner file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
+    pub footstep_planner: Option<PathBuf>,
+    /// The footstep policy's output scale. Unset is 1.0, whatever `action_scale` says: the
+    /// policy is trained to be applied whole, and scaled down it lands every step short.
+    pub footsteps_action_scale: Option<f64>,
+    /// Low-pass on the leg targets while the footstep policy drives, `1.0` = pass-through. Unset
+    /// is pass-through, whatever `legs_lowpass` says: the policy is trained on unfiltered actions.
+    pub footsteps_legs_lowpass: Option<f64>,
     /// One ground-pick cycle, seconds. The move ends at the set's `end_phase` (70% of the
     /// cycle, as the prototype does). Absent resolves from the installed set's phase-encoded
     /// entry for this mode, else 4.0 walking, 3.0 roller (the crouch).
@@ -2960,6 +2990,10 @@ pub struct ResolvedPolicy {
     pub gain: u16,
     pub head_lowpass: Option<f64>,
     pub legs_lowpass: Option<f64>,
+    pub footsteps: Option<PathBuf>,
+    pub footstep_planner: Option<PathBuf>,
+    pub footsteps_action_scale: f64,
+    pub footsteps_legs_lowpass: Option<f64>,
     pub ground_pick_period: f64,
     /// Fraction of the cycle at which the ground pick hands back.
     pub ground_pick_end_phase: f64,
@@ -3144,6 +3178,17 @@ impl PolicyParams {
             ),
         };
 
+        let footstep_path = |field: &Option<PathBuf>, file: &str| -> Option<PathBuf> {
+            if !self.footstep_control || self.mode != Mode::Walk {
+                return None;
+            }
+            match field {
+                Some(p) if is_none_sentinel(p) => None,
+                Some(p) => Some(p.clone()),
+                None => Some(footsteps_library_path(file)),
+            }
+        };
+
         // What each skill slot reports is what the skill of that name will run — derived from the
         // list rather than resolved beside it, so `robot.policies` cannot name a file the robot is
         // not running.
@@ -3190,6 +3235,12 @@ impl PolicyParams {
             gain: self.gain,
             head_lowpass: Some(self.head_lowpass.unwrap_or(0.5)).filter(|a| *a < 1.0),
             legs_lowpass: Some(self.legs_lowpass.unwrap_or(0.7)).filter(|a| *a < 1.0),
+            // Opt-in, and the roller has no feet to place. Default files: the Hub repo's, in
+            // the library.
+            footsteps: footstep_path(&self.footsteps, FOOTSTEPS_FILES[0]),
+            footstep_planner: footstep_path(&self.footstep_planner, FOOTSTEPS_FILES[1]),
+            footsteps_action_scale: self.footsteps_action_scale.unwrap_or(1.0),
+            footsteps_legs_lowpass: self.footsteps_legs_lowpass.filter(|a| *a < 1.0),
             ground_pick_period: self
                 .ground_pick_period
                 .or(pick.map(|t| t.period_s))
@@ -3319,6 +3370,11 @@ impl Default for PolicyParams {
             gain: 200,
             head_lowpass: None,
             legs_lowpass: None,
+            footstep_control: false,
+            footsteps: None,
+            footstep_planner: None,
+            footsteps_action_scale: None,
+            footsteps_legs_lowpass: None,
             ground_pick_period: None,
             ground_pick_action_scale: None,
             ground_pick_gain_ratio: 1.0,
@@ -4312,6 +4368,47 @@ pub fn alsa_card_ids(proc_asound_cards: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// `footstep_control` is the one switch: off (the default) is a robot without footsteps
+    /// whatever the paths say; on resolves both files to the Hub repo's place in the library; a
+    /// path overrides; the roller never footsteps. And the footstep policy's scale and filter are
+    /// its own — 1.0 and none — not the gait's 0.9 and 0.7, which is what October ran it with.
+    #[test]
+    fn footstep_control_resolves_to_the_library_files() {
+        let mut p = PolicyParams {
+            footsteps: Some(PathBuf::from("/tmp/f.onnx")),
+            ..Default::default()
+        };
+        let off = p.resolved_with(None);
+        assert_eq!((off.footsteps, off.footstep_planner), (None, None));
+
+        p.footstep_control = true;
+        p.footsteps = None;
+        let on = p.resolved_with(None);
+        assert_eq!(
+            on.footsteps.as_deref(),
+            Some(std::path::Path::new(
+                "/var/lib/robot/policies/apirrone/microduck-footsteps/main/footsteps.onnx"
+            ))
+        );
+        assert_eq!(
+            on.footstep_planner,
+            Some(footsteps_library_path("footstepnet.onnx"))
+        );
+        assert_eq!(on.action_scale, 0.9);
+        assert_eq!(on.legs_lowpass, Some(0.7));
+        assert_eq!(on.footsteps_action_scale, 1.0);
+        assert_eq!(on.footsteps_legs_lowpass, None);
+
+        p.footsteps = Some(PathBuf::from("/tmp/f.onnx"));
+        p.footsteps_legs_lowpass = Some(0.7);
+        let overridden = p.resolved_with(None);
+        assert_eq!(overridden.footsteps, Some(PathBuf::from("/tmp/f.onnx")));
+        assert_eq!(overridden.footsteps_legs_lowpass, Some(0.7));
+
+        p.mode = Mode::Roller;
+        assert_eq!(p.resolved_with(None).footsteps, None);
+    }
+
     /// [`Slot::as_str`] must be the *serde key*, because `robotctl policy load` writes
     /// `policy.<slot>` into `robotd.toml` with it. A display name that merely reads well —
     /// `sit_stand`, `groundPick` — would write a key `Params` then ignores as unknown, and the

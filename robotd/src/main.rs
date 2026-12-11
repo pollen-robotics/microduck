@@ -948,6 +948,9 @@ struct RobotState {
     /// client can act on neither: the answer to both is "wait, or press Start". The journal
     /// distinguishes them.
     homed: AtomicBool,
+    /// The footstep policy and its planner are loaded in the running controller. Published by
+    /// the loop every tick, so `robot.footstepGoal` refuses exactly what the loop would drop.
+    footsteps_ready: AtomicBool,
 
     /// Where the duck is in the sit↔stand cycle, as a [`control::Seat`] byte.
     ///
@@ -1038,6 +1041,7 @@ impl RobotState {
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
+            footsteps_ready: AtomicBool::new(false),
             seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
@@ -2275,6 +2279,9 @@ fn change_disturbs(
         Driving::SitStand => before.sitstand != after.sitstand,
         Driving::Seated => false,
         Driving::GroundPick => before.ground_pick != after.ground_pick,
+        Driving::Footsteps => {
+            before.footsteps != after.footsteps || before.footstep_planner != after.footstep_planner
+        }
         Driving::Skill(_) => before.skills != after.skills,
     }
 }
@@ -2344,6 +2351,8 @@ fn try_controller(
             gain: policy_cfg.gain,
             head_lowpass: policy_cfg.head_lowpass,
             legs_lowpass: policy_cfg.legs_lowpass,
+            footsteps_action_scale: policy_cfg.footsteps_action_scale,
+            footsteps_legs_lowpass: policy_cfg.footsteps_legs_lowpass,
         };
         let skills = SkillTuning {
             ground_pick_period: policy_cfg.ground_pick_period,
@@ -2354,11 +2363,29 @@ fn try_controller(
             sitstand_ramp_s: policy_cfg.sitstand_ramp_s,
             skills: policy_cfg.skills.clone(),
         };
+        // `footstep_control` on before its files are there is a robot that walks as before and
+        // says why, not one that holds a pose: the switch is a try-out, and a missing file here
+        // is not a broken bundle — the networks are fetched, they do not ship in the release.
+        let (footsteps, footstep_planner) =
+            match (&policy_cfg.footsteps, &policy_cfg.footstep_planner) {
+                (Some(policy), Some(planner)) if !policy.exists() || !planner.exists() => {
+                    tracing::warn!(
+                        policy = %policy.display(),
+                        planner = %planner.display(),
+                        "footstep_control is on but its networks are not on this robot; walking \
+                         without it — see docs/robot/footsteps.md for installing them"
+                    );
+                    (None, None)
+                }
+                (policy, planner) => (policy.clone(), planner.clone()),
+            };
         let paths = PolicyPaths {
             walk: policy_cfg.walk.clone(),
             stand: policy_cfg.stand.clone(),
             sitstand: policy_cfg.sitstand.clone(),
             ground_pick: policy_cfg.ground_pick.clone(),
+            footsteps,
+            footstep_planner,
             // Only the skills whose file resolves — a slot switched off with `"none"` is
             // already filtered out by `resolved_skills`.
             skills: policy_cfg
@@ -2383,6 +2410,7 @@ fn try_controller(
                     ground_pick = ?policy_cfg.ground_pick.as_ref().map(|p| p.display().to_string()),
                     kicks = policy_cfg.kick_left.is_some() || policy_cfg.kick_right.is_some(),
                     roulade = ?policy_cfg.roulade.as_ref().map(|p| p.display().to_string()),
+                    footsteps = policy.has_footsteps(),
                     limp_fall,
                     "policy loaded"
                 );
@@ -4398,6 +4426,19 @@ async fn control_loop<T: RobotIo>(
         // command instead. Any other network — legacy, or mouth-family without the claim, which
         // is every export to date — leaves the servo to the loop.
         let mut policy_mouth = false;
+        // A walk on footsteps does not outlive the policy driving: a fall, a pick-up, a disable
+        // or a shutdown each take the robot, and none of them hands it back to a goal. Requests
+        // that arrived meanwhile are dropped too, not kept for whenever driving resumes.
+        if !driving || in_limp_fall || pickup_paused || shutdown_rest.is_some() {
+            if let Some(controller) = controller.as_mut() {
+                controller.drop_footsteps("the policy stopped driving");
+            }
+            let _ = (
+                intents.take_footstep_goal(),
+                intents.take_footsteps(),
+                intents.take_footstep_stop(),
+            );
+        }
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -4454,14 +4495,47 @@ async fn control_loop<T: RobotIo>(
             }
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
+                // The footstep follower reads the estimate the state stream reports, from this
+                // tick's sample: the support foot is the odometry's anchor foot, as in training.
+                controller.set_odometry(safety.imu_ready().then(|| {
+                    (
+                        odometry.anchor_foot(),
+                        odometry.sole_poses(),
+                        odometry.yaw(),
+                    )
+                }));
+                let foot = |f: proto::FootSide| match f {
+                    proto::FootSide::Left => duck_footstep_control::Foot::Left,
+                    proto::FootSide::Right => duck_footstep_control::Foot::Right,
+                };
+                if let Some(g) = intents.take_footstep_goal()
+                    && let Err(why) =
+                        controller.start_goal([g.x, g.y, g.yaw], g.foot.map(foot), g.odom)
+                {
+                    tracing::warn!(why, "footstep goal dropped");
+                }
+                if let Some(steps) = intents.take_footsteps()
+                    && let Err(why) = controller.start_pattern(
+                        steps
+                            .iter()
+                            .map(|s| ([s.x, s.y, s.yaw], foot(s.foot)))
+                            .collect(),
+                    )
+                {
+                    tracing::warn!(why, "footstep pattern dropped");
+                }
+                if intents.take_footstep_stop() {
+                    controller.stop_footsteps();
+                }
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
                     Ok(step) => {
                         policy_mouth = step.drives_mouth;
                         (
                             step.targets,
                             step.gain,
-                            // A scripted move is motion whatever the twist says; so is walking.
-                            step.busy || command.twist_magnitude() > 0.0,
+                            // A scripted move is motion whatever the twist says; so is walking,
+                            // by twist or on footsteps.
+                            step.busy || step.walking || command.twist_magnitude() > 0.0,
                             step.label,
                         )
                     }
@@ -4484,6 +4558,10 @@ async fn control_loop<T: RobotIo>(
             _ => (hold, policy_cfg.gain, false, "held".into()),
         };
         state.moving.store(moving, Ordering::Relaxed);
+        state.footsteps_ready.store(
+            controller.as_ref().is_some_and(Controller::has_footsteps),
+            Ordering::Relaxed,
+        );
 
         // The theremin: a hand's distance in front of the beak, turned into a note and a
         // mouth opening. Before the mouth is written, because while an instrument is up it
@@ -4781,6 +4859,7 @@ async fn control_loop<T: RobotIo>(
                 laser: laser_state.clone(),
                 soccer: soccer_state.clone(),
                 follow: follow_state.clone(),
+                footsteps: controller.as_ref().and_then(Controller::footsteps_state),
                 autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
@@ -6170,6 +6249,34 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
     control::pose_blocks(seat_of(state), entry)
 }
 
+/// The farthest goal `robot.footstepGoal` takes in the robot's frame, metres. FootstepNet was
+/// trained on starts and goals within ±1 m of each other.
+const FOOTSTEP_GOAL_MAX_M: f64 = 1.5;
+
+/// Why a walk on footsteps (goal or pattern) cannot start now, if it cannot: the policy not
+/// driving, the robot still homing or in its seat, or no footstep networks — what this side can
+/// know, like a skill. The loop still arbitrates against whatever move is mid-flight.
+fn footstep_refusal(state: &RobotState, intents: &Intents) -> Option<proto::IntentResult> {
+    let seat = control::Seat::from_u8(state.seat.load(Ordering::Relaxed));
+    if !intents.enabled() {
+        Some(proto::IntentResult::refused(
+            "the policy is not driving — press Start on the pad",
+        ))
+    } else if !state.homed.load(Ordering::Relaxed) {
+        Some(proto::IntentResult::refused(
+            "the robot is still going to its home pose; try again in a moment",
+        ))
+    } else if !state.footsteps_ready.load(Ordering::Relaxed) {
+        Some(proto::IntentResult::refused(
+            "no footstep networks loaded: [policy] footstep_control must be on and its two \
+             networks installed — `robotctl logs robotd | grep -i footstep` says what is \
+             missing (docs/robot/footsteps.md)",
+        ))
+    } else {
+        control::pose_blocks(seat, params::EntryPose::Standing).map(proto::IntentResult::refused)
+    }
+}
+
 fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
     let policies = state.policies.load();
     match skill {
@@ -6276,6 +6383,61 @@ fn dispatch(
                 })
             };
             proto::Response::ok(Some(id), &result)
+        }
+
+        // A goal to walk to on planned footsteps. Refused for what this side can know, like a
+        // skill; a goal out of FootstepNet's trained range (±1 m starts and goals) is refused
+        // rather than planned into the unknown.
+        proto::Call::RobotFootstepGoal(g) => {
+            let result = match footstep_refusal(state, intents) {
+                Some(refused) => refused,
+                None if !(g.x.is_finite() && g.y.is_finite() && g.yaw.is_finite()) => {
+                    proto::IntentResult::refused("the goal is not a number")
+                }
+                // In the robot's frame the goal's norm is its distance; an odometry-world goal
+                // is anywhere in the world, and its client keeps each leg short itself.
+                None if !g.odom && g.x.hypot(g.y) > FOOTSTEP_GOAL_MAX_M => {
+                    proto::IntentResult::refused(format!(
+                        "the goal is {:.2} m away; FootstepNet plans up to {FOOTSTEP_GOAL_MAX_M} m",
+                        g.x.hypot(g.y)
+                    ))
+                }
+                None => {
+                    intents.request_footstep_goal(*g);
+                    proto::IntentResult::accepted()
+                }
+            };
+            proto::Response::ok(Some(id), &result)
+        }
+
+        // A footstep pattern for the bench: the same refusals, and a pattern too long to be a
+        // sheet of paper.
+        proto::Call::RobotFootsteps(p) => {
+            let result = match footstep_refusal(state, intents) {
+                Some(refused) => refused,
+                None if p.steps.is_empty() || p.steps.len() > 64 => proto::IntentResult::refused(
+                    format!("{} steps; a pattern has 1 to 64", p.steps.len()),
+                ),
+                None if !p
+                    .steps
+                    .iter()
+                    .all(|s| s.x.is_finite() && s.y.is_finite() && s.yaw.is_finite()) =>
+                {
+                    proto::IntentResult::refused("a step is not a number")
+                }
+                None => {
+                    intents.request_footsteps(p.steps.clone());
+                    proto::IntentResult::accepted()
+                }
+            };
+            proto::Response::ok(Some(id), &result)
+        }
+
+        // Never refused: with nothing walking there is nothing to stop, and that is not an error
+        // to whoever is reaching for the way out.
+        proto::Call::RobotFootstepStop => {
+            intents.request_footstep_stop();
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
         // Picking the theremin up, or putting it down. Refused here for what this side can
@@ -7604,6 +7766,74 @@ mod tests {
             false,
             false,
         )
+    }
+
+    /// A walk on footsteps is refused at the door on a robot whose footstep networks did not
+    /// load — the default — and queued for the loop on one where they did. Accepted and then
+    /// dropped is the failure this guards: `robotctl robot goto` would wait on a walk that
+    /// never starts.
+    #[test]
+    fn footstep_calls_need_the_footstep_networks() {
+        let pattern = || {
+            proto::Call::RobotFootsteps(proto::FootstepsParams {
+                steps: vec![proto::Footstep {
+                    foot: proto::FootSide::Left,
+                    x: 0.05,
+                    y: 0.0475,
+                    yaw: 0.0,
+                }],
+            })
+        };
+        let goal = |x: f64, odom: bool| {
+            proto::Call::RobotFootstepGoal(proto::FootstepGoalParams {
+                x,
+                y: 0.1,
+                yaw: 0.5,
+                foot: Some(proto::FootSide::Left),
+                odom,
+            })
+        };
+        let id = || proto::Id::Number(1);
+        let ask = |state: &RobotState, intents: &Intents, call: &proto::Call| {
+            dispatch(state, intents, id(), call)
+                .result_as::<proto::IntentResult>()
+                .unwrap()
+        };
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let state = state();
+        state.homed.store(true, Ordering::Relaxed);
+
+        for call in [pattern(), goal(0.3, false)] {
+            let refused = ask(&state, &intents, &call);
+            assert!(!refused.accepted);
+            assert!(refused.reason.unwrap().contains("footstep_control"));
+        }
+        assert!(intents.take_footsteps().is_none());
+        assert!(intents.take_footstep_goal().is_none());
+
+        // The loop publishes this once the controller holds both networks.
+        state.footsteps_ready.store(true, Ordering::Relaxed);
+        let accepted = ask(&state, &intents, &pattern());
+        assert!(accepted.accepted, "{:?}", accepted.reason);
+        assert_eq!(intents.take_footsteps().map(|s| s.len()), Some(1));
+
+        let accepted = ask(&state, &intents, &goal(0.3, false));
+        assert!(accepted.accepted, "{:?}", accepted.reason);
+        assert_eq!(intents.take_footstep_goal().map(|g| g.x), Some(0.3));
+        // Past what FootstepNet was trained to plan.
+        assert!(!ask(&state, &intents, &goal(3.0, false)).accepted);
+        assert!(intents.take_footstep_goal().is_none());
+        // A goal in the odometry's world far from its origin is not far from the robot: the
+        // norm is no distance there.
+        assert!(ask(&state, &intents, &goal(3.0, true)).accepted);
+        assert!(intents.take_footstep_goal().is_some());
+
+        // Not driving: refused, whatever is installed. Stopping is never refused.
+        intents.set_enabled(false);
+        assert!(!ask(&state, &intents, &goal(0.3, false)).accepted);
+        assert!(ask(&state, &intents, &proto::Call::RobotFootstepStop).accepted);
+        assert!(intents.take_footstep_stop());
     }
 
     /// A poweroff that powers nothing off — the loop under test must never reach the real

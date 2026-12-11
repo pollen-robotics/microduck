@@ -259,6 +259,10 @@ fn permits(call: &proto::Call) -> bool {
         // about the stream, not about any one of them.
         RobotMove(_) | RobotHead(_) | RobotLook(_) | RobotPose(_) | RobotMouth(_) => false,
 
+        // Walking on planned footsteps is asked for from `robotctl` on the robot, or by a daemon
+        // there. Nothing a phone does yet.
+        RobotFootstepGoal(_) | RobotFootsteps(_) | RobotFootstepStop => false,
+
         // **Not teleop either, and it sat in that group for the same reason a skill did**: it was
         // next to them in a match arm rather than because anybody argued it belonged. It is one
         // request — start driving, or stop — not fifty a second, so the notification budget and

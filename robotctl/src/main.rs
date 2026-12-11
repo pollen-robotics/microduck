@@ -750,6 +750,51 @@ enum RobotCommand {
         json: bool,
     },
 
+    /// Walk to a pose on planned footsteps: `goto X Y THETA`, X forward and Y left in metres,
+    /// THETA in degrees (left positive), in the robot's frame right now — origin midway between
+    /// its feet. `goto stop` ends the walk at the next touchdown.
+    ///
+    /// `robotctl robot goto 0.3 0 0` walks 30 cm ahead, `goto 0 0.1 0` steps 10 cm to the left,
+    /// `goto 0 0 90` turns left in place. FootstepNet replans at every touchdown, the other foot
+    /// squares up at the end, and the gait takes the robot back. This waits for the walk and
+    /// prints how far off it ended; Ctrl-C stops the walk (at the next touchdown) as well as the
+    /// wait. `--foot left` puts the left sole's centre on the goal instead of the robot's centre.
+    ///
+    /// Needs `[policy] footstep_control` and its two networks — `docs/robot/footsteps.md`. Any twist
+    /// (the stick, soccer, follow), a skill, a sit or body-pose mode ends the walk at once. The
+    /// web console draws the plan while it runs.
+    #[command(allow_negative_numbers = true)]
+    Goto {
+        /// `X Y THETA`, or `stop`.
+        #[arg(num_args = 1..=3, required = true)]
+        target: Vec<String>,
+        #[arg(long, value_enum)]
+        foot: Option<GotoFoot>,
+        /// X Y THETA are in the odometry's world frame (`robot.state`'s `odom`), not the robot's.
+        #[arg(long)]
+        odom: bool,
+        /// Return as soon as the robot has accepted the goal.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Walk a scripted footstep pattern, to check where the feet land against marks on the floor.
+    ///
+    /// `pattern.json` comes with its 1:1 A4 sheet from microduck_rl `scripts/footsteps_patterns.py`:
+    /// stand the robot on the two start soles and run this. Each landing's miss goes to the
+    /// journal (`robotctl logs robotd | grep footstep`). Same needs and same ways out as `goto`.
+    Footsteps {
+        /// The pattern (`{"steps": [{"foot": "left", "x": .., "y": .., "yaw": ..}, ..]}`, metres
+        /// and radians in the start stance frame).
+        file: PathBuf,
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Which drive mode this robotd runs: walk or roller. Changes nothing.
     Mode {
         #[arg(long)]
@@ -1844,6 +1889,17 @@ enum PolicyCommand {
     Reset {
         /// Which slot. Omit to reset all seven.
         slot: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Fetch the footstep policy and its FootstepNet planner into the policy library — the two
+    /// files `[policy] footstep_control` runs from when nothing else is named.
+    ///
+    /// Then switch `policy.footstep_control` on in `sudo robotctl configure` and take the
+    /// reload; `robotctl robot goto 0.2 0 0` walks. Files of your own instead: `policy.footsteps`
+    /// and `policy.footstep_planner` in the same editor. `docs/robot/footsteps.md`.
+    Footsteps {
         #[arg(long)]
         json: bool,
     },
@@ -4157,6 +4213,32 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             }),
             *json,
         ),
+        RobotCommand::Goto { target, json, .. } if target == &["stop"] => {
+            (proto::Call::RobotFootstepStop, *json)
+        }
+        RobotCommand::Goto {
+            target,
+            foot,
+            odom,
+            json,
+            ..
+        } => (
+            proto::Call::RobotFootstepGoal(proto::FootstepGoalParams {
+                x: goto_number(target, 0)?,
+                y: goto_number(target, 1)?,
+                yaw: goto_number(target, 2)?.to_radians(),
+                foot: foot.map(|f| match f {
+                    GotoFoot::Left => proto::FootSide::Left,
+                    GotoFoot::Right => proto::FootSide::Right,
+                }),
+                odom: *odom,
+            }),
+            *json,
+        ),
+        RobotCommand::Footsteps { file, json, .. } => (
+            proto::Call::RobotFootsteps(read_footstep_pattern(file)?),
+            *json,
+        ),
         RobotCommand::Mode { json } => (proto::Call::RobotMode, *json),
         RobotCommand::Look {
             x,
@@ -4234,9 +4316,222 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             println!("rebooting servos {ids:?}, torque off — then `robot init` or Start")
         }
         RobotCommand::Do { skill, .. } => println!("{skill:?} queued"),
+        RobotCommand::Goto { target, .. } if *target == ["stop"] => {
+            println!("stopping at the next touchdown")
+        }
+        RobotCommand::Goto { no_wait: true, .. }
+        | RobotCommand::Footsteps { no_wait: true, .. } => {
+            println!("walking — the console draws it, and the miss is in `robotctl logs robotd`")
+        }
+        RobotCommand::Goto { .. } | RobotCommand::Footsteps { .. } => {
+            return wait_for_footsteps(socket, &mut client);
+        }
         RobotCommand::Mode { .. } | RobotCommand::Look { .. } => unreachable!("answered above"),
     }
     Ok(())
+}
+
+/// Which foot `robot goto` places on the goal.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum GotoFoot {
+    Left,
+    Right,
+}
+
+/// `goto X Y THETA`'s `i`th number.
+fn goto_number(target: &[String], i: usize) -> Result<f64, Failure> {
+    target
+        .get(i)
+        .filter(|_| target.len() == 3)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            Failure::new(
+                exit::USAGE,
+                "usage: goto X Y THETA (metres, metres, degrees), or goto stop".into(),
+            )
+        })
+}
+
+/// A footstep pattern file: its `steps`, whatever else it carries (name, start soles, the
+/// sheet's notes).
+fn read_footstep_pattern(file: &Path) -> Result<proto::FootstepsParams, Failure> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| Failure::new(exit::USAGE, format!("{}: {e}", file.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Failure::new(exit::USAGE, format!("{}: {e}", file.display())))?;
+    let steps = value
+        .get("steps")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(serde_json::json!({ "steps": steps })).map_err(|e| {
+        Failure::new(
+            exit::USAGE,
+            format!("{}: not a footstep pattern ({e})", file.display()),
+        )
+    })
+}
+
+/// Follow a walk on footsteps the robot has just accepted, to its end, and say how it ended.
+///
+/// `robot.state`'s `footsteps` block is there while the walk runs and for a moment after, with
+/// `done` on it once it has ended. Ctrl-C asks the robot to stop at the next touchdown and keeps
+/// following until it has: leaving a duck walking because the terminal lost interest is the
+/// wrong default for the one command that makes it walk by itself.
+fn wait_for_footsteps(socket: &Path, client: &mut Client) -> Result<(), Failure> {
+    // SAFETY: a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(15) }),
+    ))?;
+
+    let started = std::time::Instant::now();
+    let mut walking = false;
+    let mut stop_sent = false;
+    let mut line = String::new();
+    loop {
+        if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) && !stop_sent {
+            stop_sent = true;
+            let _ = client.call(&proto::Call::RobotFootstepStop);
+            eprintln!("\nstopping at the next touchdown…");
+        }
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            // An interrupted read is the Ctrl-C above arriving; go round and send the stop.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    "robotd closed the state stream".into(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        match state.footsteps {
+            // The previous walk's ending, still lingering on the stream: not this one's.
+            Some(fs) if fs.done.is_some() && !walking => {}
+            Some(fs) => match fs.done {
+                None => {
+                    walking = true;
+                    let left = if fs.plan.is_empty() {
+                        "last step".to_owned()
+                    } else {
+                        format!("{} steps planned", fs.plan.len() + 1)
+                    };
+                    print!("\r  {} landed, {left}          ", fs.trail.len());
+                    let _ = std::io::stdout().flush();
+                }
+                // The heading it reports is read once the trunk has stopped swaying.
+                Some(done) if done.settling => {}
+                Some(done) => {
+                    println!();
+                    return footsteps_verdict(&done);
+                }
+            },
+            None if walking => {
+                println!();
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the walk ended without saying how — `robotctl logs robotd | grep footstep`"
+                        .into(),
+                ));
+            }
+            None if started.elapsed() > std::time::Duration::from_secs(3) => {
+                return Err(Failure::new(
+                    exit::FAILED,
+                    "the robot accepted the walk and did not start it — \
+                     `robotctl logs robotd | grep footstep` says why"
+                        .into(),
+                ));
+            }
+            None => {}
+        }
+    }
+}
+
+fn footsteps_verdict(done: &proto::FootstepsDone) -> Result<(), Failure> {
+    match (done.outcome.as_str(), done.miss_mm, done.miss_deg) {
+        ("reached", Some(mm), Some(deg)) => {
+            println!(
+                "reached in {} steps — {mm:.0} mm and {deg:.1}° off, by the robot's own odometry",
+                done.touchdowns
+            );
+            Ok(())
+        }
+        ("done", _, _) => {
+            println!(
+                "pattern walked in {} steps — each mark's miss is in `robotctl logs robotd`",
+                done.touchdowns
+            );
+            Ok(())
+        }
+        (outcome, _, _) => Err(Failure::new(
+            exit::FAILED,
+            format!(
+                "{} after {} steps — `robotctl logs robotd | grep footstep` says why",
+                outcome.replace('_', " "),
+                done.touchdowns
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod goto_parse_tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `goto` takes negative numbers and flags in any position, and `stop` alone.
+    #[test]
+    fn goto_arguments_parse_in_any_order() {
+        let target = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.namespace) {
+            Ok(Namespace::Robot {
+                command:
+                    RobotCommand::Goto {
+                        target,
+                        foot,
+                        no_wait,
+                        ..
+                    },
+            }) => (target, foot.is_some(), no_wait),
+            other => panic!("{args:?}: {other:?}"),
+        };
+        assert_eq!(
+            target(&[
+                "robotctl", "robot", "goto", "-0.1", "0", "-90", "--foot", "left"
+            ]),
+            (vec!["-0.1".into(), "0".into(), "-90".into()], true, false)
+        );
+        assert!(target(&["robotctl", "robot", "goto", "--no-wait", "0.3", "0", "0"]).2);
+        assert_eq!(
+            target(&["robotctl", "robot", "goto", "stop"]).0,
+            vec!["stop".to_owned()]
+        );
+        assert!(goto_number(&["0.3".into(), "0".into()], 0).is_err());
+        assert_eq!(
+            goto_number(&["0.3".into(), "0".into(), "-90".into()], 2).unwrap(),
+            -90.0
+        );
+    }
 }
 
 /// The unit paused while a pad bonds. See [`BtdPaused`].
@@ -4549,6 +4844,9 @@ fn run_policy(
         PolicyCommand::Search { query, json } => {
             return run_policy_search(updater_socket, query, *json);
         }
+        PolicyCommand::Footsteps { json } => {
+            return fetch_footsteps(updater_socket, *json);
+        }
         PolicyCommand::Add { .. } | PolicyCommand::Remove { .. } => {
             return run_policy_skill(updater_socket, robot_socket, config, &command);
         }
@@ -4624,6 +4922,7 @@ fn run_policy(
         PolicyCommand::Check { .. }
         | PolicyCommand::Update { .. }
         | PolicyCommand::Search { .. }
+        | PolicyCommand::Footsteps { .. }
         | PolicyCommand::Add { .. }
         | PolicyCommand::Remove { .. } => {
             unreachable!("updaterd serves these, and they returned before this point")
@@ -4734,6 +5033,40 @@ fn run_policy(
             ),
         )),
     }
+}
+
+/// `policy footsteps`: both of `[policy] footstep_control`'s networks into the library, through
+/// `updaterd`, and where they landed — the paths `robotd` resolves the switch to.
+///
+/// Nothing is loaded or switched on here. `robotd` checks the pair when it loads it, and walks
+/// without footsteps, saying why, if a file is not what it runs.
+fn fetch_footsteps(updater_socket: &Path, json: bool) -> Result<(), Failure> {
+    let mut client = Client::connect_to("updaterd", updater_socket)?;
+    client.hello()?;
+    let mut paths = Vec::new();
+    for file in robotd_params::FOOTSTEPS_FILES {
+        let result = result_of(client.call(&proto::Call::PolicyFetch(
+            proto::PolicyFetchParams {
+                repo: robotd_params::FOOTSTEPS_REPO.to_owned(),
+                revision: None,
+                file: Some(file.to_owned()),
+            },
+        ))?)?;
+        let fetched: proto::PolicyFetchResult = decode(&result)?;
+        paths.push(fetched.path);
+    }
+    if json {
+        println!("{}", compact(&serde_json::json!({ "fetched": paths })));
+    } else {
+        for path in &paths {
+            println!("fetched {path}");
+        }
+        println!(
+            "now switch policy.footstep_control on in `sudo robotctl configure` and take the \
+             reload — or, if it is on already, `sudo systemctl restart robotd`"
+        );
+    }
+    Ok(())
 }
 
 /// Fetch a policy named as `org/name[@revision][:file]`, and say what arrived.
