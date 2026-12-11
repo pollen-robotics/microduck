@@ -243,6 +243,20 @@ up() {
     build_daemons
     policies
 
+    # Walking on planned footsteps, when a footstep policy is named: DUCK_SIM_FOOTSTEPS is the
+    # policy file (65 -> 15, a microduck_rl Mjlab-Footsteps-* export) and DUCK_SIM_FOOTSTEP_PLANNER
+    # the FootstepNet planner, which defaults to the copy of the published one that the tests
+    # use. Then: scripts/duck-sim ctl robot goto 0.3 0 0 — docs/robot/footsteps.md.
+    FOOTSTEPS_TOML=""
+    if [ -n "${DUCK_SIM_FOOTSTEPS:-}" ]; then
+        [ -f "$DUCK_SIM_FOOTSTEPS" ] || die "DUCK_SIM_FOOTSTEPS=$DUCK_SIM_FOOTSTEPS is not a file."
+        planner="${DUCK_SIM_FOOTSTEP_PLANNER:-$REPO/duck-control/tests/fixtures/footstepnet.onnx}"
+        [ -f "$planner" ] || die "no footstep planner at $planner."
+        FOOTSTEPS_TOML="footstep_control = true
+footsteps = \"$DUCK_SIM_FOOTSTEPS\"
+footstep_planner = \"$planner\""
+    fi
+
     # Every policy named explicitly: `RELEASE_DIR` is /opt/robot/daemon/current, which exists on a
     # robot and not here, and `PolicyParams::resolved` uses a named path verbatim when it has one.
     cat > "$STATE/robotd.toml" <<TOML
@@ -258,6 +272,7 @@ ground_pick = "$POLICIES/alpha_ground_pick.onnx"
 kick_left = "$POLICIES/ball_kick_left.onnx"
 kick_right = "$POLICIES/ball_kick_right.onnx"
 roulade = "$POLICIES/roulade.onnx"
+$FOOTSTEPS_TOML
 
 # Singing is opt-in, and a room full of ducks that will not sing together is a poor demonstration
 # of a room full of ducks. On a real robot this is a decision someone makes; here it is the point.

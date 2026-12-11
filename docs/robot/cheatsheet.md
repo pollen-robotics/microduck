@@ -1182,6 +1182,27 @@ below the picture: its distance is then only an upper bound, so the robot turns 
 walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
 `k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
 
+### Walk to a place
+
+Off until its two networks are installed — [`footsteps.md`](footsteps.md) says how, and what
+ends a walk.
+
+```
+robotctl robot goto 0.3 0 0      # 30 cm ahead
+robotctl robot goto 0 0.15 0     # 15 cm to the left
+robotctl robot goto 0 0 90       # a quarter turn to the left
+robotctl robot goto stop
+```
+
+`X Y THETA` — metres forward, metres left, degrees left, from where the robot stands. It plans
+footsteps, replans at every touchdown, and prints how far off it ended by its own odometry.
+Ctrl-C stops the walk as well as the wait, and so does the stick. The web console draws the plan
+from above while it runs.
+
+```
+sudo robotctl policy footsteps   # fetch the two networks from the Hub
+```
+
 ### Play soccer
 
 ```

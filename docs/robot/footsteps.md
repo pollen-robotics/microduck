@@ -1,0 +1,148 @@
+# Walking to a place
+
+`robotctl robot goto 0.3 0 0` walks the robot 30 cm ahead and stops, on footsteps it planned. It
+is opt-in and off by default: it needs two networks that do not ship with the robot yet.
+
+How it works — the planner, the policy, what a touchdown is, what ends a walk — is
+[`robotd-design.md`](../design/robotd-design.md) §4.4.1. This page is how to install it and use it.
+
+## What it needs
+
+Two ONNX files:
+
+| | | |
+|---|---|---|
+| the **footstep policy** | `footsteps.onnx` | 65 observations in, 15 actions out, layout `mouth-v1` — the walking policy's family, trained on the final-CAD robot. It reads where the swing foot should land where the walking policy reads a velocity. |
+| the **planner** | `footstepnet.onnx` | FootstepNet: where the next foot goes, given where the goal is. Its metadata carries the step limits and the foot geometry both sides agree on. |
+
+A footstep policy of the older family (61 in, 14 out — what October's test builds ran) is refused
+when it loads, with a line in the journal, and the robot walks as if footsteps were off. A robot
+never ends up running a footstep policy trained for another body.
+
+## Installing them
+
+### From files of your own
+
+Copy both to the robot, anywhere `robotd` can read:
+
+```
+scp footsteps.onnx footstepnet.onnx microduck@DUCK.local:/home/microduck/
+```
+
+Then, on the robot:
+
+```
+sudo robotctl configure
+```
+
+Set three keys under `policy` and save, taking the reload it offers:
+
+| key | value |
+|---|---|
+| `policy.footsteps` | `/home/microduck/footsteps.onnx` |
+| `policy.footstep_planner` | `/home/microduck/footstepnet.onnx` |
+| `policy.footstep_control` | `true` |
+
+### From the Hub
+
+```
+sudo robotctl policy footsteps
+```
+
+fetches `footsteps.onnx` and `footstepnet.onnx` from `apirrone/microduck-footsteps` into the
+policy library. Then switch `policy.footstep_control` on in `sudo robotctl configure` — with the
+two path keys left unset, that repo's files are what it runs.
+
+That repo is not `pollen-robotics`', so the robot fetches from it only with
+`policy.allow_community` on ([cheat sheet](cheatsheet.md), *Trying somebody else's*).
+
+> **Not yet.** At the time of writing the repo still holds October's 61 → 14 policy under that
+> file name. Fetching it is harmless — it is refused at load, as above — but it does not give you
+> footsteps. Until the current policy is published there, install from files.
+
+### Did it load?
+
+```
+robotctl logs robotd | grep -i footstep
+```
+
+A `policy network loaded` line naming your file with `family=obs[1,65] -> actions[1,15]
+layout="mouth-v1"`, or `footstep networks not loaded` and the reason. `robotctl robot goto` on a
+robot without them is refused and points here.
+
+## Walking
+
+The robot has to be standing and driving (Start on the pad), in walk mode.
+
+```
+robotctl robot goto 0.3 0 0      # 30 cm ahead
+robotctl robot goto 0 0.15 0     # 15 cm to its left
+robotctl robot goto 0 0 90       # a quarter turn to the left, on the spot
+robotctl robot goto 0.25 0.1 45  # all three
+```
+
+`X Y THETA`: metres forward, metres to the left, degrees to the left — in the robot's own frame
+at the moment you ask, the origin midway between its feet. Up to 1.5 m away.
+
+It waits for the walk and prints how it ended:
+
+```
+reached in 11 steps — 7 mm and 0.7° off, by the robot's own odometry
+```
+
+That is the robot's estimate of its own miss, not a measurement: the odometry is contact-based
+and its heading is the IMU's. Measure on the floor to know what it did.
+
+`--foot left` (or `right`) puts that sole's centre on the goal, instead of the middle of the
+stance. `--no-wait` returns at once. `robotctl robot footsteps pattern.json` walks a scripted list
+of landings, for checking placement against marks on the floor.
+
+## Stopping it
+
+Any of these ends the walk:
+
+- **the stick** — any deflection takes over at once, and the robot is back on its walking gait;
+- `robotctl robot goto stop`, or **Ctrl-C** on a `goto` that is waiting — at the next touchdown;
+- **stop the walk** in the web console;
+- a skill, a sit, body-pose mode, soccer or follow starting to drive;
+- **Start** on the pad, which stops the policy driving, as always.
+
+A fall or being picked up ends it like they end everything else. A walk also gives up by itself
+after 70 touchdowns without reaching the goal.
+
+## Watching it
+
+The web console — the page the robot serves on `:8080` — shows a **footsteps** panel
+while a walk runs and for a few seconds after: the floor from above, in the odometry frame, one
+grid square 10 cm.
+
+- both soles to scale, the support foot filled;
+- dashed, where the swing foot is being sent; outlined, the steps planned after it; in green, the
+  goal;
+- behind the robot, each landing as a dot where it came down, an outline where it was sent, and a
+  line between the two — the miss. Over 2 cm it turns red. The panel gives their mean and worst.
+
+Faint landings are changes of support too short to be a step. The first one of a walk from rest
+usually is: the robot starts on whichever foot carries less weight, and the weight shifts before
+any foot has left the floor.
+
+The same data is `footsteps` in `robot.state`, present only while a walk runs and for three
+seconds after.
+
+## In the simulator
+
+```
+DUCK_SIM_KEYFRAME=STAND DUCK_SIM_FOOTSTEPS=/path/to/footsteps.onnx scripts/duck-sim
+scripts/duck-sim ctl robot goto 0.3 0 0
+```
+
+`DUCK_SIM_FOOTSTEP_PLANNER` names another planner than the one in this repository's test
+fixtures. See [`simulation.md`](simulation.md).
+
+## Tuning
+
+Two keys exist for comparing on a robot, and both are right as they are:
+`policy.footsteps_action_scale` (unset is 1.0 — the policy is trained to be applied whole, and
+scaled down it lands every step short) and `policy.footsteps_legs_lowpass` (unset is none — it
+is trained on unfiltered actions). Neither follows the walking policy's `action_scale` or
+`legs_lowpass`.
