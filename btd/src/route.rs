@@ -895,6 +895,7 @@ mod tests {
             proto::Call::RobotPolicies,
             proto::Call::RobotDo(proto::DoParams {
                 skill: "polite-bow".to_owned(),
+                command: None,
             }),
             proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
                 slot: Some("walk".to_owned()),
