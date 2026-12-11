@@ -516,7 +516,12 @@ impl Page {
                     Span::styled(" card · book at ", Style::new().fg(DIM)),
                     Span::raw(shared.dataset.clone()),
                 ]),
-                if shared.listed {
+                if shared.pending {
+                    Line::styled(
+                        "Hugging Face is still saving it: the link works in a minute or two",
+                        Style::new().fg(DUCK),
+                    )
+                } else if shared.listed {
                     Line::styled("listed in the vet book gallery", Style::new().fg(LEAF))
                 } else {
                     Line::styled(
@@ -1768,6 +1773,7 @@ mod tests {
                     dataset: "apirrone/lavender-star-vetbook".into(),
                     card: "purikura".into(),
                     listed: true,
+                    pending: false,
                 }))
             } else {
                 Share::Closed
@@ -1819,6 +1825,7 @@ mod tests {
             dataset: "apirrone/lavender-star-vetbook".into(),
             card: "purikura".into(),
             listed: true,
+            pending: false,
         };
         let page = draw_page(Tab::Life, 120, None, Share::Done(Ok(shared)));
         assert!(page.contains("shared ♡"), "{page}");
