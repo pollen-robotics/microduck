@@ -122,6 +122,7 @@ pub fn sound(tag: proto::SoundTag) -> proto::Call {
 pub fn sit_call() -> proto::Call {
     proto::Call::RobotDo(proto::DoParams {
         skill: "sit_toggle".to_owned(),
+        command: None,
     })
 }
 

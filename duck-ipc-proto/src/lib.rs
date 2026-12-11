@@ -760,7 +760,20 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::ROBOT_CHORALE_PIECES`], on `robotd`: every piece this robot can sing, built in and
 /// downloaded, with the id `--piece` takes. An older `robotd` answers METHOD_NOT_FOUND.
 ///
-/// # v77 — footsteps: `robot.footstepGoal`, `robot.footsteps`, `robot.footstepStop`
+/// # v77 — a skill's twist, given when it is asked for
+///
+/// [`DoParams::command`]: the twist a configured skill is fed for this one run, in place of the
+/// constant in its `[[policy.skill]]` entry — how a policy whose command is *where* (an object on
+/// the floor, say) is aimed without re-adding the skill for each place. Absent is the stored
+/// constant, and is not serialised, so an older client asks what it always asked and a v77 client
+/// that names no twist is understood by an older `robotd`. A v77 client naming one to an older
+/// `robotd` is refused for the unknown field, by name — the robot then needs this release.
+///
+/// A twist is taken only inside the range the skill's config entry declares, and a skill that
+/// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
+/// not on the wire.
+///
+/// # v78 — footsteps: `robot.footstepGoal`, `robot.footsteps`, `robot.footstepStop`
 ///
 /// [`method::ROBOT_FOOTSTEP_GOAL`]: walk to a pose on planned footsteps, FootstepNet replanning at
 /// every touchdown. [`method::ROBOT_FOOTSTEPS`]: walk a scripted pattern of landings.
@@ -769,7 +782,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`RobotState::footsteps`] ([`FootstepsState`]) is what the walk is doing — the soles, the swing
 /// target, the plan, the goal and the recent landings — present only while one runs and for a
 /// moment after; an older client ignores it, an older robot never sends it.
-pub const API_VERSION: u32 = 77;
+pub const API_VERSION: u32 = 78;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1101,14 +1114,14 @@ pub mod method {
     /// touchdown and the footstep policy places each foot; the other foot squares up at the end
     /// and the gait takes the robot back. Refused, with a reason, unless the policy is driving
     /// and `[policy] footstep_control` has both networks loaded. A twist from any driver, a
-    /// skill, a sit, body-pose mode or [`ROBOT_FOOTSTEP_STOP`] ends it. (v77)
+    /// skill, a sit, body-pose mode or [`ROBOT_FOOTSTEP_STOP`] ends it. (v78)
     pub const ROBOT_FOOTSTEP_GOAL: &str = "robot.footstepGoal";
     /// Walk a scripted footstep pattern ([`FootstepsParams`]) with the footstep policy, anchored
     /// where the robot stands — for checking placement against marks on the floor. Same refusals
-    /// and the same ways out as [`ROBOT_FOOTSTEP_GOAL`]. (v77)
+    /// and the same ways out as [`ROBOT_FOOTSTEP_GOAL`]. (v78)
     pub const ROBOT_FOOTSTEPS: &str = "robot.footsteps";
     /// Give up the goal or pattern being walked, at the next touchdown — both feet down, never
-    /// mid-swing. Accepted with nothing running: there is then nothing to stop. (v77)
+    /// mid-swing. Accepted with nothing running: there is then nothing to stop. (v78)
     pub const ROBOT_FOOTSTEP_STOP: &str = "robot.footstepStop";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,
@@ -2644,6 +2657,7 @@ pub mod test_support {
             Call::RobotRest,
             Call::RobotDo(DoParams {
                 skill: "ground_pick".into(),
+                command: None,
             }),
             Call::RobotPose(PoseParams {
                 z: -0.01,
@@ -3999,10 +4013,33 @@ pub struct RebootMotorsParams {
     pub ids: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoParams {
     pub skill: Skill,
+    /// The twist this run's network is fed while it holds, in place of the constant in the
+    /// skill's `[[policy.skill]]` entry. Absent — the common case — is that constant.
+    ///
+    /// For a policy whose command says *where* or *which* rather than "go": the object grasp reads
+    /// `[x, y, 0]`, the object's place on the floor in metres from the trunk, x ahead and y left.
+    /// What the three slots mean is the policy's own business.
+    ///
+    /// **Refused unless the skill declares a range, and outside it.** The skill's config entry
+    /// says the least and the most each slot may be (`command_min`, `command_max`, written by
+    /// `robotctl policy add --command-min … --command-max …`). A twist outside that on any axis
+    /// is refused with the axis, the value and the range — never clamped to the nearest allowed
+    /// value — and a skill with no range takes no `command` at all: a kick was trained on one
+    /// constant. Numbers that are not finite are refused too.
+    ///
+    /// **One run, and that run or none.** The next request without it is back on the stored
+    /// constant, and the unwind twist is never touched. An accepted request either starts on
+    /// this twist or does not start: the loop asks the range again when the skill starts, and a
+    /// chaining skill already running refuses a different twist rather than replaying its own.
+    /// Only a configured skill takes one: `ground_pick` and `sit_toggle` write their own
+    /// encoding into the same slots, and an emotion has no network to feed, so all three refuse
+    /// it rather than ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<[f64; 3]>,
 }
 
 /// Standing body pose offsets. Continuous intent — see [`method::ROBOT_POSE`].
@@ -4080,7 +4117,7 @@ pub enum FootSide {
     Right,
 }
 
-/// What walking on footsteps is doing, in [`RobotState::footsteps`]. (v77)
+/// What walking on footsteps is doing, in [`RobotState::footsteps`]. (v78)
 ///
 /// Every pose is a planar sole-centre pose `[x, y, yaw]` (m, m, rad) in the contact odometry's
 /// world — the frame of [`RobotState::odom`] — rounded to a tenth of a millimetre and of a
@@ -5971,7 +6008,7 @@ pub struct RobotState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowState>,
     /// What walking on footsteps is doing, while a goal or pattern runs and for a moment after.
-    /// Absent otherwise — see [`FootstepsState`]. (v77)
+    /// Absent otherwise — see [`FootstepsState`]. (v78)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footsteps: Option<FootstepsState>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
@@ -8544,6 +8581,54 @@ mod tests {
 
         let back: Request = serde_json::from_str(&line).unwrap();
         assert_eq!(back.as_call().unwrap(), call);
+    }
+
+    /// **`robot.do`'s twist is on the wire only when somebody gave one.** A pad, a tag and every
+    /// client that predates the field send `{"skill": ...}` and nothing else, which is also what
+    /// an older `robotd` — `deny_unknown_fields`, and no `command` — still accepts from a newer
+    /// client that names no twist.
+    #[test]
+    fn a_skill_command_round_trips_and_is_omitted_when_unset() {
+        let aimed = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: Some([0.11, -0.02, 0.0]),
+        });
+        let line = serde_json::to_string(&Request::call(Id::Number(1), &aimed)).unwrap();
+        assert!(line.contains(r#""command":[0.11,-0.02,0.0]"#), "{line}");
+        let back: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.as_call().unwrap(), aimed);
+
+        let plain = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: None,
+        });
+        assert_eq!(
+            plain.params(),
+            serde_json::json!({ "skill": "object-grasp" }),
+            "absent, not null: an older robotd refuses a member it does not know"
+        );
+        // What an older client sends is what it always meant.
+        let old = Call::parse(
+            method::ROBOT_DO,
+            Some(&serde_json::json!({ "skill": "object-grasp" })),
+        )
+        .unwrap();
+        assert_eq!(old, plain);
+
+        // Three numbers, or it is not a twist.
+        for bad in [
+            serde_json::json!([0.1, 0.0]),
+            serde_json::json!([0.1, 0.0, 0.0, 0.0]),
+            serde_json::json!([0.1, null, 0.0]),
+            serde_json::json!("0.1,0,0"),
+        ] {
+            let error = Call::parse(
+                method::ROBOT_DO,
+                Some(&serde_json::json!({ "skill": "object-grasp", "command": bad })),
+            )
+            .expect_err("a malformed twist was accepted");
+            assert_eq!(error.code, code::INVALID_PARAMS);
+        }
     }
 
     /// An unknown method and unparseable parameters are different failures, and a client
