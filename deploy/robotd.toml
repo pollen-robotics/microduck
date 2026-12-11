@@ -711,6 +711,20 @@ mode = "walk"
 # Unset is the model's own, 0.45: a distant duck scores up to ~0.66 as a person, real people 0.6-0.9.
 # threshold = 0.45
 
+[object_detector]
+# The same, for small things on the floor the duck could pick up (a bottle cap, a pen, a lighter):
+# one class, `object`. Nothing on the robot acts on its boxes yet; they are for the console.
+# Not in the release and **not fetched on its own**: its repo (apirrone/microduck-object-detector)
+# is private, so the robot must be signed in to a Hugging Face account that can read it
+# (`robotctl account`), then `sudo robotctl detector update object`. From then on `updaterd` keeps
+# it on the newest version like the others. Off by default.
+# enabled = true
+# model = "/home/microduck/my_object_detector.rknn"
+# hz = 2.0
+
+# Unset is the model's own, 0.6 — from the float model on one room's frames, not tuned on a board.
+# threshold = 0.6
+
 [head_imu]
 # The IMU in the robot's head, served as `head_imu.stream`: gyro, acceleration and an
 # orientation. Unset, the board decides:

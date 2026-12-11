@@ -217,7 +217,7 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]`, `[person_detector]` and `[object_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
 `[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
@@ -299,18 +299,18 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### The detectors (ducks, people)
+#### The detectors (ducks, people, objects)
 
 The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
 (`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
 version on their own lines:
 
 ```
-robotctl detector check [duck|person]
+robotctl detector check [duck|person|object]
 ```
 
 ```
-sudo robotctl detector update [duck|person]
+sudo robotctl detector update [duck|person|object]
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
@@ -323,6 +323,32 @@ the OS instead. `update` restarts `mediad` at once, which drops the console's vi
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
+
+**The object detector** finds small things on the floor the duck could pick up — a bottle cap, a
+pen, a lighter — as one class, `object`. Nothing on the robot acts on its boxes yet: it is there to
+be looked at in the console. It is the one detector `updaterd` does **not** fetch on its own. Its
+repo (`apirrone/microduck-object-detector`) is private, so the robot must be
+[signed in](#the-hugging-face-account-updaterd) to a Hugging Face account that can read it; a robot
+that is not gets a 401 from `update`, and nothing else changes for it. To try it:
+
+```
+sudo robotctl account login
+```
+
+```
+sudo robotctl detector update object
+```
+
+```
+sudo robotctl configure
+```
+
+In `configure`, set `[object_detector] enabled` to true and save; it offers to restart `mediad`.
+Open the console: objects are boxed in blue over the video (ducks are green, people amber), each
+box labelled with its score, and the `seen` line under the video counts them. To ask for more or
+less confidence, set `[object_detector] threshold` (unset is the model's own, 0.6) and restart
+`mediad` again. To stop, set `enabled` back to false. Once installed, the detector follows its
+repo's newest version tag at each start of `updaterd`, like the other two.
 
 #### Trying your own file
 

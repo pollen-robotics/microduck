@@ -452,6 +452,27 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalFloat,
         "Confidence a detection needs; unset = the model's own",
     ),
+    // ── [object_detector] ──────────────────────────────────────────────────────
+    feature(
+        "object_detector.enabled",
+        Kind::Bool,
+        "Look for small things on the floor all the time, for the console's overlay (mediad; needs a restart)",
+    ),
+    entry(
+        "object_detector.model",
+        Kind::OptionalPath,
+        "Model to run; unset = the installed set, .rknn on the NPU before .onnx on the CPU",
+    ),
+    entry(
+        "object_detector.hz",
+        Kind::OptionalFloat,
+        "Overlay looks per second; unset = 2, a thermal limit — flat out cooks the board",
+    ),
+    entry(
+        "object_detector.threshold",
+        Kind::OptionalFloat,
+        "Confidence a detection needs; unset = the model's own",
+    ),
     // ── [chorale] ────────────────────────────────────────────────────────────
     feature(
         "chorale.accept",
@@ -1790,6 +1811,7 @@ mod tests {
                 "safety.limp_fall",
                 "duck_detector.enabled",
                 "person_detector.enabled",
+                "object_detector.enabled",
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",

@@ -500,13 +500,19 @@ pub enum Refresh {
     Leave(&'static str),
 }
 
-pub fn refresh_of(root: &Path, repo: &str) -> Refresh {
+///
+/// `on_demand` is the row's (`robotd_params::DetectorKind::on_demand`): such a detector is not
+/// fetched for the first time here, only kept current once somebody has installed it.
+pub fn refresh_of(root: &Path, repo: &str, on_demand: bool) -> Refresh {
     let link = match std::fs::read_link(root.join("current")) {
         Ok(link) => link,
         // No `current` at all is a detector never installed: the ordinary state of every one but
         // the duck's before this existed.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !root.join("current").exists() => {
-            return Refresh::Follow;
+            return match on_demand {
+                true => Refresh::Leave("not installed, and fetched only when asked for"),
+                false => Refresh::Follow,
+            };
         }
         Err(_) => return Refresh::Leave("current is not a symlink"),
     };
@@ -551,29 +557,48 @@ mod tests {
         let fork = "repo=someone/their-ducks\nversion=v9\n";
 
         assert_eq!(
-            refresh_of(detector_root(None, None).path(), repo),
+            refresh_of(detector_root(None, None).path(), repo, false),
             Refresh::Follow
         );
         assert_eq!(
             refresh_of(
                 detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
-                repo
+                repo,
+                false
+            ),
+            Refresh::Follow
+        );
+        // An on-demand detector is not fetched unasked, and follows its repo once installed.
+        assert!(matches!(
+            refresh_of(detector_root(None, None).path(), repo, true),
+            Refresh::Leave(_)
+        ));
+        assert_eq!(
+            refresh_of(
+                detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
+                repo,
+                true
             ),
             Refresh::Follow
         );
         assert!(matches!(
             refresh_of(
                 detector_root(Some("releases/seed-v9"), Some(fork)).path(),
-                repo
+                repo,
+                false
             ),
             Refresh::Leave(_)
         ));
         assert!(matches!(
-            refresh_of(detector_root(Some("releases/seed-v1"), None).path(), repo),
+            refresh_of(
+                detector_root(Some("releases/seed-v1"), None).path(),
+                repo,
+                false
+            ),
             Refresh::Leave(_)
         ));
         assert!(matches!(
-            refresh_of(detector_root(Some("mine"), Some(&ours)).path(), repo),
+            refresh_of(detector_root(Some("mine"), Some(&ours)).path(), repo, false),
             Refresh::Leave(_)
         ));
     }

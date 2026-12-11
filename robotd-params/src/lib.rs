@@ -69,7 +69,7 @@ pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
 /// entries — the completeness tests name whichever of the last two is missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectorKind {
-    /// What it finds, and the label on every box: `duck`, `person`.
+    /// What it finds, and the label on every box: `duck`, `person`, `object`.
     pub name: &'static str,
     /// The Hub model repo its sets come from. It holds `<name>_detect.rknn` and `.onnx` under
     /// version tags (`v1`, …); `pollen-robotics/duck_detector`'s `model push` writes them.
@@ -77,6 +77,12 @@ pub struct DetectorKind {
     /// The confidence a detection needs when its section leaves `threshold` unset — a property
     /// of the model, so it lives with the model.
     pub threshold: f32,
+    /// Fetched only when somebody asks (`robotctl detector update <name>`), never by `updaterd`'s
+    /// unattended refresh while it is not installed. For a model not every robot can or should
+    /// have: a robot that cannot read the repo would otherwise fail its refresh at every start,
+    /// and a failed refresh does not restart `mediad` onto the detectors that did move. Once
+    /// installed it follows its repo like the others.
+    pub on_demand: bool,
 }
 
 impl DetectorKind {
@@ -107,7 +113,8 @@ impl DetectorKind {
 /// `[workspace.metadata.detector]`), as a floor for a board that has never been online: the
 /// postinstall hook runs under a timeout the policies already spend most of. Every row is then
 /// kept on its repo's newest version by `updaterd` at each start (`Engine::refresh_detectors`),
-/// which is how the others arrive at all.
+/// which is how the person's arrives at all. An [`DetectorKind::on_demand`] row — the object's —
+/// arrives only when asked for, and is refreshed from then on.
 pub const DETECTORS: &[DetectorKind] = &[
     DetectorKind {
         name: "duck",
@@ -115,6 +122,7 @@ pub const DETECTORS: &[DetectorKind] = &[
         // From v3 the .rknn carries its boxes as fractions of the input and its scores keep
         // their 0..1 range (`docs/project/npu-bringup.md`).
         threshold: 0.35,
+        on_demand: false,
     },
     DetectorKind {
         name: "person",
@@ -122,6 +130,20 @@ pub const DETECTORS: &[DetectorKind] = &[
         // Higher than the duck's: COCO's person class calls a distant Microduck a person at up
         // to ~0.66, and real people from a duck's height score 0.6–0.9.
         threshold: 0.45,
+        on_demand: false,
+    },
+    DetectorKind {
+        // One class: a small thing on the floor the duck could pick up — a bottle cap, a pen, a
+        // lighter. Nothing on the robot acts on its boxes yet; it is here to be looked at in the
+        // console.
+        name: "object",
+        // Private while the model is a first try (v1, trained in one room): only a robot signed
+        // in to an account that can read the repo can fetch it, which is why it is on demand.
+        repo: "apirrone/microduck-object-detector",
+        // From the float .onnx on a held-out session (P 95 %, R 88 %); not yet tuned on a board
+        // against the quantised .rknn.
+        threshold: 0.6,
+        on_demand: true,
     },
 ];
 
@@ -297,6 +319,8 @@ pub struct Params {
     pub duck_detector: DetectorParams,
     /// `[person_detector]` — the same switches, for people. See [`DETECTORS`].
     pub person_detector: DetectorParams,
+    /// `[object_detector]` — the same switches, for small things on the floor. See [`DETECTORS`].
+    pub object_detector: DetectorParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -1038,7 +1062,7 @@ impl MediaParams {
     }
 }
 
-/// `[duck_detector]`, `[person_detector]` — one neural detector each, running on the camera all
+/// `[duck_detector]`, `[person_detector]`, `[object_detector]` — one neural detector each, running on the camera all
 /// the time so the console can draw what it finds.
 ///
 /// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
@@ -1123,6 +1147,7 @@ impl Params {
         match name {
             "duck" => Some(&self.duck_detector),
             "person" => Some(&self.person_detector),
+            "object" => Some(&self.object_detector),
             _ => None,
         }
     }
@@ -5527,6 +5552,22 @@ mod tests {
                 .threshold(detector_kind(Some("person")).unwrap()),
             0.45
         );
+        // The object detector is a row like the others, off like the others, and the one a robot
+        // does not fetch unasked.
+        let object = detector_kind(Some("object")).unwrap();
+        assert!(!params.object_detector.enabled);
+        assert!(params.object_detector.models(object).is_empty());
+        assert_eq!(
+            params.object_detector.models_for(object)[0],
+            PathBuf::from("/opt/robot/detector/object/current/object_detect.rknn")
+        );
+        assert_eq!(params.object_detector.threshold(object), 0.6);
+        let on_demand: Vec<&str> = DETECTORS
+            .iter()
+            .filter(|kind| kind.on_demand)
+            .map(|kind| kind.name)
+            .collect();
+        assert_eq!(on_demand, ["object"]);
     }
 
     fn write(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
