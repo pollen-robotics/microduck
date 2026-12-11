@@ -22,7 +22,7 @@
 
 ---
 
-**This repo is the duck's brain.** About 25 cm and 800 g of robot, run by a handful of daemons on a
+**This repo is the duck's brain.** About 25 cm and 825 g of robot, run by a handful of daemons on a
 Rockchip RK3566: a 50 Hz control loop driving fifteen servos from neural policies, the radios and
 the camera, and the update machinery that gets new software onto a robot without bricking it.
 
