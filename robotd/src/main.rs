@@ -2724,6 +2724,10 @@ async fn control_loop<T: RobotIo>(
         .audio
         .enabled
         .then(|| sound::Sound::new(params.audio.bank.clone(), audio.playback.clone()));
+    // The emotions' sounds, sung again in this duck's own voice (emotion.rs, "Whose voice").
+    if let Some(own) = voice.as_mut().and_then(sound::Sound::personality) {
+        state.emotions.revoice(own, emotion::voice_dir(own.seed));
+    }
     let pet: Option<pet_detect::worker::PetHandle> = if params.audio.enabled
         && params.audio.pet_detect_resolved(params.policy.mode)
         && let Some(model) = params.audio.pet_model_resolved()

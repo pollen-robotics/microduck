@@ -46,6 +46,18 @@ enum Cmd {
         #[arg(long)]
         seed: Option<u32>,
     },
+    /// Sing a wav made in one duck's voice again in another's: how an emotion designed on one
+    /// duck sounds on this one. robotd does the same to the emotions it plays.
+    Revoice {
+        input: PathBuf,
+        out: PathBuf,
+        /// The seed of the voice the input was made with.
+        #[arg(long)]
+        from: u32,
+        /// The voice to sing it in; this robot's by default.
+        #[arg(long)]
+        seed: Option<u32>,
+    },
     /// Synthesize one sound and play it through aplay.
     Play {
         tag: String,
@@ -298,6 +310,16 @@ fn main() -> Result<()> {
             let p = Personality::from_seed(resolve_seed(seed)?);
             let paths = render_all(&p, &out_dir)?;
             println!("wrote {} files under {}", paths.len(), out_dir.display());
+        }
+        Cmd::Revoice {
+            input,
+            out,
+            from,
+            seed,
+        } => {
+            let to = Personality::from_seed(resolve_seed(seed)?);
+            sounds::revoice_file(&input, &out, &Personality::from_seed(from), &to)?;
+            println!("wrote {} in voice {}", out.display(), to.seed);
         }
         Cmd::Play {
             tag,
