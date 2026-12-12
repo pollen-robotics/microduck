@@ -13,8 +13,10 @@
 //!    pitch centres, so a contour the designer put a fifth above the source's centre lands a fifth
 //!    above this duck's.
 //! 3. **Sing it again** with this duck's harmonics, buzz, breath, vibrato and jitter — the shared
-//!    core every recipe of the bank uses — under the source's loudness. A stretch with no pitch in
-//!    it (a huff) is sung as noise, not as a hum at the last pitch.
+//!    core every recipe of the bank uses — under the source's loudness, starting and stopping on
+//!    the source's own samples. Each call keeps its own pitch line to its edges, and a moment with
+//!    no pitch read inside a call (a ragged onset, a glide too fast to read) is sung across. A noise
+//!    standing on its own (a huff, no call within 30 ms) has no voice in it, so it stays as it was.
 //! 4. **Keep the source's noise.** The synth's voice is seven harmonics, so everything in the source
 //!    above its seventh harmonic is breath, crackle or a click: what the design added, not whose
 //!    voice it is. That band is added back as it was.
@@ -48,6 +50,16 @@ const SILENCE_DB: f64 = -50.0;
 /// How many loud frames with no pitch in a row make a noise (a huff) rather than the ragged edge
 /// of a call: 20 ms.
 const NOISE_RUN: usize = 4;
+/// How close a pitch must be for a pitchless stretch to belong to its call: 30 ms.
+const NEAR: usize = 6;
+/// The steepest glide carried past a call's last pitch, octaves per frame: 8 octaves a second,
+/// past the fastest sweep the emotions use.
+const MAX_GLIDE: f64 = 0.04;
+/// Gaps in the source shorter than this are inside a sound (its zero crossings), seconds.
+const HOLD: f64 = 0.005;
+/// The ramp at both ends of every stretch of sound, seconds: short enough to keep a designed hard
+/// cut hard, long enough that the sung voice adds no click of its own.
+const EDGE: f64 = 0.001;
 /// Where the source's own noise starts, in multiples of its highest pitch: its seventh harmonic is
 /// the voice's last, and the margin puts it more than 35 dB down the high-pass skirt.
 const NOISE_ABOVE_HARMONIC: f64 = 12.0;
@@ -71,7 +83,7 @@ pub fn revoice(input: &[f32], from: &Personality, to: &Personality) -> Vec<f32> 
     let Some(track) = pitch_track(&frames) else {
         return input.to_vec();
     };
-    let noisy = noise_runs(&frames);
+    let own = noise_events(&frames);
     let n = input.len();
     let ratio = to.pitch_center_hz / from.pitch_center_hz;
 
@@ -85,11 +97,11 @@ pub fn revoice(input: &[f32], from: &Personality, to: &Personality) -> Vec<f32> 
         let w = (x - k as f64).clamp(0.0, 1.0);
         let lf = track[k] + (track[k1] - track[k]) * w;
         freq.push((2f64.powf(lf) * ratio).clamp(F0_MIN * 0.5, 2000.0) as f32);
-        let v0 = if noisy[k] { 0.0 } else { 1.0 };
-        let v1 = if noisy[k1] { 0.0 } else { 1.0 };
+        let v0 = if own[k] { 0.0 } else { 1.0 };
+        let v1 = if own[k1] { 0.0 } else { 1.0 };
         voicing.push(v0 + (v1 - v0) * w as f32);
     }
-    // A 10 ms ramp between voice and noise, so a voicing decision is a crossfade, not a click.
+    // A 10 ms crossfade between the sung voice and a noise kept as it was, never a click.
     let voicing = moving_average(&voicing, (0.010 * f64::from(SR)) as usize);
     let envelope = envelope(input, from);
 
@@ -101,12 +113,10 @@ pub fn revoice(input: &[f32], from: &Personality, to: &Personality) -> Vec<f32> 
     let mut rng = to.variant_rng("revoice", 0);
     let t: Vec<f32> = (0..n).map(|i| i as f32 / SR as f32).collect();
     let mut sung = crate::voices::voice(&voice_of, &t, &freq, &mut rng, 1.0, 1.0);
-    let mut noise = s::pink_noise(n, &mut rng);
     unit_rms(&mut sung);
-    unit_rms(&mut noise);
 
     let mut out: Vec<f32> = (0..n)
-        .map(|i| envelope[i] * (voicing[i] * sung[i] + (1.0 - voicing[i]) * noise[i]))
+        .map(|i| voicing[i] * envelope[i] * sung[i] + (1.0 - voicing[i]) * input[i])
         .collect();
 
     // The source's breath, crackle and clicks: everything above its highest seventh harmonic.
@@ -119,8 +129,8 @@ pub fn revoice(input: &[f32], from: &Personality, to: &Personality) -> Vec<f32> 
     let top = 2f64.powf(highest[(highest.len() - 1) * 99 / 100]);
     let cutoff = NOISE_ABOVE_HARMONIC * top;
     if cutoff < 0.4 * f64::from(SR) {
-        for (o, r) in out.iter_mut().zip(high_pass(input, cutoff)) {
-            *o += r;
+        for ((o, r), v) in out.iter_mut().zip(high_pass(input, cutoff)).zip(&voicing) {
+            *o += v * r;
         }
     }
 
@@ -134,19 +144,29 @@ pub fn revoice(input: &[f32], from: &Personality, to: &Personality) -> Vec<f32> 
 /// The source's loudness, per sample.
 ///
 /// Averaged over one period of the source's buzz (its AM), so the buzz itself stays out and the
-/// target's own buzz is what is heard. That average also starts a call half a period early and
-/// ends it half a period late, so it is gated by a 10 ms one: where that one has fallen to
-/// nothing, the call has not started yet or is already over.
+/// target's own buzz is what is heard. Both averages count only the samples where the source is
+/// sounding ([`support`]), so a call is at its full loudness from its first sample to its last
+/// instead of fading in early and out late. A shorter one, 10 ms, still closes a gap inside a call:
+/// where it falls under a quarter of the long one, it wins.
+///
+/// Outside the source's support the result is exactly 0, and it ramps over [`EDGE`] at both ends:
+/// the sung voice starts and stops where the source does, to the sample, with no step of its own.
+/// A voice that ran a few milliseconds past a hard cut and then stopped dead was heard as a bump at
+/// the end of every call.
 fn envelope(input: &[f32], from: &Personality) -> Vec<f32> {
     let sr = f64::from(SR);
+    let on = support(input);
     let buzz_period = (sr / from.am_rate_hz.max(1.0)).clamp(0.010 * sr, 0.050 * sr) as usize;
-    let long = rms_envelope(input, buzz_period);
-    let short = rms_envelope(input, (0.010 * sr) as usize);
+    let long = rms_within(input, &on, buzz_period);
+    let short = rms_within(input, &on, (0.010 * sr) as usize);
+    let edge = (EDGE * sr) as usize;
+    let ramp = edge_ramp(&on, edge);
     long.iter()
         .zip(&short)
-        .map(|(&l, &s)| {
+        .zip(&ramp)
+        .map(|((&l, &s), &r)| {
             if l > 0.0 {
-                l * (2.0 * s / l).min(1.0)
+                r * l * (4.0 * s / l).min(1.0)
             } else {
                 0.0
             }
@@ -154,9 +174,62 @@ fn envelope(input: &[f32], from: &Personality) -> Vec<f32> {
         .collect()
 }
 
-/// Which frames are a noise of their own: loud, no pitch, and for at least [`NOISE_RUN`] frames.
-fn noise_runs(frames: &[FrameRead]) -> Vec<bool> {
-    let mut noisy = vec![false; frames.len()];
+/// Where the source is sounding: from a sample above -60 dB of its peak to the last one, with gaps
+/// shorter than [`HOLD`] (a waveform's zero crossings) bridged.
+fn support(x: &[f32]) -> Vec<bool> {
+    let peak = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let eps = peak * 1e-3;
+    let hold = (HOLD * f64::from(SR)) as usize;
+    let mut count = Vec::with_capacity(x.len() + 1);
+    count.push(0usize);
+    for &v in x {
+        let last = *count.last().unwrap_or(&0);
+        count.push(last + usize::from(v.abs() > eps));
+    }
+    (0..x.len())
+        .map(|i| {
+            let before = count[i + 1] - count[i.saturating_sub(hold)];
+            let after = count[(i + hold + 1).min(x.len())] - count[i];
+            before > 0 && after > 0
+        })
+        .collect()
+}
+
+/// A raised-cosine ramp over `len` samples inside every edge of `on`; 0 outside it.
+fn edge_ramp(on: &[bool], len: usize) -> Vec<f32> {
+    let n = on.len();
+    let mut dist = vec![0usize; n];
+    let mut d = 0;
+    for i in 0..n {
+        d = if on[i] { d + 1 } else { 0 };
+        dist[i] = d;
+    }
+    d = 0;
+    for i in (0..n).rev() {
+        d = if on[i] { d + 1 } else { 0 };
+        dist[i] = dist[i].min(d);
+    }
+    dist.iter()
+        .map(|&d| {
+            if d == 0 {
+                0.0
+            } else if d >= len {
+                1.0
+            } else {
+                (0.5 - 0.5 * (std::f64::consts::PI * d as f64 / len as f64).cos()) as f32
+            }
+        })
+        .collect()
+}
+
+/// Which frames are a noise of their own, to keep as they are: at least [`NOISE_RUN`] loud frames
+/// with no pitch, and no pitch either within [`NEAR`] frames on both sides. A pitchless stretch
+/// that touches a call (its ragged onset, a fast glide YIN cannot follow, a tail under the breath)
+/// is that call, and is sung with the pitch bridged across it.
+fn noise_events(frames: &[FrameRead]) -> Vec<bool> {
+    let mut own = vec![false; frames.len()];
+    let voiced_near =
+        |lo: usize, hi: usize| frames[lo..hi.min(frames.len())].iter().any(|f| f.voiced);
     let mut k = 0;
     while k < frames.len() {
         if frames[k].loud && !frames[k].voiced {
@@ -164,14 +237,17 @@ fn noise_runs(frames: &[FrameRead]) -> Vec<bool> {
             while k < frames.len() && frames[k].loud && !frames[k].voiced {
                 k += 1;
             }
-            if k - start >= NOISE_RUN {
-                noisy[start..k].fill(true);
+            if k - start >= NOISE_RUN
+                && !voiced_near(start.saturating_sub(NEAR), start)
+                && !voiced_near(k, k + NEAR)
+            {
+                own[start..k].fill(true);
             }
         } else {
             k += 1;
         }
     }
-    noisy
+    own
 }
 
 /// Eighth-order Butterworth high-pass (four RBJ biquads): steep enough that the source's own
@@ -297,14 +373,19 @@ fn analyse(input: &[f32]) -> Vec<FrameRead> {
 
 /// The frames' pitch as one continuous curve (log2 hertz per frame), or `None` with nothing voiced.
 ///
-/// Voiced frames are median-filtered over five, which removes YIN's lone octave slips; the
-/// unvoiced gaps are bridged by a straight line between their neighbours, and the ends hold.
+/// Voiced frames are median-filtered over five, which removes YIN's lone octave slips. Each call
+/// (a run of frames above the silence floor) is then bridged on its own: a pitchless gap inside it
+/// by a straight line between its neighbours, its pitchless onset and tail by carrying the call's
+/// own glide on for up to [`NEAR`] frames, then holding. A call is never bent toward the next one:
+/// that bend, in its fading tail, is a swoop the design never had. Silent frames take the nearest
+/// call's pitch; nothing is heard there.
 fn pitch_track(frames: &[FrameRead]) -> Option<Vec<f64>> {
-    let voiced: Vec<usize> = (0..frames.len()).filter(|&k| frames[k].voiced).collect();
+    let n = frames.len();
+    let voiced: Vec<usize> = (0..n).filter(|&k| frames[k].voiced).collect();
     if voiced.is_empty() {
         return None;
     }
-    let mut smooth = vec![0.0; frames.len()];
+    let mut smooth = vec![0.0; n];
     for (idx, &k) in voiced.iter().enumerate() {
         let lo = idx.saturating_sub(2);
         let hi = (idx + 3).min(voiced.len());
@@ -317,24 +398,74 @@ fn pitch_track(frames: &[FrameRead]) -> Option<Vec<f64>> {
         near.sort_by(f64::total_cmp);
         smooth[k] = near[near.len() / 2];
     }
-    let mut track = vec![0.0; frames.len()];
-    let first = voiced[0];
-    let last = voiced[voiced.len() - 1];
-    for (k, out) in track.iter_mut().enumerate() {
-        *out = if k <= first {
-            smooth[first]
-        } else if k >= last {
-            smooth[last]
-        } else if frames[k].voiced {
-            smooth[k]
+    // The glide at one end of a call, octaves per frame, from up to four of its voiced frames.
+    let glide = |a: usize, b: usize| {
+        if a == b {
+            0.0
         } else {
-            let after = voiced.partition_point(|&j| j < k);
-            let (a, b) = (voiced[after - 1], voiced[after]);
-            let w = (k - a) as f64 / (b - a) as f64;
-            smooth[a] + (smooth[b] - smooth[a]) * w
+            ((smooth[b] - smooth[a]) / (b as f64 - a as f64)).clamp(-MAX_GLIDE, MAX_GLIDE)
+        }
+    };
+
+    let mut track: Vec<Option<f64>> = vec![None; n];
+    let mut k = 0;
+    while k < n {
+        if !frames[k].loud {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k < n && frames[k].loud {
+            k += 1;
+        }
+        let call: Vec<usize> = voiced
+            .iter()
+            .copied()
+            .filter(|&j| (start..k).contains(&j))
+            .collect();
+        let (Some(&first), Some(&last)) = (call.first(), call.last()) else {
+            continue;
         };
+        let rise_in = glide(first, call[call.len().min(4) - 1]);
+        let rise_out = glide(call[call.len().saturating_sub(4)], last);
+        for (j, out) in track.iter_mut().enumerate().take(k).skip(start) {
+            *out = Some(if j < first {
+                smooth[first] - rise_in * (first - j).min(NEAR) as f64
+            } else if j > last {
+                smooth[last] + rise_out * (j - last).min(NEAR) as f64
+            } else if frames[j].voiced {
+                smooth[j]
+            } else {
+                let after = call.partition_point(|&v| v < j);
+                let (a, b) = (call[after - 1], call[after]);
+                smooth[a] + (smooth[b] - smooth[a]) * (j - a) as f64 / (b - a) as f64
+            });
+        }
     }
-    Some(track)
+    // Silence, and calls with no pitch at all: the nearest pitch on either side.
+    let known: Vec<usize> = (0..n).filter(|&j| track[j].is_some()).collect();
+    Some(
+        (0..n)
+            .map(|j| {
+                track[j].unwrap_or_else(|| {
+                    let after = known.partition_point(|&v| v < j);
+                    let pick = match (after.checked_sub(1).map(|i| known[i]), known.get(after)) {
+                        (Some(a), Some(&b)) => {
+                            if j - a <= b - j {
+                                a
+                            } else {
+                                b
+                            }
+                        }
+                        (Some(a), None) => a,
+                        (None, Some(&b)) => b,
+                        (None, None) => voiced[0],
+                    };
+                    track[pick].unwrap_or(frames[voiced[0]].log_f0)
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Low-pass under the analysis Nyquist, then keep one sample in [`DECIMATE`].
@@ -374,20 +505,27 @@ fn decimate(x: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// RMS over a centred window of `len` samples, per sample.
-fn rms_envelope(x: &[f32], len: usize) -> Vec<f32> {
+/// RMS over a centred window of `len` samples, counting only the samples where `on` holds; 0
+/// where it does not.
+fn rms_within(x: &[f32], on: &[bool], len: usize) -> Vec<f32> {
     let len = len.max(1);
-    let mut prefix = Vec::with_capacity(x.len() + 1);
-    prefix.push(0.0f64);
-    for &v in x {
-        let last = *prefix.last().unwrap_or(&0.0);
-        prefix.push(last + f64::from(v) * f64::from(v));
+    let mut energy = Vec::with_capacity(x.len() + 1);
+    let mut count = Vec::with_capacity(x.len() + 1);
+    energy.push(0.0f64);
+    count.push(0usize);
+    for (&v, &o) in x.iter().zip(on) {
+        let (e, c) = (*energy.last().unwrap_or(&0.0), *count.last().unwrap_or(&0));
+        energy.push(e + if o { f64::from(v) * f64::from(v) } else { 0.0 });
+        count.push(c + usize::from(o));
     }
     (0..x.len())
         .map(|i| {
+            if !on[i] {
+                return 0.0;
+            }
             let lo = i.saturating_sub(len / 2);
             let hi = (i + len - len / 2).min(x.len());
-            ((prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64).sqrt() as f32
+            ((energy[hi] - energy[lo]) / (count[hi] - count[lo]).max(1) as f64).sqrt() as f32
         })
         .collect()
 }
@@ -461,6 +599,78 @@ mod tests {
         let to = Personality::from_seed(2);
         let silence = vec![0.0f32; SR as usize];
         assert_eq!(revoice(&silence, &from, &to), silence);
+    }
+
+    /// A call cut hard in the design is sung over exactly its own samples: not one sample early,
+    /// not one late (a voice running on past the cut and stopping dead was heard as a bump).
+    #[test]
+    fn a_call_starts_and_stops_on_the_sources_samples() {
+        let from = Personality::from_seed(4_145_077_059);
+        let to = Personality::from_seed(21);
+        let sr = SR as usize;
+        let mut x = vec![0.0f32; sr / 2];
+        x.extend(tone(238.0, 0.3));
+        x.extend(vec![0.0f32; sr / 2]);
+        let (on, off) = (sr / 2, sr / 2 + (0.3 * f64::from(SR)) as usize);
+        let y = revoice(&x, &from, &to);
+        // The source's own click at a hard cut, handed over by the high-pass, rings for under 2 ms;
+        // the sung voice itself is silent outside the call.
+        let loud = |v: &[f32]| v.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert_eq!(loud(&y[..on]), 0.0, "nothing before the call");
+        assert!(loud(&y[off + 96..]) < 1e-3, "nothing after the call");
+        assert!(
+            loud(&y[on..on + 480]) > 0.1,
+            "the call is there from its first 10 ms"
+        );
+        assert!(loud(&y[off - 480..off]) > 0.1, "and to its last 10 ms");
+    }
+
+    fn frame(hz: Option<f64>) -> FrameRead {
+        FrameRead {
+            log_f0: hz.map_or(0.0, f64::log2),
+            voiced: hz.is_some(),
+            loud: true,
+        }
+    }
+
+    /// The pitchless tail of a call holds that call's pitch; it is never bent toward the next.
+    #[test]
+    fn a_call_is_not_bent_toward_the_next() {
+        let quiet = FrameRead {
+            log_f0: 0.0,
+            voiced: false,
+            loud: false,
+        };
+        let mut frames = vec![frame(Some(300.0)); 10];
+        frames.extend([frame(None); 3]);
+        frames.extend([quiet; 10]);
+        frames.extend(vec![frame(Some(150.0)); 10]);
+        let track = pitch_track(&frames).unwrap();
+        for (k, &lf) in track.iter().enumerate().take(13) {
+            assert!(
+                (2f64.powf(lf) - 300.0).abs() < 1.0,
+                "frame {k}: {:.0} Hz",
+                2f64.powf(lf)
+            );
+        }
+    }
+
+    /// A pitchless stretch touching a call is that call; one standing on its own is a noise.
+    #[test]
+    fn only_a_noise_on_its_own_is_kept_as_noise() {
+        let quiet = FrameRead {
+            log_f0: 0.0,
+            voiced: false,
+            loud: false,
+        };
+        let mut frames = vec![frame(Some(300.0)); 10];
+        frames.extend([frame(None); 5]); // the call's tail
+        frames.extend([quiet; 20]);
+        frames.extend([frame(None); 8]); // a huff
+        frames.extend([quiet; 20]);
+        let own = noise_events(&frames);
+        assert!(own[10..15].iter().all(|&o| !o), "the tail is sung");
+        assert!(own[35..43].iter().all(|&o| o), "the huff is kept");
     }
 
     /// The point of it: the re-voiced sound sits where the new voice's centre is, by the ratio of
