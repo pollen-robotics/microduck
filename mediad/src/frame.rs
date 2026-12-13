@@ -139,7 +139,7 @@ pub async fn serve(
     }
 }
 
-/// A connection that asked for `media.laser` or `media.ball`, handed back out of [`handle`] so
+/// A connection that asked for `media.laser`, `media.ball` or `media.detect`, handed back out of [`handle`] so
 /// the subscription can outlive the bound a request is served under.
 pub(crate) struct Subscription {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -152,6 +152,7 @@ pub(crate) struct Subscription {
 pub(crate) enum Detector {
     Laser(proto::LaserDetectParams),
     Ball(proto::BallDetectParams),
+    Objects(proto::DetectParams),
 }
 
 impl Subscription {
@@ -159,6 +160,7 @@ impl Subscription {
         match self.detector {
             Detector::Laser(_) => proto::method::MEDIA_LASER,
             Detector::Ball(_) => proto::method::MEDIA_BALL,
+            Detector::Objects(_) => proto::method::MEDIA_DETECT,
         }
     }
 }
@@ -216,6 +218,28 @@ async fn subscribe(
         }
         Detector::Ball(params) => {
             crate::ball::serve(reader, write, frames, geometry, params, laser.balls.clone()).await
+        }
+        Detector::Objects(params) => {
+            // Set by `main` before this endpoint starts; unset would be a mediad bug, and the
+            // subscriber hears it as no detector running rather than a hang.
+            let catalog = laser
+                .catalog
+                .get()
+                .cloned()
+                .unwrap_or(crate::detect::Catalog {
+                    entries: Vec::new(),
+                    turn: geometry.turn,
+                });
+            crate::detect::serve_objects(
+                reader,
+                write,
+                frames,
+                geometry,
+                params,
+                catalog,
+                laser.objects.clone(),
+            )
+            .await
         }
     }
 }
@@ -281,6 +305,8 @@ async fn handle(stream: UnixStream, frames: Frames, rotate: u32) -> Result<Optio
             Some(detector_params(&request).map(Detector::Laser))
         } else if request.method == proto::method::MEDIA_BALL {
             Some(detector_params(&request).map(Detector::Ball))
+        } else if request.method == proto::method::MEDIA_DETECT {
+            Some(detector_params(&request).map(Detector::Objects))
         } else {
             None
         };

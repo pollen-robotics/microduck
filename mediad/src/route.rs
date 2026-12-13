@@ -81,6 +81,9 @@ fn permits(call: &proto::Call) -> bool {
         // The chorale is between robots, over BLE — a browser is neither in the room nor a duck.
         // Its daemon-to-daemon plumbing has even less business on a WebRTC channel.
         RobotChorale(_) | ChoraleSubscribe | ChoraleBeaconSet(_) | ChoraleHeard(_) => false,
+        // And so is stocking it: a piece is only ever sung through `robot.chorale`, which is
+        // refused above, so a remote client storing one would be preparing something it cannot do.
+        ChoraleDownload(_) | ChoraleRemove(_) | RobotChoralePieces => false,
         RobotHealth | RobotMode => true,
 
         // Telemetry at up to the control rate. BLE called this "a firehose into a 20-byte pipe",
@@ -183,7 +186,7 @@ fn permits(call: &proto::Call) -> bool {
 
         // The detector's set, the same way. Installing one restarts *this* daemon, which ends the
         // session that asked — the answer is sent before the restart, and the peer reconnects.
-        DetectorCheck | DetectorInstall(_) => true,
+        DetectorCheck(_) | DetectorInstall(_) => true,
 
         // ── the account, permitted, and this one is worth reading ────────────
         //
@@ -248,6 +251,8 @@ fn permits(call: &proto::Call) -> bool {
         NfcWrite(_) => false,
         // Reading one too: it needs the same person at the head, holding the same tag.
         NfcRead(_) => false,
+        // Holding them off is for whoever is setting the cards up at the head, which is BLE's.
+        NfcHold(_) => false,
         // The photos are the owner's pictures of their home, and a LAN peer on the legacy direct
         // path is not authenticated (`policy-channel-design.md`): anyone on the wifi could read
         // them. `btd` carries them, after the setup code. A remote gallery is a decision about the
@@ -286,6 +291,10 @@ fn permits(call: &proto::Call) -> bool {
         // not refused for its own presence: `session::Seat` answers the check for it when it is
         // alone.
         OsApply(_) | OsSwitch(_) => true,
+        // The switch for automatic OS updates, and the early ring: less than either of the
+        // above, since nothing is installed or booted, and the port-8090 page already offers it
+        // to this LAN. Through here it is `updaterd`'s, with its peer policy, as for those.
+        OsSet(_) => true,
         // The dashboard's switch for anonymous usage data. With no authorisation here (§4) any
         // LAN peer can flip it, which is acceptable for a choice that sends nothing personal,
         // moves nothing, and is undone by flipping it back. Not mutating for the same reason, so
@@ -479,6 +488,8 @@ mod tests {
                 // client polls `os.status` until the robot is back.
                 proto::method::OS_APPLY,
                 proto::method::OS_SWITCH,
+                // The switch for automatic OS updates, which the 8090 page offers too.
+                proto::method::OS_SET,
                 // Renaming it. The console shows the name in its header, so the place to change
                 // it is the place it is wrong.
                 proto::method::SYSTEM_SET_NAME,
@@ -567,6 +578,7 @@ mod tests {
             proto::Call::RobotPolicies,
             proto::Call::RobotDo(proto::DoParams {
                 skill: "polite-bow".to_owned(),
+                command: None,
             }),
             proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
                 slot: Some("walk".to_owned()),
@@ -606,8 +618,8 @@ mod tests {
                 query: "microduck".to_owned(),
             }),
             proto::Call::PolicyInstall(proto::PolicyInstallParams::default()),
-            proto::Call::DetectorCheck,
-            proto::Call::DetectorInstall(proto::PolicyInstallParams::default()),
+            proto::Call::DetectorCheck(proto::DetectorSelect::default()),
+            proto::Call::DetectorInstall(proto::DetectorInstallParams::default()),
         ] {
             assert!(
                 matches!(route_for(&call), Route::To(..)),

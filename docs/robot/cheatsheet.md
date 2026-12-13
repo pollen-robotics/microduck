@@ -217,7 +217,7 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]` and `[duck_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
 `[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
@@ -299,22 +299,30 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### A newer duck detector
+#### The detectors (ducks, people)
 
-The model `mediad` finds other ducks with lives on the Hub the same way
-(`pollen-robotics/microduck-duck-detector`) and versions on its own line:
-
-```
-robotctl duck-detector check
-```
+The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
+(`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
+version on their own lines:
 
 ```
-sudo robotctl duck-detector update
+robotctl detector check [duck|person]
 ```
 
-Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing. `update`
-restarts `mediad`, which drops the console's video for a moment; whether the detector then runs at
-all is `[duck_detector] enabled` in `robotctl configure`.
+```
+sudo robotctl detector update [duck|person]
+```
+
+Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
+is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
+the Hub a minute after it starts** — after each install of a release and each boot — and fetches the
+person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
+camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
+with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
+the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
+console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
+[following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
+`robotctl duck-detector` still works, as the old name of `robotctl detector`.
 
 #### Trying your own file
 
@@ -386,8 +394,54 @@ an all-zero command and being selected *is* the trigger. A policy that reads its
 something else — flamingo's is `[flag, side, 0]` — needs it spelled out, and its README says
 what the slots mean.
 
+The same flag on `robot do` gives the twist for that one run instead, leaving the stored one
+alone. It is for a policy whose twist says *where* — the object grasp reads `[x, y, 0]`, the
+object's place on the floor in metres from the trunk, x ahead and y left.
+
+A twist the policy was never trained on can put the robot on the floor — the object grasp falls
+over reaching for something a metre away — so a skill takes one only inside a range it was given
+when it was added:
+
+```
+sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 0.10,0,0 --command-min 0.05,-0.05,0 --command-max 0.15,0.05,0
+```
+
+```
+robotctl robot do object-grasp --command 0.11,-0.02,0
+```
+
+Without `--command` the skill runs on what `policy add --command` stored, as a pad button always
+does. `ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a
+robot on this release or later; an older one refuses the request naming `command`.
+
+`--command-min` and `--command-max` go together, lowest and highest per slot; the same number in
+both pins a slot, as the third is here. A `robot do --command` outside the range is refused,
+saying which slot and what it may be — never moved to the nearest allowed value, because a
+position that far off is wrong, not nearly right:
+
+```
+$ robotctl robot do object-grasp --command 1.0,0,0
+error: object-grasp: command x is 1, outside the allowed 0.05 to 0.15
+```
+
+**A skill added without a range takes no `--command` at all** — the kicks and the roulade were
+trained on one constant, and are refused any other:
+
+```
+$ robotctl robot do roulade --command 0.1,0,0
+error: roulade: it declares no command range, so it takes no command: give it one with `robotctl policy add ... --command-min X,Y,Z --command-max X,Y,Z`
+```
+
+Adding a skill again — to point it at a newer file, say — keeps the range it already has, and
+says so; the new `--command` has to be inside it. `--command-min` and `--command-max` replace
+it, and `--no-command-range` takes it off.
+
+A request the robot accepted either runs on the twist it gave or does not run. If the skill's
+range changed before the move started, or the skill is a chaining one already running on another
+twist, the start is dropped and `journalctl -u robotd` says `aimed skill refused` with why.
+
 `--dry-run` runs every check `add` does, prints the entry it would write (name, resolved
-`repo@revision:file` and sha, kind, encoding, duration, unwind, commands, action_scale, and
+`repo@revision:file` and sha, kind, encoding, duration, unwind, commands, command range if set, action_scale, and
 whether it would override a skill this robot already ships), and writes nothing. A Hub fetch is
 still cached; the skill is not registered.
 
@@ -518,7 +572,8 @@ points elsewhere.
 
 - **Resetting something already reset does nothing, and says so.** No homing, no reload, and no
   `sudo` needed when there is also nothing to write.
-- **A policy that is not `obs[1,61] -> actions[1,14]` is refused before anything changes.** The
+- **A policy that is neither `obs[1,61] -> actions[1,14]` nor `obs[1,65] -> actions[1,15]` (the
+  mouth family) is refused before anything changes.** The
   file is opened and checked while the robot is still running the old one.
 - **A load that fails anyway keeps the policy that was running.** Trying a gait cannot cost you
   the one you had.
@@ -788,6 +843,10 @@ the thumb:
 | **Select**, held 2 s | rest (`robot.rest`), at once, without waiting for the release — the robot sitting down says the two seconds are up: a driving robot sits, eases into the rest pose, then torque goes off and every servo reboots — also the way back from a tripped overload without pulling the battery. A robot not driving is rebooted where it is. Start stands it up again |
 | **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off. The release afterwards does nothing more |
 
+**Picking things up.** The duck has no arm or hand: it grasps with its beak. **B** / circle, the
+ground pick, sends the beak to the floor and closes it on what it reaches — the answer to "can it
+grab, grasp or pick up an object?". The triggers open the beak again.
+
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
 seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
 torque or rebooting the servos forgets the seat entirely.
@@ -844,6 +903,10 @@ taken them off:
 duckctl call robot.setMode '{"mode":"roller"}'
 ```
 
+The app sends the same call over Bluetooth, and the `roller_skating_mode` / `walk_mode` tags make
+the same switch.
+
+Laser tracking, soccer and the duck on its own go off first (not when it is already in that mode).
 The robot quacks once for walking or twice for roller, returns to its home pose, loads that mode's
 policies there and drives again — a few seconds, torque on throughout, no restart, and the pad's
 stick shaping follows within a second. `robotd.toml` is not touched, so a reboot comes back in the
@@ -954,18 +1017,26 @@ that has not opted in puts nothing on the air, rather than politely declining.
 
 How it works, in the order the questions come up:
 
-- **Nobody is in charge.** Both ducks see the same beacons and the lower id conducts, so there is no
-  election to lose and no message that has to arrive.
-- **There is no shared clock.** The boards have no NTP and no RTC agreement, so the conductor's beat
-  counter *is* the timebase: it bumps a byte in a BLE advertisement once per beat, and the arrival of
-  a new value is the downbeat. Followers average the phase over about 25 beats, which brings the
-  radio's jitter inside the ±20 ms an ensemble needs.
+- **Nobody is in charge.** Ducks that hear only idle ducks let the lowest id conduct — and if that
+  duck never starts (it may have heard nobody yet), the next one up takes over after a moment.
+- **Every singer says what it is singing.** Not just the conductor: each duck in a performance
+  advertises whose it is, the piece, the roster and the beat. So a duck arriving joins the moment it
+  hears *anyone* singing, and two halves of a room that started separately end on one song as soon
+  as any two of their ducks hear each other — the lower conductor id's.
+- **There is no shared clock.** The conductor's beat counter *is* the timebase: it bumps a byte in a
+  BLE advertisement once per beat, and the arrival of a new value is the downbeat. Followers average
+  the phase over about 25 beats; a duck that cannot hear the conductor takes the beat from a duck
+  that can.
+- **Every piece starts with a silent count-in** of a few beats, so everyone comes in on the first
+  note together. Pieces follow each other with a breath between them, on the same beat.
 - **Parts are worked out, not assigned.** The lowest duck sings bass. The conductor broadcasts the
-  roster and everyone replays the same seating over it — which is what stops two ducks singing the
-  same line when they can each see a different subset of the room.
-- **Joining changes nobody's part.** A duck arriving takes the part that is free. A duck that leaves
-  keeps its *seat* — its line simply goes unsung, exactly as in a choir somebody walked out of —
-  because reseating the survivors is the one thing worth avoiding mid-piece.
+  roster and everyone replays the same seating over it. A duck the conductor cannot hear is proposed
+  for a seat by the ducks that can; failing that, it takes the part it would be given rather than
+  sitting the piece out.
+- **Joining changes nobody's part** mid-piece, and a duck that leaves keeps its seat — its line simply
+  goes unsung. Its seat is given up between pieces.
+- **All ducks need the same release.** The beacon's layout changed in v70 (`0xC1`); a duck on an older
+  one does not hear a newer one at all.
 
 The readout names the part as soon as it is settled, so what a duck ended up singing survives in the
 scrollback:
@@ -976,13 +1047,64 @@ listening for other ducks — Ctrl-C to stop
   tenor    bar   12  beat  45.2  3 voices
 ```
 
-The conductor picks the piece per performance, and a performance *ends* — after the last
-note everyone goes back to listening, re-settles, and sings something else after a breath.
+The conductor picks the piece per performance, and after the last note and a breath it goes
+straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
-refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
-not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
-fallback — note it must be on **robotd**, not on the `robotctl` command line.
+refused with the robot's catalogue, and `robotctl chorale list` prints it. Built-in ids:
+1 wistful, 2 duck-strut, 3 outer-wilds (test asset, not for release). `DUCK_CHORALE_PIECE=<id>`
+in `robotd`'s environment is the standing fallback — note it must be on **robotd**, not on the
+`robotctl` command line.
+
+#### Pieces from the Hub
+
+```
+robotctl chorale list                              # every piece, with the id --piece takes
+robotctl chorale download <org>/<name>             # the dataset's one .mid
+robotctl chorale download <org>/<name>@v2:song.mid # a revision, and a file when there are several
+robotctl chorale remove <id>
+```
+
+A piece is a MIDI file — what MuseScore exports — in a Hugging Face **dataset**. `updaterd` fetches
+it (so a private dataset works once the robot is signed in, `robotctl account login`), checks that
+it parses and runs at most ten minutes, and stores it in `/var/lib/robot/chorale/<org>--<name>.mid`.
+A part that leaves the range a duck sings well in (bass A2–A3, tenor E3–E4, alto A3–A4, soprano
+D4–D5) is printed as a note and sung anyway — a low bass or a squeal above the soprano can be the
+point of an arrangement.
+
+```
+piece 162 — ducks--strut from ducks/strut@main (strut.mid)
+  bass · tenor · alto · soprano, 126 bpm, 57 s
+  every duck that should sing it needs it too; then `robotctl chorale --piece 162`
+```
+
+**The id is the file.** A downloaded piece's id is 128 or more, from a hash of the file's bytes, so
+every duck that downloaded the same file has the same id with nothing to coordinate. `robotctl
+chorale list` shows it whenever you need it again:
+
+```
+  1  wistful       built in     58 bpm   59 s  SATB
+  2  duck-strut    built in    126 bpm   57 s  SATB
+162  ducks--strut  downloaded  126 bpm   57 s  SATB
+```
+
+Download it on each duck, then pin it on the one that should conduct (or on all of them):
+
+```
+robotctl chorale --piece 162
+```
+
+A downloaded piece is only sung when pinned; the conductor's own pick stays among the built-in
+pieces, which every duck has. A duck without the piece keeps listening, as it does for any piece it
+does not know. A running chorale notices a download within two seconds, no restart. Downloading the
+dataset again after it changed gives a **new** id (the download says which it replaced) — download it
+again on every duck. Two different files landing on the same id on **one** duck is refused at
+download, naming the piece already holding it; `robotctl chorale remove <id>` makes room.
+
+Across ducks, the beacon carries sixteen more bits of the file's hash beside the id, so a duck
+holding a *different* file that happens to share the id does not join — it keeps listening rather
+than singing its own song in time with yours. Every duck singing a downloaded piece needs a build
+from v76 with this; an older one simply never joins it.
 
 To hear the arrangement without any ducks, one machine can render the whole ensemble:
 
@@ -1016,8 +1138,9 @@ runs regardless, so the depth grid below works on a duck that has never played a
 
 An explicit mode with nothing clever inside it: while it is up, the nearest return inside the
 playable band is the hand. Point the duck at open space and it is silent; point it at a wall
-40 cm away and it plays a steady note. It plays sitting, standing or walking — the mouth is
-not part of any policy.
+40 cm away and it plays a steady note. It plays sitting, standing or walking — under a policy
+that drives the mouth, the note is that policy's mouth command
+([`robotd-design.md`](../design/robotd-design.md) §2.2).
 
 The readout's last column is **what the sensor said about that frame**, and it is the answer
 to every "why did it stop playing":
@@ -1062,19 +1185,21 @@ on at boot — and, like every `[laser]` key, an edit to it applies within a sec
 The readout is how the thresholds are tuned:
 
 ```
-  DOT ( 412, 903) n=14     peak Y231 U112 V196  15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
-  no dot                   peak Y174 U121 V151   3Hz
+  DOT ( 412, 903) n=14     halo Y131 U116 V178 red=0.48 +18   15Hz  → 0.84 m  -12°   walk 0.25 m/s -0.31 rad/s
+  red on 2 sides (n=9)     halo Y160 U125 V171 red=0.15  -4    1Hz
 ```
 
 The web console shows the same thing over the video while tracking is on: a red ring on a dot
-that passed, a dashed amber ring on a candidate rejected for its size, and the `laser` entry in the
-stats row with the peak colour.
+that passed, a dashed amber ring on the best near miss with the reason, and the `laser` entry in
+the stats row.
 
-`peak` is the reddest bright thing in the picture, **whether it passed or not**. Point the laser at
-the floor, read it, and set `y_min` and `v_min` a little below it and `u_max` a little above; then
-take the laser away and check that `peak` for the empty room sits clearly short of them. Chasing a
-red object: raise `v_min`, or lower `max_pixels`. `too small` / `too big` say which size bound
-rejected a candidate. Distances consistently off against a tape measure: `floor_offset_m`. Then
+A dot is a white core — the laser clips the sensor — with a red halo around it, and that is what
+is tested: a core of `core_min`–`core_max` sampled pixels, whose halo is red on **all four sides**,
+at least `min_red` red, and at least `min_contrast` redder than the ring beyond it. The readout is
+for the dot, or for the best near miss: its core size `n`, the halo's median colour, its red share
+and its contrast. Chasing something red: raise `min_contrast`, then `min_red`. Missing a far dot:
+lower `min_red`, or `core_min`. `v_min`/`u_max` decide which halo pixels count as red — set them
+against the halo colour of a dot that passed. Distances consistently off against a tape measure: `floor_offset_m`. Then
 `k_yaw`, `k_dist`, `vx_max`, `vyaw_max` and `stop_m` for how it walks; `head` and `walk` switch either
 half off.
 
@@ -1082,6 +1207,35 @@ It uses the camera geometry `mediad` already publishes — the family calibratio
 sensor (IMX219 on the Zero 3W, GC2093 on `beta` and `face-board-v1`), or this robot's own
 `[media.intrinsics]` — and the board's mount (a quarter turn on the Zero 3W, upright on the
 others). If neither is known, the readout says so instead of guessing.
+
+### Follow a duck or a person
+
+```
+robotctl detector check person           # installed by updaterd a minute after it starts
+sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
+robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
+```
+
+The head stays on the duck or person, and while the robot walks it walks after them, stopping
+20 cm from a duck and 30 cm from a person (`duck_stop_m`, `person_stop_m`). Not walking — standing,
+seated — it is the head alone. **It locks on**: with several people in view it keeps the one it has,
+and takes another only after that one has been out of sight for `memory_ms` (1.5 s). Ducks following
+ducks each take the nearest one ahead, so several in a room form a line. It shares the robot like
+the laser: a pushed stick wins, and the laser or soccer, when on, come first.
+
+`[follow]` applies live, `enabled` included — no restart. While it is on, `mediad` runs the
+detectors the target needs at `search_hz` (2), and at `track_hz` (8) while something is in sight;
+a person target runs the duck detector too, because the person model calls a distant duck a person
+and the duck's boxes are how those are dropped (`duck_veto`). Two models at 8 Hz is about half the
+NPU and ~20% of one core.
+
+The `follow` block of `robotctl monitor --json` is the readout: `camera` says what is running — and which
+detector is not, e.g. a person model never installed — `target` and `target_m` what it is locked on
+and where (+x ahead, +y left), `seen` how many of each the last look found. The web console draws the
+boxes it is acting on, dashed — ducks green, people amber. `clipped` means the target's feet are
+below the picture: its distance is then only an upper bound, so the robot turns to it but does not
+walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
+`k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
 
 ### Play soccer
 

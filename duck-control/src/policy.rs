@@ -3,9 +3,11 @@
 //! Walking and standing are chosen by the magnitude of the velocity command, exactly as
 //! `microduck_runtime` does; the skill networks — sit↔stand, ground pick, the two kicks —
 //! are selected explicitly by the scheduler in `robotd`, which owns the priority rules.
-//! Every network shares the one 61-D observation layout, so a skill is a session choice
-//! plus a command-block encoding. LSTM exports additionally pass hidden/cell state,
-//! owned by each network; sensor observations and joint actions are unchanged.
+//! Every network is one of two observation layouts ([`Family`]: 61-D without the mouth, 65-D
+//! with it), read off its own shape at load and kept per network, so a skill is a session choice
+//! plus a command-block encoding and the two families can be loaded side by side. LSTM exports
+//! additionally pass hidden/cell state, owned by each network; sensor observations and joint
+//! actions are unchanged.
 //!
 //! **Everything is validated at load, not at inference.** A bundle with the wrong
 //! observation width, the wrong action count, or a missing ONNX Runtime must fail while the
@@ -22,7 +24,7 @@ use ort::tensor::TensorElementType;
 use ort::value::{Tensor, Value, ValueType};
 use sha2::{Digest, Sha256};
 
-use crate::obs::{ACTION_LEN, OBS_LEN, Observation};
+use crate::obs::{ACTION_LEN, Action, Family, MOUTH_ACTION_LEN, MouthOwner, Observation};
 
 /// Below this velocity magnitude the standing policy takes over. The prototype's value.
 pub const DEFAULT_STANDING_THRESHOLD: f64 = 0.05;
@@ -268,29 +270,35 @@ impl Policy {
             // on tick one would look exactly like a control loop that missed its deadline.
             // It also proves ONNX Runtime is actually present and usable, which with
             // `load-dynamic` is not known until something is run.
-            let zero = Observation::zeroed();
-            fn open_warm(path: &Path, zero: &Observation) -> Result<Network, PolicyError> {
+            fn open_warm(path: &Path) -> Result<Network, PolicyError> {
                 let mut network = open(path)?;
-                network.run(zero)?;
+                network.run(&Observation::zeroed(network.family))?;
                 network.reset();
+                // Which family each network runs as is what the first hardware run of a new
+                // family asks of the journal.
+                tracing::info!(
+                    path = %path.display(),
+                    family = %network.family,
+                    layout = network.family.layout(),
+                    mouth = network.mouth.as_str(),
+                    recurrent = network.state.is_some(),
+                    "policy network loaded"
+                );
                 Ok(network)
             }
-            fn open_opt(
-                path: &Option<PathBuf>,
-                zero: &Observation,
-            ) -> Result<Option<Network>, PolicyError> {
-                path.as_deref().map(|p| open_warm(p, zero)).transpose()
+            fn open_opt(path: &Option<PathBuf>) -> Result<Option<Network>, PolicyError> {
+                path.as_deref().map(open_warm).transpose()
             }
 
             Ok(Self {
-                walk: open_warm(&paths.walk, &zero)?,
-                stand: open_opt(&paths.stand, &zero)?,
-                sitstand: open_opt(&paths.sitstand, &zero)?,
-                ground_pick: open_opt(&paths.ground_pick, &zero)?,
+                walk: open_warm(&paths.walk)?,
+                stand: open_opt(&paths.stand)?,
+                sitstand: open_opt(&paths.sitstand)?,
+                ground_pick: open_opt(&paths.ground_pick)?,
                 skills: paths
                     .skills
                     .iter()
-                    .map(|path| open_warm(path, &zero))
+                    .map(|path| open_warm(path))
                     .collect::<Result<Vec<_>, _>>()?,
                 standing_threshold,
                 active: None,
@@ -332,23 +340,51 @@ impl Policy {
         self.skills.len()
     }
 
-    /// One inference on the named network. A missing optional network falls back to
-    /// walking — the scheduler checks `has_*` before asking, so reaching the fallback is a
-    /// bug, but a wrong gait beats a dead control thread.
-    pub fn infer(
-        &mut self,
-        observation: &Observation,
-        net: Net,
-    ) -> Result<[f32; ACTION_LEN], PolicyError> {
-        // Resolve fallback before comparing: asking for an absent skill must not reset
-        // the walking network on every tick.
-        let net = match net {
+    /// The network that actually answers for `net`: a missing optional one falls back to
+    /// walking. One rule for [`Self::infer`] and [`Self::family`], so the observation is always
+    /// built for the network that will read it.
+    fn resolve(&self, net: Net) -> Net {
+        match net {
             Net::Stand if self.stand.is_none() => Net::Walk,
             Net::SitStand if self.sitstand.is_none() => Net::Walk,
             Net::GroundPick if self.ground_pick.is_none() => Net::Walk,
             Net::Skill(i) if i >= self.skills.len() => Net::Walk,
             net => net,
-        };
+        }
+    }
+
+    fn network(&self, net: Net) -> &Network {
+        match self.resolve(net) {
+            Net::Walk => &self.walk,
+            Net::Stand => self.stand.as_ref().unwrap(),
+            Net::SitStand => self.sitstand.as_ref().unwrap(),
+            Net::GroundPick => self.ground_pick.as_ref().unwrap(),
+            Net::Skill(i) => &self.skills[i],
+        }
+    }
+
+    /// Which observation layout `net` reads — what the caller builds before [`Self::infer`].
+    /// Per network, since a robot can run a legacy gait and a mouth-family skill side by side.
+    pub fn family(&self, net: Net) -> Family {
+        self.network(net).family
+    }
+
+    /// Who writes the mouth servo while `net` drives, as its export declared it.
+    pub fn mouth_owner(&self, net: Net) -> MouthOwner {
+        self.network(net).mouth
+    }
+
+    /// One inference on the named network. A missing optional network falls back to
+    /// walking — the scheduler checks `has_*` before asking, so reaching the fallback is a
+    /// bug, but a wrong gait beats a dead control thread.
+    ///
+    /// The observation must be in that network's [`Self::family`]; one built for the other
+    /// layout is refused as a failed inference rather than fed to a network that would misread
+    /// every index after 6.
+    pub fn infer(&mut self, observation: &Observation, net: Net) -> Result<Action, PolicyError> {
+        // Resolve fallback before comparing: asking for an absent skill must not reset
+        // the walking network on every tick.
+        let net = self.resolve(net);
         let changed = self.active != Some(net);
         let network = match net {
             Net::Walk => &mut self.walk,
@@ -431,12 +467,13 @@ impl Policy {
 
 /// Can this file be loaded as a policy, without committing to running it?
 ///
-/// Opens the graph and checks both shapes, then throws the session away. Two callers, and they
+/// Opens the graph and checks both shapes — one of the two [`Family`] shapes — then throws the
+/// session away. Two callers, and they
 /// want it for the same reason from opposite ends:
 ///
 ///  - `robot.loadPolicy` answers a client *synchronously*, while the real swap happens seconds
 ///    later at the home pose. Validating here is what turns "accepted" followed by a robot that
-///    did not change into an immediate `observation width is 51, expected 61`.
+///    did not change into an immediate refusal naming the shapes this robot runs.
 ///  - startup checks each overridden slot before building the controller, so one bad override
 ///    costs that slot rather than the whole policy.
 ///
@@ -458,6 +495,10 @@ pub fn validate(path: &Path) -> Result<(), PolicyError> {
 /// session, are allocated at load, and are never shared between policy slots.
 struct Network {
     session: Session,
+    /// Read off the graph's own input and output widths at load.
+    family: Family,
+    /// Declared in the ONNX metadata, the robot's when it is not — see [`MouthOwner`].
+    mouth: MouthOwner,
     state: Option<LstmState>,
     action_name: String,
     path: PathBuf,
@@ -477,13 +518,23 @@ impl Network {
         }
     }
 
-    fn run(&mut self, observation: &Observation) -> Result<[f32; ACTION_LEN], PolicyError> {
+    fn run(&mut self, observation: &Observation) -> Result<Action, PolicyError> {
         let fail = |e: String| PolicyError::Inference(format!("{}: {e}", self.path.display()));
+        if observation.family() != self.family {
+            return Err(fail(format!(
+                "observation built for {}, network is {}",
+                observation.family(),
+                self.family
+            )));
+        }
         if !observation.as_slice().iter().all(|v| v.is_finite()) {
             return Err(fail("non-finite observation".into()));
         }
-        let input = Value::from_array(([1usize, OBS_LEN], observation.as_slice().to_vec()))
-            .map_err(|e| fail(format!("building input: {e}")))?;
+        let input = Value::from_array((
+            [1usize, self.family.obs_len()],
+            observation.as_slice().to_vec(),
+        ))
+        .map_err(|e| fail(format!("building input: {e}")))?;
         let outputs = match &self.state {
             Some(state) => self.session.run(ort::inputs![
                 "obs" => &input, "h_in" => &state.h, "c_in" => &state.c
@@ -494,11 +545,24 @@ impl Network {
         let (_, actions) = outputs[self.action_name.as_str()]
             .try_extract_tensor::<f32>()
             .map_err(|e| fail(e.to_string()))?;
-        if actions.len() != ACTION_LEN || !actions.iter().all(|v| v.is_finite()) {
-            return Err(fail("expected 14 finite actions".into()));
+        if actions.len() != self.family.action_len() || !actions.iter().all(|v| v.is_finite()) {
+            return Err(fail(format!(
+                "expected {} finite actions",
+                self.family.action_len()
+            )));
         }
-        let mut result = [0.0; ACTION_LEN];
-        result.copy_from_slice(actions);
+        let result = match self.family {
+            Family::Legacy => {
+                let mut values = [0.0; ACTION_LEN];
+                values.copy_from_slice(actions);
+                Action::from(values)
+            }
+            Family::Mouth => {
+                let mut values = [0.0; MOUTH_ACTION_LEN];
+                values.copy_from_slice(actions);
+                Action::from(values).with_mouth_owner(self.mouth)
+            }
+        };
         if let Some(state) = &mut self.state {
             let (hs, h) = outputs["h_out"]
                 .try_extract_tensor::<f32>()
@@ -572,17 +636,43 @@ fn outlet<'a>(
     })
 }
 
-fn check_matrix(path: &Path, outlet: &ort::value::Outlet, width: usize) -> Result<(), PolicyError> {
+/// A `[batch, width]` matrix whose width is one of `widths`, which it returns.
+fn check_matrix(
+    path: &Path,
+    outlet: &ort::value::Outlet,
+    widths: &[usize],
+) -> Result<usize, PolicyError> {
     let shape = tensor_shape(path, outlet)?;
-    if shape.len() != 2 || (shape[0] != 1 && shape[0] != -1) || shape[1] != width as i64 {
-        return Err(shape_error(
-            path,
-            "tensor shape",
-            &format!("[1 or dynamic, {width}]"),
-            format!("{}: {shape:?}", outlet.name()),
-        ));
+    let width = shape.get(1).copied().and_then(|w| usize::try_from(w).ok());
+    match width {
+        Some(width)
+            if shape.len() == 2 && (shape[0] == 1 || shape[0] == -1) && widths.contains(&width) =>
+        {
+            Ok(width)
+        }
+        _ => {
+            let widths: Vec<String> = widths.iter().map(usize::to_string).collect();
+            Err(shape_error(
+                path,
+                "tensor shape",
+                &format!("[1 or dynamic, {}]", widths.join(" or ")),
+                format!("{}: {shape:?}", outlet.name()),
+            ))
+        }
     }
-    Ok(())
+}
+
+/// The family a network's input and output widths make it, or the refusal naming both shapes
+/// this robot runs. A mix — 65 in, 14 out — is neither, and is refused here at load.
+fn family_of(path: &Path, obs_len: usize, action_len: usize) -> Result<Family, PolicyError> {
+    Family::from_shape(obs_len, action_len).ok_or_else(|| {
+        shape_error(
+            path,
+            "observation/action widths",
+            &Family::ALL.map(|f| f.to_string()).join(", or "),
+            format!("obs[1,{obs_len}] -> actions[1,{action_len}]"),
+        )
+    })
 }
 
 fn open(path: &Path) -> Result<Network, PolicyError> {
@@ -602,7 +692,9 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
 
     let inputs = session.inputs();
     let outputs = session.outputs();
-    check_matrix(path, outlet(path, inputs, "obs")?, OBS_LEN)?;
+    let obs_widths = Family::ALL.map(Family::obs_len);
+    let action_widths = Family::ALL.map(Family::action_len);
+    let obs_len = check_matrix(path, outlet(path, inputs, "obs")?, &obs_widths)?;
     let recurrent = match (inputs.len(), outputs.len()) {
         (1, 1) => false,
         (3, 3) => true,
@@ -621,7 +713,48 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     } else {
         &outputs[0]
     };
-    check_matrix(path, action, ACTION_LEN)?;
+    let action_len = check_matrix(path, action, &action_widths)?;
+    let family = family_of(path, obs_len, action_len)?;
+    // A name in the metadata must be the one this daemon knows for that shape; none at all is
+    // every export before 2026-12, judged by its width (`ort` answers a missing key with "").
+    if let Some(layout) = session.metadata().ok().and_then(|m| m.custom("layout"))
+        && !layout.is_empty()
+        && layout != family.layout()
+    {
+        return Err(shape_error(
+            path,
+            "observation layout (ONNX metadata `layout`)",
+            &format!("{} for {family}", family.layout()),
+            format!("{layout:?}"),
+        ));
+    }
+    // Who writes the mouth servo, if the export says: absent is the robot. A value this daemon
+    // does not know, or a claim on a mouth the network has no output for, is refused — neither
+    // has an answer that would not be a guess.
+    let declared = session
+        .metadata()
+        .ok()
+        .and_then(|m| m.custom(MouthOwner::METADATA_KEY))
+        .unwrap_or_default();
+    let mouth = match MouthOwner::parse(&declared) {
+        Some(MouthOwner::Policy) if !family.has_mouth() => {
+            return Err(shape_error(
+                path,
+                "mouth owner (ONNX metadata `mouth`)",
+                &format!("\"robot\" or none for {family}, which has no mouth output"),
+                format!("{declared:?}"),
+            ));
+        }
+        Some(owner) => owner,
+        None => {
+            return Err(shape_error(
+                path,
+                "mouth owner (ONNX metadata `mouth`)",
+                "\"policy\", \"robot\" or none",
+                format!("{declared:?}"),
+            ));
+        }
+    };
     let action_name = action.name().to_owned();
     let state = if recurrent {
         let mut shapes = Vec::new();
@@ -684,6 +817,8 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     };
     Ok(Network {
         session,
+        family,
+        mouth,
         state,
         action_name,
         path: path.to_owned(),
@@ -793,6 +928,25 @@ mod tests {
             detail: "version mismatch".into(),
         };
         assert_eq!(panicked.path(), None, "an ort panic blames no policy");
+    }
+
+    /// The refusal of a shape that is no family names both shapes this robot runs, and the one it
+    /// got: a mixed export (65 in, 14 out) reads as exactly that rather than "wrong width".
+    #[test]
+    fn a_mixed_shape_is_refused_naming_both_families() {
+        let path = Path::new("/tmp/x.onnx");
+        assert_eq!(family_of(path, 61, 14).unwrap(), Family::Legacy);
+        assert_eq!(family_of(path, 65, 15).unwrap(), Family::Mouth);
+        for (obs, actions) in [(65, 14), (61, 15)] {
+            let why = family_of(path, obs, actions).unwrap_err().to_string();
+            for shape in [
+                "obs[1,61] -> actions[1,14]",
+                "obs[1,65] -> actions[1,15]",
+                &format!("obs[1,{obs}] -> actions[1,{actions}]"),
+            ] {
+                assert!(why.contains(shape), "{why:?} lacks {shape}");
+            }
+        }
     }
 
     /// Success must pass straight through — a wrapper that swallowed the value would turn

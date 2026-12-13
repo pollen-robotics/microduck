@@ -1255,17 +1255,36 @@ mod tests {
         }
     }
 
-    /// **The detector's file list lives in three places and they must agree**: what the seeder
-    /// downloads, what `robotctl duck-detector update` downloads, and what `mediad` looks for. A name
-    /// missing from either downloader is a detector that is installed and cannot be found; a
-    /// name only the downloaders know is dead weight on the eMMC.
+    /// The duck's row in `robotd_params::DETECTORS` is the repo the seeder pins — `robotctl
+    /// detector update` asks the row's repo only for a set with no record, but a board seeded from
+    /// one repo and offered updates from another would be two detectors under one name.
+    #[test]
+    fn the_seeded_detector_is_the_tables_duck() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+        let duck = robotd_params::detector_kind(Some("duck")).expect("a duck row");
+        assert_eq!(
+            manifest["workspace"]["metadata"]["detector"]["repo"].as_str(),
+            Some(duck.repo)
+        );
+        assert_eq!(
+            robotd_params::detector_kind(None),
+            Some(duck),
+            "an unnamed detector.* call means the duck"
+        );
+    }
+
+    /// **The seeder's file list and the table's must agree**: `mediad` looks for and `updaterd`
+    /// downloads `DetectorKind::files`, and the seeder cannot read Rust. A name only the seeder
+    /// knows is dead weight on the eMMC; one it lacks is a detector installed and never found.
     #[test]
     fn the_detector_file_list_is_the_same_everywhere() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let expected: Vec<String> = robotd_params::DETECTOR_FILES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        let expected: Vec<String> = robotd_params::detector_kind(Some("duck"))
+            .expect("a duck row")
+            .files()
+            .to_vec();
 
         let script = std::fs::read_to_string(root.join("scripts/seed-detector.sh")).unwrap();
         let line = script
@@ -1281,22 +1300,6 @@ mod tests {
         assert_eq!(
             listed, expected,
             "seed-detector.sh and robotd_params have drifted"
-        );
-
-        // `updater` cannot depend on `robotd-params`, so its copy is checked as text.
-        let updater = std::fs::read_to_string(root.join("updater/src/policy.rs")).unwrap();
-        let rendered = format!(
-            "pub const DETECTOR_FILES: [&str; {}] = [{}];",
-            expected.len(),
-            expected
-                .iter()
-                .map(|f| format!("{f:?}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        assert!(
-            updater.contains(&rendered),
-            "updater/src/policy.rs must carry {rendered}"
         );
     }
 
@@ -1323,22 +1326,51 @@ mod tests {
             .expect("sh");
         assert!(status.success(), "the seeder must never fail an update");
 
-        let link = std::fs::read_link(root.join("current"))
+        let duck = root.join("duck");
+        let link = std::fs::read_link(duck.join("current"))
             .ok()
             .map(|p| p.display().to_string());
-        let content = std::fs::read_to_string(root.join("current/duck_detect.rknn")).ok();
+        let content = std::fs::read_to_string(duck.join("current/duck_detect.rknn")).ok();
         (link, content)
+    }
+
+    fn duck_files() -> [String; 2] {
+        robotd_params::detector_kind(Some("duck"))
+            .expect("a duck row")
+            .files()
     }
 
     fn fake_detector_hub(dir: &std::path::Path, marker: &str) {
         std::fs::create_dir_all(dir).expect("mkdir");
-        for name in robotd_params::DETECTOR_FILES {
-            std::fs::write(dir.join(name), format!("{marker}-{name}")).expect("model");
+        for name in duck_files() {
+            std::fs::write(dir.join(&name), format!("{marker}-{name}")).expect("model");
         }
     }
 
+    /// A board seeded before there was a second detector has the duck's set at the top of the
+    /// root. It is moved under `duck/`, symlink and all, and not downloaded again — the Hub here
+    /// is unreachable, so a download could not be what put it there.
+    #[test]
+    fn the_old_layout_is_moved_under_duck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("detector");
+        let set = root.join("releases/seed-v3");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(set.join("duck_detect.rknn"), "old").unwrap();
+        std::os::unix::fs::symlink("releases/seed-v3", root.join("current")).unwrap();
+
+        let (link, content) = seed_detector(&root, "v4", None);
+        assert_eq!(link.as_deref(), Some("releases/seed-v3"));
+        assert_eq!(content.as_deref(), Some("old"), "moved, not re-fetched");
+        assert!(!root.join("current").exists() && !root.join("releases").exists());
+
+        // And once moved, it is the ordinary installed set: left alone.
+        let (link, _) = seed_detector(&root, "v4", None);
+        assert_eq!(link.as_deref(), Some("releases/seed-v3"));
+    }
+
     /// Nothing installed, the Hub reachable: both files arrive, `current` points at the pin,
-    /// and the provenance record names the repo `robotctl duck-detector check` will ask.
+    /// and the provenance record names the repo `robotctl detector check` will ask.
     #[test]
     fn the_pinned_detector_is_downloaded_from_the_hub() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1350,10 +1382,13 @@ mod tests {
         let (link, content) = seed_detector(&root, "duck-v1", Some(&hub));
         assert_eq!(link.as_deref(), Some("releases/seed-duck-v1"));
         assert_eq!(content.as_deref(), Some("hub-duck_detect.rknn"));
-        for name in robotd_params::DETECTOR_FILES {
-            assert!(root.join("current").join(name).exists(), "{name} missing");
+        for name in duck_files() {
+            assert!(
+                root.join("duck/current").join(&name).exists(),
+                "{name} missing"
+            );
         }
-        let source = std::fs::read_to_string(root.join("current/.source")).unwrap();
+        let source = std::fs::read_to_string(root.join("duck/current/.source")).unwrap();
         assert!(
             source.contains("repo=pollen-robotics/microduck-duck-detector"),
             "{source}"
@@ -1375,13 +1410,13 @@ mod tests {
         let (link, _) = seed_detector(&root, "duck-v1", Some(&hub));
         assert_eq!(link, None, "nothing partial goes live");
         assert!(
-            !root.join("releases/.staging").exists(),
+            !root.join("duck/releases/.staging").exists(),
             "staging is cleaned up"
         );
     }
 
     /// The rule the handover rests on: a set already installed — the pin, a newer one from
-    /// `robotctl duck-detector update`, or somebody else's — is never replaced by a daemon update.
+    /// `robotctl detector update`, or somebody else's — is never replaced by a daemon update.
     #[test]
     fn an_installed_detector_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1401,10 +1436,10 @@ mod tests {
         assert_eq!(content.as_deref(), Some("one-duck_detect.rknn"));
 
         // Something else's set, under a name that is not ours.
-        let theirs = root.join("releases/theirs");
+        let theirs = root.join("duck/releases/theirs");
         std::fs::create_dir_all(&theirs).unwrap();
-        std::fs::remove_file(root.join("current")).unwrap();
-        std::os::unix::fs::symlink("releases/theirs", root.join("current")).unwrap();
+        std::fs::remove_file(root.join("duck/current")).unwrap();
+        std::os::unix::fs::symlink("releases/theirs", root.join("duck/current")).unwrap();
         let (link, _) = seed_detector(&root, "duck-v2", Some(&hub));
         assert_eq!(link.as_deref(), Some("releases/theirs"));
     }

@@ -253,7 +253,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (media, detect) = (params.media, params.duck_detector);
+    let media = params.media.clone();
 
     // **What will actually run, not what is configured.** `[media] quality` is the rung a camera
     // streams at; a test pattern ignores it and runs at `TEST_PATTERN_GEOMETRY`, so a log line
@@ -476,6 +476,15 @@ fn main() -> ExitCode {
         // intrinsics are known, which is only after the pipeline has pinned a sensor mode — and
         // where every look is broadcast, for the console's overlay.
         let laser_hub = std::sync::Arc::new(mediad::laser::Hub::default());
+        // What `media.detect` may run: every detector's models and threshold, from the same file.
+        let _ = laser_hub.catalog.set(mediad::detect::Catalog::from_params(
+            &params,
+            if args.flip_in_pipeline {
+                uyvy::Turn::None
+            } else {
+                turn
+            },
+        ));
         let frame_laser = laser_hub.clone();
         tokio::spawn(async move {
             let _lock = frame_lock;
@@ -532,43 +541,55 @@ fn main() -> ExitCode {
             (mediad::pipeline::Source::Sim(_), _) => None,
         };
 
-        // **The duck detector, from the same config file as everything else.** `[duck_detector]` lives in
-        // robotd.toml because that is the file `robotctl configure` edits and a robot has one place
-        // for its switches — even though it is this daemon that reads that section.
+        // **The overlay's detectors, from the same config file as everything else.**
+        // `[<name>_detector]` lives in robotd.toml because that is the file `robotctl configure`
+        // edits and a robot has one place for its switches — even though it is this daemon that
+        // reads those sections. One thread each, at each one's own rate.
         //
         // A detector that was asked for and cannot start is a warning, not a failure: the camera,
         // the console and the control channel are all still worth having, and "mediad refused to
         // boot because a model file moved" is a bad trade.
-        let models = detect.models();
-        let detector = if models.is_empty() {
-            tracing::info!("duck detector off ([duck_detector] enabled = false, or no model)");
-            None
-        } else {
-            // The frames on the tee are as the camera took them — unless the pipeline was asked
-            // to flip, in which case they are upright already and the sampler must not turn them
-            // again.
-            let sampler_turn = if args.flip_in_pipeline {
-                uyvy::Turn::None
-            } else {
-                turn
-            };
-            match mediad::detect::spawn_first(
-                &models,
-                frames.clone(),
-                detect.hz,
-                detect.threshold,
-                sampler_turn,
-            ) {
-                Ok(detector) => Some(detector),
-                Err(error) => {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "the duck detector will not start; carrying on without it"
+        let detectors: Vec<mediad::detect::Detector> = robotd_params::DETECTORS
+            .iter()
+            .filter_map(|kind| {
+                let section = params.detector(kind.name)?;
+                let models = section.models(kind);
+                if models.is_empty() {
+                    tracing::info!(
+                        detector = kind.name,
+                        "overlay detector off ([{}_detector] enabled = false, or no model)",
+                        kind.name
                     );
-                    None
+                    return None;
                 }
-            }
-        };
+                // The frames on the tee are as the camera took them — unless the pipeline was
+                // asked to flip, in which case they are upright already and the sampler must not
+                // turn them again.
+                let sampler_turn = if args.flip_in_pipeline {
+                    uyvy::Turn::None
+                } else {
+                    turn
+                };
+                match mediad::detect::spawn_first(
+                    kind.name,
+                    &models,
+                    frames.clone(),
+                    section.hz(),
+                    section.threshold(kind),
+                    sampler_turn,
+                ) {
+                    Ok(detector) => Some(detector),
+                    Err(error) => {
+                        tracing::warn!(
+                            detector = kind.name,
+                            error = %format!("{error:#}"),
+                            "a detector will not start; carrying on without it"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
 
         // What every peer is told about the picture. The geometry is the *encoded* frame — the
         // pipeline does not rotate, so it is the capture geometry — and the rotation is the mount.
@@ -705,7 +726,7 @@ fn main() -> ExitCode {
             // Detections go to the peer as notifications, on the same channel the console already
             // reads `robot.state` from — no polling, and one subscription per peer so a slow
             // consumer cannot hold up the detector.
-            if let Some(detector) = detector.as_ref() {
+            for detector in &detectors {
                 let mut sightings = detector.sightings.subscribe();
                 let to_peer = channel.outbound.clone();
                 tokio::spawn(async move {
@@ -741,6 +762,29 @@ fn main() -> ExitCode {
                             Ok(dot) => {
                                 if to_peer
                                     .send(mediad::laser::notification(&dot))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+
+            // What the follower's subscription sees, for the same reason, while following is on.
+            {
+                let mut objects = laser_hub.objects.subscribe();
+                let to_peer = channel.outbound.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match objects.recv().await {
+                            Ok(seen) => {
+                                if to_peer
+                                    .send(mediad::detect::objects_notification(&seen))
                                     .await
                                     .is_err()
                                 {

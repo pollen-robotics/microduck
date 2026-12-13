@@ -224,6 +224,10 @@ async fn main() -> ExitCode {
 
     duck_ipc_proto::log_startup_identity!("updaterd");
 
+    // Hub fetches — a private policy repo above all — go as the account the robot is signed in
+    // to, and anonymously when it is not.
+    updater::source::http::use_hub_credential(&args.token);
+
     match args.command {
         Some(Command::Install {
             ref from,
@@ -643,6 +647,9 @@ async fn serve(args: Args) -> ExitCode {
     // unless something renews it. `docs/design/remote-access-design.md` §2.7.
     server.spawn_account_maintenance();
     server.spawn_telemetry();
+    // Every detector to the newest on the Hub: a retrain or a new detector reaches this robot at
+    // its next update or boot, with nobody running `robotctl detector update`.
+    server.spawn_detector_refresh();
 
     // The scheduler is what makes `min_supported` effective: without it the floor is
     // inert, because a robot only learns of it when someone opens the app.

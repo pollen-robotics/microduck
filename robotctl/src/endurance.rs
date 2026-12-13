@@ -1042,6 +1042,7 @@ impl Driver {
         self.hold_still(0.5)?;
         let result = self.call(&proto::Call::RobotDo(proto::DoParams {
             skill: "sit_toggle".into(),
+            command: None,
         }))?;
         if !result.as_ref().is_some_and(|r| r.accepted) {
             self.run.event("sit_refused", &json(&result));
@@ -1071,6 +1072,7 @@ impl Driver {
         self.our_sit = false;
         let result = self.call(&proto::Call::RobotDo(proto::DoParams {
             skill: "sit_toggle".into(),
+            command: None,
         }))?;
         if !result.as_ref().is_some_and(|r| r.accepted) {
             self.run.event("rise_refused", &json(&result));

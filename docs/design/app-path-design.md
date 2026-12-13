@@ -536,8 +536,10 @@ advertisements come from different random addresses and would otherwise be two r
 name, which `duckctl` refuses as a collision. `duckctl` pairs them on name and address, keeps the
 twin, and waits up to a second for it once the legacy one has arrived.
 
-Not yet established: whether the Mac and the phone app see the extended advertisement, and which
-they connect through if they do. Either way they still have the legacy one.
+The Mac sees the extended advertisement, measured 2026-12-03, and often merges the two into one
+device whose fields are joined end to end — `duck_ble::adv` has the bytes, and reads them. It
+starts hearing the twin 3 to 10 s into a scan, later than the legacy one. Not yet established:
+whether the phone app sees the twin, and which advertisement the Mac connects through.
 
 ## 5. Pairing: just-works, and a PIN the transport checks
 
@@ -1044,6 +1046,31 @@ it, or a `configd` restart would deregister and re-register the advertisement ev
 client watching the address blink. And if BlueZ ever refuses an advertisement carrying the field,
 `btd` retries without it: an advertisement with no address is a robot someone can still reach, and a
 refused one is a robot gone dark.
+
+#### The extended twin carries the robot's first name
+
+A robot's label and its setup code carry the name it was born with (`duck-7bf7`), and the
+advertisement carries the name it was given. After a rename nothing linked them: `duckctl
+--name duck-7bf7`, typed from the QR in hand, found nothing, and the setup code filed under
+`duck-7bf7` was never found for the robot advertising `First!` — which in secure mode left it
+offering a PIN the robot refuses.
+
+So the twin carries the first name too, as service data under the duck service UUID
+(`duck_ble::adv::first_name_data`). `duckctl` follows `--name <first name>` to the robot whose twin
+carried it, lists the first name beside a renamed robot's name, and files a held setup code under
+the advertised name once a scan has paired the two.
+
+**Not in the legacy advertisement**, because it cannot be added there without breaking clients
+already installed. The legacy budget has 2 bytes left and a new field costs at least 3, and growing
+the address field would not help: `duck_ble::adv::address_in` reads four bytes or five, so every
+installed `duckctl` would lose the address. A separate field in the twin is one they never read.
+
+What that costs: a busy robot broadcasts no twin, so its first name is not on the air until it is
+free, and a central that cannot scan extended advertising never sees it. Both still have the
+advertised name, and `duckctl` names the first name in a held setup code when nothing answers to it.
+A central can also hear the twin late — a Mac, up to 10 s into a scan — so when nothing answers to
+`--name`, `duckctl` keeps listening until every robot heard has said its first name, up to 15 s in
+all (`FIRST_NAME_GRACE`).
 
 #### Provisioning can name a board, and does not have to
 

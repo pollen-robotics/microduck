@@ -118,7 +118,7 @@ impl Apply {
 fn apply_for(key: &str) -> Option<Apply> {
     let (section, name) = key.split_once('.')?;
     Some(match section {
-        "media" | "duck_detector" => Apply::Restart("mediad"),
+        "media" | "duck_detector" | "person_detector" => Apply::Restart("mediad"),
         // `mapd` reads `[map]` once, at startup; restarting it saves the map on the way down.
         "map" => Apply::Restart("mapd"),
         // `updaterd` reads the board before every check, for the hardware revision a release is
@@ -175,8 +175,9 @@ fn apply_for(key: &str) -> Option<Apply> {
         // tuning it is many small edits, and each must not drop the robot. `enabled` included:
         // an edit to it switches tracking there and then.
         "laser" => Apply::Live("robotd"),
-        // The same, for autonomous soccer's reader and `[soccer]`.
-        "soccer" => Apply::Live("robotd"),
+        // The same, for autonomous soccer's reader and `[soccer]`, and the follower's and
+        // `[follow]` — `enabled` switching it there and then, like the laser's.
+        "soccer" | "follow" => Apply::Live("robotd"),
         // The editor writes the mixer as the slider moves, and robotd re-applies the saved level
         // at its next start: nothing to restart for it.
         "audio" if name == "volume" => Apply::Live("the speaker"),
@@ -1847,9 +1848,10 @@ mod tests {
 
     /// A section whose only key is a feature switch draws no header.
     ///
-    /// `[chorale]` is exactly that — one opt-in bool — and it appeared on the board as a bare
-    /// heading with nothing under it, which reads as a section that forgot its settings. The
-    /// switch itself must still be there, in the features block, or this "fix" hides it.
+    /// `[chorale]` was exactly that — one opt-in bool — and it appeared on the board as a bare
+    /// heading with nothing under it, which reads as a section that forgot its settings. It has
+    /// `library` now; `[head_imu]` is the one-switch section that remains. The switch itself must
+    /// still be there, in the features block, or this "fix" hides it.
     #[test]
     fn an_all_feature_section_has_no_empty_header() {
         let m = model("");
@@ -1862,8 +1864,8 @@ mod tests {
             })
             .collect();
         assert!(
-            !headers.contains(&"chorale"),
-            "chorale's only key is a feature switch: {headers:?}"
+            !headers.contains(&"head_imu"),
+            "head_imu's only key is a feature switch: {headers:?}"
         );
         // Every header that *is* drawn has at least one key under it.
         for (at, item) in items.iter().enumerate() {
@@ -1878,10 +1880,10 @@ mod tests {
         let rows = m.rows();
         assert!(
             items.iter().any(|item| match item {
-                Item::Key(index) => rows[*index].entry.key == "chorale.accept",
+                Item::Key(index) => rows[*index].entry.key == "head_imu.enabled",
                 Item::Header(_) | Item::DevDaemon | Item::Volume(_) => false,
             }),
-            "chorale.accept must still be editable"
+            "head_imu.enabled must still be editable"
         );
     }
 
