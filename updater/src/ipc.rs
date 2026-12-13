@@ -47,6 +47,10 @@ const MAX_LINE: usize = 1024 * 1024;
 /// as a thundering herd.
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(60);
 
+/// How often a model refresh asks whether `robotd` is idle enough to reload
+/// (`engine::reload_when_idle`).
+const ROBOT_IDLE_POLL: Duration = Duration::from_secs(10);
+
 /// How long [`Server::spawn_detector_refresh`] waits before each attempt, after the first delay.
 const DETECTOR_RETRIES: &[Duration] = &[
     Duration::ZERO,
@@ -474,6 +478,7 @@ impl Server {
             // times; past that, the next start tries again. Each attempt redoes both halves, and
             // a half already current costs one request per model.
             let mut restart_mediad = false;
+            let mut reload_robot = false;
             for wait in DETECTOR_RETRIES {
                 tokio::time::sleep(*wait).await;
                 let (detected, followed) = {
@@ -487,22 +492,30 @@ impl Server {
                     };
                     let followed = match library {
                         true => engine.refresh_library_models().await,
-                        false => Ok(false),
+                        false => (false, Ok(())),
                     };
                     (detected, followed)
                 };
                 restart_mediad |= matches!(detected, Ok(true));
-                if detected.is_ok() && followed.is_ok() {
-                    if restart_mediad {
-                        Engine::restart_mediad_when_idle().await;
-                    }
-                    return;
+                // A model that moved before another failed still moved: the reload is owed.
+                reload_robot |= followed.0;
+                if detected.is_ok() && followed.1.is_ok() {
+                    break;
+                }
+                if wait == DETECTOR_RETRIES.last().unwrap() {
+                    tracing::warn!(
+                        "models not all refreshed; the next start of updaterd tries again"
+                    );
                 }
             }
             if restart_mediad {
                 Engine::restart_mediad_when_idle().await;
             }
-            tracing::warn!("models not all refreshed; the next start of updaterd tries again");
+            if reload_robot {
+                let robot = server.engine.lock().await.robot();
+                crate::engine::reload_when_idle(&*robot, ROBOT_IDLE_POLL).await;
+                server.engine.lock().await.tidy_library_models().await;
+            }
         })
     }
 

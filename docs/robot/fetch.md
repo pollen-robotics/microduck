@@ -36,8 +36,11 @@ every boot — it brings in, from private repos in the `pollen-robotics` org on 
 | the grasp skill `object-grasp-v2` | `pollen-robotics/microduck-object-grasp-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v2/main/` | the repo's `main` |
 | the `object` detector | `pollen-robotics/microduck-object-detector` | `/opt/robot/detector/object/current/` | the newest version tag (`v1`, …) |
 
-and has `robotd` reload onto the first two (and `mediad` restart onto the detector, once nobody is
-watching the camera). Each start re-checks: one small request per model when nothing changed, a
+and has `robotd` reload onto the first two once it is idle — never in the middle of a fetch, a
+walk to a place, a skill or a sit/stand; standing or sitting still is idle — and `mediad` restart
+onto the detector once nobody is watching the camera. A grasp network that will not load is left
+out rather than costing the robot its controller: `robotctl health` says so (degraded), and the
+robot walks without the skill. Each start re-checks: one small request per model when nothing changed, a
 download when the repo moved. So **pushing a new model to one of those repos reaches the robot at
 its next update or boot** — a tag for the detector, a commit on `main` for the other two. A model
 that cannot be fetched is said in the journal and retried (5 min, 30 min, 2 h, then the next

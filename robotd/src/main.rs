@@ -974,6 +974,11 @@ struct RobotState {
     /// The footstep policy and its planner are loaded in the running controller. Published by
     /// the loop every tick, so `robot.footstepGoal` refuses exactly what the loop would drop.
     footsteps_ready: AtomicBool,
+    /// What the robot is in the middle of that a restart or a reload must not cut short, as a
+    /// [`Busy`] byte. Published by the loop every tick; read by `robot.safeToRestart`, which is
+    /// what `updaterd` waits on before an update restarts this daemon or a model refresh asks it
+    /// to reload.
+    busy: AtomicU8,
     /// The footstep files a reload was last asked for because they arrived after the controller
     /// was built, by modification time, and when — [`footsteps_arrived`].
     footsteps_reload_asked: std::sync::Mutex<Option<FootstepsAsked>>,
@@ -1071,6 +1076,7 @@ impl RobotState {
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
             footsteps_ready: AtomicBool::new(false),
+            busy: AtomicU8::new(Busy::Idle as u8),
             footsteps_reload_asked: std::sync::Mutex::new(None),
             odom_xy: [AtomicU64::new(0), AtomicU64::new(0)],
             seat: AtomicU8::new(control::Seat::Up.as_u8()),
@@ -1320,6 +1326,14 @@ impl RobotState {
             return proto::SafeToRestartResult {
                 safe: false,
                 reason: Some("the robot is walking".into()),
+            };
+        }
+        // A fetch, a walk to a place, a skill or a scripted move: each runs on a network whose
+        // swap sends the robot home first, and a robot sent home mid-grasp has dropped the thing.
+        if let Some(reason) = Busy::from_u8(self.busy.load(Ordering::Relaxed)).reason() {
+            return proto::SafeToRestartResult {
+                safe: false,
+                reason: Some(reason.into()),
             };
         }
         proto::SafeToRestartResult {
@@ -2227,19 +2241,22 @@ async fn adopt_startup_pose<T: RobotIo>(
 /// swap used to happen only at the home pose, where a stalled command stream cost nothing, but
 /// a change to a network that is not driving now happens wherever the robot is — mid-sit,
 /// mid-stride — and a walking robot whose targets stop arriving for a second falls over.
+/// What a policy-loading thread built: the controller, the configuration it was built from (the
+/// one asked for, or that without a followed skill that would not load), and why not the first.
+type Loaded = (Option<Controller>, params::ResolvedPolicy, Option<String>);
+
 struct PendingSwap {
     change: intents::PolicyChange,
     /// The config the change asks for, from the one that is running.
     candidate: params::PolicyParams,
-    cfg: params::ResolvedPolicy,
     /// The network that was driving when the request landed is one this change replaces. The
     /// robot goes home first and the new controller starts fresh there, as every change used to.
     /// Otherwise the new controller is swapped in wherever the robot is and continues from the
     /// old one's state — see [`Controller::carry_over`].
     disturbs: bool,
-    loading: std::sync::mpsc::Receiver<Result<Option<Controller>, String>>,
+    loading: std::sync::mpsc::Receiver<Result<Loaded, String>>,
     /// What the thread came back with, once it has.
-    built: Option<Result<Option<Controller>, String>>,
+    built: Option<Result<Loaded, String>>,
 }
 
 impl PendingSwap {
@@ -2399,20 +2416,33 @@ fn try_controller(
         // here is not a broken bundle — the networks are fetched after an install, they do not
         // ship in the release. `updaterd` asks for a reload when they arrive, and so does a goal
         // refused for want of them (`footsteps_arrived`).
-        let (footsteps, footstep_planner) =
-            match (&policy_cfg.footsteps, &policy_cfg.footstep_planner) {
-                (Some(policy), Some(planner)) if !policy.exists() || !planner.exists() => {
-                    tracing::warn!(
-                        policy = %policy.display(),
-                        planner = %planner.display(),
-                        "footstep_control is on but its networks are not on this robot yet; \
+        let (footsteps, footstep_planner) = match (
+            &policy_cfg.footsteps,
+            &policy_cfg.footstep_planner,
+        ) {
+            (Some(policy), Some(planner)) if !policy.exists() || !planner.exists() => {
+                // Once a start at warning level, then quietly: footstep control is on by
+                // default, so a robot (or a simulator) without the networks rebuilds its
+                // controller without them at every reload, and that is not news each time.
+                static SAID: AtomicBool = AtomicBool::new(false);
+                let level_warn = !SAID.swap(true, Ordering::Relaxed);
+                let say = |text: &str| match level_warn {
+                    true => {
+                        tracing::warn!(policy = %policy.display(), planner = %planner.display(), "{text}")
+                    }
+                    false => {
+                        tracing::debug!(policy = %policy.display(), planner = %planner.display(), "{text}")
+                    }
+                };
+                say(
+                    "footstep_control is on but its networks are not on this robot yet; \
                          walking without it until updaterd has fetched them \
-                         (docs/robot/footsteps.md)"
-                    );
-                    (None, None)
-                }
-                (policy, planner) => (policy.clone(), planner.clone()),
-            };
+                         (docs/robot/footsteps.md)",
+                );
+                (None, None)
+            }
+            (policy, planner) => (policy.clone(), planner.clone()),
+        };
         let paths = PolicyPaths {
             walk: policy_cfg.walk.clone(),
             stand: policy_cfg.stand.clone(),
@@ -2496,9 +2526,9 @@ fn load_mode(
     slot_errors: &SlotErrors,
 ) {
     policy_params.mode = target;
-    let cfg = policy_params.resolved();
+    let mut cfg = policy_params.resolved();
     state.policy_error.store(None);
-    *controller = build_controller(&cfg, limp_fall, state);
+    *controller = build_controller(&mut cfg, limp_fall, state);
     // Published together with the mode, and only after the load: a client that reads
     // `robot.mode` and gets the new one must not then be told the old mode's networks.
     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
@@ -2520,18 +2550,81 @@ fn load_mode(
 /// unhealthy, which is what gets a bad release rolled back rather than leaving a duck that holds
 /// a pose and never walks again.
 fn build_controller(
-    policy_cfg: &params::ResolvedPolicy,
+    policy_cfg: &mut params::ResolvedPolicy,
     limp_fall: bool,
     state: &RobotState,
 ) -> Option<Controller> {
-    match try_controller(policy_cfg, limp_fall) {
-        Ok(controller) => controller,
+    match load_controller(policy_cfg, limp_fall) {
+        Ok((controller, loaded, dropped)) => {
+            if let Some(why) = dropped {
+                state.policy_change_error.store(Some(Arc::new(why)));
+            }
+            *policy_cfg = loaded;
+            controller
+        }
         Err(e) => {
             tracing::error!(error = %e, "policy unavailable; holding the pose");
             state.policy_error.store(Some(Arc::new(e.to_string())));
             None
         }
     }
+}
+
+/// [`try_controller`], and when that fails, once more without the skills this build follows from
+/// the Hub (`params::HUB_SKILLS`) — the configuration that was actually loaded comes back with it,
+/// and why it is not the one asked for.
+///
+/// **A model `updaterd` brought in on its own must not take the robot's gait with it.** A grasp
+/// network that will not load fails the whole controller, which at startup is a robot holding a
+/// pose and unhealthy — for a file nobody chose by hand, downloaded in the background. Without
+/// it the robot walks, and says which skill it is missing and why. Any other failure is the
+/// configuration's, and stays a failure. The footstep pair needs none of this: it is optional in
+/// the controller already.
+fn load_controller(
+    policy_cfg: &params::ResolvedPolicy,
+    limp_fall: bool,
+) -> Result<(Option<Controller>, params::ResolvedPolicy, Option<String>), PolicyError> {
+    let error = match try_controller(policy_cfg, limp_fall) {
+        Ok(controller) => return Ok((controller, policy_cfg.clone(), None)),
+        Err(e) => e,
+    };
+    let Some((reduced, dropped)) = without_followed_skills(policy_cfg) else {
+        return Err(error);
+    };
+    match try_controller(&reduced, limp_fall) {
+        Ok(controller) => {
+            let why = format!(
+                "{} would not load, so the robot runs without it — {error}",
+                dropped.join(", ")
+            );
+            tracing::error!(skills = ?dropped, %error, "a followed skill would not load; running without it");
+            Ok((controller, reduced, Some(why)))
+        }
+        Err(_) => Err(error),
+    }
+}
+
+/// `policy_cfg` without the skills whose file is a followed Hub skill's, and their names; `None`
+/// when it has none.
+fn without_followed_skills(
+    policy_cfg: &params::ResolvedPolicy,
+) -> Option<(params::ResolvedPolicy, Vec<String>)> {
+    let followed: Vec<PathBuf> = params::HUB_SKILLS
+        .iter()
+        .map(|hub| params::library_path(hub.repo, hub.file))
+        .collect();
+    let mut reduced = policy_cfg.clone();
+    let mut dropped = Vec::new();
+    reduced.skills.retain(|skill| {
+        let theirs = skill
+            .resolved_path()
+            .is_some_and(|path| followed.contains(&path));
+        if theirs {
+            dropped.push(skill.name.clone());
+        }
+        !theirs
+    });
+    (!dropped.is_empty()).then_some((reduced, dropped))
 }
 
 async fn control_loop<T: RobotIo>(
@@ -2586,7 +2679,9 @@ async fn control_loop<T: RobotIo>(
     // different from every other bring-up.
 
     // Loaded once here and again on a mode switch — see `build_controller`.
-    let mut controller = build_controller(&policy_cfg, params.safety.limp_fall, &state);
+    let mut controller = build_controller(&mut policy_cfg, params.safety.limp_fall, &state);
+    // Again: a followed skill that would not load is not one the robot has.
+    state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
 
     // The vet book's tally for this process, and what each servo says it is. Read once, here,
     // before the loop has a deadline to keep: a servo is not going to change model mid-run.
@@ -3798,7 +3893,7 @@ async fn control_loop<T: RobotIo>(
                         // A receiver that has gone away is a loop that has stopped; nothing
                         // to do with the result then.
                         let _ = tx
-                            .send(try_controller(&load_cfg, limp_fall).map_err(|e| e.to_string()));
+                            .send(load_controller(&load_cfg, limp_fall).map_err(|e| e.to_string()));
                     });
                 match spawned {
                     Err(e) => tracing::error!(
@@ -3839,7 +3934,6 @@ async fn control_loop<T: RobotIo>(
                         pending_swap = Some(PendingSwap {
                             change,
                             candidate,
-                            cfg,
                             disturbs,
                             loading: rx,
                             built: None,
@@ -4416,13 +4510,12 @@ async fn control_loop<T: RobotIo>(
             let PendingSwap {
                 change,
                 candidate,
-                cfg,
                 disturbs,
                 built,
                 ..
             } = swap;
             match built.expect("take_if checked the load has finished") {
-                Ok(mut built) => {
+                Ok((mut built, cfg, dropped)) => {
                     // The network driving is unchanged, so the robot need not notice: the
                     // new controller takes over the old one's seat, skill and filter state
                     // and the next tick is the same network from the same place.
@@ -4453,7 +4546,7 @@ async fn control_loop<T: RobotIo>(
                         }
                     }
                     state.policy_error.store(None);
-                    state.policy_change_error.store(None);
+                    state.policy_change_error.store(dropped.map(Arc::new));
                     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
                     state.policy_slots.store(Arc::new(slot_report(
                         &policy_params,
@@ -4847,6 +4940,10 @@ async fn control_loop<T: RobotIo>(
         state.moving.store(moving, Ordering::Relaxed);
         state.footsteps_ready.store(
             controller.as_ref().is_some_and(Controller::has_footsteps),
+            Ordering::Relaxed,
+        );
+        state.busy.store(
+            Busy::of(fetch.active(), controller.as_ref()) as u8,
             Ordering::Relaxed,
         );
         let at = odometry.position();
@@ -6618,6 +6715,58 @@ fn footstep_refusal(state: &RobotState, intents: &Intents) -> Option<proto::Inte
     }
 }
 
+/// What the robot is in the middle of, for `robot.safeToRestart`: anything here is a reason not
+/// to restart `robotd` or reload its policies now. Standing, sitting and walking on the stick are
+/// not here (walking is `moving`'s): a reload goes home from those and nothing is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Busy {
+    Idle = 0,
+    Fetching = 1,
+    Footsteps = 2,
+    Skill = 3,
+    Move = 4,
+}
+
+impl Busy {
+    fn of(fetching: bool, controller: Option<&Controller>) -> Busy {
+        if fetching {
+            return Busy::Fetching;
+        }
+        let Some(controller) = controller else {
+            return Busy::Idle;
+        };
+        if controller.footstepping() {
+            return Busy::Footsteps;
+        }
+        match controller.driving() {
+            Some(Driving::Skill(_)) => Busy::Skill,
+            Some(Driving::GroundPick | Driving::SitStand) => Busy::Move,
+            _ => Busy::Idle,
+        }
+    }
+
+    fn from_u8(code: u8) -> Busy {
+        match code {
+            1 => Busy::Fetching,
+            2 => Busy::Footsteps,
+            3 => Busy::Skill,
+            4 => Busy::Move,
+            _ => Busy::Idle,
+        }
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Busy::Idle => None,
+            Busy::Fetching => Some("a fetch is running"),
+            Busy::Footsteps => Some("the robot is walking to a place"),
+            Busy::Skill => Some("a skill is running"),
+            Busy::Move => Some("the robot is sitting down, standing up or picking something up"),
+        }
+    }
+}
+
 /// The footstep files a reload was asked for, and when.
 #[derive(Debug, Clone, PartialEq)]
 struct FootstepsAsked {
@@ -6639,6 +6788,10 @@ const FOOTSTEPS_LOADING: Duration = Duration::from_secs(20);
 /// the files arrived. Asked once per pair of files (by modification time), so networks that are
 /// there and will not load are not rebuilt on every refused goal.
 fn footsteps_arrived(state: &RobotState, intents: &Intents, now: Instant) -> bool {
+    // Never a reload under a robot that is in the middle of something: the next goal asks again.
+    if !state.safe_to_restart().safe {
+        return false;
+    }
     let Ok(config) = params::Params::load(&state.config_path, false) else {
         return false;
     };
@@ -8830,6 +8983,69 @@ mod tests {
         ticked(&s, 100);
         assert!(!s.health().healthy);
         assert!(s.health().reason.unwrap().contains("--unhealthy"));
+    }
+
+    /// **Not while the robot is in the middle of something.** A fetch, a walk to a place, a skill
+    /// or a scripted move each make `robot.safeToRestart` say no, naming it — which is what an
+    /// update and a background model refresh wait on before restarting or reloading `robotd`.
+    /// Standing still is safe.
+    #[test]
+    fn not_safe_to_restart_mid_fetch_walk_or_skill() {
+        let s = state();
+        assert!(s.safe_to_restart().safe);
+        for (busy, word) in [
+            (Busy::Fetching, "fetch"),
+            (Busy::Footsteps, "walking to a place"),
+            (Busy::Skill, "skill"),
+            (Busy::Move, "picking"),
+        ] {
+            assert_eq!(Busy::from_u8(busy as u8), busy);
+            s.busy.store(busy as u8, Ordering::Relaxed);
+            let answer = s.safe_to_restart();
+            assert!(!answer.safe, "{busy:?}");
+            assert!(answer.reason.unwrap().contains(word), "{busy:?}");
+        }
+        s.busy.store(Busy::Idle as u8, Ordering::Relaxed);
+        assert!(s.safe_to_restart().safe);
+        assert_eq!(Busy::of(true, None), Busy::Fetching);
+        assert_eq!(Busy::of(false, None), Busy::Idle);
+        assert_eq!(Busy::from_u8(200), Busy::Idle);
+    }
+
+    /// A controller that will not build is retried without the followed Hub skills — and only
+    /// those: a grasp `updaterd` downloaded must not cost the robot its gait. Nothing to drop is
+    /// no second try.
+    #[test]
+    fn only_followed_skills_are_dropped_from_a_failed_build() {
+        let mut cfg = params::PolicyParams::default().resolved_with(None);
+        cfg.skills.retain(|s| s.name != params::GRASP_SKILL.name);
+        assert!(without_followed_skills(&cfg).is_none());
+        let others = cfg.skills.len();
+        cfg.skills.push(params::SkillDef {
+            name: params::GRASP_SKILL.name.to_owned(),
+            path: Some(params::library_path(
+                params::GRASP_SKILL.repo,
+                params::GRASP_SKILL.file,
+            )),
+            duration: 3.0,
+            ..Default::default()
+        });
+        cfg.skills.push(params::SkillDef {
+            name: "my-grasp".to_owned(),
+            path: Some(PathBuf::from("/home/duck/grasp.onnx")),
+            duration: 3.0,
+            ..Default::default()
+        });
+        let (reduced, dropped) = without_followed_skills(&cfg).unwrap();
+        assert_eq!(dropped, [params::GRASP_SKILL.name]);
+        assert_eq!(reduced.skills.len(), others + 1);
+        assert!(reduced.skills.iter().any(|s| s.name == "my-grasp"));
+        assert!(
+            reduced
+                .skills
+                .iter()
+                .all(|s| s.name != params::GRASP_SKILL.name)
+        );
     }
 
     #[test]

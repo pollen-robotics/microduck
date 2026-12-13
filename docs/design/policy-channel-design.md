@@ -543,9 +543,15 @@ and the refresh write the same place.
 - **Whole or not at all**: a new commit's files are downloaded at that commit into a staging
   directory and moved in only when all are there, with the repo's `manifest.json` if it has one;
   a manifest that says the model will not run here refuses the commit, `policy add`'s check.
-- **`robotd` is told**: when something moved, `robot.reloadPolicies`. A footstep goal refused for
-  want of networks that are on disk by now also asks for one reload, which closes the trap of
+- **`robotd` is told, once it is idle**: when something moved, `robot.reloadPolicies` — after
+  `robot.safeToRestart` says nothing is running that a reload would cut short (a fetch, a walk to
+  a place, a skill, a scripted move; `engine::reload_when_idle`, outside the engine's lock). The
+  files are in place meanwhile, so a restart loads them anyway. A footstep goal refused for want
+  of networks that are on disk by now also asks for one reload, which closes the trap of
   `footstep_control` switched on before the files existed.
+- **A grasp that will not load costs only the grasp**: a controller that fails to build is built
+  again without the followed skills (`load_controller` in `robotd`), and health says which and why.
+  The previous files are not kept: the robot runs without the skill until a good commit arrives.
 - **Old copies go**: a replaced repo's library directory is removed once the new copy is whole
   and `robotd` says it is not running it.
 

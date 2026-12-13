@@ -977,7 +977,7 @@ robot.
 | method | answer |
 |---|---|
 | `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, and the board's clock ceiling |
-| `robot.safeToRestart` | false while the policy is enabled and the robot is moving |
+| `robot.safeToRestart` | false while the robot is moving, or a fetch, walk to a place, skill or scripted move runs |
 | `robot.modelApi` | constant |
 
 Health is computed by the IPC side from atomics the loop publishes — a last-tick timestamp plus
@@ -1015,7 +1015,11 @@ distinguishes a loop being woken late from a loop doing too much, and those have
 `robotctl health` adds the software half from `updaterd` and prints both.
 
 `safeToRestart` is false while the policy is enabled and the robot is moving: restarting motor
-control mid-stride is how a robot falls over (`updater-design.md` §7.2).
+control mid-stride is how a robot falls over (`updater-design.md` §7.2). It is also false, naming
+it, while a fetch, a walk to a place, a skill or a scripted move (sit, stand, ground pick) runs —
+published by the loop every tick (`Busy`). `updaterd` asks it before restarting this daemon and
+before asking it to reload onto models it refreshed in the background, so neither sends a robot
+home mid-task. Standing or sitting still is safe.
 
 ### 3.5 Maintenance is a separate namespace
 
