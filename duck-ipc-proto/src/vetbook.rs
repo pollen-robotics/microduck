@@ -28,6 +28,14 @@ pub const MAX_EVENTS: usize = 300;
 /// hard rather than merely warm.
 pub const HOT_C: f64 = 60.0;
 
+/// 2026-10-01 UTC, Unix seconds: no vet book is older than the vet book itself, so a date before
+/// this in a book is not a date but a clock that had not been set yet. The board has no RTC: until
+/// NTP answers, the clock starts from the last time `systemd-timesyncd` saved, and on a duck that
+/// has never been online that is systemd's own build epoch, months in the past.
+/// [`Vetbook::repair_dates`] puts such dates right; readers that may meet a book an older
+/// `robotd` wrote can use [`Vetbook::opened_at`].
+pub const FIRST_BOOK: u64 = 1_790_812_800;
+
 /// The whole book. Answer to `robot.vetbook`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -428,6 +436,66 @@ impl Vetbook {
         }
     }
 
+    /// Every date in the book, to be read or moved.
+    fn dates_mut(&mut self) -> impl Iterator<Item = &mut u64> {
+        std::iter::once(&mut self.opened)
+            .chain(self.motors.iter_mut().flat_map(|m| {
+                std::iter::once(&mut m.installed).chain(
+                    m.retired
+                        .iter_mut()
+                        .flat_map(|r| [&mut r.installed, &mut r.removed]),
+                )
+            }))
+            .chain(self.events.iter_mut().map(|e| &mut e.at))
+    }
+
+    /// The clock jumped forward by `by` seconds when NTP set it: every date written in
+    /// `from..=until`, which the clock had then and was wrong, is moved by as much. Dates outside
+    /// it are left alone — the ones before were written in an earlier boot, the ones after with
+    /// the right time already.
+    pub fn redate(&mut self, from: u64, until: u64, by: u64) {
+        for at in self.dates_mut() {
+            if (from..=until).contains(at) {
+                *at += by;
+            }
+        }
+    }
+
+    /// When the book was really opened: [`Self::opened`], unless that is before [`FIRST_BOOK`] —
+    /// an unset clock — in which case the first date in the book that is a real one. `None` when
+    /// it has none yet: the book has never seen a set clock.
+    pub fn opened_at(&self) -> Option<u64> {
+        if self.opened >= FIRST_BOOK {
+            return Some(self.opened);
+        }
+        let installs = self.motors.iter().flat_map(|m| {
+            std::iter::once(m.installed)
+                .chain(m.retired.iter().flat_map(|r| [r.installed, r.removed]))
+        });
+        installs
+            .chain(self.events.iter().map(|e| e.at))
+            .filter(|at| *at >= FIRST_BOOK)
+            .min()
+    }
+
+    /// Put right the dates an unset clock wrote: each one before [`FIRST_BOOK`] becomes the
+    /// book's first real date ([`Self::opened_at`]) — the most that can be said for them is that
+    /// they happened no later. A book with no real date yet is left as it is, for the next time.
+    /// Answers whether anything changed.
+    pub fn repair_dates(&mut self) -> bool {
+        let Some(opened) = self.opened_at() else {
+            return false;
+        };
+        let mut changed = false;
+        for at in self.dates_mut() {
+            if *at < FIRST_BOOK {
+                *at = opened;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// A servo came out of joint `id` and a new one went in. `Err` names the IDs there are.
     pub fn swap(&mut self, id: u8, at: u64) -> Result<(), String> {
         let Some(motor) = self.motors.iter_mut().find(|m| m.id == id) else {
@@ -554,5 +622,35 @@ mod tests {
             book.events.last().unwrap().text,
             format!("{}", MAX_EVENTS + 9)
         );
+    }
+
+    #[test]
+    fn a_clock_that_jumped_moves_only_what_it_wrote() {
+        let bogus = 1_750_000_000; // months before any book: an unset clock
+        let mut book = Vetbook::open(bogus);
+        book.event(bogus + 50, "note", "before the jump");
+        let real = FIRST_BOOK + 1_000_000;
+        // NTP answers: the clock jumps from bogus + 60 to `real`.
+        book.event(real + 5, "note", "after the jump");
+        book.redate(bogus, bogus + 60, real - (bogus + 60));
+        assert_eq!(book.opened, real - 60);
+        assert_eq!(book.motors[0].installed, real - 60);
+        assert_eq!(book.events[1].at, real - 10);
+        assert_eq!(book.events[2].at, real + 5);
+    }
+
+    #[test]
+    fn dates_from_an_unset_clock_become_the_first_real_one() {
+        let mut book = Vetbook::open(1_750_000_000);
+        assert_eq!(book.opened_at(), None);
+        assert!(!book.repair_dates(), "nothing real to go by yet");
+        book.event(FIRST_BOOK + 500, "update", "updated");
+        book.event(FIRST_BOOK + 900, "note", "later");
+        assert_eq!(book.opened_at(), Some(FIRST_BOOK + 500));
+        assert!(book.repair_dates());
+        assert_eq!(book.opened, FIRST_BOOK + 500);
+        assert!(book.motors.iter().all(|m| m.installed == FIRST_BOOK + 500));
+        assert_eq!(book.events[0].at, FIRST_BOOK + 500);
+        assert!(!book.repair_dates(), "a second pass changes nothing");
     }
 }

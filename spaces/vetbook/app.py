@@ -321,9 +321,9 @@ async def sticker():
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return env.get_template("gallery.html").render(
-        title="Microduck vet book",
+        title="DuckStagram · microduck vet books",
         description="Every microduck keeps a vet book: hours awake, distance walked, cuddles and falls. "
-        "Browse the ducks whose owners shared theirs.",
+        "Browse the ducks whose owners put theirs on DuckStagram.",
         url=PUBLIC_URL,
         ducks=await ducks(),
     )
