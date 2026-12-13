@@ -1492,6 +1492,7 @@ impl Engine {
             crate::policy::Contents::Fixed {
                 files: &files,
                 repo: kind.repo,
+                superseded: kind.superseded,
             },
             watcher,
         )
@@ -1542,7 +1543,7 @@ impl Engine {
         for kind in robotd_params::DETECTORS {
             let root = kind.root();
             if let crate::policy::Refresh::Leave(why) =
-                crate::policy::refresh_of(&root, kind.repo, kind.on_demand)
+                crate::policy::refresh_of(&root, kind.repo, kind.superseded, kind.on_demand)
             {
                 tracing::info!(detector = kind.name, why, "detector left where it is");
                 continue;
@@ -1551,6 +1552,7 @@ impl Engine {
             let contents = crate::policy::Contents::Fixed {
                 files: &files,
                 repo: kind.repo,
+                superseded: kind.superseded,
             };
             match crate::policy::install_set(&root, None, contents, None).await {
                 Ok(installed) if installed.changed() => {
@@ -1569,6 +1571,71 @@ impl Engine {
                     tracing::warn!(detector = kind.name, error = %e, "detector not refreshed");
                     failed = Some(e);
                 }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(changed),
+        }
+    }
+
+    /// Bring every model this build keeps in the library (`robotd_params::FOLLOWED_MODELS`: the
+    /// footstep pair, the object grasp) to its repo's newest commit, and have `robotd` reload
+    /// onto whatever moved.
+    ///
+    /// Run beside [`Self::refresh_detectors`], at every start of `updaterd`, so a fresh install
+    /// of this build is ready for `robotctl robot fetch` with nothing typed, and a model pushed to
+    /// its repo reaches the robot at its next update or boot. Quiet when nothing moved: one small
+    /// request per model, nothing written, no reload. A model that could not be fetched is said
+    /// and the rest go on; the result is an error then, so the caller retries.
+    ///
+    /// The reload is `robot.reloadPolicies`, which `install_policies` uses for the same reason:
+    /// `robotd` builds its controller from files, and a file that arrived after the build is
+    /// invisible to it until it rebuilds. Copies from repos a model left are removed afterwards,
+    /// once `robotd` says it no longer runs them.
+    pub async fn refresh_library_models(&self) -> Result<bool, Error> {
+        let library = &self.config.policy_library;
+        // A robot that did not answer is not a reason to refuse a model: the API check is left
+        // to the load, as `policy fetch` leaves it, and the shapes are still checked here.
+        // (`Expectations::here(None)` would assume API 1 and refuse every mouth-family model.)
+        let model_api = self.robot.model_api(ROBOT_QUERY_TIMEOUT).await;
+        let expected = crate::policy::Expectations::here(Some(model_api.unwrap_or(u32::MAX)));
+        let mut changed = false;
+        let mut failed = None;
+        for model in robotd_params::FOLLOWED_MODELS {
+            match crate::policy::follow(library, model, expected).await {
+                Ok(followed) if followed.changed() => {
+                    tracing::warn!(
+                        model = model.name,
+                        repo = model.repo,
+                        commit = %followed.commit,
+                        previous = followed.previous.as_deref().unwrap_or("nothing"),
+                        "model moved to the newest on the Hub"
+                    );
+                    changed = true;
+                }
+                Ok(followed) => {
+                    tracing::info!(model = model.name, commit = %followed.commit, "model is the newest");
+                }
+                Err(e) => {
+                    tracing::warn!(model = model.name, repo = model.repo, error = %e, "model not refreshed");
+                    failed = Some(e);
+                }
+            }
+        }
+        if changed {
+            if self.robot.reload_policies(ROBOT_QUERY_TIMEOUT).await {
+                tracing::info!("robotd reloads onto the refreshed models");
+            } else {
+                tracing::warn!(
+                    "robotd did not take the reload; it runs the refreshed models from its next start"
+                );
+            }
+        }
+        let in_use = self.robot.policy_paths(ROBOT_QUERY_TIMEOUT).await;
+        for model in robotd_params::FOLLOWED_MODELS {
+            for dir in crate::policy::remove_superseded(library, model, in_use.as_deref()) {
+                tracing::warn!(model = model.name, dir = %dir.display(), "removed the copy this model replaced");
             }
         }
         match failed {

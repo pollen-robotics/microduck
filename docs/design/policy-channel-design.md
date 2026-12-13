@@ -283,8 +283,9 @@ manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). 
 seeded, as a floor for a board that has never been online; `updaterd` then moves every detector
 (`robotd_params::DETECTORS`) to the newest version on the Hub at each start, unless it is a fork or
 a hand-loaded model (`Engine::refresh_detectors`) — or a row marked `on_demand` that nobody has
-installed yet, which is how a detector in a private repo (the object's) stays off robots that
-cannot read it. The pin lives in `[workspace.metadata.policies]`
+installed yet. A set installed from a repo the row lists as `superseded` is ours and moves to the
+row's repo, which is how a model moved between repos reaches robots with nothing typed. The
+models a build keeps in the policy library are §9.4. The pin lives in `[workspace.metadata.policies]`
 and as literals in the script, with a test asserting they agree — `setup-gstreamer.sh`'s trap,
 because a script that runs from inside a release cannot read the manifest.
 
@@ -527,6 +528,33 @@ command. A `phase` or `posture_flag` entry contributes timing to an arm the daem
 **The per-policy fields are the same ones a single-policy repo uses**, plus `file`. That is what
 makes the ask to a community publisher "add these fields" rather than "adopt our format", and it
 means one reader understands both shapes.
+
+### 9.4 Models a build follows in the library
+
+The fetch (`docs/robot/fetch.md`) runs on two things that are neither the set nor a detector: the
+footstep pair and the object grasp. Each is a row of `robotd_params::FOLLOWED_MODELS` — a repo,
+its files, the repos it replaced — and `updaterd` brings each to its repo's newest commit on
+`main` at every start, beside the detector refresh (`Engine::refresh_library_models`,
+`policy::follow`). The layout is `policy.fetch`'s, `<library>/<repo>/main/`, so the manual command
+and the refresh write the same place.
+
+- **Quiet when nothing moved**: the branch's commit is compared with the one `.source` records;
+  one request, nothing written, no reload.
+- **Whole or not at all**: a new commit's files are downloaded at that commit into a staging
+  directory and moved in only when all are there, with the repo's `manifest.json` if it has one;
+  a manifest that says the model will not run here refuses the commit, `policy add`'s check.
+- **`robotd` is told**: when something moved, `robot.reloadPolicies`. A footstep goal refused for
+  want of networks that are on disk by now also asks for one reload, which closes the trap of
+  `footstep_control` switched on before the files existed.
+- **Old copies go**: a replaced repo's library directory is removed once the new copy is whole
+  and `robotd` says it is not running it.
+
+The grasp becomes a skill by a second table, `robotd_params::HUB_SKILLS`: a skill that exists
+whenever its followed file is in the library, with the command and range it was trained on
+compiled in and overridable by the repo's manifest (`command.default`, `command.min`,
+`command.max`). A configured skill of the same name whose file is in a replaced repo — the manual
+setup — gives way to it. Following a branch rather than tags is the difference from the
+detectors, and deliberate: these repos have no tags, and a push is how a retrain is published.
 
 ## 10. Skills: what a robot can be asked to do
 

@@ -32,11 +32,11 @@ version, at every start. It calls a distant duck a person, which is why `[follow
 
 **An object detector joined it in 2026-12**: one class, a small thing on the floor the duck could
 pick up, trained in `duck_detector` (`--detector object`) with the duck model's layout (320×320 in,
-`[1, 5, 2100]` out). Its repo, `apirrone/microduck-object-detector`, is private while the model is a
-first try trained in one room, so its row is `on_demand`: `updaterd` does not fetch it until
-`sudo robotctl detector update object` has installed it once, on a robot signed in to an account
-that can read the repo. Nothing consumes its boxes yet; `[object_detector] enabled` draws them in
-the console.
+`[1, 5, 2100]` out). Its repo, `pollen-robotics/microduck-object-detector` (first published as
+`apirrone/microduck-object-detector`, which the row lists as `superseded`), is private while the
+model is a first try trained in one room; `updaterd` fetches it like the others on a robot signed
+in to an account that can read the repo. `robot object` and `robot fetch` consume its boxes;
+`[object_detector] enabled` draws them in the console.
 
 It is `seed-policies.sh` and `robotctl policy check/update` with a different root and a fixed file
 list, served by the same `updaterd` calls (`detector.check`, `detector.install`), and

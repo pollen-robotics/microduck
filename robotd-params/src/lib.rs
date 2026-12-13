@@ -83,6 +83,10 @@ pub struct DetectorKind {
     /// and a failed refresh does not restart `mediad` onto the detectors that did move. Once
     /// installed it follows its repo like the others.
     pub on_demand: bool,
+    /// Repos this row's model used to come from. A set installed from one of them is still ours:
+    /// the refresh moves it to [`Self::repo`] rather than leaving it as somebody's fork, so a
+    /// model moved to another repo reaches robots with no command typed.
+    pub superseded: &'static [&'static str],
 }
 
 impl DetectorKind {
@@ -113,8 +117,8 @@ impl DetectorKind {
 /// `[workspace.metadata.detector]`), as a floor for a board that has never been online: the
 /// postinstall hook runs under a timeout the policies already spend most of. Every row is then
 /// kept on its repo's newest version by `updaterd` at each start (`Engine::refresh_detectors`),
-/// which is how the person's arrives at all. An [`DetectorKind::on_demand`] row — the object's —
-/// arrives only when asked for, and is refreshed from then on.
+/// which is how the person's and the object's arrive at all. An [`DetectorKind::on_demand`] row
+/// would arrive only when asked for, and be refreshed from then on.
 pub const DETECTORS: &[DetectorKind] = &[
     DetectorKind {
         name: "duck",
@@ -123,6 +127,7 @@ pub const DETECTORS: &[DetectorKind] = &[
         // their 0..1 range (`docs/project/npu-bringup.md`).
         threshold: 0.35,
         on_demand: false,
+        superseded: &[],
     },
     DetectorKind {
         name: "person",
@@ -131,19 +136,22 @@ pub const DETECTORS: &[DetectorKind] = &[
         // to ~0.66, and real people from a duck's height score 0.6–0.9.
         threshold: 0.45,
         on_demand: false,
+        superseded: &[],
     },
     DetectorKind {
         // One class: a small thing on the floor the duck could pick up — a bottle cap, a pen, a
-        // lighter. Nothing on the robot acts on its boxes yet; it is here to be looked at in the
-        // console.
+        // lighter. What `robot.object` and `robot.fetch` look for (`docs/robot/fetch.md`).
         name: "object",
-        // Private while the model is a first try (v1, trained in one room): only a robot signed
-        // in to an account that can read the repo can fetch it, which is why it is on demand.
-        repo: "apirrone/microduck-object-detector",
+        // Private in the org while the model is a first try (v1, trained in one room): a robot
+        // reads it through the account it is signed in to (`robotctl account login`), like every
+        // private model it follows. Fetched by default, so a fetch needs no setup.
+        repo: "pollen-robotics/microduck-object-detector",
         // From the float .onnx on a held-out session (P 95 %, R 88 %); not yet tuned on a board
         // against the quantised .rknn.
         threshold: 0.6,
-        on_demand: true,
+        on_demand: false,
+        // Where v1 was first published; a robot that installed it from there moves to the org's.
+        superseded: &["apirrone/microduck-object-detector"],
     },
 ];
 
@@ -165,18 +173,190 @@ pub fn detector_kind(name: Option<&str>) -> Option<&'static DetectorKind> {
 pub const POLICY_LIBRARY: &str = "/var/lib/robot/policies";
 
 /// The Hub repo `[policy] footstep_control` runs from by default: the footstep policy and its
-/// FootstepNet planner, fetched into the library with `robotctl policy fetch` (`docs/robot/footsteps.md`).
-pub const FOOTSTEPS_REPO: &str = "apirrone/microduck-footsteps-v2";
+/// FootstepNet planner, kept in the library by `updaterd` ([`FOLLOWED_MODELS`],
+/// `docs/robot/footsteps.md`).
+pub const FOOTSTEPS_REPO: &str = "pollen-robotics/microduck-footsteps-v2";
 /// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
 pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
+
+/// The revision a followed model is kept at: the repo's branch, so a push to it reaches robots at
+/// their next update or boot. Also the directory under `<repo>/` it lands in, `policy.fetch`'s
+/// layout, so `robotctl policy fetch <repo>:<file>` writes the same place.
+pub const FOLLOWED_REVISION: &str = "main";
 
 /// Where [`FOOTSTEPS_REPO`]'s `file` lands in the library — `policy.fetch`'s
 /// `<org>/<name>/<revision>/` layout.
 pub fn footsteps_library_path(file: &str) -> PathBuf {
-    PathBuf::from(POLICY_LIBRARY)
-        .join(FOOTSTEPS_REPO)
-        .join("main")
-        .join(file)
+    library_path(FOOTSTEPS_REPO, file)
+}
+
+/// `<POLICY_LIBRARY>/<repo>/<FOLLOWED_REVISION>/<file>`.
+pub fn library_path(repo: &str, file: &str) -> PathBuf {
+    library_path_in(Path::new(POLICY_LIBRARY), repo, file)
+}
+
+fn library_path_in(library: &Path, repo: &str, file: &str) -> PathBuf {
+    library.join(repo).join(FOLLOWED_REVISION).join(file)
+}
+
+/// A model this build keeps current in the library, from a Hub repo's [`FOLLOWED_REVISION`].
+///
+/// **The library's other half.** `robotctl policy fetch` puts what somebody asks for there; these
+/// are what this build itself needs and nobody should have to ask for. `updaterd` brings each to
+/// its repo's newest commit at every start — after each install of a release and each boot — the
+/// way the detectors follow their repos (`Engine::refresh_library_models`), and tells `robotd` to
+/// reload when one moved. Private org repos are read through the account the robot is signed in
+/// to, like everything `updaterd` fetches from the Hub.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FollowedModel {
+    /// What the journal calls it.
+    pub name: &'static str,
+    pub repo: &'static str,
+    /// Every file of it this build uses. The repo's `manifest.json` comes too when it has one.
+    pub files: &'static [&'static str],
+    /// Repos it used to come from. Their copies in the library are removed once this one is in
+    /// place and `robotd` is not running them, and a skill entry pointing into one gives way to
+    /// the followed copy ([`PolicyParams::resolved_skills_with`]).
+    pub superseded: &'static [&'static str],
+}
+
+impl FollowedModel {
+    /// The directory it is kept in.
+    pub fn dir(&self) -> PathBuf {
+        PathBuf::from(POLICY_LIBRARY)
+            .join(self.repo)
+            .join(FOLLOWED_REVISION)
+    }
+}
+
+/// Every model in [`FollowedModel`]'s sense: the footstep pair and the object grasp, which is what
+/// `robotctl robot fetch` runs on besides the `object` detector ([`DETECTORS`]).
+pub const FOLLOWED_MODELS: &[FollowedModel] = &[
+    FollowedModel {
+        name: "footsteps",
+        repo: FOOTSTEPS_REPO,
+        files: &FOOTSTEPS_FILES,
+        superseded: &["apirrone/microduck-footsteps-v2"],
+    },
+    FollowedModel {
+        name: GRASP_SKILL.name,
+        repo: GRASP_SKILL.repo,
+        files: &[GRASP_SKILL.file],
+        superseded: GRASP_SKILL.superseded,
+    },
+];
+
+/// A skill this build has whenever its followed model is in the library — no `policy add`.
+///
+/// What it is fed and the range a `robot.do` command may take are a property of the network's
+/// training, so they come from the repo's `manifest.json` when it says (`command.default`,
+/// `command.min`, `command.max`, all `[x, y, z]`), and from here when it does not. The rest —
+/// length, entry pose, chain, idle, action scale — is read from the manifest as `policy add`
+/// reads it, with [`Self::duration`] the fallback length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HubSkill {
+    pub name: &'static str,
+    pub repo: &'static str,
+    pub file: &'static str,
+    pub command: [f64; 3],
+    pub command_min: [f64; 3],
+    pub command_max: [f64; 3],
+    pub duration: f64,
+    /// Repos an older copy came from: a configured skill of this name whose file is in one of
+    /// their library directories was the manual setup, and gives way to this one.
+    pub superseded: &'static [&'static str],
+}
+
+/// The object grasp `robot.fetch` triggers (`[fetch] skill`): `[x, y, 0]` is where the object lies,
+/// in metres from the trunk origin in the heading frame. The range is the one it was trained on.
+pub const GRASP_SKILL: HubSkill = HubSkill {
+    name: "object-grasp-v2",
+    repo: "pollen-robotics/microduck-object-grasp-v2",
+    file: "policy.onnx",
+    command: [0.10, 0.0, 0.0],
+    command_min: [0.07, -0.06, 0.0],
+    command_max: [0.13, 0.04, 0.0],
+    duration: 3.0,
+    superseded: &[
+        "apirrone/microduck-object-grasp-v2",
+        "apirrone/microduck-object-grasp",
+    ],
+};
+
+/// Every [`HubSkill`].
+pub const HUB_SKILLS: &[HubSkill] = &[GRASP_SKILL];
+
+/// What a followed skill's `manifest.json` may say, beyond what `policy add` reads.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct HubSkillManifest {
+    duration_s: Option<f64>,
+    chain: bool,
+    entry_pose: Option<String>,
+    unwind_s: Option<f64>,
+    action_scale: Option<f64>,
+    command: Option<HubSkillCommand>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct HubSkillCommand {
+    idle: Option<[f64; 3]>,
+    default: Option<[f64; 3]>,
+    min: Option<[f64; 3]>,
+    max: Option<[f64; 3]>,
+}
+
+impl HubSkill {
+    /// The skill, if its file is in `library` — `None` until `updaterd` has fetched it, so a
+    /// robot never builds a controller around a network that is not there.
+    pub fn definition_in(&self, library: &Path) -> Option<SkillDef> {
+        let path = library_path_in(library, self.repo, self.file);
+        if !path.is_file() {
+            return None;
+        }
+        let manifest: HubSkillManifest =
+            std::fs::read_to_string(library_path_in(library, self.repo, "manifest.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+        let command = manifest.command.unwrap_or_default();
+        // A range comes whole or not at all: a manifest giving one bound keeps both of ours.
+        let (min, max) = match (command.min, command.max) {
+            (Some(min), Some(max)) => (min, max),
+            _ => (self.command_min, self.command_max),
+        };
+        Some(SkillDef {
+            name: self.name.to_owned(),
+            path: Some(path),
+            duration: manifest
+                .duration_s
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(self.duration),
+            chain: manifest.chain,
+            entry_pose: manifest
+                .entry_pose
+                .as_deref()
+                .and_then(EntryPose::from_manifest)
+                .unwrap_or_default(),
+            command: command.default.unwrap_or(self.command),
+            command_min: Some(min),
+            command_max: Some(max),
+            unwind: command.idle.unwrap_or_default(),
+            unwind_s: manifest.unwind_s.unwrap_or(0.0),
+            params: SkillOverrides {
+                action_scale: manifest.action_scale,
+                ..Default::default()
+            },
+        })
+    }
+
+    /// Whether `path` is a copy from a repo this one replaced.
+    fn supersedes(&self, library: &Path, path: &Path) -> bool {
+        self.superseded
+            .iter()
+            .any(|repo| path.starts_with(library.join(repo)))
+    }
 }
 
 /// Where a provisioned robot keeps it, alongside the updater's own config.
@@ -2657,9 +2837,10 @@ pub struct PolicyParams {
     /// Same, for the ten leg joints. Walking default 0.7.
     pub legs_lowpass: Option<f64>,
     /// Walk on planned footsteps: `robot.footstepGoal` (`robotctl robot goto`) and
-    /// `robot.footsteps`. Off by default. On, `robotd` loads the footstep policy and its planner —
-    /// [`FOOTSTEPS_REPO`]'s two files in the library unless `footsteps` / `footstep_planner` name
-    /// others — and walks without them, saying so, when they are not there. Walk mode only.
+    /// `robot.footsteps`. On by default. On, `robotd` loads the footstep policy and its planner —
+    /// [`FOOTSTEPS_REPO`]'s two files in the library, which `updaterd` keeps there, unless
+    /// `footsteps` / `footstep_planner` name others — and walks without them, saying so, when they
+    /// are not there yet; it loads them when they arrive. Walk mode only.
     pub footstep_control: bool,
     /// The footstep policy file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
     pub footsteps: Option<PathBuf>,
@@ -3584,8 +3765,43 @@ impl PolicyParams {
     /// [`Self::resolved_skills`] against a manifest already read — or none, which is the
     /// fallback three.
     pub fn resolved_skills_with(&self, manifest: Option<&SetManifest>) -> Vec<SkillDef> {
+        self.resolved_skills_in(manifest, Path::new(POLICY_LIBRARY))
+    }
+
+    /// [`Self::resolved_skills_with`] against a library somewhere else than the robot's.
+    ///
+    /// Three layers, each over the last: the set's skills, the [`HUB_SKILLS`] whose followed
+    /// file is in `library`, and the config's entries. One exception: a configured skill named
+    /// like a followed one whose file is in a repo it replaced — `policy add object-grasp-v2
+    /// apirrone/…`, the setup before this existed — gives way to the followed copy once that is
+    /// installed, so a robot moves off the old copy with nobody editing its config.
+    pub fn resolved_skills_in(
+        &self,
+        manifest: Option<&SetManifest>,
+        library: &Path,
+    ) -> Vec<SkillDef> {
         let mut resolved = builtin_skills(manifest);
+        for hub in HUB_SKILLS {
+            let Some(skill) = hub.definition_in(library) else {
+                continue;
+            };
+            match resolved.iter_mut().find(|s| s.name == skill.name) {
+                Some(existing) => *existing = skill,
+                None => resolved.push(skill),
+            }
+        }
         for configured in &self.skills {
+            let superseded = HUB_SKILLS.iter().any(|hub| {
+                hub.name == configured.name
+                    && configured
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| hub.supersedes(library, path))
+                    && resolved.iter().any(|s| s.name == hub.name)
+            });
+            if superseded {
+                continue;
+            }
             match resolved.iter_mut().find(|s| s.name == configured.name) {
                 Some(builtin) => *builtin = configured.clone(),
                 None => resolved.push(configured.clone()),
@@ -3879,7 +4095,7 @@ impl Default for PolicyParams {
             gain: 200,
             head_lowpass: None,
             legs_lowpass: None,
-            footstep_control: false,
+            footstep_control: true,
             footsteps: None,
             footstep_planner: None,
             footsteps_action_scale: None,
@@ -4905,14 +5121,164 @@ pub fn alsa_card_ids(proc_asound_cards: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    /// `footstep_control` is the one switch: off (the default) is a robot without footsteps
-    /// whatever the paths say; on resolves both files to the Hub repo's place in the library; a
-    /// path overrides; the roller never footsteps. And the footstep policy's scale and filter are
-    /// its own — 1.0 and none — not the gait's 0.9 and 0.7, which is what October ran it with.
+    /// `footstep_control` is the one switch: off is a robot without footsteps whatever the paths
+    /// say; on (the default, so a fetch needs no `configure`) resolves both files to the org
+    /// repo's place in the library, where `updaterd` keeps them; a path overrides; the roller
+    /// never footsteps. And the footstep policy's scale and filter are its own — 1.0 and none —
+    /// not the gait's 0.9 and 0.7, which is what October ran it with.
+    fn followed_grasp(library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
+        let dir = library.join(GRASP_SKILL.repo).join(FOLLOWED_REVISION);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(GRASP_SKILL.file), b"onnx").unwrap();
+        match manifest {
+            Some(text) => std::fs::write(dir.join("manifest.json"), text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(dir.join("manifest.json"));
+            }
+        }
+        dir.join(GRASP_SKILL.file)
+    }
+
+    /// **The grasp is a skill as soon as `updaterd` has put its file in the library** — no
+    /// `policy add`, and with the range it was trained on. Before that it is not one at all, so a
+    /// controller is never built around a network that is not there. Its manifest's own numbers
+    /// win when it gives them, a range only when it gives both bounds.
+    #[test]
+    fn the_followed_grasp_is_a_skill_once_its_file_is_there() {
+        let library = tempfile::tempdir().unwrap();
+        let p = PolicyParams::default();
+        let grasp = |p: &PolicyParams| {
+            p.resolved_skills_in(None, library.path())
+                .into_iter()
+                .find(|s| s.name == GRASP_SKILL.name)
+        };
+        assert!(grasp(&p).is_none());
+
+        let path = followed_grasp(library.path(), None);
+        let skill = grasp(&p).expect("installed, so a skill");
+        assert_eq!(skill.path.as_deref(), Some(path.as_path()));
+        assert_eq!(skill.command, [0.10, 0.0, 0.0]);
+        assert_eq!(skill.command_min, Some([0.07, -0.06, 0.0]));
+        assert_eq!(skill.command_max, Some([0.13, 0.04, 0.0]));
+        assert_eq!(skill.duration, 3.0);
+        assert_eq!(skill.entry_pose, EntryPose::Standing);
+        assert!(skill.command_range().is_ok());
+
+        // What the Hub's manifest says today: no machine-readable range, so ours.
+        followed_grasp(
+            library.path(),
+            Some(
+                r#"{"name":"object-grasp-v2","kind":"episodic","entry_pose":"standing",
+                    "duration_s":2.5,"action_scale":1.0,"mouth":"policy",
+                    "command":{"encoding":"constant","idle":[0,0,0],"twist":"prose"}}"#,
+            ),
+        );
+        let skill = grasp(&p).unwrap();
+        assert_eq!(skill.duration, 2.5);
+        assert_eq!(skill.params.action_scale, Some(1.0));
+        assert_eq!(skill.command_min, Some([0.07, -0.06, 0.0]));
+
+        // A retrain that declares its range moves the robot's with it.
+        followed_grasp(
+            library.path(),
+            Some(r#"{"command":{"default":[0.11,0,0],"min":[0.08,-0.05,0],"max":[0.14,0.05,0]}}"#),
+        );
+        let skill = grasp(&p).unwrap();
+        assert_eq!(skill.command, [0.11, 0.0, 0.0]);
+        assert_eq!(skill.command_min, Some([0.08, -0.05, 0.0]));
+        assert_eq!(skill.command_max, Some([0.14, 0.05, 0.0]));
+        assert_eq!(skill.duration, GRASP_SKILL.duration);
+
+        // Half a range is not one.
+        followed_grasp(library.path(), Some(r#"{"command":{"min":[0.0,0.0,0.0]}}"#));
+        assert_eq!(grasp(&p).unwrap().command_min, Some([0.07, -0.06, 0.0]));
+
+        // A manifest that does not parse is no manifest, not no skill.
+        followed_grasp(library.path(), Some("{not json"));
+        assert_eq!(grasp(&p).unwrap().duration, GRASP_SKILL.duration);
+    }
+
+    /// **A robot set up by hand moves to the followed grasp with nobody editing its config.** The
+    /// entry `policy add object-grasp-v2 apirrone/…` wrote points into a repo the org's copy
+    /// replaced: it gives way once the org's copy is installed, and runs until then. A file loaded
+    /// from anywhere else is somebody's choice and stays.
+    #[test]
+    fn a_grasp_added_from_the_old_repo_gives_way_to_the_followed_one() {
+        let library = tempfile::tempdir().unwrap();
+        let old = library
+            .path()
+            .join("apirrone/microduck-object-grasp-v2/main/policy.onnx");
+        let configured = |path: PathBuf| PolicyParams {
+            skills: vec![SkillDef {
+                name: GRASP_SKILL.name.to_owned(),
+                path: Some(path),
+                duration: 3.0,
+                command: [0.10, 0.0, 0.0],
+                command_min: Some([0.07, -0.06, 0.0]),
+                command_max: Some([0.13, 0.04, 0.0]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let path_of = |p: &PolicyParams| {
+            p.resolved_skills_in(None, library.path())
+                .into_iter()
+                .filter(|s| s.name == GRASP_SKILL.name)
+                .map(|s| s.path.unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let by_hand = configured(old.clone());
+        assert_eq!(
+            path_of(&by_hand),
+            std::slice::from_ref(&old),
+            "nothing to give way to yet"
+        );
+
+        let followed = followed_grasp(library.path(), None);
+        assert_eq!(path_of(&by_hand), std::slice::from_ref(&followed));
+
+        let own = PathBuf::from("/home/duck/grasp_og9.onnx");
+        assert_eq!(path_of(&configured(own.clone())), [own]);
+        // The org's copy added by hand is the same file, and stays an entry of its own.
+        assert_eq!(path_of(&configured(followed.clone())), [followed]);
+    }
+
+    /// Every followed model is the org's, and moves off every repo it names as replaced.
+    #[test]
+    fn every_followed_model_comes_from_the_org() {
+        for model in FOLLOWED_MODELS {
+            assert!(model.repo.starts_with("pollen-robotics/"), "{}", model.repo);
+            assert!(!model.superseded.contains(&model.repo), "{}", model.name);
+            assert!(model.dir().ends_with("main"), "{}", model.dir().display());
+        }
+        for file in FOOTSTEPS_FILES {
+            assert_eq!(
+                footsteps_library_path(file),
+                FOLLOWED_MODELS[0].dir().join(file)
+            );
+        }
+        assert!(
+            FOLLOWED_MODELS
+                .iter()
+                .any(|m| m.repo == GRASP_SKILL.repo && m.files == [GRASP_SKILL.file])
+        );
+    }
+
     #[test]
     fn footstep_control_resolves_to_the_library_files() {
+        assert!(PolicyParams::default().footstep_control);
+        assert!(
+            Params::parse("")
+                .expect("an empty file loads")
+                .0
+                .policy
+                .footstep_control,
+            "an empty robotd.toml must leave footstep control on"
+        );
         let mut p = PolicyParams {
             footsteps: Some(PathBuf::from("/tmp/f.onnx")),
+            footstep_control: false,
             ..Default::default()
         };
         let off = p.resolved_with(None);
@@ -4924,7 +5290,7 @@ mod tests {
         assert_eq!(
             on.footsteps.as_deref(),
             Some(std::path::Path::new(
-                "/var/lib/robot/policies/apirrone/microduck-footsteps-v2/main/footsteps.onnx"
+                "/var/lib/robot/policies/pollen-robotics/microduck-footsteps-v2/main/footsteps.onnx"
             ))
         );
         assert_eq!(
@@ -6003,8 +6369,8 @@ mod tests {
                 .threshold(detector_kind(Some("person")).unwrap()),
             0.45
         );
-        // The object detector is a row like the others, off like the others, and the one a robot
-        // does not fetch unasked.
+        // The object detector is a row like the others, off like the others (as an overlay), and
+        // fetched unasked like the others: a fetch needs it, and nobody should have to ask.
         let object = detector_kind(Some("object")).unwrap();
         assert!(!params.object_detector.enabled);
         assert!(params.object_detector.models(object).is_empty());
@@ -6018,7 +6384,14 @@ mod tests {
             .filter(|kind| kind.on_demand)
             .map(|kind| kind.name)
             .collect();
-        assert_eq!(on_demand, ["object"]);
+        assert!(on_demand.is_empty(), "{on_demand:?}");
+        // From the org, and a robot that installed the first copy moves off it on its own.
+        assert_eq!(object.repo, "pollen-robotics/microduck-object-detector");
+        assert_eq!(object.superseded, ["apirrone/microduck-object-detector"]);
+        for kind in DETECTORS {
+            assert!(kind.repo.starts_with("pollen-robotics/"), "{}", kind.repo);
+            assert!(!kind.superseded.contains(&kind.repo), "{}", kind.name);
+        }
     }
 
     fn write(dir: &std::path::Path, body: &str) -> std::path::PathBuf {

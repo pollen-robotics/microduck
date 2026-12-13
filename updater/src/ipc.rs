@@ -446,8 +446,11 @@ impl Server {
     ///
     /// A start of `updaterd` is every boot and every install of a release, which is when a robot
     /// should pick up a retrained detector — and a person detector it has never had. See
-    /// [`Engine::refresh_detectors`] for which sets move. Unconditional, like the account
-    /// maintenance: it is not an update of the release and `auto_apply` does not govern it.
+    /// [`Engine::refresh_detectors`] for which sets move. The models this build keeps in the
+    /// policy library — the footstep pair and the object grasp — are brought up in the same pass
+    /// ([`Engine::refresh_library_models`]), so installing a release is all a fetch needs.
+    /// Unconditional, like the account maintenance: it is not an update of the release and
+    /// `auto_apply` does not govern it.
     ///
     /// **Not on a read-only root.** The shipping image seeds its detectors with the OS and
     /// updates them through RAUC, by decision (microduck_yocto, `docs/agents/rauc.md`), so a board
@@ -455,32 +458,51 @@ impl Server {
     pub fn spawn_detector_refresh(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let server = Arc::clone(self);
         tokio::spawn(async move {
-            if read_only(std::path::Path::new(robotd_params::DETECTOR_ROOT)) {
+            let detectors = !read_only(std::path::Path::new(robotd_params::DETECTOR_ROOT));
+            if !detectors {
                 tracing::info!("detectors are read-only here; they come with the OS");
+            }
+            let library = {
+                let engine = server.engine.lock().await;
+                !read_only(&engine.config().policy_library)
+            };
+            if !detectors && !library {
                 return;
             }
             tokio::time::sleep(INITIAL_CHECK_DELAY).await;
             // A boot whose network is not up yet, or a Hub that is briefly down, is retried a few
-            // times; past that, the next start tries again.
+            // times; past that, the next start tries again. Each attempt redoes both halves, and
+            // a half already current costs one request per model.
+            let mut restart_mediad = false;
             for wait in DETECTOR_RETRIES {
                 tokio::time::sleep(*wait).await;
-                let result = {
+                let (detected, followed) = {
                     let engine = server.engine.lock().await;
-                    let _doing = server
-                        .activity
-                        .begin("bringing the detectors to their newest versions");
-                    engine.refresh_detectors().await
+                    let _doing = server.activity.begin(
+                        "bringing the detectors and the fetch models to their newest versions",
+                    );
+                    let detected = match detectors {
+                        true => engine.refresh_detectors().await,
+                        false => Ok(false),
+                    };
+                    let followed = match library {
+                        true => engine.refresh_library_models().await,
+                        false => Ok(false),
+                    };
+                    (detected, followed)
                 };
-                match result {
-                    Ok(true) => {
+                restart_mediad |= matches!(detected, Ok(true));
+                if detected.is_ok() && followed.is_ok() {
+                    if restart_mediad {
                         Engine::restart_mediad_when_idle().await;
-                        return;
                     }
-                    Ok(false) => return,
-                    Err(_) => continue,
+                    return;
                 }
             }
-            tracing::warn!("detectors not refreshed; the next start of updaterd tries again");
+            if restart_mediad {
+                Engine::restart_mediad_when_idle().await;
+            }
+            tracing::warn!("models not all refreshed; the next start of updaterd tries again");
         })
     }
 

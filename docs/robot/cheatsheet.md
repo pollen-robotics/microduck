@@ -301,9 +301,9 @@ somewhere else entirely.
 
 #### The detectors (ducks, people, objects)
 
-The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
-(`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
-version on their own lines:
+The models `mediad` finds ducks, people and objects with live on the Hub the same way, one repo
+each (`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`,
+`pollen-robotics/microduck-object-detector`), and version on their own lines:
 
 ```
 robotctl detector check [duck|person|object]
@@ -316,7 +316,7 @@ sudo robotctl detector update [duck|person|object]
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
 is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
 the Hub a minute after it starts** — after each install of a release and each boot — and fetches the
-person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
+person and object detectors the first time. It then restarts `mediad`, waiting until nobody is watching the
 camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
 with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
 the OS instead. `update` prints how far the download has got and restarts `mediad` at once, which drops the console's video for a moment. Interrupting it does not stop the install: `updaterd` finishes it, and until then any other update command is refused with what is running, since when and how far it is ("busy: installing the object detector, started 40 s ago (downloading …)"). Whether a detector then runs all the time, for the
@@ -326,18 +326,12 @@ console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `
 
 **The object detector** finds small things on the floor the duck could pick up — a bottle cap, a
 pen, a lighter — as one class, `object`. `robot object` and `robot fetch` are what act on its boxes
-([`fetch.md`](fetch.md)); enabled, it is also drawn in the console. It is the one detector `updaterd` does **not** fetch on its own. Its
-repo (`apirrone/microduck-object-detector`) is private, so the robot must be
-[signed in](#the-hugging-face-account-updaterd) to a Hugging Face account that can read it; a robot
-that is not gets a 401 from `update`, and nothing else changes for it. To try it:
-
-```
-sudo robotctl account login
-```
-
-```
-sudo robotctl detector update object
-```
+([`fetch.md`](fetch.md)); enabled, it is also drawn in the console. `updaterd` fetches it like the
+other two, from `pollen-robotics/microduck-object-detector`. That repo is private, so the robot
+must be [signed in](#the-hugging-face-account-updaterd) to a Hugging Face account in the
+`pollen-robotics` org; a robot that is not gets a 401 in the journal (`detector not refreshed`),
+and nothing else changes for it. A copy installed from the earlier
+`apirrone/microduck-object-detector` is replaced by the org's at the next start. To see its boxes:
 
 ```
 sudo robotctl configure
@@ -347,8 +341,8 @@ In `configure`, set `[object_detector] enabled` to true and save; it offers to r
 Open the console: objects are boxed in blue over the video (ducks are green, people amber), each
 box labelled with its score, and the `seen` line under the video counts them. To ask for more or
 less confidence, set `[object_detector] threshold` (unset is the model's own, 0.6) and restart
-`mediad` again. To stop, set `enabled` back to false. Once installed, the detector follows its
-repo's newest version tag at each start of `updaterd`, like the other two.
+`mediad` again. To stop, set `enabled` back to false. `sudo robotctl detector update object`
+fetches it at once rather than a minute after `updaterd` starts.
 
 #### Trying your own file
 
@@ -429,11 +423,15 @@ over reaching for something a metre away — so a skill takes one only inside a 
 when it was added:
 
 ```
-sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 0.10,0,0 --command-min 0.05,-0.05,0 --command-max 0.15,0.05,0
+sudo robotctl policy add my-grasp FILE_OR_REPO --command 0.10,0,0 --command-min 0.07,-0.06,0 --command-max 0.13,0.04,0
 ```
 
+The object grasp itself, `object-grasp-v2`, needs no `add`: `updaterd` keeps it current from
+`pollen-robotics/microduck-object-grasp-v2` and it comes with that range ([`fetch.md`](fetch.md),
+*What it needs*):
+
 ```
-robotctl robot do object-grasp --command 0.11,-0.02,0
+robotctl robot do object-grasp-v2 --command 0.11,-0.02,0
 ```
 
 Where the object is, in those same two numbers, as the robot sees it:
@@ -458,8 +456,8 @@ saying which slot and what it may be — never moved to the nearest allowed valu
 position that far off is wrong, not nearly right:
 
 ```
-$ robotctl robot do object-grasp --command 1.0,0,0
-error: object-grasp: command x is 1, outside the allowed 0.05 to 0.15
+$ robotctl robot do object-grasp-v2 --command 1.0,0,0
+error: object-grasp-v2: command x is 1, outside the allowed 0.07 to 0.13
 ```
 
 **A skill added without a range takes no `--command` at all** — the kicks and the roulade were
@@ -1541,8 +1539,11 @@ rather than returning the previous scan's results.
 
 ### The Hugging Face account (`updaterd`)
 
-Signing the robot in is what will let you reach it from outside its own network. Nothing else
-needs it yet.
+Signing the robot in is what will let you reach it from outside its own network, and what lets
+`updaterd` read private model repos: the fetch models (the footstep walk, the object grasp, the
+object detector — [`fetch.md`](fetch.md)) live in private `pollen-robotics` repos, so sign in with
+an account that is a member of the org. Everything `updaterd` fetches from `huggingface.co` carries
+the account's token; a public repo is fetched without it if the Hub refuses it.
 
 ```
 sudo robotctl account login

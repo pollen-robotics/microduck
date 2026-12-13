@@ -974,6 +974,9 @@ struct RobotState {
     /// The footstep policy and its planner are loaded in the running controller. Published by
     /// the loop every tick, so `robot.footstepGoal` refuses exactly what the loop would drop.
     footsteps_ready: AtomicBool,
+    /// The footstep files a reload was last asked for because they arrived after the controller
+    /// was built, by modification time, and when — [`footsteps_arrived`].
+    footsteps_reload_asked: std::sync::Mutex<Option<FootstepsAsked>>,
     /// Where the odometry puts the trunk, x and y in metres, as `f64` bits. Published by the
     /// loop every tick, for `robot.footstepGoal` to measure a goal given in that world from.
     odom_xy: [AtomicU64; 2],
@@ -1068,6 +1071,7 @@ impl RobotState {
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
             footsteps_ready: AtomicBool::new(false),
+            footsteps_reload_asked: std::sync::Mutex::new(None),
             odom_xy: [AtomicU64::new(0), AtomicU64::new(0)],
             seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
@@ -2391,16 +2395,19 @@ fn try_controller(
             skills: policy_cfg.skills.clone(),
         };
         // `footstep_control` on before its files are there is a robot that walks as before and
-        // says why, not one that holds a pose: the switch is a try-out, and a missing file here
-        // is not a broken bundle — the networks are fetched, they do not ship in the release.
+        // says why, not one that holds a pose: the switch is on by default, and a missing file
+        // here is not a broken bundle — the networks are fetched after an install, they do not
+        // ship in the release. `updaterd` asks for a reload when they arrive, and so does a goal
+        // refused for want of them (`footsteps_arrived`).
         let (footsteps, footstep_planner) =
             match (&policy_cfg.footsteps, &policy_cfg.footstep_planner) {
                 (Some(policy), Some(planner)) if !policy.exists() || !planner.exists() => {
                     tracing::warn!(
                         policy = %policy.display(),
                         planner = %planner.display(),
-                        "footstep_control is on but its networks are not on this robot; walking \
-                         without it — see docs/robot/footsteps.md for installing them"
+                        "footstep_control is on but its networks are not on this robot yet; \
+                         walking without it until updaterd has fetched them \
+                         (docs/robot/footsteps.md)"
                     );
                     (None, None)
                 }
@@ -6593,12 +6600,73 @@ fn footstep_refusal(state: &RobotState, intents: &Intents) -> Option<proto::Inte
         ))
     } else if !state.footsteps_ready.load(Ordering::Relaxed) {
         Some(proto::IntentResult::refused(
-            "no footstep networks loaded: [policy] footstep_control must be on and its two \
-             networks installed — `robotctl logs robotd | grep -i footstep` says what is \
-             missing (docs/robot/footsteps.md)",
+            match footsteps_arrived(state, intents, Instant::now()) {
+                true => {
+                    "the footstep networks arrived after the controller was built; loading them \
+                     now — try again in a few seconds"
+                }
+                false => {
+                    "no footstep networks loaded: [policy] footstep_control must be on and its \
+                     two networks installed (updaterd fetches them a minute after it starts) — \
+                     `robotctl logs robotd | grep -i footstep` says what is missing \
+                     (docs/robot/footsteps.md)"
+                }
+            },
         ))
     } else {
         control::pose_blocks(seat, params::EntryPose::Standing).map(proto::IntentResult::refused)
+    }
+}
+
+/// The footstep files a reload was asked for, and when.
+#[derive(Debug, Clone, PartialEq)]
+struct FootstepsAsked {
+    files: [Option<std::time::SystemTime>; 2],
+    at: Instant,
+}
+
+/// How long after asking for a reload onto newly arrived footstep networks a refusal still says
+/// they are loading. Past it, they did not load, and the ordinary answer points at the journal.
+const FOOTSTEPS_LOADING: Duration = Duration::from_secs(20);
+
+/// **The footstep networks are on disk now but were not when the controller was built**: ask the
+/// loop to rebuild, once per arrival, and say so.
+///
+/// The trap this closes: footstep control on before the networks exist is a controller built
+/// without them, and nothing rebuilt it when `updaterd` (or `robotctl policy fetch`) put them in
+/// place — `goto` stayed refused until `robotd` restarted. `updaterd` asks for a reload itself
+/// after it fetches them; this is the same thing from the side that refuses, so it holds however
+/// the files arrived. Asked once per pair of files (by modification time), so networks that are
+/// there and will not load are not rebuilt on every refused goal.
+fn footsteps_arrived(state: &RobotState, intents: &Intents, now: Instant) -> bool {
+    let Ok(config) = params::Params::load(&state.config_path, false) else {
+        return false;
+    };
+    let resolved = config.policy.resolved();
+    let (Some(policy), Some(planner)) = (resolved.footsteps, resolved.footstep_planner) else {
+        return false;
+    };
+    let files = [&policy, &planner].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    if files.iter().any(Option::is_none) {
+        return false;
+    }
+    let mut asked = state
+        .footsteps_reload_asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*asked {
+        Some(last) if last.files == files => now.duration_since(last.at) < FOOTSTEPS_LOADING,
+        _ => {
+            if intents.request_reload_unless_pending() {
+                tracing::warn!(
+                    policy = %policy.display(),
+                    planner = %planner.display(),
+                    "the footstep networks are here now; reloading onto them"
+                );
+            }
+            *asked = Some(FootstepsAsked { files, at: now });
+            true
+        }
     }
 }
 
@@ -6622,12 +6690,21 @@ fn fetch_refusal(state: &RobotState, intents: &Intents) -> Result<params::FetchP
     let fetch = config.fetch.clone();
     let policies = state.policies.load();
     let Some(index) = policies.skills.iter().position(|s| *s == fetch.skill) else {
-        return Err(format!(
-            "this robot has no skill named {:?} ([fetch] skill): add the grasp with `sudo \
-             robotctl policy add {} REPO --command 0.10,0,0 --command-min X,Y,0 --command-max \
-             X,Y,0` (docs/robot/fetch.md)",
-            fetch.skill, fetch.skill
-        ));
+        return Err(match fetch.skill == params::GRASP_SKILL.name {
+            true => format!(
+                "the grasp skill {:?} is not on this robot yet: updaterd fetches it from {} a \
+                 minute after it starts — `robotctl logs updaterd | grep -i model` says how that \
+                 went (docs/robot/fetch.md)",
+                fetch.skill,
+                params::GRASP_SKILL.repo
+            ),
+            false => format!(
+                "this robot has no skill named {:?} ([fetch] skill): add it with `sudo robotctl \
+                 policy add {} REPO --command X,Y,0 --command-min X,Y,0 --command-max X,Y,0` \
+                 (docs/robot/fetch.md)",
+                fetch.skill, fetch.skill
+            ),
+        });
     };
     let range = policies
         .command_ranges
@@ -6654,8 +6731,8 @@ fn fetch_refusal(state: &RobotState, intents: &Intents) -> Result<params::FetchP
         let models = config.object_detector.models_for(kind);
         if !models.iter().any(|model| model.exists()) {
             return Err(format!(
-                "the object detector is not installed ({}): `sudo robotctl detector update \
-                 object` fetches it",
+                "the object detector is not installed ({}): updaterd fetches it a minute after \
+                 it starts, `sudo robotctl detector update object` at once",
                 models.first().map_or_else(
                     || "no model configured".to_owned(),
                     |m| m.display().to_string()
@@ -8267,6 +8344,88 @@ mod tests {
             false,
             false,
         )
+    }
+
+    /// **Footstep networks that arrive after the controller was built are loaded, not ignored
+    /// until a restart** — the trap of switching footstep control on before they were fetched.
+    /// A refused goal that finds them on disk asks the loop for one reload and says they are
+    /// loading; asking again does not queue another, and neither does the same pair once the
+    /// reload has had its time — that pair did not load, and the answer points at the journal.
+    /// A new pair (a refresh) is asked for again.
+    #[test]
+    fn footstep_networks_that_arrive_later_are_reloaded_onto() {
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, planner) = (dir.path().join("f.onnx"), dir.path().join("p.onnx"));
+        let config = dir.path().join("robotd.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[policy]\nfootsteps = {:?}\nfootstep_planner = {:?}\n",
+                policy.display().to_string(),
+                planner.display().to_string()
+            ),
+        )
+        .unwrap();
+        let params = Params::load(&config, false).unwrap();
+        assert!(params.policy.footstep_control, "on by default");
+        let state = RobotState::new(&params, &config, false, false);
+        state.homed.store(true, Ordering::Relaxed);
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let goal = proto::Call::RobotFootstepGoal(proto::FootstepGoalParams {
+            x: 0.3,
+            y: 0.0,
+            yaw: 0.0,
+            foot: None,
+            odom: false,
+        });
+        let reason = || {
+            dispatch(&state, &intents, proto::Id::Number(1), &goal)
+                .result_as::<proto::IntentResult>()
+                .unwrap()
+                .reason
+                .unwrap()
+        };
+
+        assert!(reason().contains("footstep_control"));
+        assert!(intents.take_policy_change().is_none(), "nothing there yet");
+
+        std::fs::write(&policy, b"policy").unwrap();
+        assert!(
+            reason().contains("footstep_control"),
+            "half a pair is no pair"
+        );
+        std::fs::write(&planner, b"planner").unwrap();
+        assert!(reason().contains("arrived"));
+        assert!(matches!(
+            intents.take_policy_change(),
+            Some(intents::PolicyChange::Reload)
+        ));
+        assert!(reason().contains("arrived"), "still loading");
+        assert!(intents.take_policy_change().is_none(), "asked once");
+
+        // The reload has had its time and the pair is still not in: it did not load.
+        let later = Instant::now() + FOOTSTEPS_LOADING + Duration::from_secs(1);
+        assert!(!footsteps_arrived(&state, &intents, later));
+        assert!(intents.take_policy_change().is_none());
+
+        // A new pair is worth another try.
+        std::fs::File::options()
+            .write(true)
+            .open(&planner)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(footsteps_arrived(&state, &intents, later));
+        assert!(intents.take_policy_change().is_some());
+
+        // A change somebody asked for is never replaced by this one.
+        intents.request_policy_change(intents::PolicyChange::ResetAll);
+        assert!(!intents.request_reload_unless_pending());
+        assert!(matches!(
+            intents.take_policy_change(),
+            Some(intents::PolicyChange::ResetAll)
+        ));
     }
 
     /// A walk on footsteps is refused at the door on a robot whose footstep networks did not

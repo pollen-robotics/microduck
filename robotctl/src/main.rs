@@ -2249,12 +2249,13 @@ enum PolicyCommand {
         json: bool,
     },
 
-    /// Fetch the footstep policy and its FootstepNet planner into the policy library — the two
-    /// files `[policy] footstep_control` runs from when nothing else is named.
+    /// Fetch the footstep policy and its FootstepNet planner into the policy library now — the
+    /// two files `[policy] footstep_control` runs from when nothing else is named — and have the
+    /// robot reload onto them.
     ///
-    /// Then switch `policy.footstep_control` on in `sudo robotctl configure` and take the
-    /// reload; `robotctl robot goto 0.2 0 0` walks. Files of your own instead: `policy.footsteps`
-    /// and `policy.footstep_planner` in the same editor. `docs/robot/footsteps.md`.
+    /// `updaterd` does this by itself a minute after every start, so this is only for not
+    /// waiting. Files of your own instead: `policy.footsteps` and `policy.footstep_planner` in
+    /// `sudo robotctl configure`. `docs/robot/footsteps.md`.
     Footsteps {
         #[arg(long)]
         json: bool,
@@ -5383,7 +5384,7 @@ fn run_policy(
             return run_policy_search(updater_socket, query, *json);
         }
         PolicyCommand::Footsteps { json } => {
-            return fetch_footsteps(updater_socket, *json);
+            return fetch_footsteps(updater_socket, robot_socket, *json);
         }
         PolicyCommand::Add { .. } | PolicyCommand::Remove { .. } => {
             return run_policy_skill(updater_socket, robot_socket, config, &command);
@@ -5578,7 +5579,7 @@ fn run_policy(
 ///
 /// Nothing is loaded or switched on here. `robotd` checks the pair when it loads it, and walks
 /// without footsteps, saying why, if a file is not what it runs.
-fn fetch_footsteps(updater_socket: &Path, json: bool) -> Result<(), Failure> {
+fn fetch_footsteps(updater_socket: &Path, robot_socket: &Path, json: bool) -> Result<(), Failure> {
     let mut client = Client::connect_to("updaterd", updater_socket)?;
     client.hello()?;
     let mut paths = Vec::new();
@@ -5593,16 +5594,25 @@ fn fetch_footsteps(updater_socket: &Path, json: bool) -> Result<(), Failure> {
         let fetched: proto::PolicyFetchResult = decode(&result)?;
         paths.push(fetched.path);
     }
+    // `robotd` built its controller from what was on disk then; a reload is what makes it read
+    // these. Same as `updaterd` does after its own refresh.
+    let reloaded = reload_policies(robot_socket).unwrap_or(false);
     if json {
-        println!("{}", compact(&serde_json::json!({ "fetched": paths })));
+        println!(
+            "{}",
+            compact(&serde_json::json!({ "fetched": paths, "reloaded": reloaded }))
+        );
     } else {
         for path in &paths {
             println!("fetched {path}");
         }
-        println!(
-            "now switch policy.footstep_control on in `sudo robotctl configure` and take the \
-             reload — or, if it is on already, `sudo systemctl restart robotd`"
-        );
+        match reloaded {
+            true => println!("the robot is reloading onto them"),
+            false => println!(
+                "robotd did not take a reload; it loads them at its next start, or at the next \
+                 `robotctl robot goto` (policy.footstep_control must be on — it is by default)"
+            ),
+        }
     }
     Ok(())
 }

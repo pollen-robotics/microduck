@@ -1,7 +1,8 @@
 # Walking to a place
 
 `robotctl robot goto 0.3 0 0` walks the robot 30 cm ahead and stops, on footsteps it planned. It
-is opt-in and off by default: it needs two networks that do not ship with the robot yet.
+is on by default (`policy.footstep_control`) and needs two networks that do not ship in the
+release: `updaterd` fetches them from the Hub after an install and keeps them current.
 
 How it works — the planner, the policy, what a touchdown is, what ends a walk — is
 [`robotd-design.md`](../design/robotd-design.md) §4.4.1. This page is how to install it and use it.
@@ -26,6 +27,32 @@ on its shape, with a warning in the journal.
 
 ## Installing them
 
+### Nothing to do
+
+`updaterd` keeps `footsteps.onnx` and `footstepnet.onnx` from the private
+`pollen-robotics/microduck-footsteps-v2` in the policy library
+(`/var/lib/robot/policies/pollen-robotics/microduck-footsteps-v2/main/`), the two files
+`policy.footstep_control` runs from when `policy.footsteps` and `policy.footstep_planner` are
+unset. It checks the repo's `main` a minute after every start — after each install of a release
+and each boot — downloads both files of a new commit together, and has `robotd` reload onto them.
+So a model pushed to that repo reaches the robot at its next update or boot. The repo holds the
+65 → 15 policy of run `fs1_final_cad` and October's planner.
+
+The repo is private: the robot must be signed in (`sudo robotctl account login`) with an account
+that is a member of `pollen-robotics`. Without it the journal says `model not refreshed` with a
+401, and the robot walks as before.
+
+A robot that had them from `apirrone/microduck-footsteps-v2` moves to the org's copy on its own:
+the default paths name the org's, and the old copy is removed once `robotd` runs the new one.
+
+### Now, not in a minute
+
+```
+sudo robotctl policy footsteps
+```
+
+fetches both files of the repo's `main` into the same place and has the robot reload onto them.
+
 ### From files of your own
 
 Copy both to the robot, anywhere `robotd` can read:
@@ -40,29 +67,15 @@ Then, on the robot:
 sudo robotctl configure
 ```
 
-Set three keys under `policy` and save, taking the reload it offers:
+Set the two path keys under `policy` and save, taking the reload it offers:
 
 | key | value |
 |---|---|
 | `policy.footsteps` | `/home/microduck/footsteps.onnx` |
 | `policy.footstep_planner` | `/home/microduck/footstepnet.onnx` |
-| `policy.footstep_control` | `true` |
 
-### From the Hub
-
-```
-sudo robotctl policy footsteps
-```
-
-fetches `footsteps.onnx` and `footstepnet.onnx` from `apirrone/microduck-footsteps-v2` into the
-policy library. Then switch `policy.footstep_control` on in `sudo robotctl configure` — with the
-two path keys left unset, that repo's files are what it runs.
-
-That repo is not `pollen-robotics`', so the robot fetches from it only with
-`policy.allow_community` on ([cheat sheet](cheatsheet.md), *Trying somebody else's*).
-
-The repo is private: the robot must be signed in (`sudo robotctl account login`) with an account
-that can read it. It holds the 65 → 15 policy of run `fs1_final_cad` and October's planner.
+`policy.footstep_control` is already `true`; set it to `false` for a robot that should not load
+the footstep networks at all.
 
 ### Did it load?
 
@@ -72,7 +85,8 @@ robotctl logs robotd | grep -i footstep
 
 A `policy network loaded` line naming your file with `family=obs[1,65] -> actions[1,15]
 layout="mouth-v1"`, or `footstep networks not loaded` and the reason. `robotctl robot goto` on a
-robot without them is refused and points here.
+robot without them is refused and points here — unless they have arrived since `robotd` built its
+controller: then it reloads onto them and says to try again in a few seconds.
 
 ## Walking
 

@@ -585,6 +585,17 @@ impl Intents {
         self.policy_change.store(Some(Arc::new(change)));
     }
 
+    /// Queue a reload unless a change is already pending. Every pending change rebuilds the
+    /// controller from the files on disk too, and one a person asked for is not to be replaced.
+    /// Whether this queued one.
+    pub fn request_reload_unless_pending(&self) -> bool {
+        let previous = self.policy_change.compare_and_swap(
+            &None::<Arc<PolicyChange>>,
+            Some(Arc::new(PolicyChange::Reload)),
+        );
+        previous.is_none()
+    }
+
     /// Take a pending policy change. Taken, so the sequence runs once per request.
     pub fn take_policy_change(&self) -> Option<PolicyChange> {
         self.policy_change

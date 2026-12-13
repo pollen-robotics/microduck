@@ -41,8 +41,14 @@ pub enum Contents<'a> {
     /// A fixed list, from a fixed repo — a detector, whose two files have fixed names and no
     /// manifest. The repo is the table's (`DetectorKind::repo`), used only when nothing is
     /// installed: an installed set's own `.source` is what it is updated from, so a board
-    /// pointed at a fork stays on the fork.
-    Fixed { files: &'a [String], repo: &'a str },
+    /// pointed at a fork stays on the fork — unless that repo is one of `superseded`, the repos
+    /// the table's model moved away from (`DetectorKind::superseded`): such a set is ours, and
+    /// moves to `repo`.
+    Fixed {
+        files: &'a [String],
+        repo: &'a str,
+        superseded: &'a [&'a str],
+    },
 }
 
 /// What [`install_set`] did.
@@ -369,6 +375,40 @@ pub async fn install(root: &Path, version: Option<&str>) -> Result<Installed, Er
     install_set(root, version, Contents::Manifest, None).await
 }
 
+/// Which repo [`install_set`] installs from, and whether that moves the set off the repo it was
+/// installed from.
+///
+/// The installed set's own `.source`, so a board pointed at a fork stays on it; the table's repo
+/// for a set never installed, or for one installed from a repo the table's model left.
+fn source_for(live: Option<&Source>, contents: Contents<'_>) -> Result<(Source, bool), Error> {
+    match (live, contents) {
+        (
+            Some(live),
+            Contents::Fixed {
+                repo, superseded, ..
+            },
+        ) if superseded.contains(&live.repo.as_str()) => Ok((
+            Source {
+                repo: repo.to_owned(),
+                version: String::new(),
+            },
+            true,
+        )),
+        (Some(live), _) => Ok((live.clone(), false)),
+        // Nothing here yet: a detector fetched for the first time, from the table's repo.
+        (None, Contents::Fixed { repo, .. }) => Ok((
+            Source {
+                repo: repo.to_owned(),
+                version: String::new(),
+            },
+            false,
+        )),
+        (None, Contents::Manifest) => Err(Error::Network(
+            "no policy set is installed, so there is no repo to install from".into(),
+        )),
+    }
+}
+
 /// Download one revision of a repo into `root`, and point `current` at it.
 ///
 /// Nothing partial goes live: the files land in a staging directory and the symlink moves only
@@ -381,19 +421,7 @@ pub async fn install_set(
     watcher: Option<&SetProgressSink>,
 ) -> Result<Installed, Error> {
     let live = installed(root);
-    let source = match (&live, contents) {
-        (Some(live), _) => live.clone(),
-        // Nothing here yet: a detector fetched for the first time, from the table's repo.
-        (None, Contents::Fixed { repo, .. }) => Source {
-            repo: repo.to_owned(),
-            version: String::new(),
-        },
-        (None, Contents::Manifest) => {
-            return Err(Error::Network(
-                "no policy set is installed, so there is no repo to install from".into(),
-            ));
-        }
-    };
+    let (source, moving) = source_for(live.as_ref(), contents)?;
     let client = http::client()?;
 
     let version = match version {
@@ -414,7 +442,10 @@ pub async fn install_set(
     };
 
     let first = live.is_none();
-    let previous = live.map(|live| live.version).filter(|v| *v != version);
+    // A set moving to another repo is replaced even at the same tag: `v1` there is not `v1` here.
+    let previous = live
+        .map(|live| live.version)
+        .filter(|v| moving || *v != version);
     if !first && previous.is_none() {
         return Ok(Installed {
             version,
@@ -606,7 +637,8 @@ pub enum Refresh {
 ///
 /// `on_demand` is the row's (`robotd_params::DetectorKind::on_demand`): such a detector is not
 /// fetched for the first time here, only kept current once somebody has installed it.
-pub fn refresh_of(root: &Path, repo: &str, on_demand: bool) -> Refresh {
+/// `superseded` is the row's too: a set from one of those repos is ours, and follows.
+pub fn refresh_of(root: &Path, repo: &str, superseded: &[&str], on_demand: bool) -> Refresh {
     let link = match std::fs::read_link(root.join("current")) {
         Ok(link) => link,
         // No `current` at all is a detector never installed: the ordinary state of every one but
@@ -628,7 +660,9 @@ pub fn refresh_of(root: &Path, repo: &str, on_demand: bool) -> Refresh {
         return Refresh::Leave("current points outside releases/seed-*");
     }
     match installed(root) {
-        Some(source) if source.repo == repo => Refresh::Follow,
+        Some(source) if source.repo == repo || superseded.contains(&source.repo.as_str()) => {
+            Refresh::Follow
+        }
         Some(_) => Refresh::Leave("installed from another repo"),
         None => Refresh::Leave("the installed set does not say where it came from"),
     }
@@ -660,26 +694,28 @@ mod tests {
         let fork = "repo=someone/their-ducks\nversion=v9\n";
 
         assert_eq!(
-            refresh_of(detector_root(None, None).path(), repo, false),
+            refresh_of(detector_root(None, None).path(), repo, &[], false),
             Refresh::Follow
         );
         assert_eq!(
             refresh_of(
                 detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
                 repo,
+                &[],
                 false
             ),
             Refresh::Follow
         );
         // An on-demand detector is not fetched unasked, and follows its repo once installed.
         assert!(matches!(
-            refresh_of(detector_root(None, None).path(), repo, true),
+            refresh_of(detector_root(None, None).path(), repo, &[], true),
             Refresh::Leave(_)
         ));
         assert_eq!(
             refresh_of(
                 detector_root(Some("releases/seed-duck-v1"), Some(&ours)).path(),
                 repo,
+                &[],
                 true
             ),
             Refresh::Follow
@@ -688,6 +724,7 @@ mod tests {
             refresh_of(
                 detector_root(Some("releases/seed-v9"), Some(fork)).path(),
                 repo,
+                &[],
                 false
             ),
             Refresh::Leave(_)
@@ -696,14 +733,278 @@ mod tests {
             refresh_of(
                 detector_root(Some("releases/seed-v1"), None).path(),
                 repo,
+                &[],
                 false
             ),
             Refresh::Leave(_)
         ));
         assert!(matches!(
-            refresh_of(detector_root(Some("mine"), Some(&ours)).path(), repo, false),
+            refresh_of(
+                detector_root(Some("mine"), Some(&ours)).path(),
+                repo,
+                &[],
+                false
+            ),
             Refresh::Leave(_)
         ));
+    }
+
+    /// **A detector whose model moved to another repo moves with it.** A set installed from a
+    /// repo the row names as replaced is ours: the refresh follows it, from the row's repo, and
+    /// replaces it even at the same tag — the `v1` of the old repo is not the new one's.
+    /// Anything else installed keeps its own repo.
+    #[test]
+    fn a_set_from_a_replaced_repo_moves_to_the_tables() {
+        let repo = "pollen-robotics/microduck-object-detector";
+        let old = "apirrone/microduck-object-detector";
+        let from_old = format!("repo={old}\nversion=v1\n");
+        let root = detector_root(Some("releases/seed-v1"), Some(&from_old));
+        assert!(matches!(
+            refresh_of(root.path(), repo, &[], false),
+            Refresh::Leave(_)
+        ));
+        assert_eq!(
+            refresh_of(root.path(), repo, &[old], false),
+            Refresh::Follow
+        );
+
+        let files = ["object_detect.rknn".to_owned()];
+        let fixed = Contents::Fixed {
+            files: &files,
+            repo,
+            superseded: &[old],
+        };
+        let live = installed(root.path()).unwrap();
+        let (source, moving) = source_for(Some(&live), fixed).unwrap();
+        assert_eq!((source.repo.as_str(), moving), (repo, true));
+
+        let fork = Source {
+            repo: "someone/their-objects".into(),
+            version: "v9".into(),
+        };
+        let (source, moving) = source_for(Some(&fork), fixed).unwrap();
+        assert_eq!(source, fork);
+        assert!(!moving);
+
+        let (source, moving) = source_for(None, fixed).unwrap();
+        assert_eq!((source.repo.as_str(), moving), (repo, false));
+        assert!(source_for(None, Contents::Manifest).is_err());
+    }
+
+    /// A stand-in for the Hub's two answers [`follow`] needs: a branch's commit, and a file at a
+    /// commit. `files` is `(commit, file) -> bytes`; every request is counted.
+    struct StandInHub {
+        commit: std::sync::Mutex<String>,
+        files: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn stand_in_hub(hub: std::sync::Arc<StandInHub>) -> String {
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let hub = hub.clone();
+            async move {
+                hub.requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let path = uri.path().trim_start_matches('/').to_owned();
+                if path.starts_with("api/models/") && path.ends_with("/revision/main") {
+                    let sha = hub.commit.lock().unwrap().clone();
+                    return serde_json::json!({ "sha": sha })
+                        .to_string()
+                        .into_response();
+                }
+                // <org>/<name>/resolve/<commit>/<file>
+                let parts: Vec<&str> = path.split('/').collect();
+                if let [_, _, "resolve", commit, file] = parts.as_slice() {
+                    let key = (commit.to_string(), file.to_string());
+                    if let Some(bytes) = hub.files.lock().unwrap().get(&key) {
+                        return bytes.clone().into_response();
+                    }
+                }
+                axum::http::StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// **A followed model is downloaded once, kept quiet while its repo does not move, and
+    /// replaced whole when it does.** The first follow installs every file and the manifest; the
+    /// next costs one request and writes nothing; a push moves both files together; a commit
+    /// that is missing a file changes nothing on disk and leaves no staging behind.
+    #[tokio::test]
+    async fn a_followed_model_moves_with_its_repo_and_only_then() {
+        let hub = std::sync::Arc::new(StandInHub {
+            commit: std::sync::Mutex::new("c1".into()),
+            files: Default::default(),
+            requests: Default::default(),
+        });
+        let put = |commit: &str, file: &str, body: &str| {
+            hub.files
+                .lock()
+                .unwrap()
+                .insert((commit.into(), file.into()), body.as_bytes().to_vec());
+        };
+        put("c1", "footsteps.onnx", "policy-1");
+        put("c1", "footstepnet.onnx", "planner-1");
+        put("c1", "manifest.json", "{\"duration_s\": 3}");
+        let base = stand_in_hub(hub.clone()).await;
+        let library = tempfile::tempdir().unwrap();
+        let files = ["footsteps.onnx", "footstepnet.onnx"];
+        let dir = library.path().join("org/steps/main");
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        let requests = || hub.requests.load(std::sync::atomic::Ordering::SeqCst);
+
+        let first = follow_at(
+            &base,
+            library.path(),
+            "org/steps",
+            &files,
+            Expectations::here(None),
+        )
+        .await
+        .unwrap();
+        assert!(first.first && first.changed(), "{first:?}");
+        assert_eq!(first.commit, "c1");
+        assert_eq!(
+            (read("footsteps.onnx"), read("footstepnet.onnx")),
+            ("policy-1".into(), "planner-1".into())
+        );
+        assert_eq!(read("manifest.json"), "{\"duration_s\": 3}");
+        assert_eq!(recorded_commit(&dir).as_deref(), Some("c1"));
+
+        let before = requests();
+        let again = follow_at(
+            &base,
+            library.path(),
+            "org/steps",
+            &files,
+            Expectations::here(None),
+        )
+        .await
+        .unwrap();
+        assert!(!again.changed(), "{again:?}");
+        assert_eq!(requests() - before, 1, "nothing changed: one request");
+
+        put("c2", "footsteps.onnx", "policy-2");
+        put("c2", "footstepnet.onnx", "planner-2");
+        *hub.commit.lock().unwrap() = "c2".into();
+        let moved = follow_at(
+            &base,
+            library.path(),
+            "org/steps",
+            &files,
+            Expectations::here(None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved.previous.as_deref(), Some("c1"));
+        assert!(!moved.first);
+        assert_eq!(
+            (read("footsteps.onnx"), read("footstepnet.onnx")),
+            ("policy-2".into(), "planner-2".into())
+        );
+        // A commit without a manifest leaves the last one: absence is not a statement.
+        assert_eq!(read("manifest.json"), "{\"duration_s\": 3}");
+
+        put("c3", "footsteps.onnx", "policy-3");
+        *hub.commit.lock().unwrap() = "c3".into();
+        assert!(
+            follow_at(
+                &base,
+                library.path(),
+                "org/steps",
+                &files,
+                Expectations::here(None)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            (read("footsteps.onnx"), read("footstepnet.onnx")),
+            ("policy-2".into(), "planner-2".into()),
+            "half a commit never goes live"
+        );
+        assert_eq!(recorded_commit(&dir).as_deref(), Some("c2"));
+        assert!(!library.path().join("org/steps/.staging-main").exists());
+
+        // A file removed by hand is fetched again even though the commit has not moved.
+        put("c3", "footstepnet.onnx", "planner-3");
+        follow_at(
+            &base,
+            library.path(),
+            "org/steps",
+            &files,
+            Expectations::here(None),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(dir.join("footstepnet.onnx")).unwrap();
+        let repaired = follow_at(
+            &base,
+            library.path(),
+            "org/steps",
+            &files,
+            Expectations::here(None),
+        )
+        .await
+        .unwrap();
+        assert!(repaired.changed());
+        assert_eq!(read("footstepnet.onnx"), "planner-3");
+
+        // A commit that says it is for another robot is not installed.
+        put("c4", "footsteps.onnx", "policy-4");
+        put("c4", "footstepnet.onnx", "planner-4");
+        put("c4", "manifest.json", "{\"obs_len\": 7, \"action_len\": 3}");
+        *hub.commit.lock().unwrap() = "c4".into();
+        let refused = follow_at(
+            &base,
+            library.path(),
+            "org/steps",
+            &files,
+            Expectations::here(None),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("will not run on this robot"), "{refused}");
+        assert_eq!(read("footsteps.onnx"), "policy-3");
+        assert_eq!(recorded_commit(&dir).as_deref(), Some("c3"));
+    }
+
+    /// A model's old copy goes once the new one is whole and `robotd` says it is not running it
+    /// — never on a robot that did not answer.
+    #[test]
+    fn a_replaced_copy_goes_only_when_nothing_runs_it() {
+        const MODEL: robotd_params::FollowedModel = robotd_params::FollowedModel {
+            name: "grasp",
+            repo: "org/grasp",
+            files: &["policy.onnx"],
+            superseded: &["someone/grasp"],
+        };
+        let library = tempfile::tempdir().unwrap();
+        let old = library.path().join("someone/grasp/main");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("policy.onnx"), b"old").unwrap();
+        let old_file = old.join("policy.onnx").display().to_string();
+
+        // The replacement is not there yet.
+        assert!(remove_superseded(library.path(), &MODEL, Some(&[])).is_empty());
+        let new = library.path().join("org/grasp/main");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("policy.onnx"), b"new").unwrap();
+
+        assert!(remove_superseded(library.path(), &MODEL, None).is_empty());
+        assert!(remove_superseded(library.path(), &MODEL, Some(&[old_file])).is_empty());
+        assert!(old.exists());
+        assert_eq!(
+            remove_superseded(library.path(), &MODEL, Some(&[])),
+            [library.path().join("someone/grasp")]
+        );
+        assert!(!old.exists());
+        assert!(new.join("policy.onnx").exists());
     }
 
     /// The percentage `robotctl` prints runs once from 0 to 100 over the whole set, not once per
@@ -1955,6 +2256,218 @@ fn prune_library(repo_dir: &Path, keep: &str, in_use: Option<&[String]>) {
             tracing::warn!(revision = %name, error = %e, "could not remove an old policy");
         }
     }
+}
+
+/// The Hub, for [`follow`]. A parameter of [`follow_at`] so a test can stand one in.
+const HUB: &str = "https://huggingface.co";
+
+/// What [`follow`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    /// The commit now in the library.
+    pub commit: String,
+    /// The one it replaced, when something was there and it moved; `None` when nothing moved.
+    pub previous: Option<String>,
+    /// Nothing was there before.
+    pub first: bool,
+}
+
+impl Followed {
+    /// Whether the files moved — what decides whether `robotd` is asked to reload.
+    pub fn changed(&self) -> bool {
+        self.first || self.previous.is_some()
+    }
+}
+
+/// The commit a library directory's `.source` records, as [`fetch`] and [`follow`] write it.
+fn recorded_commit(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(SOURCE_FILE)).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("commit="))
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "unknown")
+        .map(str::to_owned)
+}
+
+/// Bring one [`robotd_params::FollowedModel`] to its repo's newest commit, in the library.
+///
+/// **The detectors' arrangement, for the models that live in the library** — the footstep pair
+/// and the object grasp. One small request when nothing changed (the branch's commit, compared
+/// with the one `.source` records) and nothing written; otherwise every file of that commit is
+/// downloaded beside the directory first and moved in only once all of them are whole, so
+/// `robotd` never reads a policy from one commit and its planner from another. The repo's
+/// `manifest.json` comes too when it has one: it is where a skill says how long it runs and what
+/// it may be asked.
+///
+/// The layout is [`fetch`]'s (`<repo>/main/`), so `robotctl policy fetch <repo>:<file>` and this
+/// write the same place and agree on what is there.
+///
+/// A commit whose manifest says it will not run here — another observation width, a newer model
+/// API — is refused before anything moves, the check `robotctl policy add` makes: a skill that
+/// will not load keeps `robotd` from building its controller at all.
+pub async fn follow(
+    library: &Path,
+    model: &robotd_params::FollowedModel,
+    expected: Expectations,
+) -> Result<Followed, Error> {
+    follow_at(HUB, library, model.repo, model.files, expected).await
+}
+
+async fn follow_at(
+    hub: &str,
+    library: &Path,
+    repo: &str,
+    files: &[&str],
+    expected: Expectations,
+) -> Result<Followed, Error> {
+    let revision = robotd_params::FOLLOWED_REVISION;
+    let client = http::client()?;
+    let url = format!("{hub}/api/models/{repo}/revision/{revision}");
+    let info: serde_json::Value =
+        serde_json::from_slice(&http::get_bytes(&client, &url, None).await?)
+            .map_err(|e| Error::Network(format!("reading {repo}@{revision}: {e}")))?;
+    let commit = info
+        .get("sha")
+        .and_then(|sha| sha.as_str())
+        .ok_or_else(|| Error::Network(format!("{repo}@{revision} has no commit")))?
+        .to_owned();
+
+    let dir = library.join(repo).join(revision);
+    let recorded = recorded_commit(&dir);
+    let whole = files.iter().all(|file| dir.join(file).is_file());
+    let had_any = files.iter().any(|file| dir.join(file).is_file());
+    if whole && recorded.as_deref() == Some(commit.as_str()) {
+        return Ok(Followed {
+            commit,
+            previous: None,
+            first: false,
+        });
+    }
+
+    let parent = dir.parent().unwrap_or(library).to_path_buf();
+    let staging = parent.join(format!(".staging-{revision}"));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| Error::Io {
+        path: staging.clone(),
+        source: e,
+    })?;
+    let fetched = fetch_commit(&client, hub, repo, &commit, files, &staging)
+        .await
+        .and_then(|()| {
+            let Ok(text) = std::fs::read(staging.join(MANIFEST_FILE)) else {
+                return Ok(());
+            };
+            let manifest: PolicyManifest = serde_json::from_slice(&text).unwrap_or_default();
+            match manifest.incompatibility(expected) {
+                Some(why) => Err(Error::Network(format!(
+                    "{repo}@{commit} will not run on this robot: {why}"
+                ))),
+                None => Ok(()),
+            }
+        });
+    if let Err(e) = fetched {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
+        path: dir.clone(),
+        source: e,
+    })?;
+    let manifest = staging.join(MANIFEST_FILE).is_file();
+    for name in files
+        .iter()
+        .copied()
+        .chain(manifest.then_some(MANIFEST_FILE))
+    {
+        std::fs::rename(staging.join(name), dir.join(name)).map_err(|e| Error::Io {
+            path: dir.join(name),
+            source: e,
+        })?;
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    let record = format!(
+        "repo={repo}\nversion={revision}\ncommit={commit}\nfiles={}\nfetched={}\n",
+        files.join(","),
+        now_utc(),
+    );
+    let _ = std::fs::write(dir.join(SOURCE_FILE), record);
+
+    let first = recorded.is_none() && !had_any;
+    Ok(Followed {
+        previous: (!first).then(|| recorded.unwrap_or_else(|| "unknown".to_owned())),
+        first,
+        commit,
+    })
+}
+
+/// Every file of `repo` at `commit` into `staging`, and its `manifest.json` when it has one.
+///
+/// At the commit, not the branch: a push landing between two files would otherwise make a pair
+/// from two trainings.
+async fn fetch_commit(
+    client: &reqwest::Client,
+    hub: &str,
+    repo: &str,
+    commit: &str,
+    files: &[&str],
+    staging: &Path,
+) -> Result<(), Error> {
+    let (progress, mut drain) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move { while drain.recv().await.is_some() {} });
+    for file in files {
+        let url = format!("{hub}/{repo}/resolve/{commit}/{file}");
+        tracing::info!(%repo, %commit, %file, "library: downloading");
+        let bytes = http::download_to(client, &url, &staging.join(file), None, &progress).await?;
+        tracing::info!(%repo, %file, bytes, "library: downloaded");
+    }
+    let url = format!("{hub}/{repo}/resolve/{commit}/{MANIFEST_FILE}");
+    if let Some(manifest) = http::get_bytes_if_found(client, &url, None).await? {
+        std::fs::write(staging.join(MANIFEST_FILE), manifest).map_err(|e| Error::Io {
+            path: staging.join(MANIFEST_FILE),
+            source: e,
+        })?;
+    }
+    Ok(())
+}
+
+/// Remove the library copies of the repos `model` replaced, once nothing runs them.
+///
+/// `in_use` is what `robotd` says it runs; `None` — it did not answer — removes nothing, the
+/// rule [`prune_library`] keeps. Returns what was removed. Best effort: a copy that cannot go is
+/// disk space, said in the journal.
+pub fn remove_superseded(
+    library: &Path,
+    model: &robotd_params::FollowedModel,
+    in_use: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let Some(in_use) = in_use else {
+        return Vec::new();
+    };
+    // Only once the replacement is whole: never leave a robot with neither.
+    if !model.files.iter().all(|file| {
+        library
+            .join(model.repo)
+            .join(robotd_params::FOLLOWED_REVISION)
+            .join(file)
+            .is_file()
+    }) {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    for repo in model.superseded {
+        let dir = library.join(repo);
+        if !dir.is_dir() || in_use.iter().any(|p| Path::new(p).starts_with(&dir)) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => removed.push(dir),
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "could not remove a replaced model")
+            }
+        }
+    }
+    removed
 }
 
 /// Hub models matching a query, with what each one says about itself.

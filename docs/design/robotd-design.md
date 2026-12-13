@@ -1167,12 +1167,15 @@ a touchdown there.
 
 #### 4.4.1 Footsteps: walking to a place
 
-Opt-in, walk mode only: `[policy] footstep_control = true`, off by default. On, `robotd` loads a
+Walk mode only: `[policy] footstep_control`, on by default. On, `robotd` loads a
 **footstep policy** and the **FootstepNet planner** beside the walking set — from
 `policy.footsteps` / `policy.footstep_planner`, or with those unset from the Hub repo
-`apirrone/microduck-footsteps-v2` in the policy library. A pair that is missing or does not load is
-a robot that walks as before and says so in the journal: a try-out switch must not cost a robot
-its gait. Installing them is [`footsteps.md`](../robot/footsteps.md).
+`pollen-robotics/microduck-footsteps-v2` in the policy library, which `updaterd` keeps at the
+repo's newest commit (`robotd_params::FOLLOWED_MODELS`, `Engine::refresh_library_models`). A pair
+that is missing or does not load is a robot that walks as before and says so in the journal: the
+networks arrive after an install, and must not cost a robot its gait meanwhile. When they arrive
+`updaterd` asks for a reload, and a footstep goal refused for want of them asks for one too
+(`footsteps_arrived` in `main.rs`). Installing them is [`footsteps.md`](../robot/footsteps.md).
 
 **The policy is the walking policy's family, with one slot re-read.** 65 observations in, 15
 actions out, layout `mouth-v1`; head, body and mouth slots are the live commands, as for walking.

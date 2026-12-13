@@ -20,44 +20,98 @@ holds it, are not.
 
 ## What it needs
 
-Four things, and `robot fetch` refuses to start with the name of the one that is missing.
-
-**1. This build.** Fetch is API 80. On a dev board:
+**This build, and a robot signed in to a Hugging Face account in `pollen-robotics`.** Fetch is
+API 80. On a dev board:
 
 ```
 sudo robotctl update apply --ref autonomous-object-grasping daemon
 ```
 
-**2. The footstep walk**, loaded and switched on ([`footsteps.md`](footsteps.md), *Installing
-them*):
+That is the whole setup. About a minute after `updaterd` starts — after this install, and after
+every boot — it brings in, from private repos in the `pollen-robotics` org on the Hub:
+
+| | repo | where it lands | follows |
+|---|---|---|---|
+| the footstep walk (policy + FootstepNet planner) | `pollen-robotics/microduck-footsteps-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-footsteps-v2/main/` | the repo's `main` |
+| the grasp skill `object-grasp-v2` | `pollen-robotics/microduck-object-grasp-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v2/main/` | the repo's `main` |
+| the `object` detector | `pollen-robotics/microduck-object-detector` | `/opt/robot/detector/object/current/` | the newest version tag (`v1`, …) |
+
+and has `robotd` reload onto the first two (and `mediad` restart onto the detector, once nobody is
+watching the camera). Each start re-checks: one small request per model when nothing changed, a
+download when the repo moved. So **pushing a new model to one of those repos reaches the robot at
+its next update or boot** — a tag for the detector, a commit on `main` for the other two. A model
+that cannot be fetched is said in the journal and retried (5 min, 30 min, 2 h, then the next
+start); the rest of the update is not affected.
+
+Nothing to `configure`: `policy.footstep_control` is on by default, and the grasp skill is a
+built-in of this build that appears as soon as its file is in the library, with the command range
+it was trained on — `--command 0.10,0,0`, x 0.07 to 0.13, y −0.06 to 0.04 (the repo's
+`manifest.json` overrides those if it gives `command.default`, `command.min` and `command.max`).
+The detector does not have to be enabled in `[object_detector]`: the estimator asks for it while
+something is looking, and a fetch is.
+
+**The account.** The repos are private, so the robot reads them as the account it is signed in
+to — `sudo robotctl account login` once, with an account that is a member of `pollen-robotics`
+([cheat sheet](cheatsheet.md), *The Hugging Face account updaterd*). A robot that is not signed
+in, or signed in to an account outside the org, gets a 401 for each and walks as before.
+
+**A robot set up by hand before this** (`policy footsteps`, `detector update object`,
+`policy add object-grasp-v2 apirrone/…`) needs nothing either: the detector installed from
+`apirrone/microduck-object-detector` is replaced by the org's, the default footstep paths now
+point at the org's copy, a skill entry whose file is in an `apirrone/microduck-object-grasp*`
+library directory gives way to the built-in, and the old library copies are removed once
+`robotd` no longer runs them. A grasp you added from a file of your own stays yours: `sudo robotctl
+policy remove object-grasp-v2` goes back to the followed one.
+
+### Is it all there?
+
+```
+robotctl logs updaterd | grep -iE "model|detector"
+```
+
+`model is the newest` / `model moved to the newest on the Hub` for `footsteps` and
+`object-grasp-v2`, `detector is the newest` / `moved` for `object`; `model not refreshed` with the
+reason otherwise (a 401 is the account).
+
+```
+robotctl policy list
+```
+
+lists `object-grasp-v2` among the skills, with its range.
+
+```
+robotctl detector check object
+```
+
+says what is installed and what the repo has.
+
+```
+robotctl logs robotd | grep -i footstep
+```
+
+has `policy network loaded` for both footstep files.
+
+### Not waiting for the next start
+
+Each piece can be brought in at once:
 
 ```
 sudo robotctl policy footsteps
 ```
 
-then `policy.footstep_control` set to `true` in `sudo robotctl configure`.
-
-**3. The object detector** ([cheat sheet](cheatsheet.md), *The detectors*):
-
 ```
 sudo robotctl detector update object
 ```
 
-It does not have to be enabled in `[object_detector]`: the estimator asks for it while something
-is looking, and a fetch is.
-
-**4. The grasp skill, with the range it takes.** The fetch triggers the skill named by
-`[fetch] skill` — `object-grasp-v2` unless you change it — and reads the range that skill was
-given when it was added. A skill with no range is refused: the range is what stops a grasp
-being asked somewhere it was never trained.
+or everything, the way a boot does it (a minute later):
 
 ```
-sudo robotctl policy add object-grasp-v2 FILE_OR_REPO --command 0.10,0,0 --command-min 0.07,-0.06,0 --command-max 0.13,0.04,0
+sudo systemctl restart updaterd
 ```
 
-`FILE_OR_REPO` is the grasp network: a file on the robot or a Hub repo. The range above is the
-one the grasp was measured to work in ([`object-position.md`](../design/object-position.md) §1);
-give the one that goes with the network you install.
+A `robotctl robot goto` refused because the footstep networks were missing when `robotd` built its
+controller now reloads onto them as soon as they are on disk, and says so; try again a few
+seconds later.
 
 Then check each on its own before the first fetch, standing and driving:
 
@@ -177,11 +231,12 @@ gait. The object estimate stops a second or two after either.
 | it says | what to do |
 |---|---|
 | the footstep walk's own refusal — networks not loaded, `footstep_control` off, not standing, not driving, a move running | [`footsteps.md`](footsteps.md); `robotctl robot goto 0.1 0 0` gives the same answer |
-| `this robot has no skill named "object-grasp-v2" ([fetch] skill)` | add the skill (above), or point `[fetch] skill` at the one you have |
+| `the grasp skill "object-grasp-v2" is not on this robot yet` | `updaterd` has not fetched it: *Is it all there?* above (usually the account) |
+| `this robot has no skill named "…" ([fetch] skill)` | `[fetch] skill` names a skill of your own that is not added: `sudo robotctl policy add`, or put it back to `object-grasp-v2` |
 | `…: it declares no command range` | add it again with `--command-min` and `--command-max` |
 | `…: its command range's third slot … does not take the 0 a grasp is sent` | the range's third slot must include 0 |
 | `… takes x … and y …, and [fetch] aims at (…): move the aim inside the range` | `aim_x_m` / `aim_y_m` are outside what the skill takes |
-| `the object detector is not installed` | `sudo robotctl detector update object` |
+| `the object detector is not installed` | wait for `updaterd` (a minute after it starts), or `sudo robotctl detector update object`; *What it needs* |
 | `autonomous soccer is on — switch it off first` | `robotctl soccer off` |
 | `the configuration will not load` | `robotctl configure` names the key |
 

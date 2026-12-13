@@ -272,17 +272,17 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "policy.footstep_control",
         Kind::Bool,
-        "Walk on planned footsteps (robotctl robot goto); needs its two networks, docs/robot/footsteps.md",
+        "Walk on planned footsteps (robotctl robot goto); on by default, its two networks come with updates (docs/robot/footsteps.md)",
     ),
     entry(
         "policy.footsteps",
         Kind::OptionalPath,
-        "Footstep policy file; unset = apirrone/microduck-footsteps-v2 in the library",
+        "Footstep policy file; unset = pollen-robotics/microduck-footsteps-v2 in the library, kept current by updaterd",
     ),
     entry(
         "policy.footstep_planner",
         Kind::OptionalPath,
-        "FootstepNet planner file; unset = apirrone/microduck-footsteps-v2 in the library",
+        "FootstepNet planner file; unset = pollen-robotics/microduck-footsteps-v2 in the library, kept current by updaterd",
     ),
     entry(
         "policy.footsteps_action_scale",
