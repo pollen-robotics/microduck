@@ -516,7 +516,12 @@ impl Page {
                     Span::styled(" card · book at ", Style::new().fg(DIM)),
                     Span::raw(shared.dataset.clone()),
                 ]),
-                if shared.listed {
+                if shared.pending {
+                    Line::styled(
+                        "Hugging Face is still saving it: the link works in a minute or two",
+                        Style::new().fg(DUCK),
+                    )
+                } else if shared.listed {
                     Line::styled("listed in the vet book gallery", Style::new().fg(LEAF))
                 } else {
                     Line::styled(
@@ -599,7 +604,10 @@ impl Page {
         } else {
             format!("{}'s vet book", self.name)
         };
-        let days = (self.now - b.opened as i64).max(0) / 86_400;
+        // A book an older `robotd` opened on an unset clock is dated months early; see
+        // `Vetbook::opened_at`.
+        let opened = b.opened_at().unwrap_or(b.opened) as i64;
+        let days = (self.now - opened).max(0) / 86_400;
         let (verdict, colour) = verdict(b);
         let dim = |t: &str| Span::styled(t.to_owned(), Style::new().fg(DIM));
         let bold = |t: String| Span::styled(t, Style::new().bold());
@@ -608,7 +616,7 @@ impl Page {
             Line::styled(title, Style::new().fg(DUCK).bold()),
             Line::from(vec![
                 dim("opened "),
-                bold(date(b.opened as i64)),
+                bold(date(opened)),
                 dim(&format!(
                     " · {days} day{} in the book",
                     plural(days as usize)
@@ -1555,6 +1563,7 @@ fn stamp(at: i64) -> String {
 fn plain(book: &Vetbook, name: &str, now: i64) -> String {
     use std::fmt::Write;
     let life = &book.life;
+    let opened = book.opened_at().unwrap_or(book.opened) as i64;
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1564,8 +1573,8 @@ fn plain(book: &Vetbook, name: &str, now: i64) -> String {
         } else {
             format!("{name}'s vet book")
         },
-        date(book.opened as i64),
-        (now - book.opened as i64).max(0) / 86_400
+        date(opened),
+        (now - opened).max(0) / 86_400
     );
     let _ = writeln!(out, "verdict      {}", verdict(book).0);
     let _ = writeln!(
@@ -1764,6 +1773,7 @@ mod tests {
                     dataset: "apirrone/lavender-star-vetbook".into(),
                     card: "purikura".into(),
                     listed: true,
+                    pending: false,
                 }))
             } else {
                 Share::Closed
@@ -1815,6 +1825,7 @@ mod tests {
             dataset: "apirrone/lavender-star-vetbook".into(),
             card: "purikura".into(),
             listed: true,
+            pending: false,
         };
         let page = draw_page(Tab::Life, 120, None, Share::Done(Ok(shared)));
         assert!(page.contains("shared ♡"), "{page}");

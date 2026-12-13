@@ -32,6 +32,12 @@ fn bearer(headers: &HeaderMap) -> String {
 }
 
 async fn fake_hub(exists: bool) -> (String, Shared) {
+    fake_hub_answering_after(exists, std::time::Duration::ZERO).await
+}
+
+/// A Hub that saves a commit at once but takes `delay` to say so — as the real one did, 49 s on a
+/// new dataset.
+async fn fake_hub_answering_after(exists: bool, delay: std::time::Duration) -> (String, Shared) {
     let hub: Shared = Arc::default();
     let app = Router::new()
         .route(
@@ -55,13 +61,16 @@ async fn fake_hub(exists: bool) -> (String, Shared) {
         .route(
             "/api/datasets/{user}/{repo}/commit/main",
             post(
-                |State(hub): State<Shared>,
-                 Path((user, repo)): Path<(String, String)>,
-                 headers: HeaderMap,
-                 body: String| async move {
-                    let mut h = hub.lock().unwrap();
-                    h.tokens.push(bearer(&headers));
-                    h.commits.push((format!("{user}/{repo}"), body));
+                move |State(hub): State<Shared>,
+                      Path((user, repo)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      body: String| async move {
+                    {
+                        let mut h = hub.lock().unwrap();
+                        h.tokens.push(bearer(&headers));
+                        h.commits.push((format!("{user}/{repo}"), body));
+                    }
+                    tokio::time::sleep(delay).await;
                     (StatusCode::OK, "{}")
                 },
             ),
@@ -138,6 +147,7 @@ async fn fixture(endpoint: &str, signed_in: bool) -> Fixture {
         sources: updater::vetbook::Sources {
             robot_socket,
             config_socket,
+            commit_wait: std::time::Duration::from_secs(2),
         },
         _dir: dir,
     }
@@ -266,4 +276,39 @@ async fn a_robot_with_no_account_is_told_to_sign_in() {
         .unwrap_err();
     assert!(err.to_string().contains("robotctl account login"), "{err}");
     assert!(hub.lock().unwrap().created.is_empty());
+}
+
+/// The Hub saved the book but was slow to say so: a share, marked pending, not a network error.
+#[tokio::test]
+async fn a_commit_the_hub_is_slow_to_answer_is_pending_not_failed() {
+    let (endpoint, hub) = fake_hub_answering_after(false, std::time::Duration::from_secs(5)).await;
+    let f = fixture(&endpoint, true).await;
+    let shared = updater::vetbook::share(
+        &f.account,
+        &f.sources,
+        &proto::VetbookShareParams::default(),
+    )
+    .await
+    .expect("a slow answer is not a failure");
+    assert!(shared.pending);
+    assert_eq!(
+        hub.lock().unwrap().commits.len(),
+        1,
+        "the book did reach the Hub"
+    );
+}
+
+/// A Hub that answers in time: saved, not pending.
+#[tokio::test]
+async fn a_commit_answered_in_time_is_not_pending() {
+    let (endpoint, _hub) = fake_hub(false).await;
+    let f = fixture(&endpoint, true).await;
+    let shared = updater::vetbook::share(
+        &f.account,
+        &f.sources,
+        &proto::VetbookShareParams::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!shared.pending);
 }

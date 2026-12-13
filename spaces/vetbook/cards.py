@@ -108,6 +108,29 @@ class Card:
     clumsiness: int = 1
 
 
+# 2026-10-01 UTC: no vet book is older than the vet book (`duck_ipc_proto::vetbook::FIRST_BOOK`).
+FIRST_BOOK = 1_790_812_800
+
+
+def opened_at(book: dict, shared_at: int = 0) -> int:
+    """When the book was really opened. The board has no RTC, and a duck that opened its book
+    before NTP had set the clock wrote systemd's build date — months early, "day 200" on a new
+    duck. A date before FIRST_BOOK is that, not a date: then the first real one in the book, or the
+    share itself (which went over TLS, so its clock was right), stands in. 0 if there is none."""
+    opened = int(_num(book.get("opened")))
+    if opened >= FIRST_BOOK:
+        return opened
+    dates = [int(_num(e.get("at"))) for e in book.get("events") or []]
+    for m in book.get("motors") or []:
+        dates.append(int(_num(m.get("installed"))))
+        for r in m.get("retired") or []:
+            dates += [int(_num(r.get("installed"))), int(_num(r.get("removed")))]
+    real = [d for d in dates if d >= FIRST_BOOK]
+    if real:
+        return min(real)
+    return shared_at if shared_at >= FIRST_BOOK else opened
+
+
 def card_for(
     book: dict, user: str, duck: str, style: str | None = None, season: str | None = None
 ) -> Card:
@@ -115,8 +138,9 @@ def card_for(
     share = book.get("share") or {}
     motors = book.get("motors") or []
 
-    opened = int(_num(book.get("opened")))
-    shared_at = int(_num(share.get("shared_at"))) or opened
+    shared_at = int(_num(share.get("shared_at")))
+    opened = opened_at(book, shared_at)
+    shared_at = shared_at or opened
     robot = share.get("robot") or duck
     owner = share.get("owner") or user
 

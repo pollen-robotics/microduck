@@ -31,5 +31,5 @@
   </div>
   <div class="mood">{{ c.status.title }}<small>{{ c.status.line }} · {{ c.personality }}{% if c.sign %} · a {{ c.sign }}{% endif %}</small></div>
   <div class="badges-inline">{% for b in c.badges[:5] %}{{ m.badge(b, 128) }}{% endfor %}</div>
-  <div class="foot">microduck vet book ♡ hf.co/datasets/{{ c.dataset }}</div>
+  <div class="foot">DuckStagram ♡ hf.co/datasets/{{ c.dataset }}</div>
 {% endblock %}
