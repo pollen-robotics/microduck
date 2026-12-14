@@ -187,8 +187,9 @@ const SESSION_POLL: Duration = Duration::from_secs(1);
 ///
 /// The robot stays busy while one is connected (see [`le_centrals`]), so a central that unsubscribes
 /// and keeps the link would otherwise keep it busy for as long as it liked. Long enough for a central
-/// that has just connected to get to its subscription.
-const LINGER: Duration = Duration::from_secs(10);
+/// that has just connected to get to its subscription, including a person reading Android's
+/// pairing prompt on a first connection; the same minute as an idle session.
+const LINGER: Duration = Duration::from_secs(60);
 
 /// The reconcile tick while an LE central lingers, so the robot is connectable soon after it goes.
 const LINGER_POLL: Duration = Duration::from_millis(100);
@@ -644,10 +645,8 @@ async fn serve_on_an_adapter(
                                                 peer = ?address,
                                                 "the outbound queue closed; session discarded"
                                             );
-                                            if address.is_none() {
-                                                // It never wrote, so there is no one to hang up on.
-                                                reset_registration.notify_one();
-                                            }
+                                            // One that never wrote has no address here; the
+                                            // reconcile loop hangs up on it after `LINGER`.
                                             address
                                         }
                                     } else {
