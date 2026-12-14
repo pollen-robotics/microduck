@@ -769,6 +769,20 @@ mode = "walk"
 # robot standing over where the object was, which the camera cannot see. 0 for none.
 # retry_back_m = 0.10
 
+# The approach. Farther than handover_m from where it will stand, the robot walks on its
+# ordinary gait, steered by a twist read off the footstep plan: the stance's displacement over
+# the next lookahead_steps planned steps, divided by their duration (step_period_s each),
+# kept inside drive_*_max and changed no faster than drive_accel. From handover_m one short
+# footstep goal places the feet. handover_m = 0 walks the whole way on footsteps.
+# handover_m = 0.28
+# lookahead_steps = 4
+# step_period_s = 0.25
+# drive_vx_max = 0.25
+# drive_vy_max = 0.10
+# drive_wz_max = 0.8
+# drive_accel = 0.5
+# turn_first_deg = 35.0
+
 # The longest a whole fetch may take, milliseconds.
 # timeout_ms = 120000
 

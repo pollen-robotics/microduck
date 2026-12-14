@@ -4965,6 +4965,9 @@ fn fetch_line(fetch: &proto::FetchState) -> String {
     if !fetch.detail.is_empty() {
         line.push_str(&format!(" — {}", fetch.detail));
     }
+    if !fetch.gait.is_empty() {
+        line.push_str(&format!(" · on {}", fetch.gait));
+    }
     if let Some([x, y]) = fetch.command_m.filter(|_| fetch.phase == "grasping") {
         line.push_str(&format!(" at x {x:+.3} y {y:+.3} m"));
     }

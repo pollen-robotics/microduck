@@ -229,6 +229,10 @@
                    stroke-width: 1.5; stroke-dasharray: 4 3; }
   #floor .plan { fill: none; stroke: var(--out); stroke-opacity: .5; }
   #floor .path { fill: none; stroke: var(--out); stroke-opacity: .35; stroke-dasharray: 2 3; }
+  #floor .path.route { stroke-opacity: .7; stroke-dasharray: none; }
+  #floor circle.route { fill: var(--out); fill-opacity: .7; stroke: none; }
+  #floor .ahead { fill: color-mix(in srgb, var(--warn) 30%, transparent); stroke: var(--warn);
+                  stroke-width: 1.5; }
   #floor .goal { fill: color-mix(in srgb, var(--in) 14%, transparent); stroke: var(--in);
                  stroke-width: 2; }
   #floor .landed { fill: currentColor; fill-opacity: .5; }
@@ -400,6 +404,7 @@
       <table id="fetch-table" hidden>
         <tr><th>phase</th><td id="fe-phase">–</td></tr>
         <tr><th>try</th><td id="fe-try">–</td></tr>
+        <tr><th>walking on</th><td id="fe-gait">–</td></tr>
         <tr><th>grasp at</th><td id="fe-command">–</td></tr>
         <tr><th>last reason</th><td id="fe-reason">–</td></tr>
       </table>
@@ -1602,7 +1607,14 @@ function onState(state) {
   const fetching = state.fetch && state.fetch.running;
   if (state.footsteps) lastFootsteps = state.footsteps;
   else if (!fetching) lastFootsteps = null;
-  onFootsteps(state.footsteps || lastFootsteps, state.fetch);
+  // On the walking policy — the fetch's approach — there is no footsteps block: the floor is
+  // drawn from the soles the fetch publishes, with the last walk's landings left where they were.
+  let floor = state.footsteps || lastFootsteps;
+  if (!state.footsteps && fetching && state.fetch.soles) {
+    floor = { plan: [], trail: [], target: state.fetch.soles[0], ...(floor || {}),
+              soles: state.fetch.soles, standing: true };
+  }
+  onFootsteps(floor, state.fetch);
   drawObject(state.object);
 }
 
@@ -1621,6 +1633,12 @@ function onFetch(fetch) {
   const walks = `${fetch.walks} walk${fetch.walks === 1 ? "" : "s"}`
     + (fetch.corrections ? `, ${fetch.corrections} corrected` : "");
   $("fe-try").textContent = `${fetch.tries} of ${fetch.max_tries} · ${walks}`;
+  // Which network has the legs, the twist the approach is sending, and how much of this try
+  // was walked on the walking policy.
+  const sent = fetch.twist
+    ? ` · ${fetch.twist[0].toFixed(2)} m/s, ${fetch.twist[1].toFixed(2)} m/s, ${fetch.twist[2].toFixed(2)} rad/s` : "";
+  const drove = fetch.drive_s ? ` · velstand ${fetch.drive_s.toFixed(1)} s, ${fetch.drive_m.toFixed(2)} m this try` : "";
+  $("fe-gait").textContent = `${fetch.gait || "standing"}${sent}${fetch.twist ? "" : drove}`;
   const at = fetch.command_m;
   const beak = fetch.mouth_deg === undefined ? "" : ` · beak ${fetch.mouth_deg.toFixed(1)}°`;
   $("fe-command").textContent = at
@@ -1654,7 +1672,8 @@ function setStateHz(hz) {
 
 function onFootsteps(fs, fetch) {
   $("s-footsteps").hidden = !fs;
-  setStateHz(fs && !fs.done ? 10 : 2);
+  const driving = !!(fetch && fetch.running && fetch.gait === "velstand");
+  setStateHz(fs && ((!fs.done && !fs.standing) || driving) ? 10 : 2);
   if (!fs) { floorBounds = null; floorLanded = 0; return; }
   const trail = fs.trail || [], plan = fs.plan || [];
   // A trail that got shorter is another walk: the robot clears it at each start.
@@ -1670,6 +1689,11 @@ function onFootsteps(fs, fetch) {
   const fetched = fetch && fetch.running ? fetch.object_odom : null;
   if (reach) points.push(...reach);
   if (fetched) points.push(fetched);
+  // The approach on the walking policy: the footsteps it is steered by, and the point on them
+  // its twist aims at.
+  const route = driving ? (fetch.path || []) : [];
+  const ahead = driving ? fetch.lookahead : null;
+  points.push(...route);
   const b = floorBounds || { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
   for (const [x, y] of points) {
     b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x);
@@ -1727,7 +1751,13 @@ function onFootsteps(fs, fetch) {
 
   // Where it is going: the goal, the planner's rollout towards it, and the swing in progress.
   if (fs.goal) svg += sole(fs.goal.pose, "goal");
-  if (!fs.done) {
+  if (route.length) {
+    const from = [(fs.soles[0][0] + fs.soles[1][0]) / 2, (fs.soles[0][1] + fs.soles[1][1]) / 2];
+    svg += `<polyline class="path route" points="${[from, ...route].map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+    route.forEach((p) => { svg += `<circle class="route" cx="${n(X(p))}" cy="${n(Y(p))}" r="1.5"/>`; });
+  }
+  if (ahead) svg += `<circle class="ahead" cx="${n(X(ahead))}" cy="${n(Y(ahead))}" r="5"/>`;
+  if (!fs.done && !fs.standing) {
     const swing = fs.soles[1 - side(fs.support)];
     const path = [swing, fs.target, ...plan.map((p) => p.pose)];
     svg += `<polyline class="path" points="${path.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
@@ -1759,14 +1789,16 @@ function onFootsteps(fs, fetch) {
   // The feet last, on top of everything they stand on.
   fs.soles.forEach((pose, i) => {
     const foot = i === 0 ? "left" : "right";
-    svg += sole(pose, foot === fs.support && !fs.done ? "sole support" : "sole", letter(foot));
+    svg += sole(pose, foot === fs.support && !fs.done && !fs.standing ? "sole support" : "sole", letter(foot));
   });
   $("floor").innerHTML = svg;
 
   const mm = (m) => `${Math.round(m * 1000)} mm`;
   const done = fs.done;
   let walk;
-  if (done) {
+  if (fs.standing && (driving || !done)) {
+    walk = driving ? `walking policy · ${route.length} planned steps ahead` : "standing";
+  } else if (done) {
     const off = done.miss_mm === undefined ? ""
       : ` — ${Math.round(done.miss_mm)} mm, ${done.miss_deg.toFixed(1)}° off${done.settling ? " (settling)" : ""}`;
     const why = done.reason ? ` — ${done.reason}` : "";
@@ -1776,7 +1808,7 @@ function onFootsteps(fs, fetch) {
     walk = `${fs.mode} · on the ${fs.support} foot · ${left}`;
   }
   $("f-walk").textContent = walk;
-  $("f-walk").className = done ? (done.outcome === "reached" || done.outcome === "done" ? "in" : "warn") : "";
+  $("f-walk").className = done && !(fs.standing && driving) ? (done.outcome === "reached" || done.outcome === "done" ? "in" : "warn") : "";
   $("f-landings").textContent = steps
     ? `${steps} · mean miss ${mm(missSum / steps)} · worst ${mm(worst)}` : "none yet";
 }

@@ -491,6 +491,44 @@ impl Controller {
         Ok(())
     }
 
+    /// The footsteps FootstepNet plans from where the feet are to `goal` — the stance centre's
+    /// pose in the odometry's world — without walking any of them: each landing's sole-centre
+    /// pose and its foot (0 left, 1 right). `None` without a planner, or when it fails. For
+    /// whoever steers the walking policy along the plan (the fetch's approach).
+    pub fn plan_footsteps(
+        &mut self,
+        support: usize,
+        soles: [Pose2; 2],
+        goal: Pose2,
+        max_steps: usize,
+    ) -> Option<Vec<(Pose2, usize)>> {
+        let planner = self.policy.planner_mut()?;
+        // The stance centre on the goal is the left sole half a spacing to its left, as a
+        // footstep goal with no foot named puts it.
+        let half = planner.options().feet_spacing / 2.0;
+        let left = duck_footstep_control::compose(goal, [0.0, half, 0.0]);
+        let support = Foot::from_index(support);
+        match planner.plan(
+            soles[support.index()],
+            support,
+            left,
+            Foot::Left,
+            None,
+            max_steps,
+        ) {
+            Ok(plan) => Some(
+                plan.steps
+                    .into_iter()
+                    .map(|(pose, foot)| (pose, foot.index()))
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::debug!(error = %e, "footstep plan for the approach failed");
+                None
+            }
+        }
+    }
+
     /// End the walk now (`robot.footstepStop`) — see [`Footsteps::stop`].
     pub fn stop_footsteps(&mut self) {
         self.footsteps.stop();
@@ -1009,6 +1047,7 @@ impl Controller {
             None => self.route(command, body_active),
         };
 
+        let net_before = self.last_net;
         self.last_net = Some(net);
 
         // The layout is the network's, asked of the network about to run, so a legacy gait and a
@@ -1094,6 +1133,47 @@ impl Controller {
                     *target = alpha * *target + (1.0 - alpha) * previous[joint];
                 }
             }
+        }
+        // A change of network, measured: how fast the legs were moving when the robot was handed
+        // over, and how far the new network's first targets are from the old one's last and from
+        // where the legs are. A hand-over made standing still shows a few degrees a second. The
+        // target jump is the new network's own first move, not the switch's: a footstep walk
+        // starts some 40° away on an ankle from any standing robot.
+        if let (Some(before), Some(previous)) = (net_before, self.previous)
+            && before != net
+        {
+            let (joint, jump) = targets
+                .iter()
+                .zip(previous)
+                .enumerate()
+                .filter(|(joint, _)| !HEAD_JOINTS.contains(joint) && *joint != MOUTH_INDEX)
+                .map(|(joint, (now, was))| (joint, (now - was).abs()))
+                .fold((0, 0.0f64), |a, b| if b.1 > a.1 { b } else { a });
+            // The same, against where the legs are: a target is where a joint is sent, and the
+            // old network's last one may not be where it stands.
+            let off = targets
+                .iter()
+                .zip(sensors.positions)
+                .enumerate()
+                .filter(|(joint, _)| !HEAD_JOINTS.contains(joint) && *joint != MOUTH_INDEX)
+                .map(|(_, (now, at))| (now - at).abs())
+                .fold(0.0f64, f64::max);
+            let speed = sensors
+                .velocities
+                .iter()
+                .enumerate()
+                .filter(|(joint, _)| !HEAD_JOINTS.contains(joint) && *joint != MOUTH_INDEX)
+                .map(|(_, v)| v.abs())
+                .fold(0.0f64, f64::max);
+            tracing::info!(
+                from = ?before,
+                to = ?net,
+                leg_jump_deg = (jump.to_degrees() * 100.0).round() / 100.0,
+                joint,
+                from_measured_deg = (off.to_degrees() * 100.0).round() / 100.0,
+                leg_speed_dps = speed.to_degrees().round(),
+                "policy network switched"
+            );
         }
         self.previous = Some(targets);
 

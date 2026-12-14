@@ -1209,6 +1209,46 @@ pub const REGISTRY: &[Entry] = &[
         "After a grasp that missed, the step back before the next try, metres (0 for none)",
     ),
     entry(
+        "fetch.handover_m",
+        Kind::Float,
+        "Distance from the standing place where the walking policy hands over to footsteps, metres (0: footsteps all the way)",
+    ),
+    entry(
+        "fetch.lookahead_steps",
+        Kind::Integer,
+        "Planned footsteps the approach's twist looks ahead",
+    ),
+    entry(
+        "fetch.step_period_s",
+        Kind::Float,
+        "Duration of one planned step, seconds, that turns the plan into a speed",
+    ),
+    entry(
+        "fetch.drive_vx_max",
+        Kind::Float,
+        "Fastest the approach walks forward or back, m/s (trained to 0.4)",
+    ),
+    entry(
+        "fetch.drive_vy_max",
+        Kind::Float,
+        "Fastest the approach walks sideways, m/s (trained to 0.3)",
+    ),
+    entry(
+        "fetch.drive_wz_max",
+        Kind::Float,
+        "Fastest the approach turns, rad/s (trained to 1.0)",
+    ),
+    entry(
+        "fetch.drive_accel",
+        Kind::Float,
+        "How fast the approach's twist may change, m/s² (four times that in rad/s² for the turn)",
+    ),
+    entry(
+        "fetch.turn_first_deg",
+        Kind::Float,
+        "Object this far off the heading, degrees: turn on the spot to face it before walking",
+    ),
+    entry(
         "fetch.timeout_ms",
         Kind::Integer,
         "The longest a whole fetch may take, milliseconds",

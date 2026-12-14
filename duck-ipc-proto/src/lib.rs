@@ -800,7 +800,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// given — while it runs and for a few seconds after. An older `robotd` answers
 /// METHOD_NOT_FOUND; an older client never sees the block. [`ObjectState::in_range`] now follows
 /// the range the fetch's grasp skill declares, when it declares one.
-pub const API_VERSION: u32 = 80;
+///
+/// # v81 — the fetch approaches on the walking policy
+///
+/// [`FetchState`] gains `gait`, `twist`, `path`, `lookahead`, `soles`, `drive_s` and `drive_m`:
+/// the long approach is now walked by the walking policy on a twist read off the footstep plan,
+/// and only the last placing is a footstep goal. No method changed; an older client ignores the
+/// new fields.
+pub const API_VERSION: u32 = 81;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -3647,6 +3654,27 @@ pub struct FetchState {
     /// The beak's opening measured after the grasp, degrees — what `held` is decided from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mouth_deg: Option<f64>,
+    /// Which walk has the robot now: `velstand` (the walking policy, steered by `twist`) or
+    /// `footsteps` (a footstep goal). Empty while it stands. (v81)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gait: String,
+    /// The twist the fetch is sending the walking policy, `[vx m/s, vy m/s, yaw rad/s]`, while
+    /// `gait` is `velstand`. (v81)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+    /// The footstep plan that twist was read off, as the stance centre after each planned
+    /// step, in the odometry's world; and the point on it the twist aims at. (v81)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookahead: Option<[f64; 2]>,
+    /// The two soles, left then right, `[x, y, yaw]` in the odometry's world — so the floor can
+    /// be drawn while no footstep walk is publishing them. (v81)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soles: Option<[[f64; 3]; 2]>,
+    /// How long and how far this try has walked on the walking policy, seconds and metres. (v81)
+    pub drive_s: f64,
+    pub drive_m: f64,
     /// Seconds since the fetch started.
     pub elapsed_s: f64,
 }
