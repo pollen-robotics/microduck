@@ -165,6 +165,18 @@
   /* `inset: 0` on the wrapper, which *is* the upright picture — and the viewBox is the upright
      frame's own pixels, so a box lands where the duck is with no arithmetic on this side. */
   #videobox > svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #steps path { fill: none; stroke: #fff; stroke-width: 1.5; vector-effect: non-scaling-stroke;
+                stroke-linejoin: round; }
+  #steps .sole { stroke: #fff; fill: rgba(255, 255, 255, .12); }
+  #steps .plan { stroke: #40c4ff; stroke-opacity: .8; }
+  #steps .target { stroke: #40c4ff; stroke-width: 2.5; fill: rgba(64, 196, 255, .2); }
+  #steps .goal, #steps .stand { stroke: #00e676; stroke-width: 2; fill: rgba(0, 230, 118, .12); }
+  #steps .stand { stroke-dasharray: 5 4; }
+  #steps .route { stroke: #40c4ff; stroke-dasharray: 2 4; }
+  #steps .dot { stroke: #40c4ff; fill: #40c4ff; }
+  #steps .ahead { stroke: #ffb300; stroke-width: 2.5; fill: rgba(255, 179, 0, .25); }
+  #steps .reach { stroke: #00e676; stroke-dasharray: 3 3; }
+  #steps .object { stroke: #ffb300; }
   #boxes rect { fill: none; stroke: #00e676; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #boxes text { fill: #00e676; font: 600 11px ui-monospace, monospace; }
   /* People in amber, so a duck and a person are told apart at a glance; what the follower is
@@ -299,6 +311,9 @@
       <!-- The boxes, on an SVG whose viewBox is the *upright frame's* own pixels — so the browser
            does the scaling, and neither a resize nor a change of mount rotation needs any code. -->
       <svg id="boxes" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <!-- The planned footsteps, on the floor of the picture: the same frame's pixels, projected
+           on this side from the camera pose `robot.state` carries. -->
+      <svg id="steps" preserveAspectRatio="none" aria-hidden="true"></svg>
       <div id="objectmark" aria-hidden="true"><span></span></div>
       <!-- The laser detector's dot, the same way: the upright frame's pixels, scaled by the browser.
            Only while laser tracking is on, since that is the only time anything looks. -->
@@ -315,6 +330,11 @@
       <span><b>loss</b> <span id="loss">–</span></span>
       <span><b>rtt</b> <span id="rtt">–</span></span>
       <span id="gaze" class="pill dim" hidden>gaze clamped</span>
+    </div>
+    <div class="row stats">
+      <label><input type="checkbox" id="steps-on" checked> footsteps on the video</label>
+      <label title="How long before a frame is sent the camera took it: the footsteps are drawn through the head as it was then. Raise it if they lag the picture when the head moves, lower it if they lead.">
+        camera to network <input type="number" id="steps-delay" min="0" max="500" step="10" value="60" style="width:4.5em"> ms</label>
     </div>
     <p class="hint">Drag on the picture to look at a point. The robot solves the IK and says when a
       point is out of reach.</p>
@@ -1615,6 +1635,7 @@ function onState(state) {
               soles: state.fetch.soles, standing: true };
   }
   onFootsteps(floor, state.fetch);
+  onFloorView(state, floor);
   drawObject(state.object);
 }
 
@@ -1673,7 +1694,9 @@ function setStateHz(hz) {
 function onFootsteps(fs, fetch) {
   $("s-footsteps").hidden = !fs;
   const driving = !!(fetch && fetch.running && fetch.gait === "velstand");
-  setStateHz(fs && ((!fs.done && !fs.standing) || driving) ? 10 : 2);
+  // The footsteps in the picture follow the head, which moves in every phase of a fetch.
+  const inPicture = stepsPrefs.on && !!(fetch && fetch.running);
+  setStateHz(fs && ((!fs.done && !fs.standing) || driving || inPicture) ? 10 : 2);
   if (!fs) { floorBounds = null; floorLanded = 0; return; }
   const trail = fs.trail || [], plan = fs.plan || [];
   // A trail that got shorter is another walk: the robot clears it at each start.
@@ -1811,6 +1834,183 @@ function onFootsteps(fs, fetch) {
   $("f-walk").className = done && !(fs.standing && driving) ? (done.outcome === "reached" || done.outcome === "done" ? "in" : "warn") : "";
   $("f-landings").textContent = steps
     ? `${steps} · mean miss ${mm(missSum / steps)} · worst ${mm(worst)}` : "none yet";
+}
+
+// ── footsteps, in the picture ──────────────────────────────────────────────────
+//
+// The same floor as the panel above, drawn into the video: the soles, the planned steps, where
+// the robot will stand, the fetch's path and the point its twist aims at. Only while a fetch or
+// a footstep walk is running, and only with the box under the video ticked.
+//
+// **Projected here, from `state.camera_view`** — the camera's pose in the odometry's world and
+// its lens model (`CameraView` in the protocol crate spells the arithmetic out). The points are
+// already in the state and stay put; only the camera moves, so its pose is all that has to be
+// sent, and this side can choose *which* pose: the one of the frame on screen.
+//
+// **Which is not the newest.** A frame is shown some 100–250 ms after the camera took it. Drawn
+// through the newest pose, the footsteps would slide over the floor every time the head moved
+// and settle back when it stopped. So poses are kept for a few seconds, each with the page time
+// it stands for — its `t_ns` on the robot's clock plus the smallest robot-to-page delay seen,
+// which takes the state stream's jitter out — and every frame is drawn through the pose,
+// interpolated between the two around it, of `receiveTime − delay`: when the frame reached this
+// page, less what the robot spent between taking it and sending it. The network's own delay is
+// in both streams and cancels. That last figure is not measured anywhere, so it is the number
+// box under the video (60 ms unless changed); what is left when it is right is the
+// interpolation between poses 100 ms apart.
+
+const STEPS_KEY = "duck.console.steps";
+const stepsPrefs = { on: true, delay: 60 };
+try { Object.assign(stepsPrefs, JSON.parse(localStorage.getItem(STEPS_KEY) || "{}")); } catch (_) { /* defaults */ }
+$("steps-on").checked = !!stepsPrefs.on;
+$("steps-delay").value = stepsPrefs.delay;
+function saveSteps() {
+  stepsPrefs.on = $("steps-on").checked;
+  const delay = Number($("steps-delay").value);
+  stepsPrefs.delay = Number.isFinite(delay) ? Math.min(500, Math.max(0, delay)) : 60;
+  try { localStorage.setItem(STEPS_KEY, JSON.stringify(stepsPrefs)); } catch (_) { /* private mode */ }
+  if (!stepsPrefs.on) clearFloorView();
+}
+$("steps-on").addEventListener("change", saveSteps);
+$("steps-delay").addEventListener("change", saveSteps);
+
+let viewSamples = [], viewOffset = Infinity, floorShapes = null, lastFrameAt = 0;
+
+function clearFloorView() {
+  viewSamples = []; viewOffset = Infinity; floorShapes = null;
+  $("steps").replaceChildren();
+}
+
+// A world point through a `CameraView`: a pixel of the frame, or null when it has none — behind
+// the camera, past where the lens model holds, or far outside the picture.
+function floorPixel(view, p) {
+  const d = [p[0] - view.eye[0], p[1] - view.eye[1], p[2] - view.eye[2]], r = view.rot;
+  const z = r[6] * d[0] + r[7] * d[1] + r[8] * d[2];
+  if (z <= 0.01) return null;
+  const x = (r[0] * d[0] + r[1] * d[1] + r[2] * d[2]) / z;
+  const y = (r[3] * d[0] + r[4] * d[1] + r[5] * d[2]) / z;
+  const r2 = x * x + y * y;
+  if (view.max_radius && Math.sqrt(r2) >= view.max_radius) return null;
+  const k = view.distortion || [];
+  let xd = x, yd = y;
+  if (k.length >= 4) {
+    const radial = 1 + r2 * (k[0] + r2 * (k[1] + r2 * (k[4] || 0)));
+    xd = x * radial + 2 * k[2] * x * y + k[3] * (r2 + 2 * x * x);
+    yd = y * radial + k[2] * (r2 + 2 * y * y) + 2 * k[3] * x * y;
+  }
+  const u = view.fx * xd + view.cx, v = view.fy * yd + view.cy;
+  // Half a picture of margin: an outline may start outside and come in, and the SVG clips it.
+  if (u < -0.5 * view.width || u > 1.5 * view.width || v < -0.5 * view.height || v > 1.5 * view.height) return null;
+  return [u, v];
+}
+
+// The camera at page time `at`: between the two poses around it, or the nearest one.
+function viewAt(at) {
+  const n = viewSamples.length;
+  if (!n) return null;
+  if (at >= viewSamples[n - 1].at) return viewSamples[n - 1].view;
+  if (at <= viewSamples[0].at) return viewSamples[0].view;
+  let i = n - 1;
+  while (viewSamples[i - 1].at > at) i -= 1;
+  const a = viewSamples[i - 1], b = viewSamples[i], k = (at - a.at) / (b.at - a.at);
+  const mix = (x, y) => x.map((v, j) => v + k * (y[j] - v));
+  // Rotations 100 ms apart are close: mixed entry by entry, then made a rotation again.
+  const m = mix(a.view.rot, b.view.rot);
+  const unit = (v) => { const l = Math.hypot(...v); return v.map((c) => c / l); };
+  const x = unit(m.slice(0, 3));
+  const dot = x[0] * m[3] + x[1] * m[4] + x[2] * m[5];
+  const y = unit([m[3] - dot * x[0], m[4] - dot * x[1], m[5] - dot * x[2]]);
+  const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+  return { ...b.view, eye: mix(a.view.eye, b.view.eye), rot: [...x, ...y, ...z] };
+}
+
+// What is on the floor, as outlines in the odometry's world: `[class, closed, [[x, y], …]]`.
+function floorOutlines(floor, fetch, walk) {
+  const out = [];
+  const [length, width] = (floor && floor.sole) || [0.054, 0.041];
+  // Every edge in pieces: a straight edge of the floor is a curve in this lens.
+  const ring = (corners) => corners.flatMap((p, i) => {
+    const q = corners[(i + 1) % corners.length];
+    return [0, 1, 2, 3].map((s) => [p[0] + (q[0] - p[0]) * s / 4, p[1] + (q[1] - p[1]) * s / 4]);
+  });
+  const sole = (cls, [x, y, yaw]) => {
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const at = (a, l) => [x + a * c - l * s, y + a * s + l * c];
+    out.push([cls, true, ring([at(length / 2, width / 2), at(length / 2, -width / 2),
+                               at(-length / 2, -width / 2), at(-length / 2, width / 2)])]);
+  };
+  const disc = (cls, [x, y], r) => {
+    out.push([cls, true, Array.from({ length: 16 }, (_, i) =>
+      [x + r * Math.cos(i * Math.PI / 8), y + r * Math.sin(i * Math.PI / 8)])]);
+  };
+  const soles = (floor && floor.soles) || (fetch && fetch.soles);
+  if (walk) {
+    (walk.plan || []).forEach((p) => sole("plan", p.pose));
+    if (walk.goal) sole("goal", walk.goal.pose);
+    sole("target", walk.target);
+  }
+  if (fetch) {
+    if (fetch.box_odom) out.push(["reach", true, ring(fetch.box_odom)]);
+    // Where it will stand: the two soles of the stance goal, half a stance to each side.
+    if (fetch.goal && !walk) {
+      const [x, y, yaw] = fetch.goal, half = 0.0475;
+      sole("stand", [x - half * Math.sin(yaw), y + half * Math.cos(yaw), yaw]);
+      sole("stand", [x + half * Math.sin(yaw), y - half * Math.cos(yaw), yaw]);
+    }
+    if (fetch.gait === "velstand" && fetch.path && fetch.path.length && soles) {
+      const from = [(soles[0][0] + soles[1][0]) / 2, (soles[0][1] + soles[1][1]) / 2];
+      out.push(["route", false, [from, ...fetch.path]]);
+      fetch.path.forEach((p) => disc("dot", p, 0.005));
+      if (fetch.lookahead) disc("ahead", fetch.lookahead, 0.02);
+    }
+    if (fetch.object_odom) disc("object", fetch.object_odom, 0.012);
+  }
+  if (soles) soles.forEach((p) => sole("sole", p));
+  return out;
+}
+
+function onFloorView(state, floor) {
+  const fetch = state.fetch && state.fetch.running ? state.fetch : null;
+  const walk = state.footsteps && !state.footsteps.done ? state.footsteps : null;
+  const view = state.camera_view;
+  if (!stepsPrefs.on || !view || !(fetch || walk)) { clearFloorView(); return; }
+  const now = performance.now(), t = state.t_ns / 1e6;
+  // The smallest delay seen is the stream's own; it may creep up, never jump.
+  viewOffset = Math.min(viewOffset + 0.01, now - t);
+  viewSamples.push({ at: t + viewOffset, view });
+  while (viewSamples.length > 40) viewSamples.shift();
+  floorShapes = floorOutlines(floor, fetch, walk);
+  // No frame callbacks (an old browser), or a video that is not playing: drawn as states come.
+  if (now - lastFrameAt > 500) drawFloorView(now - 150 - stepsPrefs.delay);
+}
+
+function drawFloorView(at) {
+  const view = floorShapes && viewAt(at);
+  if (!view) { $("steps").replaceChildren(); return; }
+  const svg = $("steps");
+  svg.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
+  let html = "";
+  for (const [cls, closed, points] of floorShapes) {
+    const px = points.map((p) => floorPixel(view, [p[0], p[1], view.floor_z]));
+    const whole = closed && px.every(Boolean);
+    // A point with no pixel breaks the line there, and the rest is drawn.
+    let d = "", pen = false;
+    for (const p of (closed && !whole ? [...px, px[0]] : px)) {
+      if (!p) { pen = false; continue; }
+      d += `${pen ? "L" : "M"}${p[0].toFixed(1)} ${p[1].toFixed(1)}`;
+      pen = true;
+    }
+    if (d.includes("L")) html += `<path class="${cls}" d="${d}${whole ? "Z" : ""}"/>`;
+  }
+  svg.innerHTML = html;
+}
+
+// Once a frame: through the pose the camera had when it took the one being shown.
+function onVideoFrame(now, meta) {
+  video.requestVideoFrameCallback(onVideoFrame);
+  lastFrameAt = now;
+  if (!floorShapes) return;
+  const arrived = meta && meta.receiveTime ? meta.receiveTime : now - 80;
+  drawFloorView(arrived - stepsPrefs.delay);
 }
 
 // ── the object on the floor ────────────────────────────────────────────────────
@@ -2023,6 +2223,8 @@ wirePad($("pad-turn"), $("knob-turn"), (at) => {
 // the pointer with nothing said reads as a broken page.
 
 const video = $("video");
+// The footsteps in the picture are redrawn with each frame shown (above).
+if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onVideoFrame);
 let looking = false;
 let lookAt = null;
 

@@ -807,7 +807,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// the long approach is now walked by the walking policy on a twist read off the footstep plan,
 /// and only the last placing is a footstep goal. No method changed; an older client ignores the
 /// new fields.
-pub const API_VERSION: u32 = 81;
+///
+/// # v82 — the camera, for drawing the floor into its picture
+///
+/// [`RobotState::camera_view`] ([`CameraView`]): where the head camera is and how it projects,
+/// while a footstep walk or a fetch has something on the floor worth drawing — so a client can
+/// put the planned footsteps into the video. Additive; an older client ignores it.
+pub const API_VERSION: u32 = 82;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -6309,6 +6315,11 @@ pub struct RobotState {
     /// after it ends. Absent otherwise — see [`FetchState`]. (v80)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch: Option<FetchState>,
+    /// The head camera's pose and model, while [`RobotState::footsteps`] or
+    /// [`RobotState::fetch`] is there: what a client needs to draw their floor points into the
+    /// video. Absent otherwise — see [`CameraView`]. (v82)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_view: Option<CameraView>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
@@ -6461,6 +6472,46 @@ pub struct ChoraleState {
     pub beats: Option<f64>,
     /// How many ducks are singing, this one included.
     pub voices: u32,
+}
+
+/// The head camera as a projection of the odometry's world, at [`RobotState::t_ns`]: enough to
+/// put a point of the floor — a footstep, the object — into the picture the camera sends.
+///
+/// **The client projects, not the robot.** The points are already in the state
+/// ([`FootstepsState`], [`FetchState`]) and do not move; only the camera does. Sending its pose
+/// is two dozen numbers a message whatever the plan's length, and lets the client pick — and
+/// interpolate — the pose of the frame it is *showing*, which is a hundred milliseconds or more
+/// behind this one. Projected here, every outline would be a few hundred numbers, at the state
+/// stream's rate, for a frame the client has not received yet.
+///
+/// A world point `p` is seen at `c = rot · (p − eye)`, in the camera's own axes (x right, y
+/// down, z ahead); in front of it when `c.z > 0`, at the ray `[c.x / c.z, c.y / c.z]`, which
+/// the lens model turns into a pixel of the `width`×`height` upright frame: with `r² = x² + y²`
+/// and `distortion` = `k1 k2 p1 p2 k3` (OpenCV's order; empty for none),
+/// `x' = x·(1 + k1 r² + k2 r⁴ + k3 r⁶) + 2 p1 x y + p2 (r² + 2x²)`,
+/// `y' = y·(1 + k1 r² + k2 r⁴ + k3 r⁶) + p1 (r² + 2y²) + 2 p2 x y`, `u = fx·x' + cx`,
+/// `v = fy·y' + cy`. A ray whose radius is `max_radius` or more has no pixel: the polynomial
+/// folds back there.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraView {
+    pub width: u32,
+    pub height: u32,
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distortion: Vec<f64>,
+    /// The ray radius from which the lens model no longer gives a pixel. Absent: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_radius: Option<f64>,
+    /// The camera's centre in the odometry's world, metres.
+    pub eye: [f64; 3],
+    /// World to camera, row by row. The measured mount correction (`[object] camera_yaw_deg`,
+    /// `camera_pitch_deg`) is in it.
+    pub rot: [f64; 9],
+    /// The floor's height in that world: the z of every footstep.
+    pub floor_z: f64,
 }
 
 /// The contact-odometry estimate: trunk pose in the world frame the IMU chose
@@ -9765,6 +9816,7 @@ mod tests {
         RobotState {
             footsteps: None,
             fetch: None,
+            camera_view: None,
             t: 1.5,
             movement: MoveState {
                 requested: [0.0; 3],

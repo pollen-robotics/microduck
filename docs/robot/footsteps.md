@@ -161,6 +161,34 @@ any foot has left the floor.
 The same data is `footsteps` in `robot.state`, present only while a walk runs and for three
 seconds after.
 
+### In the picture
+
+The same footsteps are drawn on the floor of the **video**, while a walk or a fetch runs: the
+soles in white, the planned steps in blue with the next one filled, the goal in green; during a
+fetch also where it will stand (dashed green), the box a grasp is triggered in, the path the
+walking policy is steered along and the point its twist aims at (amber). Untick **footsteps on
+the video**, under the picture, to hide them. What is outside the picture or behind the camera
+is not drawn, and an outline that leaves the picture is cut there.
+
+**The page does the projecting.** `robot.state` carries `camera_view` while there is something
+to draw: where the camera is in the odometry frame, which way it faces, and its lens model —
+the same camera model as the object's place
+([`object-position.md`](../design/object-position.md)), with its measured mount correction. The
+footsteps themselves are already in the state and do not move; only the camera does. So the
+robot sends two dozen numbers whatever the plan's length (about 400 bytes a message, ten a
+second while it is drawn), and the page can use the pose that goes with the frame it is showing.
+
+**That pose is an old one.** A frame is on screen 100 to 250 ms after the camera took it, and
+footsteps drawn through the newest pose slide over the floor whenever the head moves. The page
+keeps the last few seconds of poses with the robot's own timestamps, and draws every frame
+through the pose — interpolated between the two nearest, 100 ms apart — of when that frame
+reached the page, less **camera to network**: the time the robot takes from exposing a frame to
+sending it. The network's delay is in both streams and cancels. *Camera to network* is not
+measured anywhere; it is the number beside the tick box, 60 ms unless changed, kept by the
+browser. If the footsteps trail the floor when the head turns, raise it; if they lead, lower it.
+What stays when it is right is the interpolation: a few pixels during a fast head move, nothing
+when the head is still.
+
 ## In the simulator
 
 ```
