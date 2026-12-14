@@ -276,6 +276,10 @@ command_max = [0.15, 0.05, 0.0]"
         DUCK_SIM_OBJECT="${DUCK_SIM_OBJECT:-$STATE/object}"
         export DUCK_SIM_OBJECT
         : > "$DUCK_SIM_OBJECT"
+        # Where the tries are recorded (`robotctl robot fetch --stats --record ...`): a robot's
+        # /var/lib/robot is not here.
+        DUCK_FETCH_RECORD="${DUCK_FETCH_RECORD:-$STATE/fetch.jsonl}"
+        export DUCK_FETCH_RECORD
     fi
 
     # Every policy named explicitly: `RELEASE_DIR` is /opt/robot/daemon/current, which exists on a

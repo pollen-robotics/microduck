@@ -2,7 +2,7 @@
 
 use crate::follower::Follower;
 use crate::pattern::stance_frame;
-use crate::planner::{Planner, PlannerError, StepNet};
+use crate::planner::{Obstacle, Planner, PlannerError, StepNet};
 use crate::pose::{Foot, Pose2, compose, relative};
 
 /// Touchdowns before a goal is given up on. FootstepNet reaches ±1 m goals in ~22 steps (99–100 % in training);
@@ -92,6 +92,7 @@ impl GoalRun {
         planner: &mut Planner<N>,
         support: Foot,
         soles: [Pose2; 2],
+        obstacle: Option<Obstacle>,
     ) -> Result<Option<[f64; 3]>, PlannerError> {
         let (goal, goal_foot) = *self.world.get_or_insert_with(|| {
             let anchor = if self.in_world {
@@ -111,8 +112,14 @@ impl GoalRun {
                 }
             }
         });
-        let command =
-            follower.update(planner, support, soles, |_, _| (goal, goal_foot), None, 50)?;
+        let command = follower.update(
+            planner,
+            support,
+            soles,
+            |_, _| (goal, goal_foot),
+            obstacle,
+            50,
+        )?;
         if !follower.switched() {
             return Ok(Some(command));
         }
@@ -210,7 +217,7 @@ mod tests {
         let mut support = Foot::Right;
         for ticks in 0..500 {
             match run
-                .tick(&mut follower, &mut planner, support, soles)
+                .tick(&mut follower, &mut planner, support, soles, None)
                 .unwrap()
             {
                 Some(command) => {

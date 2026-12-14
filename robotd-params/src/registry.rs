@@ -1102,6 +1102,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Head mode track with nothing in sight: the floor point looked at, metres ahead",
     ),
+    entry(
+        "object.long_min",
+        Kind::Float,
+        "Length over width from which an object is a long one, with a direction",
+    ),
     // ── [fetch] ──────────────────────────────────────────────────────────────
     entry(
         "fetch.skill",
@@ -1247,6 +1252,21 @@ pub const REGISTRY: &[Entry] = &[
         "fetch.turn_first_deg",
         Kind::Float,
         "Object this far off the heading, degrees: turn on the spot to face it before walking",
+    ),
+    entry(
+        "fetch.across",
+        Kind::Bool,
+        "Stand so that a long object lies across the beak, from its nearer side",
+    ),
+    entry(
+        "fetch.across_max_deg",
+        Kind::Float,
+        "A long object lying farther than this from across the beak is corrected before the grasp",
+    ),
+    entry(
+        "fetch.clear_m",
+        Kind::Float,
+        "How far the soles stay from the object's footprint, metres",
     ),
     entry(
         "fetch.timeout_ms",

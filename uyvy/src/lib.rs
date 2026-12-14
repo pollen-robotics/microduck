@@ -14,6 +14,8 @@
 //! already running rather than a pass of its own. [`Turn`] says why that matters: the pipeline
 //! tried rotating in GStreamer once and it cost the board 22 fps.
 
+pub mod shape;
+
 /// The grey ultralytics pads a letterbox with, and therefore what calibration and training saw.
 pub const PAD: u8 = 114;
 

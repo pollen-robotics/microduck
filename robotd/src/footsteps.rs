@@ -22,8 +22,8 @@
 use std::collections::VecDeque;
 
 use duck_footstep_control::{
-    Follower, Foot, GoalOutcome, GoalRun, PatternRun, Planner, PlannerOptions, Pose2, StepEnvelope,
-    StepNet, out_of_reach, stance_frame, wrap,
+    Follower, Foot, GoalOutcome, GoalRun, Obstacle, PatternRun, Planner, PlannerOptions, Pose2,
+    StepEnvelope, StepNet, out_of_reach, stance_frame, wrap,
 };
 use duck_ipc_proto as proto;
 
@@ -90,6 +90,9 @@ pub struct Footsteps {
     trail: VecDeque<proto::Footfall>,
     /// How the last walk ended, and for how long that has been said.
     done: Option<(proto::FootstepsDone, f64)>,
+    /// What a goal walk's plans keep the feet out of, in the odometry's world — FootstepNet's
+    /// one obstacle. Set every tick by whoever knows of one (the fetch: the object).
+    obstacle: Option<Obstacle>,
 }
 
 /// The part of [`proto::FootstepsState`] that only changes at a touchdown.
@@ -124,6 +127,15 @@ impl Footsteps {
         if let Some((_, _, trunk_yaw)) = odometry {
             self.trunk_yaw = trunk_yaw;
         }
+    }
+
+    /// The disc the next plans go round, or none.
+    pub fn set_obstacle(&mut self, obstacle: Option<Obstacle>) {
+        self.obstacle = obstacle;
+    }
+
+    pub fn obstacle(&self) -> Option<Obstacle> {
+        self.obstacle
     }
 
     pub fn has_odometry(&self) -> bool {
@@ -388,7 +400,7 @@ impl Footsteps {
             });
         }
         let command = if let Some(run) = self.goal.as_mut() {
-            match run.tick(&mut self.follower, planner, support, soles) {
+            match run.tick(&mut self.follower, planner, support, soles, self.obstacle) {
                 Ok(command) => command,
                 Err(e) => {
                     tracing::warn!(error = %e, "footstep planner failed");

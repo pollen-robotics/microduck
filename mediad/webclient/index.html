@@ -177,6 +177,9 @@
   #steps .ahead { stroke: #ffb300; stroke-width: 2.5; fill: rgba(255, 179, 0, .25); }
   #steps .reach { stroke: #00e676; stroke-dasharray: 3 3; }
   #steps .object { stroke: #ffb300; }
+  #steps .thing { stroke: #ffb300; stroke-width: 2.5; fill: rgba(255, 179, 0, .25); }
+  #steps .keep { stroke: #ff5252; stroke-dasharray: 3 4; }
+  #steps .via { stroke: #ffb300; stroke-dasharray: 2 4; }
   #boxes rect { fill: none; stroke: #00e676; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #boxes text { fill: #00e676; font: 600 11px ui-monospace, monospace; }
   /* People in amber, so a duck and a person are told apart at a glance; what the follower is
@@ -257,6 +260,9 @@
                   stroke-width: 1.5; }
   #floor .reach.has { fill: color-mix(in srgb, var(--in) 25%, transparent); stroke: var(--in); }
   #floor .stand { fill: none; stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 3 3; }
+  #floor .thing { fill: color-mix(in srgb, var(--warn) 35%, transparent); stroke: var(--warn); stroke-width: 1.5; }
+  #floor .keep { fill: none; stroke: var(--bad, #e53935); stroke-width: 1; stroke-dasharray: 2 3; }
+  #floor .via { fill: none; stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 1 3; }
   .key { display: flex; gap: .25rem .75rem; flex-wrap: wrap; font-size: 12px; margin-top: .4rem; }
   .key i { display: inline-block; width: .8em; height: .8em; margin-right: .3em;
            vertical-align: -1px; border: 1.5px solid currentColor; border-radius: 2px; }
@@ -425,6 +431,7 @@
         <tr><th>phase</th><td id="fe-phase">–</td></tr>
         <tr><th>try</th><td id="fe-try">–</td></tr>
         <tr><th>walking on</th><td id="fe-gait">–</td></tr>
+        <tr><th>object</th><td id="fe-object">–</td></tr>
         <tr><th>grasp at</th><td id="fe-command">–</td></tr>
         <tr><th>last reason</th><td id="fe-reason">–</td></tr>
       </table>
@@ -1660,10 +1667,17 @@ function onFetch(fetch) {
     ? ` · ${fetch.twist[0].toFixed(2)} m/s, ${fetch.twist[1].toFixed(2)} m/s, ${fetch.twist[2].toFixed(2)} rad/s` : "";
   const drove = fetch.drive_s ? ` · velstand ${fetch.drive_s.toFixed(1)} s, ${fetch.drive_m.toFixed(2)} m this try` : "";
   $("fe-gait").textContent = `${fetch.gait || "standing"}${sent}${fetch.twist ? "" : drove}`;
+  // How long it is, and for a long one which way the robot will stand to it.
+  const shape = fetch.object_shape;
+  $("fe-object").textContent = !shape ? "shape not seen"
+    : `${fetch.long ? "long" : "compact"} · ${(shape[1] * 100).toFixed(1)} × ${(shape[2] * 100).toFixed(1)} cm`
+      + (fetch.long ? " · stood at across the beak" : "")
+      + (fetch.via ? " · going round it" : "");
   const at = fetch.command_m;
   const beak = fetch.mouth_deg === undefined ? "" : ` · beak ${fetch.mouth_deg.toFixed(1)}°`;
+  const turned = fetch.command_angle ? ` · ${(fetch.command_angle * 180 / Math.PI).toFixed(0)}°` : "";
   $("fe-command").textContent = at
-    ? `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)} (${fetch.skill})${beak}`
+    ? `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)}${turned} (${fetch.skill})${beak}`
     : `not yet · box x ${fetch.box_x_m.map((v) => v.toFixed(2)).join("–")} y ${fetch.box_y_m.map((v) => v.toFixed(2)).join("–")}`;
   $("fe-reason").textContent = fetch.reason || "–";
 }
@@ -1712,6 +1726,12 @@ function onFootsteps(fs, fetch) {
   const fetched = fetch && fetch.running ? fetch.object_odom : null;
   if (reach) points.push(...reach);
   if (fetched) points.push(fetched);
+  // The object's own outline, when its shape is known, and what the feet are kept out of.
+  const shape = fetched && fetch.object_shape ? thingCorners(fetched, fetch.object_shape) : null;
+  const keep = fetch && fetch.running ? fetch.keep_out : null;
+  const via = fetch && fetch.running ? fetch.via : null;
+  if (shape) points.push(...shape);
+  if (via) points.push(via);
   // The approach on the walking policy: the footsteps it is steered by, and the point on them
   // its twist aims at.
   const route = driving ? (fetch.path || []) : [];
@@ -1805,7 +1825,17 @@ function onFootsteps(fs, fetch) {
     svg += `<polygon class="reach${inside ? " has" : ""}${fetch.goal ? " stand" : ""}" points="${reach.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
     if (fetch.goal) svg += sole(fetch.goal, "stand");
   }
-  if (fetched && !fs.object) {
+  if (keep) {
+    svg += `<circle class="keep" cx="${n(X(keep))}" cy="${n(Y(keep))}" r="${n(keep[2] * k)}"/>`;
+  }
+  if (via) {
+    svg += `<path class="via" d="M${n(X(via))} ${n(Y(via))}L${n(X(fetch.goal || via))} ${n(Y(fetch.goal || via))}"/>`;
+    svg += sole(via, "stand");
+  }
+  if (shape) {
+    svg += `<polygon class="thing" points="${shape.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+  }
+  if (fetched && !fs.object && !shape) {
     const ox = X(fetched), oy = Y(fetched);
     svg += `<path class="object" d="M${n(ox)} ${n(oy - 5)}L${n(ox + 5)} ${n(oy)}L${n(ox)} ${n(oy + 5)}L${n(ox - 5)} ${n(oy)}Z"/>`;
   }
@@ -1834,6 +1864,13 @@ function onFootsteps(fs, fetch) {
   $("f-walk").className = done && !(fs.standing && driving) ? (done.outcome === "reached" || done.outcome === "done" ? "in" : "warn") : "";
   $("f-landings").textContent = steps
     ? `${steps} · mean miss ${mm(missSum / steps)} · worst ${mm(worst)}` : "none yet";
+}
+
+// The four corners of an object's footprint: `[direction, length, width]` round `at`, in the
+// odometry's world (`fetch.object_shape`).
+function thingCorners(at, [dir, length, width]) {
+  const c = Math.cos(dir), s = Math.sin(dir), l = length / 2, w = width / 2;
+  return [[l, w], [l, -w], [-l, -w], [-l, w]].map(([a, b]) => [at[0] + a * c - b * s, at[1] + a * s + b * c]);
 }
 
 // ── footsteps, in the picture ──────────────────────────────────────────────────
@@ -1962,7 +1999,17 @@ function floorOutlines(floor, fetch, walk) {
       fetch.path.forEach((p) => disc("dot", p, 0.005));
       if (fetch.lookahead) disc("ahead", fetch.lookahead, 0.02);
     }
-    if (fetch.object_odom) disc("object", fetch.object_odom, 0.012);
+    if (fetch.object_odom && fetch.object_shape) {
+      out.push(["thing", true, ring(thingCorners(fetch.object_odom, fetch.object_shape))]);
+    } else if (fetch.object_odom) {
+      disc("object", fetch.object_odom, 0.012);
+    }
+    if (fetch.keep_out) disc("keep", fetch.keep_out, fetch.keep_out[2]);
+    if (fetch.via) {
+      const [x, y, yaw] = fetch.via, half = 0.0475;
+      sole("via", [x - half * Math.sin(yaw), y + half * Math.cos(yaw), yaw]);
+      sole("via", [x + half * Math.sin(yaw), y - half * Math.cos(yaw), yaw]);
+    }
   }
   if (soles) soles.forEach((p) => sole("sole", p));
   return out;

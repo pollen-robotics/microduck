@@ -179,8 +179,91 @@ pub(crate) struct Measure {
     pub at: [f64; 2],
     pub cov: Sym,
     pub clipped: bool,
+    /// How the thing lies, when the look says.
+    pub lie: Option<Lie>,
+    /// How much this look counts for the shape, 0 to 1: close looks more than far ones.
+    pub weight: f64,
     /// The box as `mediad` sent it, for the camera fit.
     pub seen: proto::SeenObject,
+}
+
+/// How a thing lies on the floor, from one look: the direction of its long axis in the world
+/// (radians from x, any multiple of π the same), and its length along that and width across it,
+/// metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Lie {
+    pub dir: f64,
+    pub length: f64,
+    pub width: f64,
+}
+
+/// [`Lie`] over the sightings. A direction is the same turned by π, so it is averaged as the
+/// vector of twice its angle; `turn` is that vector's mean, short when the looks disagree or
+/// the thing is round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Lying {
+    turn: [f64; 2],
+    length: f64,
+    width: f64,
+    weight: f64,
+}
+
+/// What an older look still counts for when a new one arrives.
+const LIE_KEEP: f64 = 0.85;
+/// A width is never taken as less than this, metres, for the ratio: a pen seen edge-on.
+const LIE_WIDTH_MIN: f64 = 0.004;
+/// The mean of the doubled-angle vectors must be at least this long for a direction to be
+/// said: looks that point every way average to nothing.
+const LIE_AGREE: f64 = 0.5;
+
+impl Lying {
+    fn start(lie: Lie, weight: f64) -> Self {
+        Self {
+            turn: Self::turn_of(lie),
+            length: lie.length,
+            width: lie.width,
+            weight,
+        }
+    }
+
+    /// The doubled-angle vector of one look, shorter for a thing that is barely longer than
+    /// wide: its direction is mostly noise.
+    fn turn_of(lie: Lie) -> [f64; 2] {
+        let sure = (lie.length / lie.width.max(LIE_WIDTH_MIN) - 1.0).clamp(0.0, 1.0);
+        let (s, c) = (2.0 * lie.dir).sin_cos();
+        [sure * c, sure * s]
+    }
+
+    fn add(&mut self, lie: Lie, weight: f64) {
+        let kept = self.weight * LIE_KEEP;
+        let k = weight / (kept + weight).max(1e-9);
+        let turn = Self::turn_of(lie);
+        self.turn = [
+            self.turn[0] + k * (turn[0] - self.turn[0]),
+            self.turn[1] + k * (turn[1] - self.turn[1]),
+        ];
+        self.length += k * (lie.length - self.length);
+        self.width += k * (lie.width - self.width);
+        self.weight = kept + weight;
+    }
+
+    fn elongation(&self) -> f64 {
+        self.length / self.width.max(LIE_WIDTH_MIN)
+    }
+
+    /// The long axis's direction in the world, in [0, π), when the thing is long and the looks
+    /// agree on it.
+    fn dir(&self, long_min: f64) -> Option<f64> {
+        (self.elongation() >= long_min && self.turn[0].hypot(self.turn[1]) >= LIE_AGREE)
+            .then(|| (0.5 * self.turn[1].atan2(self.turn[0])).rem_euclid(std::f64::consts::PI))
+    }
+}
+
+/// A direction in the grasp frame as a grasp is told it: from the robot's lateral axis,
+/// counter-clockwise, in [-π/2, π/2). `dir` is in the world, `yaw` the robot's heading.
+pub fn grasp_angle(dir: f64, yaw: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    (dir - yaw).rem_euclid(PI) - FRAC_PI_2
 }
 
 /// The object being tracked.
@@ -197,6 +280,8 @@ struct Track {
     score: f32,
     /// Looks in a row with boxes and none in the gate.
     strangers: u32,
+    /// How it lies, over the looks that said.
+    lying: Option<Lying>,
     /// The last look's box and the pose it was projected with, for the camera fit.
     last: (proto::SeenObject, Pose),
 }
@@ -527,6 +612,15 @@ impl Object {
             state.score = Some(track.score);
             state.looks = track.looks;
             state.px = self.pixel_of(track.at, plane, pose, &params);
+            if let Some(lying) = track.lying.as_ref() {
+                let round = |v: f64, to: f64| (v * to).round() / to;
+                state.elongation = Some(round(lying.elongation(), 100.0));
+                state.extent_m = Some([round(lying.length, 1e4), round(lying.width, 1e4)]);
+                if let Some(dir) = lying.dir(params.long_min) {
+                    state.axis_odom = Some(round(dir, 1e4));
+                    state.angle = Some(round(grasp_angle(dir, pose.yaw), 1e4));
+                }
+            }
             if let Some(truth) = self.truth {
                 state.error_m = Some([target[0] - truth[0], target[1] - truth[1]]);
                 state.suggest_deg = self.suggest;
@@ -588,6 +682,7 @@ impl Object {
             clipped: m.clipped,
             score: m.seen.score,
             strangers: 0,
+            lying: m.lie.map(|lie| Lying::start(lie, m.weight)),
             last: (m.seen.clone(), *then),
         };
         let Some(track) = self.track.as_mut() else {
@@ -643,6 +738,13 @@ impl Object {
         track.clipped = m.clipped;
         track.score = m.seen.score;
         track.strangers = 0;
+        // A box cut by the picture's edge shows part of the thing: no shape from it.
+        if let Some(lie) = m.lie.filter(|_| !m.clipped) {
+            match track.lying.as_mut() {
+                Some(lying) => lying.add(lie, m.weight),
+                None => track.lying = Some(Lying::start(lie, m.weight)),
+            }
+        }
         track.last = (m.seen.clone(), *then);
     }
 
@@ -885,11 +987,101 @@ pub(crate) fn measure(
         (r2 - l2) * along[0] * along[1],
         r2 * along[1] * along[1] + l2 * along[0] * along[0],
     ];
+    let lie = lie(fk, object, pose, floor, params, at, correction);
+    // A look from 10 cm counts in full, one from half a metre for a tenth.
+    let weight = (1e-4 / (cov[0] + cov[2]).max(1e-9)).clamp(0.05, 1.0);
     Some(Measure {
         at,
         cov,
         clipped,
+        lie,
+        weight,
         seen: object.clone(),
+    })
+}
+
+/// How the thing in a box lies on the floor, from the ends of its two axes in the picture
+/// ([`proto::SeenObject::axis_rays`]); `at` is where [`place`] put it.
+///
+/// **Which plane each end is on.** The ends of a thing lying across the line of sight are its
+/// end caps, seen at half its height: there every end goes on the plane at half of `height_m`.
+/// Along the line of sight it is different — the far end of the patch is the far edge of the
+/// thing's *top*, the near end the near edge of its *base*, and a cube seen from half a metre
+/// makes a patch twice as long that way as its footprint. So the farther an end is along the
+/// line of sight, the higher its plane, by as much as the axis points along the line of sight:
+/// a pen across it is not touched, a cube or a pen pointing at the camera is measured as it
+/// lies.
+///
+/// The long axis's ends are the thing's ends, so they land where its ends are. The short axis
+/// was square to it in the picture, not on the floor: the width is what of it lies across the
+/// long axis.
+fn lie(
+    fk: &HeadFk,
+    object: &proto::SeenObject,
+    pose: &Pose,
+    floor: f64,
+    params: &ObjectParams,
+    at: [f64; 2],
+    [yaw_deg, pitch_deg]: [f64; 2],
+) -> Option<Lie> {
+    let rays = object.axis_rays?;
+    let onto = |ray: [f64; 2], plane: f64| {
+        project(
+            fk,
+            correct(ray, yaw_deg, pitch_deg)?,
+            pose,
+            plane,
+            params.max_range_m + 0.5,
+        )
+    };
+    let half = params.height_m / 2.0;
+    let mut ends = [[0.0; 2]; 4];
+    for (end, ray) in ends.iter_mut().zip(rays) {
+        *end = onto(ray, floor + half)?;
+    }
+    let origin = camera_origin(fk, pose);
+    let line = [at[0] - origin[0], at[1] - origin[1]];
+    let reach = line[0].hypot(line[1]);
+    if reach > 1e-6 {
+        let along = [line[0] / reach, line[1] / reach];
+        let far = ends.map(|p| (p[0] - at[0]) * along[0] + (p[1] - at[1]) * along[1]);
+        let span = far.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        // How much each axis points along the line of sight.
+        let pointing = |a: [f64; 2], b: [f64; 2]| {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let n = d[0].hypot(d[1]);
+            if n > 1e-9 {
+                ((d[0] * along[0] + d[1] * along[1]) / n).abs()
+            } else {
+                0.0
+            }
+        };
+        let share = [
+            pointing(ends[0], ends[1]),
+            pointing(ends[0], ends[1]),
+            pointing(ends[2], ends[3]),
+            pointing(ends[2], ends[3]),
+        ];
+        if span > 1e-4 {
+            for (k, (end, ray)) in ends.iter_mut().zip(rays).enumerate() {
+                let rise = share[k] * (far[k] / span).clamp(-1.0, 1.0);
+                *end = onto(ray, floor + half * (1.0 + rise))?;
+            }
+        }
+    }
+    let a = [ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]];
+    let b = [ends[3][0] - ends[2][0], ends[3][1] - ends[2][1]];
+    let (la, lb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+    if !(la.is_finite() && lb.is_finite()) || la.max(lb) < 1e-4 {
+        return None;
+    }
+    // Whichever is longer on the floor is the long axis, whatever the picture said.
+    let (long, short, length) = if la >= lb { (a, b, la) } else { (b, a, lb) };
+    let width = (long[0] * short[1] - long[1] * short[0]).abs() / length;
+    Some(Lie {
+        dir: long[1].atan2(long[0]).rem_euclid(std::f64::consts::PI),
+        length,
+        width,
     })
 }
 
@@ -1164,6 +1356,7 @@ mod tests {
             // No top edge: these tests are about the centre ray, the path an older `mediad`
             // gets; the simulation beside this covers the edges.
             edge_rays: None,
+            axis_rays: None,
             clipped: false,
         }
     }
@@ -1719,5 +1912,147 @@ mod tests {
         let [front, mid] = state.toes_m.expect("the model has feet");
         assert!((0.0..0.02).contains(&front), "{front}");
         assert!(mid.abs() < 1e-3, "{mid}");
+    }
+
+    /// A pen seen from where the fetch sees one, through the lens: its direction on the floor
+    /// within a few degrees whichever way it lies, its length within a couple of centimetres,
+    /// and a cube says it is compact and gives no direction.
+    #[test]
+    fn a_long_object_has_a_direction_and_a_compact_one_has_none() {
+        use super::synth::{Rng, Shape, Spoil, look};
+        let k = CameraIntrinsics::beta();
+        let spoil = Spoil {
+            jitter_px: 2.0,
+            loose: 0.1,
+            ..Default::default()
+        };
+        for (ahead, side) in [(0.25, 0.0), (0.4, 0.12), (0.15, -0.05)] {
+            for degrees in [0.0f64, 30.0, 60.0, 90.0, 135.0] {
+                let mut o = object();
+                o.intrinsics = k.clone();
+                let pose = looking_at(ahead);
+                let mut rng = Rng(7);
+                let t0 = Instant::now();
+                let mut last = None;
+                for n in 0..8u64 {
+                    let at = t0 + Duration::from_millis(125 * n);
+                    let seen = look(
+                        &k,
+                        Shape::Pen(degrees.to_radians()),
+                        [ahead, side],
+                        &pose,
+                        spoil,
+                        &mut rng,
+                    )
+                    .expect("in the picture");
+                    push(&o, vec![seen], at);
+                    last = o.tick(&pose, &JOINTS, 0.0, at);
+                }
+                let state = last.unwrap().state;
+                let dir = state
+                    .axis_odom
+                    .unwrap_or_else(|| panic!("{ahead} {side} {degrees}: {state:?}"));
+                let off = (dir.to_degrees() - degrees + 90.0).rem_euclid(180.0) - 90.0;
+                assert!(
+                    off.abs() < 6.0,
+                    "{ahead} {side} {degrees}: {} deg",
+                    dir.to_degrees()
+                );
+                let [length, width] = state.extent_m.unwrap();
+                assert!(
+                    (length - 0.14).abs() < 0.025,
+                    "{ahead} {side} {degrees}: {length}"
+                );
+                assert!(width < 0.03, "{ahead} {side} {degrees}: {width}");
+                let angle = state.angle.unwrap();
+                assert!(
+                    (angle - grasp_angle(degrees.to_radians(), 0.0)).abs() < 0.11
+                        || (angle - grasp_angle(degrees.to_radians(), 0.0)).abs()
+                            > std::f64::consts::PI - 0.11
+                );
+            }
+        }
+        let mut o = object();
+        o.intrinsics = k.clone();
+        let pose = looking_at(0.25);
+        let mut rng = Rng(7);
+        let t0 = Instant::now();
+        let mut last = None;
+        for n in 0..8u64 {
+            let at = t0 + Duration::from_millis(125 * n);
+            let seen = look(&k, Shape::Cube, [0.25, 0.03], &pose, spoil, &mut rng).unwrap();
+            push(&o, vec![seen], at);
+            last = o.tick(&pose, &JOINTS, 0.0, at);
+        }
+        let state = last.unwrap().state;
+        assert_eq!(state.angle, None, "{state:?}");
+        assert!(state.elongation.unwrap() < 1.6, "{state:?}");
+        let [length, _] = state.extent_m.unwrap();
+        assert!((0.015..0.05).contains(&length), "{length}");
+    }
+
+    /// The grasp command's third slot, as the v3 grasp is trained on it: the long axis's angle
+    /// in the robot's heading frame, counter-clockwise from the robot's +y (left) axis seen from
+    /// above, wrapped to [-π/2, π/2). A pen across the beak (along +y) is 0; one pointing
+    /// straight ahead (along +x) is at the wrap, -π/2; one at +45° from +x (ahead-left) is
+    /// -π/4, and one at -45° (ahead-right) +π/4. Through the camera: the pen's axis ends drawn
+    /// into the picture by the lens model, as `mediad` would send them, and projected back on
+    /// the floor by the estimator, as the fetch gets them.
+    #[test]
+    fn the_angle_convention_is_the_v3_grasps_through_the_camera() {
+        use super::synth::{Rng, Shape, Spoil, look};
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+        let k = CameraIntrinsics::beta();
+        let spoil = Spoil {
+            jitter_px: 1.0,
+            ..Default::default()
+        };
+        // (direction of the pen from the robot's +x, counter-clockwise; the angle expected)
+        for (pen_deg, expected) in [
+            (90.0f64, 0.0),
+            (0.0, -FRAC_PI_2),
+            (45.0, -FRAC_PI_4),
+            (-45.0, FRAC_PI_4),
+        ] {
+            let mut o = object();
+            o.intrinsics = k.clone();
+            let pose = looking_at(0.25);
+            let mut rng = Rng(11);
+            let t0 = Instant::now();
+            let mut last = None;
+            for n in 0..8u64 {
+                let at = t0 + Duration::from_millis(125 * n);
+                let seen = look(
+                    &k,
+                    Shape::Pen(pen_deg.to_radians()),
+                    [0.25, 0.0],
+                    &pose,
+                    spoil,
+                    &mut rng,
+                )
+                .expect("in the picture");
+                push(&o, vec![seen], at);
+                last = o.tick(&pose, &JOINTS, 0.0, at);
+            }
+            let angle = last.unwrap().state.angle.expect("a long object");
+            assert!(
+                (-FRAC_PI_2..FRAC_PI_2).contains(&angle),
+                "{pen_deg}: {angle}"
+            );
+            // Along +x is the wrap point: just above -π/2 or just below +π/2 are the same line.
+            let off = (angle - expected + FRAC_PI_2).rem_euclid(std::f64::consts::PI) - FRAC_PI_2;
+            assert!(
+                off.abs() < 6f64.to_radians(),
+                "pen at {pen_deg}° from +x: angle {:.1}°, expected {:.1}°",
+                angle.to_degrees(),
+                expected.to_degrees()
+            );
+        }
+        // The function itself, exactly, and in a turned robot's frame.
+        assert_eq!(grasp_angle(FRAC_PI_2, 0.0), 0.0);
+        assert_eq!(grasp_angle(0.0, 0.0), -FRAC_PI_2);
+        assert!((grasp_angle(FRAC_PI_4, 0.0) + FRAC_PI_4).abs() < 1e-12);
+        assert!((grasp_angle(-FRAC_PI_4, 0.0) - FRAC_PI_4).abs() < 1e-12);
+        assert!((grasp_angle(FRAC_PI_2 + 0.5, 0.5)).abs() < 1e-12);
     }
 }

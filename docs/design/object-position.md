@@ -126,6 +126,60 @@ which the lens model has no pixel, and the floor's height. The console projects 
 footsteps into the video with it ([`../robot/footsteps.md`](../robot/footsteps.md), *In the
 picture*). Since API 82.
 
+### How it lies
+
+A pen and a bottle cap make boxes of the same kind; what to do with them is not the same (the
+fetch stands across a long one, [`../robot/fetch.md`](../robot/fetch.md), *Where it stands*). So
+the estimate also says how the object lies on the floor:
+
+- **In the picture** (`mediad`, `uyvy::shape::ShapeFinder`) — classical, no model: the box
+  and a band round it (35 % of its longer side) are sampled on a grid of at most 48 × 48; the
+  floor is the band, its colour learnt with a mean and a spread (twice, the second time without
+  what was far from the first — a neighbour object, a table leg); a sample inside the box that
+  differs from it by more than 3.2 spreads (luma counting for 0.6 of chroma) is the object; the
+  largest connected patch of those is its silhouette, and its second moments give its long and
+  short axes. The ends of each axis (3 % and 97 % of the patch along it) go out as four rays,
+  `SeenObject::axis_rays`. **One box a look**: the surest `object` box, on a look that has one —
+  no other label, no other box. No patch, or one under 8 % of the box — a box that is all floor,
+  all object, or a smear — sends none.
+- **On the floor** (`robotd`): each end is put on a plane — the half height of the object for
+  the ends of an axis across the line of sight, higher for the far end and lower for the near
+  end of an axis along it (the far end of the patch is the top's far edge, the near end the
+  base's near edge). The longer of the two on the floor is the long axis: its direction, its
+  length, and the width is the short axis's part across it.
+- **Over looks**: the direction is averaged as a doubled angle (a line has no head), each look
+  weighed by how close it was taken; length and width by a running mean. A look from a box cut by
+  the picture's edge is not used.
+
+Published in `robot.state.object`: `extent_m` (`[length, width]`), `elongation` (length over
+width), and, when `elongation` is at least `[object] long_min` (2.0), `axis_odom` (the long
+axis's direction in the odometry's world, `[0, π)`) and `angle` — the same direction in the
+robot's heading frame, from its lateral axis, wrapped to `[-π/2, π/2)`: 0 across the beak, ±π/2
+pointing straight ahead. That is the number a grasp skill that takes an angle is sent. Since API 83.
+
+**What it costs.** On the robot's board (RK3566, Cortex-A55), over 146 boxes of 24 captured
+frames run 100 times each: **0.18 ms a call at the median, 0.32 ms at the 99th percentile**
+(`uyvy/examples/shape_bench.rs`, built for `aarch64-unknown-linux-musl` and run on the board
+while `robotd` and `mediad` were running). At the 8 looks a second of a fetch that is one call
+a look, under 0.3 % of one core. The board's memory is the cost, not its arithmetic — which is
+why the finder keeps its buffers between looks: allocating them each call made it 1.7 ms.
+
+**How wrong.** On 80 boxes of two captured sessions the picture's axis is right on pens,
+screwdrivers, servos and lighters; compact things read 1.1–1.5 long over wide, under
+`long_min`. Both floors are wood with a visible grain, a light oak and a darker board, and the
+grain never makes the axis: it is stripes of luma with hardly any colour, which the floor's own
+spread absorbs and luma's smaller weight keeps under the threshold — pens lying across the grain,
+along it and diagonal to it all come out along the pen. It gives nothing (rather than a wrong
+axis) on a blurred frame, on a brown object on a brown floor, and on a pen lost in the glare of a
+window; it can be wrong on two objects in one box (one patch round both) and on a hand holding
+the object. Counted: a shape in 40 of 40 boxes on the light oak in daylight, in 27 of 40 on the
+darker floor of a sunlit room, the rest blurred or in glare. No shape is a compact object to
+the fetch — walked straight at, as before this existed. A tall
+compact thing seen from far stretches along the line of sight; the planes above take most of
+that out, and in the simulator a 14 cm pen comes out within 6° and 2.5 cm from 15 to 40 cm away
+whichever way it lies. On a robot's floor the projection is not yet measured: a pen on a sheet
+with a ruled line and `robotctl robot object --watch` (with `--json`, `angle`) is the check.
+
 ## 5. How wrong it is
 
 `robotd/src/object_sim.rs` is the measurement off the robot: objects (a bottle cap, a 2 cm cube,

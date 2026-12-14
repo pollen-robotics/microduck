@@ -2025,6 +2025,10 @@ pub struct ObjectParams {
     pub down_m: f64,
     /// Head mode `track` with nothing in sight: the point of the floor looked at, metres ahead.
     pub search_m: f64,
+    /// An object at least this many times longer than wide, on the floor, is a long one: it
+    /// has a direction (`robot.state.object.angle`), and the fetch stands so that it lies
+    /// across the beak.
+    pub long_min: f64,
 }
 
 impl Default for ObjectParams {
@@ -2047,6 +2051,7 @@ impl Default for ObjectParams {
             floor_offset_m: 0.0,
             down_m: 0.10,
             search_m: 0.35,
+            long_min: 2.0,
         }
     }
 }
@@ -2182,6 +2187,15 @@ pub struct FetchParams {
     /// The object this far off the robot's heading, degrees, and it turns on the spot to face
     /// it before it walks.
     pub turn_first_deg: f64,
+    /// A long object ([object] long_min) is stood at so that it lies across the beak, from
+    /// whichever of its two sides is nearer. Off: every object is walked straight at.
+    pub across: bool,
+    /// At the last look, a long object lying more than this far from across the beak, degrees,
+    /// is worth a corrective walk before the grasp.
+    pub across_max_deg: f64,
+    /// How far the soles stay from the object's footprint, metres: the standing place, the
+    /// footsteps planned to it and the way the walking policy is steered there.
+    pub clear_m: f64,
     /// The longest a whole fetch may take, milliseconds.
     pub timeout_ms: u64,
 }
@@ -2191,7 +2205,7 @@ impl Default for FetchParams {
         Self {
             skill: "object-grasp-v2".to_owned(),
             aim_x_m: 0.10,
-            aim_y_m: -0.01,
+            aim_y_m: 0.0,
             accept_x_m: 0.03,
             accept_y_m: 0.03,
             max_tries: 3,
@@ -2218,6 +2232,9 @@ impl Default for FetchParams {
             drive_wz_max: 0.8,
             drive_accel: 0.5,
             turn_first_deg: 35.0,
+            across: true,
+            across_max_deg: 35.0,
+            clear_m: 0.015,
             timeout_ms: 120_000,
         }
     }
@@ -2275,6 +2292,12 @@ impl FetchParams {
         }
         if !(10.0..=90.0).contains(&self.turn_first_deg) {
             return Some(("turn_first_deg", "must be between 10 and 90"));
+        }
+        if !(5.0..=90.0).contains(&self.across_max_deg) {
+            return Some(("across_max_deg", "must be between 5 and 90"));
+        }
+        if !(0.0..=0.05).contains(&self.clear_m) {
+            return Some(("clear_m", "must be between 0 and 0.05"));
         }
         if !(0.1..=1.0).contains(&self.leg_m) {
             return Some(("leg_m", "must be 0.1 to 1: FootstepNet plans up to 1 m"));

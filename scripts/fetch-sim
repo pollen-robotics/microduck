@@ -18,7 +18,7 @@ the beak check, and "held" is never exercised here. docs/robot/fetch.md says the
 
 Options: --near/--far (metres, default 0.2..0.8), --spread (degrees either side, default 50),
 --behind N (every Nth object goes behind the duck, default 5, 0 for never), --mount YAW,PITCH
-(a camera mount error the estimator is not told about, degrees), --shape cap|cube|pen|pen45|pen90,
+(a camera mount error the estimator is not told about, degrees), --shape cap|cube|pen|penDEGREES|penrand,
 --seed.
 """
 
@@ -115,8 +115,10 @@ def main():
             bearing += math.pi
         ox = x + distance * math.cos(yaw + bearing)
         oy = y + distance * math.sin(yaw + bearing)
+        # `penrand`: a pen lying any which way, a new way each fetch.
+        shape = f"pen{rng.uniform(0, 180):.0f}" if args.shape == "penrand" else args.shape
         with open(obj, "w") as f:
-            f.write(f"{ox:.4f} {oy:.4f} {mount} {args.shape}\n")
+            f.write(f"{ox:.4f} {oy:.4f} {mount} {shape}\n")
         time.sleep(1.2)  # robotd looks at the file twice a second
         since = os.path.getsize(log)
         started = time.time()
@@ -159,7 +161,8 @@ def main():
             print(
                 f"     try {t.get('n')}: {t.get('outcome'):8} velstand {t.get('drive_s', '0')} s {t.get('drive_m', '0')} m · "
                 f"footstep walks {t.get('walks')} steps {t.get('steps')} "
-                f"corrections {t.get('corrections')} · {where} · {t.get('reason', '')}"
+                f"corrections {t.get('corrections')} (angle {t.get('turned', '0')}) · {t.get('kind', '?')} "
+                f"angle {t.get('angle_deg', '–')}° told {t.get('cmd_angle_deg', '–')}° · {where} · {t.get('reason', '')}"
             )
         # A robot that is down is no robot to go on with.
         if "fell" in said:
@@ -179,8 +182,8 @@ def main():
         print(f"object truly inside the declared range at the trigger: {inside} of {len(measured)}")
         print(f"place given to the grasp against the true one: mean {1000 * sum(errs) / len(errs):.1f} mm, "
               f"median {1000 * errs[len(errs) // 2]:.1f} mm, worst {1000 * errs[-1]:.1f} mm")
-        off = [math.hypot(float(r["truth_x"]) - 0.10, float(r["truth_y"]) + 0.01) for r in measured]
-        print(f"true place against the aim (0.10, -0.01): mean {1000 * sum(off) / len(off):.1f} mm, "
+        off = [math.hypot(float(r["truth_x"]) - 0.10, float(r["truth_y"])) for r in measured]
+        print(f"true place against the aim (0.10, 0.00): mean {1000 * sum(off) / len(off):.1f} mm, "
               f"worst {1000 * max(off):.1f} mm")
         for key, label in (("walks", "walks"), ("steps", "steps"), ("corrections", "corrections"), ("secs", "seconds")):
             values = [float(r[key]) for r in triggered if key in r]

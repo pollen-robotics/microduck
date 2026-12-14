@@ -715,6 +715,10 @@ mode = "walk"
 
 # Raises the floor under the trunk, metres.
 # floor_offset_m = 0.0
+
+# An object at least this many times longer than wide, on the floor, is a long one: its direction
+# is published (robot.state.object.angle) and the fetch stands so that it lies across the beak.
+# long_min = 2.0
 # socket = "/run/mediad/media.sock"
 
 [fetch]
@@ -732,7 +736,7 @@ mode = "walk"
 # Where the object should be when the grasp is triggered, metres ahead of the trunk origin and to
 # its left, and how far from there, along each, the grasp is still triggered.
 # aim_x_m = 0.10
-# aim_y_m = -0.01
+# aim_y_m = 0.0
 # accept_x_m = 0.03
 # accept_y_m = 0.03
 
@@ -782,6 +786,14 @@ mode = "walk"
 # drive_wz_max = 0.8
 # drive_accel = 0.5
 # turn_first_deg = 35.0
+
+# A long object — at least [object] long_min times longer than wide — is stood at so that it lies
+# across the beak, from whichever of its two sides is nearer; one that still lies more than
+# across_max_deg from across at the last look gets a corrective walk. clear_m is how far the soles
+# stay from the object: where the robot stands, the footsteps planned there, the way it is walked.
+# across = true
+# across_max_deg = 35.0
+# clear_m = 0.015
 
 # The longest a whole fetch may take, milliseconds.
 # timeout_ms = 120000

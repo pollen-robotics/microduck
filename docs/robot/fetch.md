@@ -190,11 +190,11 @@ walked on the walking policy.
 | `finding` | Head on the floor ahead, then far ahead, left, right, and at its feet; then a turn in place of `turn_deg`, and the sweep again. An object half out of the picture gets the head turned to it, and no walk until it is seen whole. | An object seen whole, twice since the search began. Nothing after `find_timeout_ms`: the try fails. |
 | `approaching` | The walking policy (velstand), on a twist read off planned footsteps, the head on the object. Only when the standing place is farther than `handover_m`. | The standing place within `handover_m`: the hand-over. |
 | `settling`, `looking` | After the hand-over: stands for `settle_ms`, then a look at the object from standing still. | One fresh sighting of the whole object. |
-| `placing` | One footstep goal that puts the object at the aim, `aim_x_m` ahead and `aim_y_m` to the left of the trunk, with the robot facing along the line it walked. Re-aimed while walking when the estimate moves by more than `reaim_m`. | The walk ending. |
+| `placing` | One footstep goal that puts the object at the aim, `aim_x_m` ahead and `aim_y_m` to the left of the trunk — facing along the line it walked, or, for a long object, across it (*Where it stands*). Re-aimed while walking when the estimate moves by more than `reaim_m`. | The walk ending. |
 | `settling` | Stands for `settle_ms`. | Time. |
 | `looking` | The last look: head tracking the object for half of `look_ms`, then head down. | `looks_min` fresh sightings of the whole object, or `look_ms`. |
 | `readying` | Brings the head inside the poses the grasp was trained to start from. | The head there, or `ready_ms`. |
-| `grasping` | The skill, with the object's place as its command. | The skill ending. |
+| `grasping` | The skill, with the object's place as its command — and, for a skill that takes one, which way the object lies (*Telling the grasp which way it lies*). | The skill ending. |
 | `checking` | Stands again, the beak commanded shut, and measures how open it stays, while looking at the floor where the object was. | `check_ms`. |
 
 ### The walk: the walking policy far, footsteps near
@@ -246,6 +246,72 @@ fetch: `fetch: the walking policy is not moving the robot; footsteps do this wha
 turn on the spot (*In the simulator*).
 
 `handover_m = 0` is the fetch as it was: footsteps all the way, in goals of `leg_m`.
+
+### Where it stands
+
+**A compact object is walked straight at**: the robot ends on the line from where it was to the
+object, facing it, the object `aim_x_m` ahead and `aim_y_m` to the left of the trunk.
+
+**A long object is stood at so that it lies across the beak.** The beak is wide from side to side
+and closes from above: a pen lying across it is under the whole beak, a pen pointing at it is
+under one corner, and the grasp misses it or holds it by an end. So when the object is at least
+`[object] long_min` (2) times longer than wide on the floor — the estimator measures its shape
+from the pixels inside the detector's box ([`object-position.md`](../design/object-position.md),
+§4) — the robot faces square to the object's long axis, its middle at the aim. There are two such
+places, one on each side of it; it takes the nearer, counting the turn the other would cost (5 cm
+a radian), and keeps the side it chose while the other is not 10 cm better — an estimate that
+wobbles does not send it round and back. A side where a sole would be on the object is not taken.
+`across = false` walks every object straight at.
+
+**At the last look**, a long object that still lies more than `across_max_deg` (35°) from across
+the beak — the estimate got better close in, or the walk ended turned — is a reason for a
+corrective walk, as an object outside the box is, while corrections are left; after that it is
+grasped as it lies. These walks are `turned` in the try's line.
+
+### Feet off the object
+
+Four of 72 tries on a robot ended with the robot slipping on a screwdriver it had stepped on.
+The object, grown by `clear_m` (1.5 cm) on every side, is kept clear of the soles:
+
+- **where it stands** — a side whose soles would be on it is not chosen;
+- **the footsteps** — the footstep planner takes one disc to keep the feet out of, and FootstepNet
+  was trained with one. It gets the object, as wide as half its length plus `clear_m`, but never
+  so wide that it covers the soles of where the robot will stand or of where it stands: the disc
+  round a long object would. For the walk on footsteps and for the plan velstand is steered by;
+- **the way there** — when walking straight to the standing place would put a sole on the object
+  (it is between the robot and its place), the walk goes first to a place 16 cm behind the
+  standing place, facing it, and from there straight in; and when the way to *that* crosses the
+  object too, first past whichever end of it makes the shorter way round. The console draws that
+  waypoint;
+- **while walking** — the running footstep walk's next two landings are checked against the
+  object's rectangle; one on it stops the walk and fails the try (`the next footstep would have
+  landed on the object`). A walk to a place with no clear soles at all is not stopped: there is
+  nothing better to do, and the try's line says what happened.
+
+### Telling the grasp which way it lies
+
+A grasp skill whose manifest declares a range for its command's **third slot** is sent the
+object's angle there, clamped to that range. The convention, the one the v3 grasp is trained on:
+
+> The object's long-axis angle in the robot's heading frame, measured **counter-clockwise from
+> the robot's +y (left) axis**, seen from above (z up), wrapped to **[−π/2, π/2)** radians
+> ([−90°, 90°)). **0 = lying across the beak** (left–right); a long axis pointing straight
+> ahead is at the wrap point, **−π/2**. A compact object: 0.
+
+| the pen, in the robot's frame | third slot |
+|---|---|
+| along +y (across the beak) | 0 |
+| along +x (pointing ahead) | −π/2 |
+| ahead-left, 45° from +x | −π/4 |
+| ahead-right, −45° from +x | +π/4 |
+
+`robotd/src/object.rs`, `the_angle_convention_is_the_v3_grasps_through_the_camera`, checks these
+four through the camera model and the floor projection; `grasp_angle` is the one function that
+computes it, and `robot.state.object.angle` is the same number, live.
+
+A skill that declares 0 to 0 there — `object-grasp-v2` (og7) does — is sent 0, as before. The
+skill is `[fetch] skill`: the v3 grasp (`pollen-robotics/microduck-object-grasp-v3`) is added with
+`robotctl policy add` and named there once it is published; nothing here changes for it.
 
 ### The decision after the last look
 
@@ -345,24 +411,62 @@ robotctl logs robotd | grep "fetch: try"
 ```
 
 ```
-fetch: try n=1 of=3 outcome="held" reason="" start_cm=91.2 walks=1 steps=9 corrections=0 drives=1 drive_s=4.6 drive_m=0.52 target_x=0.102 target_y=-0.013 sigma_cm=0.6 seen=true cmd_x=0.102 cmd_y=-0.013 mouth_deg=11.4 floor=false secs=13.8
+fetch: try n=1 of=3 outcome="held" reason="" start_cm=91.2 walks=1 steps=9 corrections=1 turned=1 drives=1 drive_s=4.6 drive_m=0.52 first_x=0.104 first_y=0.012 target_x=0.102 target_y=0.003 sigma_cm=0.6 seen=true cmd_x=0.102 cmd_y=0.003 cmd_angle_deg=0 kind="long" length_cm=13.8 width_cm=1.2 angle_deg=12.5 mouth_deg=11.4 floor=false secs=13.8
 ```
 
 | field | |
 |---|---|
 | `outcome`, `reason` | `held`, `failed` or `aborted`, and why |
 | `start_cm` | how far the object was from the trunk when it was found |
-| `walks`, `steps`, `corrections` | footstep goals started, touchdowns, and corrective walks after a last look |
+| `walks`, `steps`, `corrections`, `turned` | footstep goals started, touchdowns, corrective walks after a last look, and how many of those were for a long object's angle alone |
 | `drives`, `drive_s`, `drive_m` | walks on the walking policy (approaches, turns, steps back), and the time and the distance spent on them |
+| `first_x`, `first_y` | the place at the try's first last-look: where the walk put the object, before any correction |
 | `target_x`, `target_y`, `sigma_cm`, `seen` | the last look: the place, its uncertainty, and whether it was seen or remembered |
-| `cmd_x`, `cmd_y` | what the grasp was sent — absent when none was |
+| `kind`, `length_cm`, `width_cm`, `angle_deg` | the object as last seen: `long`, `compact`, or `unknown` with no shape seen; its size on the floor; for a long one, how it lay to the beak (0 across) |
+| `cmd_x`, `cmd_y`, `cmd_angle_deg` | what the grasp was sent — absent when none was |
 | `mouth_deg`, `floor` | the check: the beak's mean opening, and whether an object was seen where the grasped one was |
 | `truth_x`, `truth_y` | the true place when the grasp was sent — the simulator only |
 | `secs` | the try's length |
 
 `fetch: started`, `fetch: found it`, `fetch: at the hand-over; footsteps from here`,
-`fetch: outside the box at the last look; correcting` and `fetch: the grasp was refused` are
-there too, at each event, and `policy network switched` at each change of network.
+`fetch: outside the box, or lying wrong, at the last look; correcting` and `fetch: the grasp was
+refused` are there too, at each event, and `policy network switched` at each change of network.
+
+### The record
+
+The journal keeps a few hundred lines, which one test session outlives. So every try is also a
+line of JSON in **`/var/lib/robot/fetch.jsonl`** — the same fields, with the time, the skill, the
+aim and the detector's score — kept across restarts and updates and readable without `sudo`
+(started over past 8 MB, the old one kept as `fetch.jsonl.1`). Counted:
+
+```
+robotctl robot fetch --stats              # everything recorded
+robotctl robot fetch --stats --hours 3    # this session
+robotctl robot fetch --stats --json       # one line a try, to take away
+```
+
+```
+tries    34/72 (47 %)
+by kind
+  compact    20/30 (67 %)
+  long       14/42 (33 %)
+by length on the floor
+  < 3 cm     8/10 (80 %)
+  …
+long objects, how they lay to the beak at the last look
+  0–20°      9/14 (64 %)
+  …
+why the others did not hold
+   17  missed (beak empty)
+   13  fell
+  …
+a try    1.4 corrections (0.3 for the angle alone), 11 footsteps, 21 s
+placed   the object at x +10.2 y +0.4 cm on average from the trunk, after the walk (72 tries)
+```
+
+The last line is the walk's placing error before any correction, and the first number to look at
+when grasps land to one side. In `duck-sim` the record is `$DUCK_SIM_STATE/fetch.jsonl`
+(`--record` reads another file).
 
 ## Tuning
 
@@ -372,7 +476,7 @@ next one, with no restart.
 | key | default | |
 |---|---|---|
 | `skill` | `object-grasp-v2` | the grasp |
-| `aim_x_m`, `aim_y_m` | 0.10, −0.01 | where the feet are placed to put the object, in the grasp frame |
+| `aim_x_m`, `aim_y_m` | 0.10, 0.0 | where the feet are placed to put the object, in the grasp frame |
 | `accept_x_m`, `accept_y_m` | 0.03, 0.03 | half the box round the aim a grasp is triggered in; it is cut to the skill's range |
 | `max_tries` | 3 | tries a fetch |
 | `max_corrections` | 3 | corrective walks a try, after a last look outside the box or blind |
@@ -382,6 +486,9 @@ next one, with no restart.
 | `drive_vx_max`, `drive_vy_max`, `drive_wz_max` | 0.25, 0.10, 0.8 | the most the approach asks of the walking policy, m/s, m/s and rad/s; at most 0.4, 0.3, 1.0 |
 | `drive_accel` | 0.5 | how fast the twist may change, m/s² (and four times that in rad/s²) |
 | `turn_first_deg` | 35 | an object farther off to a side than this is turned to before it is walked at |
+| `across` | true | a long object is stood at so that it lies across the beak (*Where it stands*) |
+| `across_max_deg` | 35 | a long object lying farther than this from across at the last look gets a corrective walk |
+| `clear_m` | 0.015 | how far the soles stay from the object (*Feet off the object*) |
 | `leg_m` | 0.6 | the longest one footstep goal, with `handover_m = 0` (the walk refuses over 1 m) |
 | `find_timeout_ms` | 30000 | how long a try searches |
 | `turn_deg` | 60 | the turn between sweeps; negative turns right, 0 never turns |
@@ -407,7 +514,10 @@ What to reach for:
 - **It weaves on the way** — raise `lookahead_steps`, lower `drive_wz_max`.
 
 - **Grasps land consistently short, long or to a side** — move `aim_x_m` / `aim_y_m`, if the
-  estimate itself checks out against a ruler; otherwise the camera calibration.
+  estimate itself checks out against a ruler (`robotctl robot object --truth`); otherwise the
+  camera calibration. The `placed` line of `--stats` is where the walk put the object. Until
+  v83 the aim was 1 cm to the robot's right (`aim_y_m = -0.01`), carried over from an older
+  grasp range; the grasp is trained centred, so it is 0 now.
 - **Too many corrective walks** — the box is tighter than the walk can place. Widen
   `accept_*_m` (never past the skill's range: it is cut to it).
 - **Grasps triggered on a poor estimate** — lower `sigma_max_m`, raise `looks_min`.
