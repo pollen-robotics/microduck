@@ -67,6 +67,13 @@ def tries_logged(log, since):
     return out
 
 
+def falls_logged(log, since):
+    """How many times the robot went limp to land a fall after byte `since`."""
+    with open(log, "rb") as f:
+        f.seek(since)
+        return f.read().count(b"going limp to land soft")
+
+
 def number(fields, key):
     try:
         return float(fields[key])
@@ -98,6 +105,8 @@ def main():
     ry = [float(v) for v in args.range_y.split(",")]
 
     rows = []
+    falls = 0
+    seconds = []
     for k in range(1, args.count + 1):
         x, y, yaw = truth()
         distance = rng.uniform(args.near, args.far)
@@ -122,9 +131,12 @@ def main():
         if run.returncode != 0 and run.stderr.strip():
             said = run.stderr.strip().splitlines()[-1]
         tries = tries_logged(log, since)
+        fell = falls_logged(log, since)
+        falls += fell
+        seconds.append(took)
         print(
             f"#{k:<2} object {distance:.2f} m at {math.degrees(bearing):+5.0f}° · "
-            f"{len(tries)} tries · {took:4.0f} s · {said}"
+            f"{len(tries)} tries · {took:4.0f} s · {said}" + (f" · {fell} fall(s)" if fell else "")
         )
         for t in tries:
             cmd = (number(t, "cmd_x"), number(t, "cmd_y"))
@@ -137,7 +149,7 @@ def main():
                 and rx[0] <= true[0] <= rx[1]
                 and ry[0] <= true[1] <= ry[1]
             )
-            rows.append(dict(t, fetch=k, triggered=triggered, err=err, inside=inside))
+            rows.append(dict(t, fetch=k, triggered=triggered, err=err, inside=inside, distance=distance))
             where = (
                 f"cmd ({cmd[0]:+.3f}, {cmd[1]:+.3f}) true ({true[0]:+.3f}, {true[1]:+.3f}) "
                 f"err {err * 1000:4.1f} mm {'in range' if inside else 'OUT OF RANGE'}"
@@ -145,7 +157,8 @@ def main():
                 else "no grasp"
             )
             print(
-                f"     try {t.get('n')}: {t.get('outcome'):8} walks {t.get('walks')} steps {t.get('steps')} "
+                f"     try {t.get('n')}: {t.get('outcome'):8} velstand {t.get('drive_s', '0')} s {t.get('drive_m', '0')} m · "
+                f"footstep walks {t.get('walks')} steps {t.get('steps')} "
                 f"corrections {t.get('corrections')} · {where} · {t.get('reason', '')}"
             )
         # A robot that is down is no robot to go on with.
@@ -173,6 +186,16 @@ def main():
             values = [float(r[key]) for r in triggered if key in r]
             if values:
                 print(f"{label} a try that grasped: mean {sum(values) / len(values):.1f}, most {max(values):.0f}")
+    print(f"falls: {falls} · a fetch took {sum(seconds) / len(seconds):.1f} s on average, {max(seconds):.0f} s at most")
+    for label, lo, hi in (("under 0.8 m", 0.0, 0.8), ("0.8 m and over", 0.8, 99.0)):
+        band = {r["fetch"]: r for r in rows if lo <= r["distance"] < hi}
+        got = {r["fetch"] for r in rows if lo <= r["distance"] < hi and r["triggered"]}
+        if band:
+            print(f"{label}: {len(got)} of {len(band)} fetches got to a grasp")
+    for key, label in (("drive_s", "seconds on velstand"), ("drive_m", "metres on velstand"), ("steps", "footsteps")):
+        values = [float(r[key]) for r in triggered if key in r]
+        if values:
+            print(f"{label} a try that grasped: mean {sum(values) / len(values):.1f}, most {max(values):.1f}")
     reasons = {}
     for r in rows:
         if not r["triggered"]:

@@ -2627,6 +2627,10 @@ fn without_followed_skills(
     (!dropped.is_empty()).then_some((reduced, dropped))
 }
 
+/// The most steps the fetch's approach has planned ahead: 1.2 m of walking, more than the
+/// planner is asked for, and a bound on what one tick spends planning.
+const FETCH_PLAN_STEPS: usize = 24;
+
 async fn control_loop<T: RobotIo>(
     io: T,
     state: Arc<RobotState>,
@@ -2933,6 +2937,9 @@ async fn control_loop<T: RobotIo>(
     // The fetch: the object's place, a walk on footsteps and the grasp skill, in order. Nothing
     // until `robot.fetch` starts one.
     let mut fetch = fetch::Fetch::new(mapping::head_joints_of(&DEFAULT_POSITION));
+    // The footstep plan its approach steers the walking policy by, made when it asks.
+    let mut fetch_plan: Option<fetch::Plan> = None;
+    let mut fetch_plans: u64 = 0;
     // The robot was picked up last tick — the pick-up watch runs further down the tick than
     // the fetch does.
     let mut was_picked_up = false;
@@ -3361,6 +3368,8 @@ async fn control_loop<T: RobotIo>(
                 },
                 busy: controller.as_ref().is_some_and(|c| c.busy()),
                 range: fetch_range.clone(),
+                soles: safety.imu_ready().then(|| odometry.sole_poses()),
+                plan: fetch_plan.as_ref(),
             };
             if let Some(drive) = fetch.tick(&inputs) {
                 // The lease on the estimate, a little longer than a tick so a late tick does
@@ -3376,6 +3385,46 @@ async fn control_loop<T: RobotIo>(
                 }
                 if drive.stop_walk {
                     intents.request_footstep_stop();
+                }
+                // The approach: the walking policy, on the fetch's twist — the stick's place,
+                // which a stick takes back by being pushed (that ends the fetch above).
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    snapshot.twist_age = Duration::ZERO;
+                }
+                // The plan that twist is read off, from where the feet are now. A few dozen
+                // evaluations of a small network, a few times a second.
+                if let Some(goal) = drive.plan_to {
+                    let asked = Instant::now();
+                    let steps = controller
+                        .as_mut()
+                        .filter(|_| safety.imu_ready())
+                        .and_then(|c| {
+                            c.plan_footsteps(
+                                odometry.anchor_foot(),
+                                odometry.sole_poses(),
+                                goal,
+                                FETCH_PLAN_STEPS,
+                            )
+                        });
+                    // Planned inside the tick: said when it is a share of one worth knowing.
+                    let took = asked.elapsed();
+                    if took >= Duration::from_millis(5) {
+                        tracing::warn!(
+                            ms = took.as_secs_f64() * 1e3,
+                            "fetch: the approach's footstep plan was slow"
+                        );
+                    } else {
+                        tracing::debug!(us = took.as_micros(), "fetch: approach plan");
+                    }
+                    fetch_plans += 1;
+                    fetch_plan = steps.map(|steps| fetch::Plan {
+                        id: fetch_plans,
+                        soles: odometry.sole_poses(),
+                        steps,
+                    });
                 }
                 if let Some(goal) = drive.goal {
                     intents.request_footstep_goal(goal);

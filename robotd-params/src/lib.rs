@@ -2161,6 +2161,27 @@ pub struct FetchParams {
     /// the grasp leaves it standing over where the object was, which the camera cannot see.
     /// 0 for no step back.
     pub retry_back_m: f64,
+    /// How far from where it will stand the walk is handed from the walking policy to the
+    /// footstep walk, metres. Farther than this the robot walks on its ordinary gait, steered
+    /// by a twist read off the footstep plan; from here one short footstep goal places the
+    /// feet. 0 walks the whole way on footsteps, in legs of `leg_m`.
+    pub handover_m: f64,
+    /// How many planned footsteps ahead the twist looks: the stance's displacement over that
+    /// many steps of the plan, divided by their duration.
+    pub lookahead_steps: u32,
+    /// The duration of one planned step, seconds, that turns a planned displacement into a
+    /// speed: the footstep policy's nominal step time.
+    pub step_period_s: f64,
+    /// The most the approach asks of the walking policy: forward and back (m/s), sideways
+    /// (m/s) and turning (rad/s). Inside what it was trained on (0.4, 0.3, 1.0).
+    pub drive_vx_max: f64,
+    pub drive_vy_max: f64,
+    pub drive_wz_max: f64,
+    /// How fast that twist may change, m/s² (and four times that in rad/s² for the turn).
+    pub drive_accel: f64,
+    /// The object this far off the robot's heading, degrees, and it turns on the spot to face
+    /// it before it walks.
+    pub turn_first_deg: f64,
     /// The longest a whole fetch may take, milliseconds.
     pub timeout_ms: u64,
 }
@@ -2189,6 +2210,14 @@ impl Default for FetchParams {
             check_ms: 1500,
             held_mouth_deg: 6.0,
             retry_back_m: 0.10,
+            handover_m: 0.28,
+            lookahead_steps: 4,
+            step_period_s: 0.25,
+            drive_vx_max: 0.25,
+            drive_vy_max: 0.10,
+            drive_wz_max: 0.8,
+            drive_accel: 0.5,
+            turn_first_deg: 35.0,
             timeout_ms: 120_000,
         }
     }
@@ -2222,6 +2251,30 @@ impl FetchParams {
         }
         if !(0.0..=0.3).contains(&self.retry_back_m) {
             return Some(("retry_back_m", "must be between 0 and 0.3"));
+        }
+        if self.handover_m != 0.0 && !(0.15..=0.6).contains(&self.handover_m) {
+            return Some(("handover_m", "must be 0, or between 0.15 and 0.6"));
+        }
+        if !(1..=10).contains(&self.lookahead_steps) {
+            return Some(("lookahead_steps", "must be between 1 and 10"));
+        }
+        if !(0.15..=0.6).contains(&self.step_period_s) {
+            return Some(("step_period_s", "must be between 0.15 and 0.6"));
+        }
+        if !(0.05..=0.4).contains(&self.drive_vx_max) {
+            return Some(("drive_vx_max", "must be between 0.05 and 0.4"));
+        }
+        if !(0.0..=0.3).contains(&self.drive_vy_max) {
+            return Some(("drive_vy_max", "must be between 0 and 0.3"));
+        }
+        if !(0.2..=1.0).contains(&self.drive_wz_max) {
+            return Some(("drive_wz_max", "must be between 0.2 and 1.0"));
+        }
+        if !(0.1..=5.0).contains(&self.drive_accel) {
+            return Some(("drive_accel", "must be between 0.1 and 5"));
+        }
+        if !(10.0..=90.0).contains(&self.turn_first_deg) {
+            return Some(("turn_first_deg", "must be between 10 and 90"));
         }
         if !(0.1..=1.0).contains(&self.leg_m) {
             return Some(("leg_m", "must be 0.1 to 1: FootstepNet plans up to 1 m"));

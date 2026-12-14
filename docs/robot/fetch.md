@@ -8,20 +8,21 @@ It strings together three things that each have their own page, and owns none of
 | | | |
 |---|---|---|
 | where the object is | `robot.state.object`, the estimator | [`object-position.md`](../design/object-position.md) |
-| walking to a place | footstep goals | [`footsteps.md`](footsteps.md) |
+| walking to a place | the walking policy most of the way, a footstep goal for the last of it | [`footsteps.md`](footsteps.md) |
 | picking it up | a skill that takes `[x, y, 0]` | [cheat sheet](cheatsheet.md), *Skills* |
 
 This page is how to set those up for a fetch, how to run one, what each ending means, and what
 to tune.
 
-**None of this has been measured on a robot yet.** The walk, the estimate and the decision are
-exercised in the simulator (below); the beak closing on a real object, and the check that it
-holds it, are not.
+**Measured on a robot once, on 11 December 2026, walking on footsteps all the way: about one
+fetch in ten.** The footstep walk is much less steady on the robot than the walking policy, so
+the long walk is now the walking policy's (*The walk*, below); that has run in the simulator only.
+The beak closing on a real object, and the check that it holds it, are still unmeasured.
 
 ## What it needs
 
 **This build, and a robot signed in to a Hugging Face account in `pollen-robotics`.** Fetch is
-API 80. On a dev board:
+API 80; the approach on the walking policy, and what `robot.state.fetch` says about it, API 81. On a dev board:
 
 ```
 sudo robotctl update apply --ref autonomous-object-grasping daemon
@@ -149,7 +150,11 @@ It prints each phase as it changes and ends with one line:
 
 ```
 finding — looking ahead
-placing
+approaching — on the plan · on velstand
+settling
+looking — where to place the feet
+placing · on footsteps
+settling
 looking — head tracking
 grasping
 checking — is it in the beak?
@@ -163,26 +168,83 @@ robotctl robot fetch stop
 stops one, from anywhere; **Ctrl-C** on a `fetch` that is waiting does too. `--no-wait` returns
 at once, and `--json` prints the state blocks as they come.
 
-The web console has a **fetch** section with the same two buttons and the phase, the try, where
-the grasp was sent and the last reason. While a fetch runs the **footsteps** panel stays up
-between walks and draws the box the grasp is triggered in — dashed with the stance goal while the
-robot is walking there, solid once it stands, green when the object is inside it — and the
-object as a small diamond.
+The web console has a **fetch** section with the same two buttons and the phase, the try, which
+network has the legs and the twist it is being sent, where the grasp was sent and the last
+reason. While a fetch runs the **footsteps** panel stays up between walks and draws the box the
+grasp is triggered in — dashed with the stance goal while the robot is walking there, solid once
+it stands, green when the object is inside it — and the object as a small diamond. During the
+approach it also draws the footsteps the walking policy is being steered along, as a line of
+dots from the robot, and the point on them the twist aims at, as a ring.
 
-The same is `fetch` in `robot.state`, present while a fetch runs and for ten seconds after.
+The same is `fetch` in `robot.state`, present while a fetch runs and for ten seconds after:
+`gait` is `velstand` or `footsteps` while one of them is walking for the fetch, `twist` the
+command the walking policy is being sent, `path` and `lookahead` the plan and the point aimed
+at, `soles` where the feet are, and `drive_s` / `drive_m` how long and how far this try has
+walked on the walking policy.
 
 ## What it does
 
 | phase | what happens | what ends it |
 |---|---|---|
-| `finding` | Head on the floor ahead, then left, right, and at its feet; then a turn in place of `turn_deg`, and the sweep again. An object half out of the picture gets the head turned to it, and no walk until it is seen whole. | An object seen whole, twice since the search began. Nothing after `find_timeout_ms`: the try fails. |
-| `approaching` | A footstep goal `leg_m` towards the object, when it is farther than that. Re-aimed from fresh sightings while walking. | The walk ending, or the standing place coming within one goal. |
-| `placing` | The footstep goal that puts the object at the aim, `aim_x_m` ahead and `aim_y_m` to the left of the trunk, with the robot facing along the line it walked. Re-aimed while walking when the estimate moves by more than `reaim_m`. | The walk ending. |
+| `finding` | Head on the floor ahead, then far ahead, left, right, and at its feet; then a turn in place of `turn_deg`, and the sweep again. An object half out of the picture gets the head turned to it, and no walk until it is seen whole. | An object seen whole, twice since the search began. Nothing after `find_timeout_ms`: the try fails. |
+| `approaching` | The walking policy (velstand), on a twist read off planned footsteps, the head on the object. Only when the standing place is farther than `handover_m`. | The standing place within `handover_m`: the hand-over. |
+| `settling`, `looking` | After the hand-over: stands for `settle_ms`, then a look at the object from standing still. | One fresh sighting of the whole object. |
+| `placing` | One footstep goal that puts the object at the aim, `aim_x_m` ahead and `aim_y_m` to the left of the trunk, with the robot facing along the line it walked. Re-aimed while walking when the estimate moves by more than `reaim_m`. | The walk ending. |
 | `settling` | Stands for `settle_ms`. | Time. |
 | `looking` | The last look: head tracking the object for half of `look_ms`, then head down. | `looks_min` fresh sightings of the whole object, or `look_ms`. |
 | `readying` | Brings the head inside the poses the grasp was trained to start from. | The head there, or `ready_ms`. |
 | `grasping` | The skill, with the object's place as its command. | The skill ending. |
 | `checking` | Stands again, the beak commanded shut, and measures how open it stays, while looking at the floor where the object was. | `check_ms`. |
+
+### The walk: the walking policy far, footsteps near
+
+Two networks can walk the robot, and they are good at different things. The walking policy
+(velstand) is the steady one on a robot, and takes a velocity: it cannot put a foot on a mark. The
+footstep network puts each foot where the planner says, to a centimetre, and is much less steady
+on a robot. So the fetch uses each for what only it can do: **velstand for the distance,
+footsteps for the last `handover_m`.**
+
+**The approach.** While the place the robot must stand is farther than `handover_m` (0.28 m),
+velstand walks, on a twist that still comes from planned footsteps. Five times a second, while
+the object is in sight, FootstepNet plans from where the feet are to the standing place — a plan
+nobody walks. The twist is what following it would be: where the middle of the feet would be
+after `lookahead_steps` of those steps, over the time they would take at `step_period_s` a step —
+forward, sideways and turning. That is clipped to `drive_vx_max`, `drive_vy_max` and
+`drive_wz_max`, which cannot be set outside what velstand was trained on (0.4 m/s, 0.3 m/s,
+1.0 rad/s), changed no faster than `drive_accel`, and slowed to 60 % over the last 15 cm. A
+standing place more than 0.9 m away is planned to the point 0.9 m along the way — the planner
+was trained on goals within a metre. With no plan younger than a second, the twist is straight
+at the standing place.
+
+An object more than `turn_first_deg` off to a side is turned to on the spot first, so that the
+camera keeps it and the plan is a walk ahead. The head tracks the object the whole way. An object
+not seen for 3 s ends the approach and the search starts again.
+
+**The hand-over.** At `handover_m` the twist stops. The robot stands for `settle_ms`, takes one
+fresh look at the object standing still — the walk's estimate is not the one the feet are placed
+from — and only then is the footstep goal sent. So the footstep network always starts from a
+robot standing still on velstand, exactly as `robot goto` starts it: the switch is the same one,
+made on a tick (`footsteps.md`), and `robotd` logs each one with how fast the legs were moving —
+`policy network switched from=Walk to=Footsteps … leg_speed_dps=2`. After the footstep walk the
+last look and the decision are as below.
+
+**Which network does the rest.**
+
+| walk | network | why |
+|---|---|---|
+| a correction after the last look | footsteps | it is a few centimetres to a place in the odometry's frame, which is the one thing velstand cannot do — and it is short, so the footstep network has little time to go wrong |
+| the object moved, and the standing place is now beyond `handover_m` + 8 cm | velstand, then the hand-over again | it is an approach |
+| the step back when the last look sees nothing, and before a try that follows a miss | velstand, straight back at 0.12 m/s | where exactly it ends does not matter — a look follows — and it is the steadier walk |
+| the turns of the search | velstand, on the spot | the same: the heading it ends on is looked from, not relied on |
+
+**A walk velstand does not make.** If the robot has not moved 3 cm — or, turning on the spot,
+8° — in 1.5 s of being sent a twist, the walking policy is not doing that walk on this floor.
+That piece goes to the footstep network, and so does every later one of its kind in the same
+fetch: `fetch: the walking policy is not moving the robot; footsteps do this what=Turn` (or
+`Approach`, `Back`). It is what makes the fetch run in the simulator, where velstand does not
+turn on the spot (*In the simulator*).
+
+`handover_m = 0` is the fetch as it was: footsteps all the way, in goals of `leg_m`.
 
 ### The decision after the last look
 
@@ -200,7 +262,7 @@ not moved to the edge, not sent.
 Outside the box: a short corrective walk and another look, up to `max_corrections` times in a
 try.
 
-Not seen and not sure: a 6 cm step back and another look; and when that shows nothing either,
+Not seen and not sure: a 6 cm step back (on the walking policy) and another look; and when that shows nothing either,
 the object is not where it was remembered and the search starts again. Both count as corrections.
 
 ### Did it get it?
@@ -267,7 +329,7 @@ gait. The object estimate stops a second or two after either.
 | `the walk was cancelled: …` | `robot goto stop`, the console's *stop the walk* |
 | `the footstep goal was refused: …`, `the footstep goal was not taken` | the walk said no mid-fetch; the reason is the walk's |
 | `the grasp was refused 6 times: …`, `the grasp was not taken` | the skill would not start; the reason is `robot do`'s |
-| `the grasp did not end`, `a walk did not end` | a phase ran past its limit (`grasp_timeout_ms`; 40 s for a walk) |
+| `the grasp did not end`, `a walk did not end` | a phase ran past its limit (`grasp_timeout_ms`; 40 s for a walk, on either network) |
 | `14 walks in one try` | it kept walking without getting to a grasp |
 | `the camera is not looking: …`, `the object detector is not running: …` | the estimator's own line for why it has no pictures |
 | `object-grasp-v2: …` | the skill lost its range mid-fetch (re-added, or policies reloaded) |
@@ -282,7 +344,7 @@ robotctl logs robotd | grep "fetch: try"
 ```
 
 ```
-fetch: try n=1 of=3 outcome="held" reason="" start_cm=41.2 walks=1 steps=11 corrections=0 target_x=0.102 target_y=-0.013 sigma_cm=0.6 seen=true cmd_x=0.102 cmd_y=-0.013 mouth_deg=11.4 floor=false secs=13.8
+fetch: try n=1 of=3 outcome="held" reason="" start_cm=91.2 walks=1 steps=9 corrections=0 drives=1 drive_s=4.6 drive_m=0.52 target_x=0.102 target_y=-0.013 sigma_cm=0.6 seen=true cmd_x=0.102 cmd_y=-0.013 mouth_deg=11.4 floor=false secs=13.8
 ```
 
 | field | |
@@ -290,14 +352,16 @@ fetch: try n=1 of=3 outcome="held" reason="" start_cm=41.2 walks=1 steps=11 corr
 | `outcome`, `reason` | `held`, `failed` or `aborted`, and why |
 | `start_cm` | how far the object was from the trunk when it was found |
 | `walks`, `steps`, `corrections` | footstep goals started, touchdowns, and corrective walks after a last look |
+| `drives`, `drive_s`, `drive_m` | walks on the walking policy (approaches, turns, steps back), and the time and the distance spent on them |
 | `target_x`, `target_y`, `sigma_cm`, `seen` | the last look: the place, its uncertainty, and whether it was seen or remembered |
 | `cmd_x`, `cmd_y` | what the grasp was sent — absent when none was |
 | `mouth_deg`, `floor` | the check: the beak's mean opening, and whether an object was seen where the grasped one was |
 | `truth_x`, `truth_y` | the true place when the grasp was sent — the simulator only |
 | `secs` | the try's length |
 
-`fetch: started`, `fetch: found it`, `fetch: outside the box at the last look; correcting` and
-`fetch: the grasp was refused` are there too, at each event.
+`fetch: started`, `fetch: found it`, `fetch: at the hand-over; footsteps from here`,
+`fetch: outside the box at the last look; correcting` and `fetch: the grasp was refused` are
+there too, at each event, and `policy network switched` at each change of network.
 
 ## Tuning
 
@@ -311,7 +375,13 @@ next one, with no restart.
 | `accept_x_m`, `accept_y_m` | 0.03, 0.03 | half the box round the aim a grasp is triggered in; it is cut to the skill's range |
 | `max_tries` | 3 | tries a fetch |
 | `max_corrections` | 3 | corrective walks a try, after a last look outside the box or blind |
-| `leg_m` | 0.6 | the longest one footstep goal (the walk refuses over 1 m) |
+| `handover_m` | 0.28 | how far from its standing place the robot stops the walking policy and places its feet on footsteps; 0.15 to 0.6, or 0 for footsteps all the way |
+| `lookahead_steps` | 4 | how many planned steps ahead the approach's twist aims |
+| `step_period_s` | 0.25 | the time a planned step is taken to last, when it is turned into a speed — the footstep policy's own; shorter walks faster |
+| `drive_vx_max`, `drive_vy_max`, `drive_wz_max` | 0.25, 0.10, 0.8 | the most the approach asks of the walking policy, m/s, m/s and rad/s; at most 0.4, 0.3, 1.0 |
+| `drive_accel` | 0.5 | how fast the twist may change, m/s² (and four times that in rad/s²) |
+| `turn_first_deg` | 35 | an object farther off to a side than this is turned to before it is walked at |
+| `leg_m` | 0.6 | the longest one footstep goal, with `handover_m = 0` (the walk refuses over 1 m) |
 | `find_timeout_ms` | 30000 | how long a try searches |
 | `turn_deg` | 60 | the turn between sweeps; negative turns right, 0 never turns |
 | `settle_ms` | 700 | standing before the last look |
@@ -328,6 +398,12 @@ next one, with no restart.
 | `timeout_ms` | 120000 | the whole fetch |
 
 What to reach for:
+
+- **The approach is unsteady, or overshoots the hand-over** — lower `drive_vx_max`, or raise
+  `step_period_s`; the hand-over line in the journal says how long and how far it walked.
+- **The footstep walk at the end is where it goes wrong** — lower `handover_m`: the less the
+  footstep network walks, the better, down to what the approach can stop within (0.15).
+- **It weaves on the way** — raise `lookahead_steps`, lower `drive_wz_max`.
 
 - **Grasps land consistently short, long or to a side** — move `aim_x_m` / `aim_y_m`, if the
   estimate itself checks out against a ruler; otherwise the camera calibration.
@@ -356,8 +432,21 @@ feeds it to the estimator in the detector's place. `fetch-sim` puts the object s
 fetch, and tabulates the journal lines: how many reached a grasp, with the object truly inside
 the skill's range, and how far the position sent was from the true one.
 
+It also counts the falls, the time a fetch takes, and how long and how far each try walked on
+the walking policy.
+
 What that covers: the search, the walk and its misses, the odometry's drift, the estimator, the
 decision, the grasp network running. What it does not:
+
+- **velstand as a robot walks it.** In the simulator it does not turn on the spot, does not walk
+  backwards at 0.12 m/s, stands still when asked for 0.15 m/s forward and walks at about half of
+  what it is asked above that (`scripts/duck-sim drive 0.15`, `drive 0 0.8`). So in the simulator
+  the turns and the steps back go to the footstep network after 1.5 s (*A walk velstand does not
+  make*), and the approach only walks when it is asked for more than a robot would be: put
+  `step_period_s = 0.15` and `drive_vx_max = 0.4` under `[fetch]` in the simulator's
+  `robotd-duck-a.toml` to see an approach and a hand-over there. What the simulator shows is that
+  the hand-over, the look and the placing work; how steady velstand is on the way is a robot's to
+  show;
 
 - **the object is not in the scene.** The beak closes on nothing, so every try ends
   `the beak closed … still on the floor`, and `held` never happens;

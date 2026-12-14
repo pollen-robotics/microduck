@@ -13,7 +13,7 @@
 //!
 //! | phase | what it does | what ends it |
 //! |---|---|---|
-//! | `finding` | head on the floor ahead, then a sweep left, right and near, then a turn in place, again | an object seen twice; nothing after `find_timeout_ms` |
+//! | `finding` | head on the floor ahead, then far ahead, left, right and at its feet, then a turn in place, again | an object seen twice; nothing after `find_timeout_ms` |
 //! | `approaching` | a footstep goal `leg_m` towards it, when it is farther than one goal goes | the walk ending; the placing goal coming within reach |
 //! | `placing` | the footstep goal that puts the object at the aim, facing it ([`place`]) | the walk ending |
 //! | `settling` | stands, `settle_ms` | time |
@@ -51,6 +51,7 @@
 
 use std::time::{Duration, Instant};
 
+use duck_footstep_control::{relative, stance_frame};
 use duck_ipc_proto as proto;
 use kinematics::head::HeadFk;
 use robotd_params::{CommandRange, FetchParams};
@@ -95,6 +96,45 @@ const GRASP_MIN: Duration = Duration::from_millis(300);
 const CHECK_SETTLE: Duration = Duration::from_millis(700);
 /// An object seen within this of where the grasped one was is the grasped one, still there.
 const SAME_PLACE_M: f64 = 0.07;
+/// A walk on the walking policy that has not got there by this is over, whatever it was for.
+const DRIVE_MAX: Duration = Duration::from_secs(40);
+/// How often the footstep plan the approach steers by is asked again.
+const REPLAN_EVERY: Duration = Duration::from_millis(200);
+/// A plan's twist older than this is not steered by: the straight line is, until the next.
+const PLAN_STALE: Duration = Duration::from_secs(1);
+/// The farthest goal the planner is asked for, metres: it was trained on goals within a
+/// metre. Farther, it is asked for the point this far along the way.
+const PLAN_REACH_M: f64 = 0.9;
+/// Not seen for this long while walking at it on the walking policy: stop and look for it.
+const DRIVE_BLIND: Duration = Duration::from_secs(3);
+/// After a hand-over the footstep walk takes it from this much farther than `handover_m`
+/// too, so that a robot stopped at the hand-over does not start walking again for a
+/// centimetre.
+const HANDOVER_AGAIN_M: f64 = 0.08;
+/// Facing the object within this ends a turn towards it, radians; and the gain and the
+/// slowest turn that gets there, rad/s per rad and rad/s.
+const TURN_DONE: f64 = 0.21;
+const TURN_GAIN: f64 = 2.0;
+const TURN_MIN: f64 = 0.35;
+/// A turn in place of the search is there within this, radians.
+/// The walking policy is not making a walk when, over this long with a twist asked, the trunk
+/// has moved less than [`STALL_M`] — or, turning on the spot, turned less than [`STALL_RAD`].
+/// The slowest twist it is sent covers four times that.
+const STALL: Duration = Duration::from_millis(1500);
+const STALL_M: f64 = 0.03;
+const STALL_RAD: f64 = 0.08;
+/// The most the footstep network is asked to turn in one goal.
+const TURN_STEPS_MAX: f64 = 1.2;
+const TURN_THERE: f64 = 0.12;
+/// The slowest twist that is still a walk: under the walking policy's standing threshold
+/// (0.05) the robot would stand, half way there.
+const TWIST_MIN: f64 = 0.09;
+/// How fast the walking policy steps back, m/s.
+const BACK_SPEED: f64 = 0.12;
+/// The approach slows to this share of its speed over the last stretch before the hand-over,
+/// metres.
+const SLOW_SHARE: f64 = 0.6;
+const SLOW_OVER_M: f64 = 0.15;
 /// Where the stance centre is from the trunk origin with the robot standing, when the soles
 /// are not known: the foot sites are 31 mm behind the trunk origin and the sole centres 7 mm
 /// ahead of them.
@@ -194,6 +234,80 @@ fn leg(from: [f64; 2], towards: [f64; 2], leg: f64, stance: Stance) -> [f64; 3] 
     let bearing = (towards[1] - from[1]).atan2(towards[0] - from[0]);
     let trunk = [from[0] + leg * bearing.cos(), from[1] + leg * bearing.sin()];
     stance.goal(trunk, bearing)
+}
+
+/// A footstep plan the approach steers by: the two soles it was planned from, left then right,
+/// and the landings in order, each with the foot that lands (0 left, 1 right) — poses
+/// `[x, y, yaw]` of sole centres in the odometry's world. `id` tells one plan from the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub id: u64,
+    pub soles: [[f64; 3]; 2],
+    pub steps: Vec<([f64; 3], usize)>,
+}
+
+/// What a plan says to the walking policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ahead {
+    /// The stance — midway between the soles, their mean heading — after the steps looked
+    /// ahead, in the odometry's world.
+    pub point: [f64; 3],
+    /// The twist that takes the stance there in the time those steps take: `[vx, vy, yaw
+    /// rate]` in the stance's own frame, m/s and rad/s. Not clipped.
+    pub twist: [f64; 3],
+    /// The stance centre after every planned step.
+    pub path: Vec<[f64; 2]>,
+}
+
+/// The look-ahead on a plan: where the stance is after `steps` of its landings (or all of
+/// them, when it has fewer), and the mean velocity that gets it there with `period` seconds a
+/// step. `None` for a plan with no step — the robot is where it was going.
+pub fn lookahead(plan: &Plan, steps: u32, period: f64) -> Option<Ahead> {
+    let n = (steps.max(1) as usize).min(plan.steps.len());
+    if n == 0 {
+        return None;
+    }
+    let start = stance_frame(plan.soles);
+    let mut soles = plan.soles;
+    let mut point = start;
+    let mut path = Vec::with_capacity(plan.steps.len());
+    for (k, (pose, foot)) in plan.steps.iter().enumerate() {
+        soles[(*foot).min(1)] = *pose;
+        let stance = stance_frame(soles);
+        path.push([stance[0], stance[1]]);
+        if k + 1 == n {
+            point = stance;
+        }
+    }
+    let by = relative(start, point);
+    let time = n as f64 * period;
+    Some(Ahead {
+        point,
+        twist: by.map(|v| v / time),
+        path,
+    })
+}
+
+/// A twist kept inside what the approach may ask of the walking policy, each axis on its own,
+/// and never so slow that the robot would stand instead of walking.
+pub fn clip_twist(twist: [f64; 3], params: &FetchParams) -> [f64; 3] {
+    let mut out = [
+        twist[0].clamp(-params.drive_vx_max, params.drive_vx_max),
+        twist[1].clamp(-params.drive_vy_max, params.drive_vy_max),
+        twist[2].clamp(-params.drive_wz_max, params.drive_wz_max),
+    ];
+    let size = out.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if size > 1e-6 && size < TWIST_MIN {
+        out = out.map(|v| v * TWIST_MIN / size);
+    }
+    out
+}
+
+/// `twist` moved towards `want` by at most what `accel` allows in `dt` seconds: m/s² on the
+/// two speeds, four times that in rad/s² on the turn.
+pub fn slew(twist: [f64; 3], want: [f64; 3], accel: f64, dt: f64) -> [f64; 3] {
+    let most = [accel * dt, accel * dt, 4.0 * accel * dt];
+    std::array::from_fn(|k| twist[k] + (want[k] - twist[k]).clamp(-most[k], most[k]))
 }
 
 /// A rectangle of the grasp frame.
@@ -304,6 +418,10 @@ pub struct Inputs<'a> {
     pub busy: bool,
     /// What the grasp skill declares now, or why it cannot be used.
     pub range: Result<Box2, String>,
+    /// The two soles in the odometry's world, left then right, for the picture.
+    pub soles: Option<[[f64; 3]; 2]>,
+    /// The footstep plan last made for [`Drive::plan_to`], when the planner made one.
+    pub plan: Option<&'a Plan>,
 }
 
 /// What the fetch asks of the loop this tick.
@@ -319,6 +437,12 @@ pub struct Drive {
     pub stop_walk: bool,
     /// The grasp to start, answered with [`Fetch::grasp_outcome`]: the skill and its command.
     pub grasp: Option<(String, [f64; 3])>,
+    /// The twist for the walking policy this tick, `[vx, vy, yaw rate]`. `None`: none of the
+    /// fetch's, and the robot stands unless a footstep walk has it.
+    pub twist: Option<[f64; 3]>,
+    /// Plan footsteps from where the feet are to this stance pose in the odometry's world;
+    /// the plan comes back as [`Inputs::plan`].
+    pub plan_to: Option<[f64; 3]>,
     pub state: proto::FetchState,
 }
 
@@ -334,9 +458,47 @@ enum Walk {
     Back,
 }
 
+/// What a walk on the walking policy is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Go {
+    /// Towards where it will stand, until the hand-over distance.
+    Approach,
+    /// A turn in place to this heading, while looking for the object.
+    Turn { to: f64 },
+    /// Straight back by this much, to see the object again.
+    Back { m: f64 },
+}
+
+/// What the footstep network does in the walking policy's place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Steps {
+    /// Turn on the spot to this heading in the odometry's world.
+    Turn { to: f64 },
+    /// Step straight back by this many metres.
+    Back { m: f64 },
+}
+
+/// The walks the walking policy has been seen not to make in this fetch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stuck {
+    Approach = 0,
+    Turn = 1,
+    Back = 2,
+}
+
+/// What a look, standing, is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Look {
+    /// After the hand-over: where to place the feet.
+    Place,
+    /// The last look: grasp, correct, or give up.
+    Decide,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Find {
     Ahead,
+    Far,
     Left,
     Right,
     Near,
@@ -362,13 +524,38 @@ enum Phase {
         reaimed: Instant,
         reaims: u32,
     },
+    /// Walking on the walking policy, steered by a twist.
+    Driving {
+        kind: Go,
+        since: Instant,
+        /// Where the trunk was, and its heading, when this began.
+        from: [f64; 2],
+        yaw0: f64,
+        /// Turning on the spot to face the object before walking at it.
+        turning: bool,
+        /// When a plan was last asked for.
+        planned: Option<Instant>,
+        /// The window being watched for a walk that is not happening: since when, where the
+        /// trunk was and its heading then, and whether it was a turn on the spot (1) or not.
+        watch: Option<(Instant, [f64; 2], f64, u8)>,
+        /// The tick before this one: when, and where the trunk was.
+        tick: Instant,
+        last: [f64; 2],
+    },
+    /// Standing still before a footstep walk that takes over from the walking policy.
+    Stopping {
+        since: Instant,
+        then: Steps,
+    },
     Settling {
         since: Instant,
+        look: Look,
     },
     Looking {
         since: Instant,
         /// The estimate's look count when the look began.
         base: u32,
+        look: Look,
     },
     Readying {
         since: Instant,
@@ -403,6 +590,10 @@ struct Try {
     walks: u32,
     steps: u32,
     corrections: u32,
+    /// Walks on the walking policy, and how long and how far they went, seconds and metres.
+    drives: u32,
+    drive_s: f64,
+    drive_m: f64,
     /// The last look: the place, the uncertainty, and whether it was seen or remembered.
     target: Option<[f64; 2]>,
     sigma: Option<f64>,
@@ -438,11 +629,22 @@ pub struct Fetch {
     /// The estimate's look count when the search began.
     find_base: Option<u32>,
     /// The last look saw nothing and a step back was the answer.
+    /// The walks the walking policy would not make in this fetch, by [`Stuck`]: footsteps make
+    /// those from then on.
+    stuck: [bool; 3],
     stepped_back: bool,
     /// The next search begins with a step back: the try before it grasped and missed.
     back_first: bool,
     /// A grasp has been at the object since it was last seen whole.
     disturbed: bool,
+    /// The twist being sent to the walking policy, and what the last plan says it should be,
+    /// with when that plan came and which it was.
+    twist: [f64; 3],
+    want: Option<([f64; 3], Instant)>,
+    plan_id: Option<u64>,
+    /// The plan's path and the point on it the twist aims at, for the picture.
+    path: Vec<[f64; 2]>,
+    ahead: Option<[f64; 2]>,
     /// Answers the loop owes: a footstep goal, a grasp.
     goal_asked: bool,
     grasp_asked: bool,
@@ -472,9 +674,15 @@ impl Fetch {
             stance: STANCE_DEFAULT,
             find_resume: None,
             find_base: None,
+            stuck: [false; 3],
             stepped_back: false,
             back_first: false,
             disturbed: false,
+            twist: [0.0; 3],
+            want: None,
+            plan_id: None,
+            path: Vec::new(),
+            ahead: None,
             goal_asked: false,
             grasp_asked: false,
             last_state: proto::FetchState::default(),
@@ -580,7 +788,9 @@ impl Fetch {
             return Some(self.quiet());
         }
         let now = i.now;
+        let driving = matches!(phase, Phase::Driving { .. });
         if !i.walking
+            && !driving
             && let Some(stance) = i.stance
         {
             self.stance = Stance::measured(stance, i.trunk, i.yaw);
@@ -652,6 +862,8 @@ impl Fetch {
             goal: None,
             stop_walk: false,
             grasp: None,
+            twist: None,
+            plan_to: None,
             state: proto::FetchState::default(),
         };
         let aim = [self.params.aim_x_m, self.params.aim_y_m];
@@ -676,24 +888,9 @@ impl Fetch {
                 let in_sight = i.object.is_some_and(fresh);
                 // After a grasp that missed the robot stands over where the object was: a step
                 // back first, and the last look again from there.
-                if std::mem::take(&mut self.back_first) && self.this.walks < WALKS_MAX {
-                    let back = self.params.retry_back_m;
+                if std::mem::take(&mut self.back_first) && self.walks() < WALKS_MAX {
                     self.detail = "stepping back for another try".to_owned();
-                    let goal = proto::FootstepGoalParams {
-                        x: -back,
-                        y: 0.0,
-                        yaw: 0.0,
-                        foot: None,
-                        odom: false,
-                    };
-                    let world = self.stance.goal(
-                        [
-                            i.trunk[0] - back * i.yaw.cos(),
-                            i.trunk[1] - back * i.yaw.sin(),
-                        ],
-                        i.yaw,
-                    );
-                    self.send(Walk::Back, goal, world, i, &mut drive);
+                    self.back(self.params.retry_back_m, i, &mut drive);
                 } else
                 // A box cut by the picture's edge says roughly where to point the head and
                 // nothing about where to walk: the head goes there and the next look is whole.
@@ -739,7 +936,8 @@ impl Fetch {
                 } else if now.saturating_duration_since(look_since) >= FIND_LOOK {
                     // The next look: the sweep, then a turn, then the sweep again.
                     let next = match look {
-                        Find::Ahead => Some(Find::Left),
+                        Find::Ahead => Some(Find::Far),
+                        Find::Far => Some(Find::Left),
                         Find::Left => Some(Find::Right),
                         Find::Right => Some(Find::Near),
                         Find::Near => None,
@@ -753,17 +951,14 @@ impl Fetch {
                                 look_since: now,
                             });
                         }
-                        None if turn.abs() > 1e-3 && self.this.walks < WALKS_MAX => {
+                        None if turn.abs() > 1e-3 && self.walks() < WALKS_MAX => {
                             self.detail = "turning to look elsewhere".to_owned();
-                            let goal = proto::FootstepGoalParams {
-                                x: 0.0,
-                                y: 0.0,
-                                yaw: turn,
-                                foot: None,
-                                odom: false,
-                            };
-                            let world = self.stance.goal(i.trunk, i.yaw + turn);
-                            self.send(Walk::Turn, goal, world, i, &mut drive);
+                            if self.params.handover_m > 0.0 {
+                                let to = wrap(i.yaw + turn);
+                                self.go(Go::Turn { to }, i, &mut drive);
+                            } else {
+                                self.turn_steps(turn, i, &mut drive);
+                            }
                             // The search's clock goes on across the turn.
                             self.find_resume = Some(since);
                         }
@@ -779,8 +974,9 @@ impl Fetch {
                 if let Some(Phase::Finding { look, .. }) = &self.phase {
                     let (ahead, side, what) = match look {
                         Find::Ahead => (0.35, 0.0, "looking ahead"),
-                        Find::Left => (0.30, 0.25, "looking left"),
-                        Find::Right => (0.30, -0.25, "looking right"),
+                        Find::Far => (1.0, 0.0, "looking far ahead"),
+                        Find::Left => (0.6, 0.5, "looking left"),
+                        Find::Right => (0.6, -0.5, "looking right"),
                         Find::Near => (0.14, 0.0, "looking at its feet"),
                     };
                     // The head is the search's until something is in sight; then the estimator
@@ -894,7 +1090,285 @@ impl Fetch {
                 }
             }
 
-            Phase::Settling { since } => {
+            Phase::Driving {
+                kind,
+                since,
+                from,
+                yaw0,
+                turning,
+                planned,
+                watch,
+                tick,
+                last,
+            } => {
+                let dt = now.saturating_duration_since(tick).as_secs_f64().min(0.1);
+                self.this.drive_s += dt;
+                self.this.drive_m += dist(i.trunk, last);
+                let ran = now.saturating_duration_since(since);
+                let mut turning = turning;
+                let mut planned = planned;
+                // The angle left of a turn on the spot, when this tick is one.
+                let mut spin: Option<f64> = None;
+                // What the walking policy should be doing now, before it is smoothed — or
+                // `None` when this walk is over.
+                let want: Option<[f64; 3]> = match kind {
+                    Go::Turn { to } => {
+                        let off = wrap(to - i.yaw);
+                        spin = Some(off);
+                        (off.abs() > TURN_THERE && ran < Duration::from_secs(10))
+                            .then(|| [0.0, 0.0, turn_rate(off, &self.params)])
+                    }
+                    Go::Back { m } => {
+                        let (sin, cos) = yaw0.sin_cos();
+                        let back = -((i.trunk[0] - from[0]) * cos + (i.trunk[1] - from[1]) * sin);
+                        let limit = Duration::from_secs_f64(2.0 + m / BACK_SPEED);
+                        (back < m && ran < limit).then_some([-BACK_SPEED, 0.0, 0.0])
+                    }
+                    Go::Approach => match object {
+                        // Nothing to walk at any more, or nothing seen of it for too long.
+                        None => None,
+                        Some((o, _, _))
+                            if o.age_ms
+                                .is_none_or(|ms| ms > DRIVE_BLIND.as_millis() as u64) =>
+                        {
+                            None
+                        }
+                        Some((o, _, odom)) => {
+                            let to = place(odom, i.trunk, i.yaw, aim, self.stance);
+                            let far = dist(i.trunk, to.trunk);
+                            self.goal = Some(to.goal);
+                            if far <= self.params.handover_m {
+                                None
+                            } else {
+                                // Face it first when it is well off to a side: the camera
+                                // keeps it, and the plan is then a walk ahead.
+                                let bearing = wrap(
+                                    (odom[1] - i.trunk[1]).atan2(odom[0] - i.trunk[0]) - i.yaw,
+                                );
+                                turning = if turning {
+                                    bearing.abs() > TURN_DONE
+                                } else {
+                                    bearing.abs() > self.params.turn_first_deg.to_radians()
+                                };
+                                // The plan, asked again as the robot and the estimate move —
+                                // only on an object in sight, so a stale place is not chased
+                                // with fresh plans.
+                                if !turning
+                                    && planned.is_none_or(|at| {
+                                        now.saturating_duration_since(at) >= REPLAN_EVERY
+                                    })
+                                    && (fresh(o) || self.want.is_none())
+                                {
+                                    planned = Some(now);
+                                    drive.plan_to =
+                                        Some(plan_goal(self.stance.goal(i.trunk, i.yaw), to.goal));
+                                }
+                                if let Some(plan) = i.plan
+                                    && self.plan_id != Some(plan.id)
+                                {
+                                    self.plan_id = Some(plan.id);
+                                    match lookahead(
+                                        plan,
+                                        self.params.lookahead_steps,
+                                        self.params.step_period_s,
+                                    ) {
+                                        Some(ahead) => {
+                                            self.want = Some((ahead.twist, now));
+                                            self.path = ahead.path;
+                                            self.ahead = Some([ahead.point[0], ahead.point[1]]);
+                                        }
+                                        None => self.want = None,
+                                    }
+                                }
+                                let slow = SLOW_SHARE
+                                    + (1.0 - SLOW_SHARE)
+                                        * ((far - self.params.handover_m) / SLOW_OVER_M)
+                                            .clamp(0.0, 1.0);
+                                Some(if turning {
+                                    self.detail = "turning to face it".to_owned();
+                                    spin = Some(bearing);
+                                    [0.0, 0.0, turn_rate(bearing, &self.params)]
+                                } else if let Some((twist, at)) = self.want
+                                    && now.saturating_duration_since(at) <= PLAN_STALE
+                                {
+                                    self.detail = "on the plan".to_owned();
+                                    twist.map(|v| v * slow)
+                                } else {
+                                    // No plan to steer by (the planner has none yet, or gave
+                                    // none): straight at where it will stand.
+                                    self.detail = "straight at it".to_owned();
+                                    let ahead = rot(
+                                        [to.trunk[0] - i.trunk[0], to.trunk[1] - i.trunk[1]],
+                                        -i.yaw,
+                                    );
+                                    let speed = self.params.drive_vx_max * slow / far.max(1e-6);
+                                    [ahead[0] * speed, ahead[1] * speed, TURN_GAIN * bearing]
+                                })
+                            }
+                        }
+                    },
+                };
+                // A walk that is not happening: some floors, and the simulator, hold the walking
+                // policy's feet where they are below some command. Watched in windows; a window
+                // with a twist asked the whole time and next to no movement hands this piece —
+                // and every later one like it in this fetch — to the footstep network.
+                let mut watch = watch;
+                let mut on_steps = false;
+                // A twist that is nearly all turn is watched for its turning.
+                let turns =
+                    want.is_some_and(|w| w[0].hypot(w[1]) * STALL.as_secs_f64() < 2.0 * STALL_M);
+                let moving = u8::from(spin.is_some() || turns);
+                match (want, watch) {
+                    (Some(_), Some((at, was, yaw, kind_was))) if kind_was == moving => {
+                        if now.saturating_duration_since(at) >= STALL {
+                            let stalled = if moving == 1 {
+                                wrap(i.yaw - yaw).abs() < STALL_RAD
+                            } else {
+                                dist(i.trunk, was) < STALL_M
+                            };
+                            if stalled {
+                                on_steps = true;
+                            } else {
+                                watch = Some((now, i.trunk, i.yaw, moving));
+                            }
+                        }
+                    }
+                    (Some(_), _) => watch = Some((now, i.trunk, i.yaw, moving)),
+                    (None, _) => watch = None,
+                }
+                // A turn on the spot it has already been seen not to make is not tried again.
+                on_steps |= want.is_some() && spin.is_some() && self.stuck[Stuck::Turn as usize];
+                if on_steps {
+                    self.halt();
+                    let (which, then) = match (kind, spin) {
+                        (Go::Turn { to }, _) => (Stuck::Turn, Some(Steps::Turn { to })),
+                        (Go::Approach, Some(left)) => (
+                            Stuck::Turn,
+                            Some(Steps::Turn {
+                                to: wrap(i.yaw + left),
+                            }),
+                        ),
+                        (Go::Back { m }, _) => {
+                            let (sin, cos) = yaw0.sin_cos();
+                            let done =
+                                -((i.trunk[0] - from[0]) * cos + (i.trunk[1] - from[1]) * sin);
+                            (
+                                Stuck::Back,
+                                Some(Steps::Back {
+                                    m: (m - done).max(0.02),
+                                }),
+                            )
+                        }
+                        (Go::Approach, None) => (Stuck::Approach, None),
+                    };
+                    self.stuck[which as usize] = true;
+                    tracing::warn!(
+                        what = ?which,
+                        "fetch: the walking policy is not moving the robot; footsteps do this"
+                    );
+                    self.detail = "the walk is not moving it: footsteps".to_owned();
+                    self.phase = Some(match then {
+                        Some(then) => Phase::Stopping { since: now, then },
+                        // The approach: what is left of it is the footstep network's, after the
+                        // same look a hand-over takes.
+                        None => Phase::Settling {
+                            since: now,
+                            look: Look::Place,
+                        },
+                    });
+                }
+                match want {
+                    _ if on_steps => {}
+                    Some(want) if ran < DRIVE_MAX => {
+                        let want = clip_twist(want, &self.params);
+                        self.twist = slew(self.twist, want, self.params.drive_accel, dt.max(0.02));
+                        drive.twist = Some(self.twist);
+                        self.phase = Some(Phase::Driving {
+                            kind,
+                            since,
+                            from,
+                            yaw0,
+                            turning,
+                            planned,
+                            watch,
+                            tick: now,
+                            last: i.trunk,
+                        });
+                    }
+                    Some(_) => {
+                        let why = "a walk did not end".to_owned();
+                        return Some(self.end("aborted", why, i));
+                    }
+                    None => {
+                        // Over: the twist goes, and the robot stands. What comes next looks
+                        // from standing still.
+                        self.halt();
+                        match kind {
+                            Go::Turn { .. } => {
+                                self.phase = Some(Phase::Finding {
+                                    since: self.find_resume.take().unwrap_or(now),
+                                    look: Find::Ahead,
+                                    look_since: now,
+                                });
+                            }
+                            Go::Back { .. } => {
+                                self.phase = Some(Phase::Settling {
+                                    since: now,
+                                    look: Look::Decide,
+                                });
+                            }
+                            Go::Approach
+                                if object.is_some_and(|(o, _, _)| {
+                                    o.age_ms
+                                        .is_some_and(|ms| ms <= DRIVE_BLIND.as_millis() as u64)
+                                }) =>
+                            {
+                                tracing::info!(
+                                    secs = (self.this.drive_s * 10.0).round() / 10.0,
+                                    m = (self.this.drive_m * 100.0).round() / 100.0,
+                                    "fetch: at the hand-over; footsteps from here"
+                                );
+                                self.phase = Some(Phase::Settling {
+                                    since: now,
+                                    look: Look::Place,
+                                });
+                            }
+                            Go::Approach => {
+                                // Lost before it got anywhere: the same approach again would
+                                // lose it the same way, so what it was failing to do is the
+                                // footstep network's from here.
+                                let turned = wrap(i.yaw - yaw0).abs();
+                                let walked = dist(i.trunk, from);
+                                if ran >= Duration::from_secs(1) && walked < 2.0 * STALL_M {
+                                    if turning && turned < 3.0 * STALL_RAD {
+                                        self.stuck[Stuck::Turn as usize] = true;
+                                    } else if !turning && turned < 3.0 * STALL_RAD {
+                                        self.stuck[Stuck::Approach as usize] = true;
+                                    }
+                                }
+                                self.detail = "lost it while walking".to_owned();
+                                self.find_again(now);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stopped on the walking policy, to do on footsteps what it would not: the twist is
+            // let die first, since a footstep walk does not start under one.
+            Phase::Stopping { since, then } => {
+                if !i.walking
+                    && now.saturating_duration_since(since)
+                        >= Duration::from_millis(self.params.settle_ms.max(500))
+                {
+                    match then {
+                        Steps::Turn { to } => self.turn_steps(wrap(to - i.yaw), i, &mut drive),
+                        Steps::Back { m } => self.back_steps(m, i, &mut drive),
+                    }
+                }
+            }
+
+            Phase::Settling { since, look } => {
                 self.detail.clear();
                 if !i.walking
                     && now.saturating_duration_since(since)
@@ -903,15 +1377,58 @@ impl Fetch {
                     self.phase = Some(Phase::Looking {
                         since: now,
                         base: i.object.map_or(0, |o| o.looks),
+                        look,
                     });
                 }
             }
 
-            Phase::Looking { since, base } => {
+            // After the hand-over: a look, standing, at where the object is, and the footstep
+            // goal that places the feet for it. No decision here — that is the last look's.
+            Phase::Looking {
+                since,
+                base,
+                look: Look::Place,
+            } => {
+                self.detail = "where to place the feet".to_owned();
                 let waited = now.saturating_duration_since(since);
-                let look = Duration::from_millis(self.params.look_ms);
+                let over = waited >= Duration::from_millis(self.params.look_ms);
+                match object {
+                    None => {
+                        self.detail = "lost it at the hand-over".to_owned();
+                        self.find_again(now);
+                    }
+                    Some((o, _, odom)) => {
+                        let base = base.min(o.looks);
+                        self.phase = Some(Phase::Looking {
+                            since,
+                            base,
+                            look: Look::Place,
+                        });
+                        let seen = fresh(o)
+                            && !o.clipped
+                            && o.looks.saturating_sub(base) >= self.params.looks_min;
+                        let remembered = over
+                            && o.age_ms
+                                .is_some_and(|ms| ms <= self.params.remembered_max_ms);
+                        if seen || remembered {
+                            self.walk_to(odom, i, &mut drive);
+                        } else if over {
+                            self.detail = "not seen at the hand-over".to_owned();
+                            self.find_again(now);
+                        }
+                    }
+                }
+            }
+
+            Phase::Looking {
+                since,
+                base,
+                look: Look::Decide,
+            } => {
+                let waited = now.saturating_duration_since(since);
+                let look_for = Duration::from_millis(self.params.look_ms);
                 // The second half with the head down: under the beak is where it hides.
-                if waited >= look / 2 {
+                if waited >= look_for / 2 {
                     drive.object = Some(HeadMode::Down);
                     self.detail = "head down".to_owned();
                 } else {
@@ -925,7 +1442,11 @@ impl Fetch {
                     Some((o, target, odom)) => {
                         // A track that started over counts from where it started.
                         let base = base.min(o.looks);
-                        self.phase = Some(Phase::Looking { since, base });
+                        self.phase = Some(Phase::Looking {
+                            since,
+                            base,
+                            look: Look::Decide,
+                        });
                         let sigma = o.sigma_m.unwrap_or(f64::INFINITY);
                         let sure = sigma <= self.params.sigma_max_m;
                         let seen = fresh(o)
@@ -933,7 +1454,7 @@ impl Fetch {
                             && o.looks.saturating_sub(base) >= self.params.looks_min;
                         // A memory from before a grasp is of an object the beak has since
                         // been at: it is not where the robot goes blind.
-                        let remembered = waited >= look
+                        let remembered = waited >= look_for
                             && !self.disturbed
                             && o.age_ms
                                 .is_some_and(|ms| ms <= self.params.remembered_max_ms);
@@ -966,7 +1487,7 @@ impl Fetch {
                                 );
                                 return Some(self.fail(why, i));
                             }
-                        } else if waited >= look {
+                        } else if waited >= look_for {
                             // Not seen, and not remembered well enough: a step back, for an
                             // object hidden under the beak — and when that showed nothing
                             // either, it is not where it is remembered, and the search starts
@@ -984,26 +1505,7 @@ impl Fetch {
                                 self.this.corrections += 1;
                                 self.stepped_back = true;
                                 self.detail = "stepping back to see it".to_owned();
-                                let goal = proto::FootstepGoalParams {
-                                    x: -STEP_BACK_M,
-                                    y: 0.0,
-                                    yaw: 0.0,
-                                    foot: None,
-                                    odom: false,
-                                };
-                                self.send(
-                                    Walk::Back,
-                                    goal,
-                                    self.stance.goal(
-                                        [
-                                            i.trunk[0] - STEP_BACK_M * i.yaw.cos(),
-                                            i.trunk[1] - STEP_BACK_M * i.yaw.sin(),
-                                        ],
-                                        i.yaw,
-                                    ),
-                                    i,
-                                    &mut drive,
-                                );
+                                self.back(STEP_BACK_M, i, &mut drive);
                             } else {
                                 let why = format!(
                                     "cannot see the object well enough to grasp it: ±{:.1} cm, \
@@ -1058,6 +1560,7 @@ impl Fetch {
                             self.phase = Some(Phase::Looking {
                                 since: now,
                                 base: i.object.map_or(0, |o| o.looks),
+                                look: Look::Decide,
                             });
                         }
                         None => self.find_again(now),
@@ -1117,6 +1620,7 @@ impl Fetch {
                                     self.phase = Some(Phase::Looking {
                                         since: now,
                                         base: i.object.map_or(0, |o| o.looks),
+                                        look: Look::Decide,
                                     });
                                 }
                             }
@@ -1199,6 +1703,8 @@ impl Fetch {
             goal: None,
             stop_walk: false,
             grasp: None,
+            twist: None,
+            plan_to: None,
             state: self.last_state.clone(),
         }
     }
@@ -1233,21 +1739,112 @@ impl Fetch {
     /// towards it otherwise — or straight to the last look when it is already there.
     fn walk_to(&mut self, odom: [f64; 2], i: &Inputs<'_>, drive: &mut Drive) {
         let aim = [self.params.aim_x_m, self.params.aim_y_m];
-        if self.this.walks >= WALKS_MAX {
+        if self.walks() >= WALKS_MAX {
             self.stop = Some(format!("{WALKS_MAX} walks in one try"));
             return;
         }
         let to = place(odom, i.trunk, i.yaw, aim, self.stance);
         let far = dist(i.trunk, to.trunk);
-        if far > self.params.leg_m {
+        // No hand-over distance, or a walking policy that would not walk: footsteps all the way.
+        let handover = if self.stuck[Stuck::Approach as usize] {
+            0.0
+        } else {
+            self.params.handover_m
+        };
+        if handover > 0.0 && far > handover + HANDOVER_AGAIN_M {
+            // Too far for footsteps: the walking policy takes it to the hand-over.
+            self.goal = Some(to.goal);
+            self.go(Go::Approach, i, drive);
+        } else if handover <= 0.0 && far > self.params.leg_m {
             let goal = leg(i.trunk, to.trunk, self.params.leg_m, self.stance);
             self.send(Walk::Approach, world_goal(goal), goal, i, drive);
         } else if far < GOAL_MIN_M && wrap(to.heading - i.yaw).abs() < GOAL_MIN_YAW {
             // Already standing where it would be sent: look, do not walk.
-            self.phase = Some(Phase::Settling { since: i.now });
+            self.phase = Some(Phase::Settling {
+                since: i.now,
+                look: Look::Decide,
+            });
         } else {
             self.send(Walk::Place, world_goal(to.goal), to.goal, i, drive);
         }
+    }
+
+    /// Footstep walks and walks on the walking policy this try has started.
+    fn walks(&self) -> u32 {
+        self.this.walks + self.this.drives
+    }
+
+    /// Start a walk on the walking policy and enter [`Phase::Driving`].
+    fn go(&mut self, kind: Go, i: &Inputs<'_>, drive: &mut Drive) {
+        match kind {
+            Go::Turn { to } if self.stuck[Stuck::Turn as usize] => {
+                return self.turn_steps(wrap(to - i.yaw), i, drive);
+            }
+            Go::Back { m } if self.stuck[Stuck::Back as usize] => {
+                return self.back_steps(m, i, drive);
+            }
+            _ => {}
+        }
+        self.this.drives += 1;
+        self.halt();
+        self.phase = Some(Phase::Driving {
+            kind,
+            since: i.now,
+            from: i.trunk,
+            yaw0: i.yaw,
+            turning: false,
+            planned: None,
+            watch: None,
+            tick: i.now,
+            last: i.trunk,
+        });
+    }
+
+    /// The walking policy's twist goes, with the plan it came from.
+    fn halt(&mut self) {
+        self.twist = [0.0; 3];
+        self.want = None;
+        self.path.clear();
+        self.ahead = None;
+    }
+
+    /// Straight back by `m` metres: on the walking policy when the approach is its, on
+    /// footsteps otherwise. Either way a look follows, standing.
+    fn back(&mut self, m: f64, i: &Inputs<'_>, drive: &mut Drive) {
+        if self.params.handover_m > 0.0 {
+            self.go(Go::Back { m }, i, drive);
+        } else {
+            self.back_steps(m, i, drive);
+        }
+    }
+
+    /// A turn on the spot by `by` radians, on footsteps; the search goes on after it.
+    fn turn_steps(&mut self, by: f64, i: &Inputs<'_>, drive: &mut Drive) {
+        let by = by.clamp(-TURN_STEPS_MAX, TURN_STEPS_MAX);
+        let goal = proto::FootstepGoalParams {
+            x: 0.0,
+            y: 0.0,
+            yaw: by,
+            foot: None,
+            odom: false,
+        };
+        let world = self.stance.goal(i.trunk, i.yaw + by);
+        self.send(Walk::Turn, goal, world, i, drive);
+    }
+
+    fn back_steps(&mut self, m: f64, i: &Inputs<'_>, drive: &mut Drive) {
+        let goal = proto::FootstepGoalParams {
+            x: -m,
+            y: 0.0,
+            yaw: 0.0,
+            foot: None,
+            odom: false,
+        };
+        let world = self.stance.goal(
+            [i.trunk[0] - m * i.yaw.cos(), i.trunk[1] - m * i.yaw.sin()],
+            i.yaw,
+        );
+        self.send(Walk::Back, goal, world, i, drive);
     }
 
     fn after_walk(&mut self, kind: Walk, now: Instant) {
@@ -1261,7 +1858,10 @@ impl Fetch {
                 });
             }
             Walk::Approach | Walk::Place | Walk::Back => {
-                self.phase = Some(Phase::Settling { since: now });
+                self.phase = Some(Phase::Settling {
+                    since: now,
+                    look: Look::Decide,
+                });
             }
         }
     }
@@ -1269,6 +1869,7 @@ impl Fetch {
     /// Back to looking for it, within the same try.
     fn find_again(&mut self, now: Instant) {
         self.goal = None;
+        self.halt();
         self.find_base = None;
         self.phase = Some(Phase::Finding {
             since: now,
@@ -1319,6 +1920,7 @@ impl Fetch {
         let walking = matches!(self.phase, Some(Phase::Walking { .. })) && i.walking;
         self.phase = Some(Phase::Ended { at: i.now });
         self.goal = None;
+        self.halt();
         self.detail.clear();
         let state = self.state(i, None, None);
         self.last_state = state.clone();
@@ -1343,6 +1945,9 @@ impl Fetch {
             walks = t.walks,
             steps = t.steps,
             corrections = t.corrections,
+            drives = t.drives,
+            drive_s = (t.drive_s * 10.0).round() / 10.0,
+            drive_m = (t.drive_m * 100.0).round() / 100.0,
             target_x = at(t.target, 0),
             target_y = at(t.target, 1),
             sigma_cm = cm(t.sigma),
@@ -1406,10 +2011,45 @@ impl Fetch {
             walks: self.this.walks,
             corrections: self.this.corrections,
             mouth_deg: self.this.mouth_deg.map(|v| (v * 10.0).round() / 10.0),
+            gait: match &self.phase {
+                Some(Phase::Driving { .. }) => "velstand",
+                Some(Phase::Walking { .. }) => "footsteps",
+                _ => "",
+            }
+            .to_owned(),
+            twist: matches!(self.phase, Some(Phase::Driving { .. }))
+                .then(|| self.twist.map(|v| (v * 1e3).round() / 1e3)),
+            path: self.path.iter().map(|p| p.map(round)).collect(),
+            lookahead: self.ahead.map(|p| p.map(round)),
+            soles: i.soles.filter(|_| running).map(|s| s.map(|p| p.map(round))),
+            drive_s: (self.this.drive_s * 10.0).round() / 10.0,
+            drive_m: (self.this.drive_m * 100.0).round() / 100.0,
             elapsed_s: (i.now.saturating_duration_since(self.started).as_secs_f64() * 10.0).round()
                 / 10.0,
         }
     }
+}
+
+/// The turn rate that closes a heading error of `off` radians: proportional, never slower than
+/// gets there, never faster than the approach may turn.
+fn turn_rate(off: f64, params: &FetchParams) -> f64 {
+    off.signum()
+        * (TURN_GAIN * off.abs()).clamp(TURN_MIN.min(params.drive_wz_max), params.drive_wz_max)
+}
+
+/// The goal the planner is asked for: `goal` itself within [`PLAN_REACH_M`] of the stance, and
+/// otherwise the point that far along the way, facing along it.
+fn plan_goal(stance: [f64; 3], goal: [f64; 3]) -> [f64; 3] {
+    let far = dist([stance[0], stance[1]], [goal[0], goal[1]]);
+    if far <= PLAN_REACH_M {
+        return goal;
+    }
+    let bearing = (goal[1] - stance[1]).atan2(goal[0] - stance[0]);
+    [
+        stance[0] + PLAN_REACH_M * bearing.cos(),
+        stance[1] + PLAN_REACH_M * bearing.sin(),
+        bearing,
+    ]
 }
 
 fn world_goal(goal: [f64; 3]) -> proto::FootstepGoalParams {
@@ -1433,6 +2073,19 @@ fn name(phase: &Phase) -> &'static str {
             ..
         } => "approaching",
         Phase::Walking { .. } => "placing",
+        Phase::Driving {
+            kind: Go::Approach, ..
+        } => "approaching",
+        Phase::Driving {
+            kind: Go::Turn { .. },
+            ..
+        } => "finding",
+        Phase::Driving { .. } => "placing",
+        Phase::Stopping {
+            then: Steps::Turn { .. },
+            ..
+        } => "finding",
+        Phase::Stopping { .. } => "placing",
         Phase::Settling { .. } => "settling",
         Phase::Looking { .. } => "looking",
         Phase::Readying { .. } => "readying",
@@ -1445,6 +2098,7 @@ fn name(phase: &Phase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use duck_footstep_control::compose;
 
     const TICK: Duration = Duration::from_millis(20);
     const HOME: [f64; 4] = [0.3491, 0.3491, 0.0, 0.0];
@@ -1622,6 +2276,16 @@ mod tests {
         busy_other: bool,
         range: Result<Box2, String>,
         goals: Vec<proto::FootstepGoalParams>,
+        /// Every twist the fetch sent the walking policy, and the one it is walking on.
+        twists: Vec<[f64; 3]>,
+        twist: Option<[f64; 3]>,
+        /// The planner: asked how many times, and what it last answered.
+        planner: bool,
+        /// The walking policy: the slowest twist it walks on, and whether it turns on the spot.
+        walks_at: f64,
+        spins: bool,
+        plans: u64,
+        plan: Option<Plan>,
         grasps: Vec<[f64; 3]>,
         phases: Vec<String>,
         last: Option<Drive>,
@@ -1658,6 +2322,13 @@ mod tests {
                 busy_other: false,
                 range: Ok(range()),
                 goals: Vec::new(),
+                twists: Vec::new(),
+                twist: None,
+                planner: true,
+                walks_at: 0.0,
+                spins: true,
+                plans: 0,
+                plan: None,
                 grasps: Vec::new(),
                 phases: Vec::new(),
                 last: None,
@@ -1689,10 +2360,60 @@ mod tests {
             })
         }
 
+        fn soles(&self) -> [[f64; 3]; 2] {
+            let stance = STANCE_DEFAULT.goal(self.trunk, self.yaw);
+            [
+                compose(stance, [0.0, 0.0475, 0.0]),
+                compose(stance, [0.0, -0.0475, 0.0]),
+            ]
+        }
+
+        /// A planner with no network: 5 cm and 0.3 rad a step, straight at the goal, the feet
+        /// landing in turn either side of the line.
+        fn plan_to(&self, goal: [f64; 3]) -> Vec<([f64; 3], usize)> {
+            let mut stance = STANCE_DEFAULT.goal(self.trunk, self.yaw);
+            let mut steps = Vec::new();
+            for k in 0..40 {
+                let left = dist([stance[0], stance[1]], [goal[0], goal[1]]);
+                let facing = if left > 0.05 {
+                    (goal[1] - stance[1]).atan2(goal[0] - stance[0])
+                } else {
+                    goal[2]
+                };
+                let off = wrap(facing - stance[2]);
+                if left < 0.005 && off.abs() < 0.02 {
+                    break;
+                }
+                let yaw = wrap(stance[2] + off.clamp(-0.3, 0.3));
+                let by = if off.abs() > 0.6 { 0.0 } else { left.min(0.05) };
+                stance = [stance[0] + by * yaw.cos(), stance[1] + by * yaw.sin(), yaw];
+                let foot = k % 2;
+                let side = if foot == 0 { 0.0475 } else { -0.0475 };
+                steps.push((compose(stance, [0.0, side, 0.0]), foot));
+            }
+            steps
+        }
+
         /// One tick of the loop: the fetch, then what the loop does with what it asked.
         fn step(&mut self, fetch: &mut Fetch) -> Option<Drive> {
             self.now += TICK;
             self.ticks += 1;
+            // The walking policy does what the last tick's twist said.
+            if let Some([vx, vy, wz]) = self.twist {
+                let (vx, vy) = if vx.hypot(vy) >= self.walks_at {
+                    (vx, vy)
+                } else {
+                    (0.0, 0.0)
+                };
+                let wz = if self.spins || vx != 0.0 || vy != 0.0 {
+                    wz
+                } else {
+                    0.0
+                };
+                let by = rot([vx * 0.02, vy * 0.02], self.yaw);
+                self.trunk = [self.trunk[0] + by[0], self.trunk[1] + by[1]];
+                self.yaw = wrap(self.yaw + wz * 0.02);
+            }
             // A walk arrives a second after it was asked, off by `miss`.
             if let Some((at, goal)) = self.walk
                 && self.now.duration_since(at) >= Duration::from_secs(1)
@@ -1745,8 +2466,24 @@ mod tests {
                 other: self.other,
                 busy: self.busy_until.is_some() || self.busy_other,
                 range: self.range.clone(),
+                soles: Some(self.soles()),
+                plan: self.plan.as_ref(),
             };
             let drive = fetch.tick(&inputs)?;
+            self.twist = drive.twist;
+            if let Some(twist) = drive.twist {
+                assert!(self.walk.is_none(), "a twist during a footstep walk");
+                assert!(drive.goal.is_none() && drive.grasp.is_none());
+                self.twists.push(twist);
+            }
+            if let Some(goal) = drive.plan_to {
+                self.plans += 1;
+                self.plan = self.planner.then(|| Plan {
+                    id: self.plans,
+                    soles: self.soles(),
+                    steps: self.plan_to(goal),
+                });
+            }
             if let Some(head) = drive.head {
                 self.head = head;
             }
@@ -1816,6 +2553,14 @@ mod tests {
         started_with(world, FetchParams::default())
     }
 
+    /// The whole way on footsteps, as before the walking policy had the approach.
+    fn footsteps_only() -> FetchParams {
+        FetchParams {
+            handover_m: 0.0,
+            ..FetchParams::default()
+        }
+    }
+
     fn started_with(world: &World, params: FetchParams) -> Fetch {
         let mut fetch = Fetch::new(HOME);
         fetch.start(params, world.now);
@@ -1868,8 +2613,8 @@ mod tests {
         let mut world = World::new(Some([1.6, -0.3]));
         world.beak_after = 12.0f64.to_radians();
         world.takes = true;
-        // Seen once at the start and then only from close: nothing re-aims the legs.
-        let mut fetch = started(&world);
+        // On footsteps the whole way.
+        let mut fetch = started_with(&world, footsteps_only());
         let end = world.run(&mut fetch, 90);
         assert_eq!(end.phase, "held", "{end:?}");
         assert!(world.phases.contains(&"approaching".to_owned()));
@@ -1901,7 +2646,7 @@ mod tests {
         // The grasp leaves the robot 10 cm ahead: standing over the object, which it cannot see.
         let mut world = World::new(Some([0.3, 0.0]));
         world.lunge = 0.10;
-        let mut fetch = started(&world);
+        let mut fetch = started_with(&world, footsteps_only());
         world.until(&mut fetch, "checking");
         let walks = world.goals.len();
         // The second try: a step back, by what `retry_back_m` says, before anything else.
@@ -2032,8 +2777,8 @@ mod tests {
             (|w, _| w.busy_other = true, "another move started"),
         ];
         for (take, why) in takes {
-            for phase in ["finding", "placing", "looking"] {
-                let mut world = World::new(Some([0.5, 0.1]));
+            for phase in ["finding", "approaching", "placing", "looking"] {
+                let mut world = World::new(Some([0.9, 0.1]));
                 let mut fetch = started(&world);
                 world.until(&mut fetch, phase);
                 take(&mut world, &mut fetch);
@@ -2043,11 +2788,13 @@ mod tests {
                 assert!(!drive.state.running);
                 assert_eq!(drive.stop_walk, phase == "placing", "{why} while {phase}");
                 assert_eq!((drive.goal, drive.grasp.clone()), (None, None));
+                assert_eq!((drive.twist, drive.plan_to), (None, None));
                 assert_eq!(drive.object, None);
                 assert!(!fetch.running());
                 // And it stays ended: nothing more is asked.
                 let after = world.step(&mut fetch).unwrap();
                 assert_eq!((after.object, after.goal, after.grasp), (None, None, None));
+                assert_eq!(after.twist, None);
                 assert!(world.grasps.is_empty());
             }
         }
@@ -2086,7 +2833,7 @@ mod tests {
         let params = FetchParams {
             max_tries: 2,
             find_timeout_ms: 12_000,
-            ..FetchParams::default()
+            ..footsteps_only()
         };
         let mut fetch = started_with(&world, params);
         let mut heads = std::collections::BTreeSet::new();
@@ -2105,8 +2852,8 @@ mod tests {
         assert_eq!(end.phase, "failed");
         assert_eq!(end.tries, 2);
         assert_eq!(end.reason.as_deref(), Some("no object found in 12 s"));
-        // Four looks of the sweep, and turns in place between sweeps, the same way each time.
-        assert_eq!(heads.len(), 4);
+        // Five looks of the sweep, and turns in place between sweeps, the same way each time.
+        assert_eq!(heads.len(), 5);
         assert!(world.goals.len() >= 2);
         for goal in &world.goals {
             assert!(!goal.odom && goal.x == 0.0 && goal.y == 0.0);
@@ -2179,7 +2926,7 @@ mod tests {
     #[test]
     fn unseen_at_the_last_look_it_steps_back_and_then_searches_again() {
         let mut world = World::new(Some([0.4, 0.0]));
-        let mut fetch = started(&world);
+        let mut fetch = started_with(&world, footsteps_only());
         world.until(&mut fetch, "settling");
         // It went under the beak: remembered, unsure, never seen.
         world.visible = false;
@@ -2237,6 +2984,8 @@ mod tests {
                 other: None,
                 busy: false,
                 range: Ok(range()),
+                soles: None,
+                plan: None,
             };
             let drive = fetch.tick(&inputs).unwrap();
             assert!(drive.goal.is_none(), "no walk on a sure memory");
@@ -2349,5 +3098,449 @@ mod tests {
         assert_eq!(drive.state.phase, "finding");
         assert_eq!(drive.state.tries, 1);
         assert_eq!(drive.state.walks, 0);
+    }
+    // ---- the approach on the walking policy ----
+
+    /// A plan straight ahead: `n` landings, each stance 5 cm further.
+    fn straight_plan(n: usize) -> Plan {
+        let soles = [[0.0, 0.0475, 0.0], [0.0, -0.0475, 0.0]];
+        let steps = (0..n)
+            .map(|k| {
+                let side = if k % 2 == 0 { 0.0475 } else { -0.0475 };
+                ([0.05 * (k + 1) as f64, side, 0.0], k % 2)
+            })
+            .collect();
+        Plan {
+            id: 1,
+            soles,
+            steps,
+        }
+    }
+
+    #[test]
+    fn the_twist_is_the_plans_displacement_over_the_steps_looked_ahead() {
+        // Feet landing 5 cm further each: after the first half step the stance advances 5 cm
+        // a step, so four steps are 17.5 cm, in one second.
+        let ahead = lookahead(&straight_plan(12), 4, 0.25).unwrap();
+        assert!(near(ahead.point[0], 0.175, 1e-12) && near(ahead.point[1], 0.0, 1e-12));
+        assert!(near(ahead.twist[0], 0.175, 1e-12), "{:?}", ahead.twist);
+        assert!(near(ahead.twist[1], 0.0, 1e-12) && near(ahead.twist[2], 0.0, 1e-12));
+        assert_eq!(ahead.path.len(), 12);
+        assert!(near(ahead.path[11][0], 0.575, 1e-12));
+        // A slower step, a slower walk; a longer look, the steady 5 cm a step.
+        assert!(near(
+            lookahead(&straight_plan(12), 4, 0.5).unwrap().twist[0],
+            0.0875,
+            1e-12
+        ));
+        assert!(near(
+            lookahead(&straight_plan(12), 10, 0.25).unwrap().twist[0],
+            0.19,
+            1e-12
+        ));
+        // A plan shorter than the look is taken whole, and one with no step says nothing.
+        let short = lookahead(&straight_plan(2), 4, 0.25).unwrap();
+        assert!(near(short.point[0], 0.075, 1e-12) && near(short.twist[0], 0.15, 1e-12));
+        assert_eq!(lookahead(&straight_plan(0), 4, 0.25), None);
+    }
+
+    #[test]
+    fn a_plan_that_turns_and_sidesteps_gives_a_twist_that_does() {
+        // Both feet a quarter turn to the left and 4 cm to the left, in two steps.
+        let turn = std::f64::consts::FRAC_PI_4;
+        let mut plan = straight_plan(0);
+        plan.steps = vec![([0.0, 0.0875, turn], 0), ([0.0, -0.0075, turn], 1)];
+        let ahead = lookahead(&plan, 4, 0.25).unwrap();
+        assert!(near(ahead.twist[2], turn / 0.5, 1e-9), "{:?}", ahead.twist);
+        assert!(near(ahead.twist[1], 0.04 / 0.5, 1e-9) && near(ahead.twist[0], 0.0, 1e-9));
+        // In the stance's own frame: the same plan from a robot facing the other way.
+        let about = |p: [f64; 3]| [-p[0], -p[1], wrap(p[2] + std::f64::consts::PI)];
+        let turned = Plan {
+            id: 2,
+            soles: [about(plan.soles[0]), about(plan.soles[1])],
+            steps: plan.steps.iter().map(|(p, f)| (about(*p), *f)).collect(),
+        };
+        let same = lookahead(&turned, 4, 0.25).unwrap();
+        for k in 0..3 {
+            assert!(
+                near(same.twist[k], ahead.twist[k], 1e-9),
+                "{:?}",
+                same.twist
+            );
+        }
+    }
+
+    #[test]
+    fn the_twist_stays_inside_what_the_walking_policy_may_be_asked() {
+        let params = FetchParams::default();
+        assert_eq!(clip_twist([0.9, -0.5, 3.0], &params), [0.25, -0.10, 0.8]);
+        assert_eq!(clip_twist([-0.9, 0.5, -3.0], &params), [-0.25, 0.10, -0.8]);
+        assert_eq!(clip_twist([0.2, 0.05, -0.3], &params), [0.2, 0.05, -0.3]);
+        // Never a twist so small the robot would stand instead: it is brought up to a walk.
+        let slow = clip_twist([0.03, 0.0, 0.0], &params);
+        assert!(near(slow[0], TWIST_MIN, 1e-12));
+        assert_eq!(clip_twist([0.0; 3], &params), [0.0; 3]);
+        // The defaults are inside what velstand was trained on, and so is anything accepted.
+        assert!(params.drive_vx_max <= 0.4 && params.drive_vy_max <= 0.3);
+        assert!(params.drive_wz_max <= 1.0);
+    }
+
+    #[test]
+    fn the_twist_changes_no_faster_than_it_is_allowed() {
+        let next = slew([0.0; 3], [0.25, -0.1, 0.8], 0.5, 0.02);
+        assert!(near(next[0], 0.01, 1e-12) && near(next[1], -0.01, 1e-12));
+        assert!(near(next[2], 0.04, 1e-12));
+        // And it arrives, without overshooting.
+        let mut twist = [0.0; 3];
+        for _ in 0..100 {
+            twist = slew(twist, [0.25, -0.1, 0.8], 0.5, 0.02);
+        }
+        assert_eq!(twist, [0.25, -0.1, 0.8]);
+    }
+
+    #[test]
+    fn the_planner_is_asked_for_nothing_farther_than_it_was_trained_on() {
+        assert_eq!(plan_goal([0.0; 3], [0.5, 0.2, 1.0]), [0.5, 0.2, 1.0]);
+        let far = plan_goal([0.0; 3], [0.0, 2.0, 0.3]);
+        assert!(near(far[0], 0.0, 1e-9) && near(far[1], PLAN_REACH_M, 1e-9));
+        assert!(near(far[2], std::f64::consts::FRAC_PI_2, 1e-9));
+    }
+
+    #[test]
+    fn far_away_it_walks_on_the_walking_policy_and_hands_over_to_one_short_footstep_goal() {
+        let object = [1.2, 0.3];
+        let mut world = World::new(Some(object));
+        world.beak_after = 12.0f64.to_radians();
+        world.takes = true;
+        let params = FetchParams::default();
+        let mut fetch = started(&world);
+        let (mut last_twist, mut first_goal) = (0, 0);
+        let mut handed_over_at = None;
+        let mut end = None;
+        for tick in 1..60 * 50 {
+            let before = world.trunk;
+            let drive = world.step(&mut fetch).unwrap();
+            let state = &drive.state;
+            if let Some(twist) = drive.twist {
+                last_twist = tick;
+                assert_eq!(
+                    (state.phase.as_str(), state.gait.as_str()),
+                    ("approaching", "velstand")
+                );
+                let said = state.twist.expect("the twist in the state");
+                assert!(
+                    (0..3).all(|k| near(said[k], twist[k], 1e-3)),
+                    "{said:?} {twist:?}"
+                );
+                // The head stays on the object all the way.
+                assert_eq!((drive.object, drive.head), (Some(HeadMode::Track), None));
+            } else if state.phase == "settling" && handed_over_at.is_none() {
+                handed_over_at = Some(before);
+            }
+            if drive.goal.is_some() && first_goal == 0 {
+                first_goal = tick;
+                assert_eq!(
+                    (state.phase.as_str(), state.gait.as_str()),
+                    ("placing", "footsteps")
+                );
+            }
+            if !state.running {
+                end = Some(state.clone());
+                break;
+            }
+        }
+        let end = end.expect("it to end");
+        assert_eq!(end.phase, "held", "{end:?}");
+        assert_eq!(
+            world.phases,
+            [
+                "finding",
+                "approaching",
+                "settling",
+                "looking",
+                "placing",
+                "settling",
+                "looking",
+                "readying",
+                "grasping",
+                "checking",
+                "held"
+            ]
+        );
+        // Every twist inside the limits, and no jump between two of them.
+        let mut was = [0.0; 3];
+        for twist in &world.twists {
+            assert!(twist[0].abs() <= params.drive_vx_max + 1e-9, "{twist:?}");
+            assert!(twist[1].abs() <= params.drive_vy_max + 1e-9, "{twist:?}");
+            assert!(twist[2].abs() <= params.drive_wz_max + 1e-9, "{twist:?}");
+            assert!(
+                (twist[0] - was[0]).abs() <= 0.5 * 0.02 + 1e-9,
+                "{was:?} {twist:?}"
+            );
+            assert!(
+                (twist[2] - was[2]).abs() <= 2.0 * 0.02 + 1e-9,
+                "{was:?} {twist:?}"
+            );
+            was = *twist;
+        }
+        // It walked forward at about the plan's speed, steered by plans asked again and again.
+        let fastest = world.twists.iter().map(|t| t[0]).fold(0.0, f64::max);
+        assert!((0.12..=0.25).contains(&fastest), "{fastest}");
+        assert!(world.plans >= 10, "{}", world.plans);
+        // The hand-over: at the distance asked, from where the standing place was then.
+        let stood = handed_over_at.expect("a hand-over");
+        let to = place(object, stood, 0.0, [0.10, -0.01], STANCE_DEFAULT);
+        let far = dist(stood, to.trunk);
+        assert!((0.24..=0.285).contains(&far), "{far}");
+        // Then standing still — no twist — through the settling and a look, before the one
+        // footstep goal, which is a short one.
+        let still = (first_goal - last_twist) as u64 * 20;
+        assert!(still >= params.settle_ms + 300, "{still} ms");
+        assert_eq!(world.goals.len(), 1);
+        assert!(world.goals[0].odom);
+        assert_eq!((end.walks, end.corrections), (1, 0));
+        // And the try's walking on the walking policy is counted.
+        assert!((0.75..=0.95).contains(&end.drive_m), "{}", end.drive_m);
+        assert!(end.drive_s > 3.0 && end.drive_s < 12.0, "{}", end.drive_s);
+    }
+
+    #[test]
+    fn the_path_and_the_point_it_aims_at_are_published_while_it_approaches() {
+        let mut world = World::new(Some([1.2, 0.0]));
+        let mut fetch = started(&world);
+        world.until(&mut fetch, "approaching");
+        for _ in 0..50 {
+            world.step(&mut fetch).unwrap();
+        }
+        let state = world.last.clone().unwrap().state;
+        assert_eq!(state.gait, "velstand");
+        assert!(state.path.len() >= 4, "{:?}", state.path);
+        let ahead = state.lookahead.expect("the look-ahead point");
+        // Ahead of the robot, on the way to the object, about four steps on.
+        let by = seen_from(ahead, world.trunk, world.yaw);
+        assert!(
+            (0.05..=0.25).contains(&by[0]) && by[1].abs() < 0.03,
+            "{by:?}"
+        );
+        assert_eq!(
+            state.soles,
+            Some(world.soles().map(|p| p.map(|v| (v * 1e4).round() / 1e4)))
+        );
+        assert!(state.goal.is_some() && state.box_odom.is_some());
+        // Gone once it stands.
+        world.until(&mut fetch, "settling");
+        let state = world.last.clone().unwrap().state;
+        assert_eq!((state.gait.as_str(), state.twist), ("", None));
+        assert!(state.path.is_empty() && state.lookahead.is_none());
+    }
+
+    #[test]
+    fn an_object_well_off_to_a_side_is_faced_before_it_is_walked_at() {
+        let object = [-0.6, 0.7];
+        let mut world = World::new(Some(object));
+        world.beak_after = 12.0f64.to_radians();
+        world.takes = true;
+        let mut fetch = started(&world);
+        world.until(&mut fetch, "approaching");
+        // On the spot, to the left, until it is ahead.
+        let from = world.trunk;
+        let mut turned = 0;
+        loop {
+            let drive = world.step(&mut fetch).unwrap();
+            let twist = drive.twist.expect("a twist");
+            if twist[0] != 0.0 || twist[1] != 0.0 {
+                break;
+            }
+            assert!(twist[2] > 0.0);
+            turned += 1;
+        }
+        assert!(turned > 50 && dist(world.trunk, from) < 1e-9);
+        let bearing =
+            wrap((object[1] - world.trunk[1]).atan2(object[0] - world.trunk[0]) - world.yaw);
+        assert!(bearing.abs() <= TURN_DONE + 0.03, "{bearing}");
+        let end = world.run(&mut fetch, 60);
+        assert_eq!(end.phase, "held", "{end:?}");
+    }
+
+    #[test]
+    fn with_no_plan_to_steer_by_it_walks_straight_at_it() {
+        let mut world = World::new(Some([1.0, -0.2]));
+        world.planner = false;
+        world.beak_after = 12.0f64.to_radians();
+        world.takes = true;
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 60);
+        assert_eq!(end.phase, "held", "{end:?}");
+        assert!(world.twists.len() > 100 && world.plans > 0);
+        assert!(world.phases.contains(&"approaching".to_owned()));
+    }
+
+    #[test]
+    fn an_object_that_vanishes_during_the_approach_stops_the_walk_and_is_looked_for() {
+        let mut world = World::new(Some([1.4, 0.0]));
+        let mut fetch = started(&world);
+        world.until(&mut fetch, "approaching");
+        for _ in 0..50 {
+            world.step(&mut fetch).unwrap();
+        }
+        world.visible = false;
+        // It goes on a while on what it remembers, then stops and searches.
+        let mut walked_blind = 0;
+        loop {
+            let drive = world.step(&mut fetch).unwrap();
+            if drive.state.phase != "approaching" {
+                assert_eq!(drive.state.phase, "finding");
+                assert_eq!(drive.twist, None);
+                break;
+            }
+            walked_blind += 1;
+        }
+        assert!((100..=160).contains(&walked_blind), "{walked_blind}");
+        assert!(world.goals.is_empty() && world.grasps.is_empty());
+    }
+
+    #[test]
+    fn the_search_turns_on_the_walking_policy_and_never_on_footsteps() {
+        let mut world = World::new(None);
+        let params = FetchParams {
+            max_tries: 1,
+            find_timeout_ms: 20_000,
+            ..FetchParams::default()
+        };
+        let mut fetch = started_with(&world, params);
+        let end = world.run(&mut fetch, 30);
+        assert_eq!(end.reason.as_deref(), Some("no object found in 20 s"));
+        assert!(world.goals.is_empty());
+        assert!(!world.twists.is_empty());
+        for twist in &world.twists {
+            assert!(
+                twist[0] == 0.0 && twist[1] == 0.0 && twist[2] > 0.0,
+                "{twist:?}"
+            );
+        }
+        // Pure turns to the left: by now it has looked most of the way round.
+        let turned = world.yaw.rem_euclid(std::f64::consts::TAU);
+        assert!(turned > 1.6, "{turned}");
+        assert!(end.drive_s > 1.0 && end.drive_m < 1e-9);
+    }
+
+    #[test]
+    fn the_steps_back_are_the_walking_policys_and_end_in_a_look() {
+        // Unseen at the last look: 6 cm back, on a twist.
+        let mut world = World::new(Some([0.4, 0.0]));
+        let mut fetch = started(&world);
+        world.until(&mut fetch, "settling");
+        world.visible = false;
+        let stood = world.trunk;
+        let walks = world.goals.len();
+        world.until(&mut fetch, "placing");
+        assert_eq!(world.last.clone().unwrap().state.gait, "velstand");
+        world.until(&mut fetch, "settling");
+        assert_eq!(world.goals.len(), walks);
+        let back = stood[0] - world.trunk[0];
+        assert!((STEP_BACK_M..=STEP_BACK_M + 0.02).contains(&back), "{back}");
+        assert!(
+            world
+                .twists
+                .iter()
+                .all(|t| t[0] < 0.0 && t[1] == 0.0 && t[2] == 0.0)
+        );
+        // After a miss: `retry_back_m` back the same way, then the look, then another grasp.
+        let mut world = World::new(Some([0.3, 0.0]));
+        world.lunge = 0.10;
+        let mut fetch = started(&world);
+        world.until(&mut fetch, "checking");
+        let over = loop {
+            world.step(&mut fetch).unwrap();
+            if world.twist.is_some() {
+                break world.trunk;
+            }
+        };
+        world.until(&mut fetch, "settling");
+        let back = over[0] - world.trunk[0];
+        assert!((0.10..=0.12).contains(&back), "{back}");
+        world.until(&mut fetch, "grasping");
+        assert_eq!(world.grasps.len(), 2);
+    }
+
+    #[test]
+    fn an_object_pushed_far_away_is_walked_to_again_on_the_walking_policy() {
+        let mut world = World::new(Some([0.4, 0.0]));
+        let mut fetch = started(&world);
+        world.until(&mut fetch, "looking");
+        // It rolls away while the robot stands over it: too far for a footstep correction.
+        world.object = Some([1.3, 0.2]);
+        world.until(&mut fetch, "approaching");
+        assert_eq!(world.last.clone().unwrap().state.corrections, 1);
+        world.beak_after = 12.0f64.to_radians();
+        world.takes = true;
+        let end = world.run(&mut fetch, 60);
+        assert_eq!(end.phase, "held", "{end:?}");
+    }
+
+    #[test]
+    fn a_walking_policy_that_does_not_walk_hands_the_whole_fetch_to_footsteps() {
+        // The simulator's: nothing under 0.5 m/s moves it, and it does not turn on the spot.
+        let mut world = World::new(Some([-0.5, 0.8]));
+        world.walks_at = 0.5;
+        world.spins = false;
+        world.lunge = 0.10;
+        let params = FetchParams {
+            max_tries: 2,
+            ..FetchParams::default()
+        };
+        let mut fetch = started_with(&world, params);
+        let end = world.run(&mut fetch, 120);
+        assert_eq!(end.phase, "failed", "{end:?}");
+        assert_eq!(world.grasps.len(), 2);
+        // Each kind of walk was tried once on the walking policy, for a second or two, and
+        // then never again: the turn to face it, the approach, the step back after the miss.
+        let asked = world.twists.len() as f64 * 0.02;
+        assert!((3.0..=7.5).contains(&asked), "{asked} s of twist");
+        assert!(world.goals.len() >= 4, "{}", world.goals.len());
+    }
+
+    #[test]
+    fn a_walking_policy_that_does_not_turn_leaves_the_searchs_turns_to_footsteps() {
+        let mut world = World::new(None);
+        world.spins = false;
+        let params = FetchParams {
+            max_tries: 1,
+            find_timeout_ms: 25_000,
+            ..FetchParams::default()
+        };
+        let mut fetch = started_with(&world, params);
+        let end = world.run(&mut fetch, 40);
+        assert_eq!(end.reason.as_deref(), Some("no object found in 25 s"));
+        // One turn tried on a twist, for the time it takes to see it is not turning.
+        let asked = world.twists.len() as f64 * 0.02;
+        assert!((1.4..=1.7).contains(&asked), "{asked}");
+        assert!(world.goals.len() >= 2);
+        assert!(
+            world
+                .goals
+                .iter()
+                .all(|g| g.x == 0.0 && g.yaw > 0.5 && !g.odom)
+        );
+        // The first footstep turn is to where the twist was turning to.
+        assert!(near(world.goals[0].yaw, 60.0f64.to_radians(), 1e-9));
+    }
+
+    #[test]
+    fn a_slow_approach_that_moves_is_not_taken_for_a_stalled_one() {
+        // The slowest the approach is allowed to be, turning first: nothing goes to footsteps
+        // but the placing.
+        let mut world = World::new(Some([0.2, 0.9]));
+        world.beak_after = 12.0f64.to_radians();
+        world.takes = true;
+        let params = FetchParams {
+            drive_vx_max: 0.05,
+            drive_wz_max: 0.2,
+            ..FetchParams::default()
+        };
+        let mut fetch = started_with(&world, params);
+        let end = world.run(&mut fetch, 120);
+        assert_eq!(end.phase, "held", "{end:?}");
+        assert_eq!(world.goals.len(), 1);
     }
 }
