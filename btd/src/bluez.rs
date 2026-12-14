@@ -388,6 +388,7 @@ async fn serve_on_an_adapter(
     let for_notify = current.clone();
     let peer: PeerSlot = Arc::new(StdMutex::new(None));
     let for_peer = peer.clone();
+    let for_hangup = (adapter.clone(), peer.clone());
     let reset_registration = Arc::new(tokio::sync::Notify::new());
     let for_reset = reset_registration.clone();
 
@@ -523,6 +524,7 @@ async fn serve_on_an_adapter(
                         let sockets = sockets.clone();
                         let secure = secure.clone();
                         let reset_registration = for_reset.clone();
+                        let (adapter, peer) = for_hangup.clone();
                         let mtu = mtu.clone();
                         async move {
                             tokio::spawn(async move {
@@ -596,33 +598,64 @@ async fn serve_on_an_adapter(
                                 // its subscription — a notify to a vanished central takes as long
                                 // as BlueZ takes to give up — and by then a reconnecting central may
                                 // have installed a newer session, which a blind `take()` would kill.
-                                {
+                                let hang_up = {
                                     let mut slot = slot.lock().expect("write slot poisoned");
                                     if slot.as_ref().is_some_and(|tx| tx.same_channel(&mine)) {
                                         // Dropping the sender ends the session task, which discards
                                         // its reassembly buffer and its upstream connections.
                                         slot.take();
                                         session.abort();
-                                        reset_registration.notify_one();
                                         // Which of the two it was, because they need different
                                         // next moves and the old line said "unsubscribed" for
                                         // both — including for a reply this pump could not
                                         // deliver, which is a robot problem wearing a client's
                                         // clothes.
                                         if gone {
+                                            // BlueZ asks again when this central, or the next
+                                            // one, subscribes: the registration stays, and so do
+                                            // the handles every phone has cached.
                                             tracing::info!(
                                                 "the central is gone; session discarded"
                                             );
+                                            None
                                         } else {
+                                            // The central is still subscribed, and BlueZ will not
+                                            // ask again while it is: hang up on it, so its next
+                                            // connection gets a fresh session. Re-registering
+                                            // instead moves every handle, and Android can come
+                                            // out of that with an empty list of services.
+                                            let address = peer
+                                                .lock()
+                                                .expect("peer slot poisoned")
+                                                .clone()
+                                                .filter(|(_, tx)| tx.same_channel(&mine))
+                                                .map(|(address, _)| address);
                                             tracing::info!(
+                                                peer = ?address,
                                                 "the outbound queue closed; session discarded"
                                             );
+                                            if address.is_none() {
+                                                // It never wrote, so there is no one to hang up on.
+                                                reset_registration.notify_one();
+                                            }
+                                            address
                                         }
                                     } else {
                                         tracing::debug!(
                                             "a newer session holds the slot; leaving it alone"
                                         );
                                         session.abort();
+                                        None
+                                    }
+                                };
+                                if let Some(address) = hang_up {
+                                    let hung_up = match adapter.device(address) {
+                                        Ok(device) => device.disconnect().await,
+                                        Err(e) => Err(e),
+                                    };
+                                    if let Err(e) = hung_up {
+                                        tracing::warn!(error = %e, "could not hang up; registering again");
+                                        reset_registration.notify_one();
                                     }
                                 }
                             });
