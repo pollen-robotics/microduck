@@ -142,11 +142,6 @@ using, and spends it on quality per pixel instead.
 what keeps a picture instead of a stall. It also makes `bitrate` mean what it says: nothing moves
 it, so it is the rate rather than a starting point.
 
-**With congestion control on, the send rate is capped at twice `bitrate`** (`max-bitrate`; 4 Mb/s
-at 720p30). Left at the plugin's 8 Mb/s, every measured session climbed to 7–9 Mb/s and lost
-packets there. The cap includes `webrtcsink`'s FEC budget, which reaches 50% at the cap, so the encoder
-itself plateaus at two thirds of it: 2.67 Mb/s at 720p30, as the robot logs.
-
 **720p30 is the only measured rung.** The sensor is pinned to a 1920x1080 mode that runs at 30 and
 the ISP scales down from it, so 1080p30 asks for no scaling at all; what nobody has measured is
 whether the capture path and the encoder hold 30 fps at 2.25x the pixels of the table above. A
@@ -181,16 +176,15 @@ takes the newest.
 **The first version opens `control` only.** Teleop is not the near-term priority, and leaving it
 out is not merely deferral — §6 is about what it removes.
 
-**`webrtcsink` takes raw video and builds one `mpph264enc` per session**, configured through its
-`encoder-setup` signal, so congestion control can move the bitrate. The encoder properties that are
-decisions rather than defaults are in [`media-bringup.md`](../project/media-bringup.md), and the
-keyframe interval with them.
+**`webrtcsink` takes pre-encoded H.264 on its sink pad**, so the encoder never reaches
+negotiation. Verified on hardware; the four encoder properties that are decisions rather than
+defaults are in [`media-bringup.md`](../project/media-bringup.md).
 
-**The pipeline tees raw video before the encoder**, and that placement is deliberate:
+**The pipeline tees raw NV12 before the encoder**, and that placement is deliberate:
 
 ```text
-                              ┌─ queue(leaky, 2) ─ webrtcsink (mpph264enc per session)
-capture ─ UYVY ─ capsfilter ─ tee
+                              ┌─ queue ─ mpph264enc ─ h264parse ─ webrtcsink
+capture ─ NV12 ─ capsfilter ─ tee
                               └─ queue(leaky, 1) ─ appsink ─ a frame on request
 ```
 
@@ -199,16 +193,11 @@ a state blob", not a 30 fps H.264 track to decode — and `architecture.md` §2 
 to the sensor, deriving features rather than shipping pixels to `robotd`. Both need *pixels*, and
 taking them off the encoded branch would mean decoding what was just encoded.
 
-UYVY throughout, because it is the single-plane format `v4l2src` can drive at the full rate (the
-capture-rate table above), and `mpph264enc` converts it on the RGA, so no CPU pass converts
-anything. Each branch has its own `queue` — a `tee` without them runs both from
-one thread, so a slow reader would stall the video track — and both are leaky. The raw one is one
-buffer deep, which is the *latest* snapshot `architecture.md` §2 asks for rather than a queue of
-stale ones: a stalled reader costs frames, never the encoder. The video one is two deep, because
-`webrtcsink` can deadlock for good when a console leaves during session setup, and a blocking queue
-in front of it then stopped capture for the detectors and `media.frame` too. A watch on that queue
-exits `mediad` when frames keep arriving and none is taken for 10 s, and systemd restarts it;
-`mediad::wedge` has the lock cycle.
+NV12 throughout, because that is what the rkisp path emits and what `mpph264enc` accepts, so
+nothing converts anywhere. Each branch has its own `queue` — a `tee` without them runs both from
+one thread, so a slow reader would stall the video track — and the raw one is leaky and one buffer
+deep, which is the *latest* snapshot `architecture.md` §2 asks for rather than a queue of stale
+ones. A stalled reader costs frames, never the encoder.
 
 **A frame is copied out of the appsink only when a reader has asked for one.** The readers on this
 branch want two frames a second between them — auto-exposure meters one every 500 ms, the duck

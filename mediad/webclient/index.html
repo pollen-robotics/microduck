@@ -1548,16 +1548,8 @@ async function readStats() {
 // **Decoded frames, not bitrate.** A stream that is still arriving but waits on a keyframe that
 // never comes has bytes and no picture; counting frames catches that and the empty link both.
 // **Armed by the first frame**, so a robot with no picture to send gets one retry, not a loop.
-//
-// **Three seconds, not one.** At one second this fired every 20–30 s on Prod-Surfphit
-// (2026-12-14): a lost packet froze the picture until the next keyframe, which nothing brought
-// (the robot ignored the browser's PLIs and sent one keyframe per 85 s), so the page reconnected
-// instead — a visible black gap, a new session, and a fresh chance of the console leaving while
-// the robot set that session up, which once deadlocked `mediad` (`mediad::wedge`). The robot now
-// sends a keyframe every two seconds (`KEYFRAME_EVERY_S` in `mediad::pipeline`), so a freeze heals
-// by itself within that; this waits past one interval before deciding the session is dead.
 
-const FREEZE_MS = 3000;
+const FREEZE_MS = 1000;
 const RECONNECT_DELAY_MS = 300;
 let frozen = null, reconnecting = false, reconnects = 0;
 

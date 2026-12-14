@@ -502,12 +502,9 @@ Two things that turn out to need no decision:
 - **The sink pad accepts `NV12`**, which is exactly what the rkisp capture path emits. No
   `videoconvert`, and no RGA colour conversion, between capture and encode.
 
-**Keyframes come from a periodic `gop`, one every two seconds.** The plan was to leave them to the
-peer's PLI, and `webrtcsink`'s default configuration assumes exactly that, with a 2560-frame GOP.
-On the robot a PLI brings no keyframe: measured on 2026-12-14, a browser sent up to six per frozen
-session and decoded none after the first, so every lost packet froze the picture until the console
-reconnected. `KEYFRAME_EVERY_S` in `mediad::pipeline` has the numbers. Where the PLI is lost
-between `webrtcsink` and `mpph264enc` is still open.
+Keyframes should come from `min-force-key-unit-interval` rather than a periodic `gop`: WebRTC
+drives them from the peer's PLI, and `gop` defaults to one IDR per second whether anybody needed
+one or not.
 
 ### The constraint flags were worth reading, and the template was worse than the flags
 
@@ -550,9 +547,9 @@ This page used to close by noting that `webrtcsink` accepts pre-encoded H.264 on
 `appsrc ! mpph264enc ! h264parse ! webrtcsink` keeps the encoder out of negotiation entirely. True,
 and it worked first — but it costs two things that are hard to add back. `webrtcsink` cannot reach
 an encoder it does not own, so congestion control cannot adapt the bitrate to the link, and a
-peer's PLI cannot produce a keyframe. (With the encoder inside, the PLI turned out not to produce
-one either, which is why the GOP is periodic: see the encoder table above.)
+peer's PLI cannot produce a keyframe: a viewer that loses one stays broken until the next periodic
+GOP.
 
-So `mediad` hands it raw video and lets it build the encoder, configuring each one through the
+So `mediad` hands it raw NV12 and lets it build the encoder, configuring each one through the
 `encoder-setup` signal — which is where the table above now applies. The cost is that the encoder
 *does* reach negotiation, which is how the template gap above was found.
