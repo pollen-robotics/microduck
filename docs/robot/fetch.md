@@ -259,9 +259,25 @@ under one corner, and the grasp misses it or holds it by an end. So when the obj
 from the pixels inside the detector's box ([`object-position.md`](../design/object-position.md),
 §4) — the robot faces square to the object's long axis, its middle at the aim. There are two such
 places, one on each side of it; it takes the nearer, counting the turn the other would cost (5 cm
-a radian), and keeps the side it chose while the other is not 10 cm better — an estimate that
-wobbles does not send it round and back. A side where a sole would be on the object is not taken.
-`across = false` walks every object straight at.
+a radian), and keeps the side it chose while the other is not 10 cm better. A side where a sole
+would be on the object is not taken. `across = false` walks every object straight at.
+
+**The standing place holds still.** A first test on a robot had the goal turning a quarter turn
+and back every second while the robot walked — the estimate of a pen 9.5 cm by 4 cm, on the edge
+of `long_min`, saying long, then compact, then long, each time turning the place by 90°. So:
+
+- **what the object is, and which way it lies, is held** over a try: classified at the first
+  look that measures its shape, and changed only when three looks in a row say otherwise —
+  compact for a long one, or a direction more than 30° from the one held. The estimator itself
+  keeps a long thing long until it is half a unit under `long_min`
+  ([`object-position.md`](../design/object-position.md), §4);
+- **the place, once chosen, is kept** while the object stays within 3 cm of where it was
+  chosen for and its held direction does not change;
+- **the side is chosen once a try**, at the first walk: neither the approach nor the hand-over
+  nor a correction switches it, unless a sole would be on the object there;
+- **a re-aim moves the goal by at most 4 cm and 15°**; the next re-aim moves it on.
+
+Each try's line says how many footstep goals it sent, re-aims included (`goals`).
 
 **At the last look**, a long object that still lies more than `across_max_deg` (35°) from across
 the beak — the estimate got better close in, or the walk ended turned — is a reason for a
@@ -275,18 +291,26 @@ The object, grown by `clear_m` (1.5 cm) on every side, is kept clear of the sole
 
 - **where it stands** — a side whose soles would be on it is not chosen;
 - **the footsteps** — the footstep planner takes one disc to keep the feet out of, and FootstepNet
-  was trained with one. It gets the object, as wide as half its length plus `clear_m`, but never
-  so wide that it covers the soles of where the robot will stand or of where it stands: the disc
-  round a long object would. For the walk on footsteps and for the plan velstand is steered by;
-- **the way there** — when walking straight to the standing place would put a sole on the object
-  (it is between the robot and its place), the walk goes first to a place 16 cm behind the
+  was trained with one. It gets the object **only when it is in the way**: when the straight walk
+  to the standing place would cross its footprint, or when a landing on it was planned. Walked
+  straight at, the object is in front of the feet where they stop, and FootstepNet keeps a margin
+  round its disc — with it, the walk ended 2 cm short and every grasp reached 2 cm too far
+  (x 0.12 against an aim of 0.10, on the robot and in the simulator). When given, the disc is as
+  wide as half the object's length plus `clear_m`, but never so wide that it covers the soles of
+  where the robot will stand or of where it stands;
+- **the way there** — when walking straight to the standing place would put a sole on the
+  object's footprint (5 mm round it, not `clear_m`: it is between the robot and its place), the
+  walk goes first to a place 16 cm behind the
   standing place, facing it, and from there straight in; and when the way to *that* crosses the
-  object too, first past whichever end of it makes the shorter way round. The console draws that
-  waypoint;
-- **while walking** — the running footstep walk's next two landings are checked against the
-  object's rectangle; one on it stops the walk and fails the try (`the next footstep would have
-  landed on the object`). A walk to a place with no clear soles at all is not stopped: there is
-  nothing better to do, and the try's line says what happened.
+  object too, first past whichever end of it makes the shorter way round. A look follows, and the
+  walk on to the place — not the grasp decision. The console draws that waypoint;
+- **while walking** — the running footstep walk's next three landings are checked against the
+  object's footprint (and 5 mm), from half a second after the walk began. A planned one on it:
+  the planner is given the disc for the rest of the try, and moves it at the next touchdown. The
+  swing foot's, which nothing can move: the walk stops, a look, and the next walk — counted as a
+  correction; with no correction left the try fails (`the next footstep would have landed on the
+  object`). A walk to a place with no clear soles at all is not stopped: there is nothing better
+  to do, and the try's line says what happened.
 
 ### Telling the grasp which way it lies
 

@@ -206,6 +206,10 @@ struct Lying {
     length: f64,
     width: f64,
     weight: f64,
+    /// Said to be long: from when it is `long_min` long over wide until it is less than
+    /// [`LONG_HYSTERESIS`] under that, so that a thing on the edge stays what it was first
+    /// called rather than flipping with each look.
+    long: bool,
 }
 
 /// What an older look still counts for when a new one arrives.
@@ -215,6 +219,8 @@ const LIE_WIDTH_MIN: f64 = 0.004;
 /// The mean of the doubled-angle vectors must be at least this long for a direction to be
 /// said: looks that point every way average to nothing.
 const LIE_AGREE: f64 = 0.5;
+/// How far under `[object] long_min` a long thing must fall before it is compact again.
+const LONG_HYSTERESIS: f64 = 0.5;
 
 impl Lying {
     fn start(lie: Lie, weight: f64) -> Self {
@@ -223,6 +229,7 @@ impl Lying {
             length: lie.length,
             width: lie.width,
             weight,
+            long: false,
         }
     }
 
@@ -253,8 +260,14 @@ impl Lying {
 
     /// The long axis's direction in the world, in [0, π), when the thing is long and the looks
     /// agree on it.
-    fn dir(&self, long_min: f64) -> Option<f64> {
-        (self.elongation() >= long_min && self.turn[0].hypot(self.turn[1]) >= LIE_AGREE)
+    fn dir(&mut self, long_min: f64) -> Option<f64> {
+        let enough = if self.long {
+            long_min - LONG_HYSTERESIS
+        } else {
+            long_min
+        };
+        self.long = self.elongation() >= enough && self.turn[0].hypot(self.turn[1]) >= LIE_AGREE;
+        self.long
             .then(|| (0.5 * self.turn[1].atan2(self.turn[0])).rem_euclid(std::f64::consts::PI))
     }
 }
@@ -601,7 +614,11 @@ impl Object {
             truth_m: self.truth,
             ..Default::default()
         };
-        if let Some(track) = self.track.as_ref() {
+        let px = self
+            .track
+            .as_ref()
+            .and_then(|track| self.pixel_of(track.at, plane, pose, &params));
+        if let Some(track) = self.track.as_mut() {
             let target = ahead(track.at);
             state.target_m = Some(target);
             state.sigma_m = Some(sigma(track.cov));
@@ -611,8 +628,8 @@ impl Object {
             state.clipped = track.clipped;
             state.score = Some(track.score);
             state.looks = track.looks;
-            state.px = self.pixel_of(track.at, plane, pose, &params);
-            if let Some(lying) = track.lying.as_ref() {
+            state.px = px;
+            if let Some(lying) = track.lying.as_mut() {
                 let round = |v: f64, to: f64| (v * to).round() / to;
                 state.elongation = Some(round(lying.elongation(), 100.0));
                 state.extent_m = Some([round(lying.length, 1e4), round(lying.width, 1e4)]);
@@ -2054,5 +2071,30 @@ mod tests {
         assert!((grasp_angle(FRAC_PI_4, 0.0) + FRAC_PI_4).abs() < 1e-12);
         assert!((grasp_angle(-FRAC_PI_4, 0.0) - FRAC_PI_4).abs() < 1e-12);
         assert!((grasp_angle(FRAC_PI_2 + 0.5, 0.5)).abs() < 1e-12);
+    }
+
+    /// Long from `long_min` up, compact again only half a unit under it: a thing measured on
+    /// the edge stays what it was first called.
+    #[test]
+    fn a_long_thing_stays_long_until_it_is_clearly_not() {
+        let lie = |length: f64| Lie {
+            dir: 0.4,
+            length,
+            width: 0.04,
+        };
+        let mut lying = Lying::start(lie(0.088), 1.0);
+        assert!(lying.dir(2.0).is_some(), "2.2 long over wide");
+        for _ in 0..30 {
+            lying.add(lie(0.074), 1.0);
+        }
+        assert!(lying.dir(2.0).is_some(), "1.85: still long");
+        for _ in 0..30 {
+            lying.add(lie(0.058), 1.0);
+        }
+        assert!(lying.dir(2.0).is_none(), "1.45: compact");
+        for _ in 0..30 {
+            lying.add(lie(0.076), 1.0);
+        }
+        assert!(lying.dir(2.0).is_none(), "1.9: still compact");
     }
 }

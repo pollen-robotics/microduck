@@ -73,6 +73,10 @@ pub(super) enum Shape {
     Cube,
     /// A pen lying on the floor, 14 cm by 1 cm, at this angle to the robot's heading, radians.
     Pen(f64),
+    /// A stubby block, 9.5 by 4 cm and 1.5 cm tall, at this angle: about as long over wide as
+    /// what a robot measured for its pens (2 to 2.5), so on the edge of `[object] long_min` —
+    /// the shape that makes the fetch's classification and its standing place waver.
+    Stub(f64),
 }
 
 impl Shape {
@@ -93,6 +97,22 @@ impl Shape {
                     for dy in [-0.0125, 0.0125] {
                         for z in [0.0, 0.025] {
                             points.push([at[0] + dx, at[1] + dy, z]);
+                        }
+                    }
+                }
+            }
+            Shape::Stub(angle) => {
+                let (s, c) = angle.sin_cos();
+                for i in 0..=19 {
+                    let along = -0.0475 + 0.005 * f64::from(i);
+                    for j in 0..=8 {
+                        let across = -0.02 + 0.005 * f64::from(j);
+                        for z in [0.0, 0.015] {
+                            points.push([
+                                at[0] + along * c - across * s,
+                                at[1] + along * s + across * c,
+                                z,
+                            ]);
                         }
                     }
                 }
@@ -320,14 +340,20 @@ impl SimObject {
             Some("cap") => Shape::Cap,
             None => Shape::Cube,
             // `pen`, or `pen` and the angle of its long axis to the world's x, degrees.
-            Some(word) => match word.strip_prefix("pen") {
-                Some("") => Shape::Pen(0.0),
-                Some(degrees) => match degrees.parse::<f64>() {
-                    Ok(degrees) => Shape::Pen(degrees.to_radians()),
-                    Err(_) => Shape::Cube,
-                },
-                None => Shape::Cube,
-            },
+            // `stub` the same way.
+            Some(word) => {
+                let angled = |rest: &str| match rest {
+                    "" => Some(0.0),
+                    degrees => degrees.parse::<f64>().ok().map(f64::to_radians),
+                };
+                if let Some(a) = word.strip_prefix("pen").and_then(angled) {
+                    Shape::Pen(a)
+                } else if let Some(a) = word.strip_prefix("stub").and_then(angled) {
+                    Shape::Stub(a)
+                } else {
+                    Shape::Cube
+                }
+            }
         };
         let at = match numbers[..] {
             [x, y] => Some(([x, y], [0.0, 0.0])),

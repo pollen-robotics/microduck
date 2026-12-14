@@ -155,7 +155,9 @@ Published in `robot.state.object`: `extent_m` (`[length, width]`), `elongation` 
 width), and, when `elongation` is at least `[object] long_min` (2.0), `axis_odom` (the long
 axis's direction in the odometry's world, `[0, π)`) and `angle` — the same direction in the
 robot's heading frame, from its lateral axis, wrapped to `[-π/2, π/2)`: 0 across the beak, ±π/2
-pointing straight ahead. That is the number a grasp skill that takes an angle is sent. Since API 83.
+pointing straight ahead. That is the number a grasp skill that takes an angle is sent. Since API 83. A thing
+once long stays long until its elongation is under `long_min` − 0.5: one measured on the edge
+(a pen read 9.5 by 4 cm) would otherwise say long and compact by turns.
 
 **What it costs.** On the robot's board (RK3566, Cortex-A55), over 146 boxes of 24 captured
 frames run 100 times each: **0.18 ms a call at the median, 0.32 ms at the 99th percentile**
