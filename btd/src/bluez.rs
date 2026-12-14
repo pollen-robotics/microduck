@@ -132,6 +132,11 @@ impl Drop for AbortOnDrop {
 /// waiting for the motor bus rather than giving up on it.
 const ADAPTER_RETRY: Duration = Duration::from_secs(5);
 
+/// How long to wait before registering again after a bring-up that ended without a fault: a
+/// session over, or the adapter gone, which the next bring-up waits for at [`ADAPTER_RETRY`].
+/// Not zero, so a bring-up that keeps ending at once cannot spin.
+const REREGISTER: Duration = Duration::from_millis(500);
+
 /// How long to wait for `configd` to say what the robot is called, or what address it has.
 ///
 /// Nothing is blocked on the answer — unlike the PIN, where BlueZ holds a pairing exchange open —
@@ -219,20 +224,23 @@ pub async fn serve(
     secure: Option<crate::secure::Config>,
 ) -> bluer::Result<()> {
     loop {
-        match serve_on_an_adapter(&sockets, &name, require_pairing, secure.clone()).await {
-            Ok(()) => tracing::warn!(
-                retry_in = ?ADAPTER_RETRY,
-                "BLE registration ended; registering again after the retry delay"
-            ),
+        let retry_in = match serve_on_an_adapter(&sockets, &name, require_pairing, secure.clone())
+            .await
+        {
+            // Mostly a session that ended, whose phone is scanning for the robot right now: the
+            // failure delay kept it invisible for 5 s, longer than the app's 4.4 s sweep.
+            Ok(()) => {
+                tracing::warn!(retry_in = ?REREGISTER, "BLE registration ended; registering again");
+                REREGISTER
+            }
             // Not fatal, deliberately: every failure reachable here is a property of the radio or
             // of BlueZ, and none of them is fixed by dying. See this function's own doc comment.
-            Err(e) => tracing::warn!(
-                error = %e,
-                retry_in = ?ADAPTER_RETRY,
-                "BLE bring-up failed"
-            ),
-        }
-        tokio::time::sleep(ADAPTER_RETRY).await;
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in = ?ADAPTER_RETRY, "BLE bring-up failed");
+                ADAPTER_RETRY
+            }
+        };
+        tokio::time::sleep(retry_in).await;
     }
 }
 
@@ -921,6 +929,13 @@ async fn advertise(adapter: &bluer::Adapter, advertised: &Advertised) -> bluer::
     let with_address = advertisement(Some(data), None);
     let legacy = match adapter.advertise(with_address).await {
         Ok(handle) => handle,
+        // Never unmarked when busy: the phone app reads a broadcast without the busy mark as this
+        // robot at another address, and tried to pair with it until its bond attempt timed out
+        // (measured 2026-12-14, 1 refusal in 4). `reconcile_advertisement` retries next tick.
+        Err(e) if !advertised.connectable => {
+            tracing::warn!(error = %e, "BlueZ refused the busy broadcast; trying again");
+            return Err(e);
+        }
         Err(e) => {
             tracing::warn!(
                 error = %e,
