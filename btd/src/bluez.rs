@@ -190,6 +190,9 @@ const SESSION_POLL: Duration = Duration::from_secs(1);
 /// that has just connected to get to its subscription.
 const LINGER: Duration = Duration::from_secs(10);
 
+/// The reconcile tick while an LE central lingers, so the robot is connectable soon after it goes.
+const LINGER_POLL: Duration = Duration::from_millis(100);
+
 /// The live session's inbound sender, or `None` when no central is subscribed.
 ///
 /// Named because two places now read it for different reasons: the write callback, which needs
@@ -1062,7 +1065,14 @@ async fn reconcile_advertisement(
     let mut asked = tokio::time::Instant::now();
     let mut lingering_since: Option<tokio::time::Instant> = None;
     loop {
-        tokio::time::sleep(SESSION_POLL).await;
+        // Faster while a central lingers: the phone that just let go is scanning for the robot
+        // now, and only hears it once it is connectable again.
+        tokio::time::sleep(if lingering_since.is_some() {
+            LINGER_POLL
+        } else {
+            SESSION_POLL
+        })
+        .await;
 
         // Connectable again only once no LE central is connected. Turning the connectable sets back
         // on under a live link — a central that unsubscribes, then disconnects a second later —
