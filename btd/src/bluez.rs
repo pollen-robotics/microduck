@@ -183,6 +183,13 @@ const ADV_POLL: Duration = Duration::from_secs(5);
 /// would multiply the traffic to `configd` by five to buy nothing it answers.
 const SESSION_POLL: Duration = Duration::from_secs(1);
 
+/// How long an LE central may stay connected without a session before it is hung up on.
+///
+/// The robot stays busy while one is connected (see [`le_centrals`]), so a central that unsubscribes
+/// and keeps the link would otherwise keep it busy for as long as it liked. Long enough for a central
+/// that has just connected to get to its subscription.
+const LINGER: Duration = Duration::from_secs(10);
+
 /// The live session's inbound sender, or `None` when no central is subscribed.
 ///
 /// Named because two places now read it for different reasons: the write callback, which needs
@@ -648,15 +655,11 @@ async fn serve_on_an_adapter(
                                         None
                                     }
                                 };
-                                if let Some(address) = hang_up {
-                                    let hung_up = match adapter.device(address) {
-                                        Ok(device) => device.disconnect().await,
-                                        Err(e) => Err(e),
-                                    };
-                                    if let Err(e) = hung_up {
-                                        tracing::warn!(error = %e, "could not hang up; registering again");
-                                        reset_registration.notify_one();
-                                    }
+                                if let Some(address) = hang_up
+                                    && let Err(e) = disconnect(&adapter, address).await
+                                {
+                                    tracing::warn!(error = %e, "could not hang up; registering again");
+                                    reset_registration.notify_one();
                                 }
                             });
                         }
@@ -1057,8 +1060,35 @@ async fn reconcile_advertisement(
     session: &SessionSlot,
 ) {
     let mut asked = tokio::time::Instant::now();
+    let mut lingering_since: Option<tokio::time::Instant> = None;
     loop {
         tokio::time::sleep(SESSION_POLL).await;
+
+        // Connectable again only once no LE central is connected. Turning the connectable sets back
+        // on under a live link — a central that unsubscribes, then disconnects a second later —
+        // makes the WQ9201S number the next connection 18 or 20, and on handle 20 its firmware
+        // faults at the first Security Request (measured 2026-12-14: 22 faults, all on 20).
+        let busy = serving(session);
+        let centrals = if busy {
+            Vec::new()
+        } else {
+            le_centrals(adapter).await
+        };
+        if centrals.is_empty() {
+            lingering_since = None;
+        } else if lingering_since
+            .get_or_insert_with(tokio::time::Instant::now)
+            .elapsed()
+            >= LINGER
+        {
+            for address in &centrals {
+                tracing::info!(peer = %address, "connected with no session; hanging up");
+                if let Err(e) = disconnect(adapter, *address).await {
+                    tracing::warn!(peer = %address, error = %e, "could not hang up");
+                }
+            }
+            lingering_since = None;
+        }
 
         let due = asked.elapsed() >= ADV_POLL;
         let (name, address) = if due {
@@ -1080,7 +1110,7 @@ async fn reconcile_advertisement(
         let current = Advertised {
             name,
             address,
-            connectable: !serving(session),
+            connectable: !busy && centrals.is_empty(),
             first_name: advertised.first_name.clone(),
         };
         // `handle` is `None` only after a failed re-advertise, and then the robot is invisible —
@@ -1109,6 +1139,30 @@ async fn reconcile_advertisement(
             Err(e) => tracing::error!(error = %e, advertising = %current, "cannot advertise"),
         }
     }
+}
+
+/// The LE centrals connected right now: connected devices with no Class of Device.
+///
+/// BlueZ on this board says nothing else about a link's transport (`Bearer.LE1` has no
+/// `Connected`), and a Class only comes from BR/EDR: the gamepad has one, phones and laptops that
+/// only ever reached the robot over LE do not. A failed read counts as not connected, so a BlueZ
+/// hiccup leaves the robot connectable, as it was before this check existed.
+async fn le_centrals(adapter: &bluer::Adapter) -> Vec<bluer::Address> {
+    let mut centrals = Vec::new();
+    for address in adapter.device_addresses().await.unwrap_or_default() {
+        let Ok(device) = adapter.device(address) else {
+            continue;
+        };
+        if device.is_connected().await.unwrap_or(false) && matches!(device.class().await, Ok(None))
+        {
+            centrals.push(address);
+        }
+    }
+    centrals
+}
+
+async fn disconnect(adapter: &bluer::Adapter, address: bluer::Address) -> bluer::Result<()> {
+    adapter.device(address)?.disconnect().await
 }
 
 /// What `configd` says the robot is called, or `fallback` if it will not say.
