@@ -119,6 +119,13 @@ x +0.104 y -0.012 m ±0.6 cm · IN RANGE · seen · 0.83 · from the toes 9.9 cm
 The console draws a ring on the video where the estimate is, green when in range, dashed when
 remembered, with the numbers; and a diamond on the footsteps panel.
 
+`robot.state.camera_view` is this section's camera handed to a client, while a footstep walk or
+a fetch runs: the camera's centre and world-to-camera rotation in the odometry frame (the mount
+correction of §3 folded in), the intrinsics with their distortion terms, the ray radius past
+which the lens model has no pixel, and the floor's height. The console projects the planned
+footsteps into the video with it ([`../robot/footsteps.md`](../robot/footsteps.md), *In the
+picture*). Since API 82.
+
 ## 5. How wrong it is
 
 `robotd/src/object_sim.rs` is the measurement off the robot: objects (a bottle cap, a 2 cm cube,

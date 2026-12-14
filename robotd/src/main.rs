@@ -2631,6 +2631,11 @@ fn without_followed_skills(
 /// planner is asked for, and a bound on what one tick spends planning.
 const FETCH_PLAN_STEPS: usize = 24;
 
+/// A plan for the fetch's approach that takes this long is worth a line: a whole tick, so the
+/// loop ran late for it, and a tenth of the 200 ms between two plans. Under it — the 5 to 10 ms
+/// a robot takes — it fits in the tick's slack and is nothing to report five times a second.
+const FETCH_PLAN_SLOW: Duration = Duration::from_millis(20);
+
 async fn control_loop<T: RobotIo>(
     io: T,
     state: Arc<RobotState>,
@@ -3268,6 +3273,9 @@ async fn control_loop<T: RobotIo>(
         }
         let mut object_state = None;
         let mut object_world = None;
+        // The camera, for whoever draws the floor into its picture — worked out further down,
+        // and only when there is something on the floor to draw.
+        let mut camera_pose = None;
         if let Some(sample) = sensors.as_ref() {
             let pose = laser::Pose {
                 head: mapping::head_joints_of(&sample.positions),
@@ -3275,6 +3283,7 @@ async fn control_loop<T: RobotIo>(
                 odom: odometry.position(),
                 yaw: odometry.yaw(),
             };
+            camera_pose = Some(pose);
             if let Some(drive) = object.tick(
                 &pose,
                 &sample.positions,
@@ -3411,7 +3420,7 @@ async fn control_loop<T: RobotIo>(
                         });
                     // Planned inside the tick: said when it is a share of one worth knowing.
                     let took = asked.elapsed();
-                    if took >= Duration::from_millis(5) {
+                    if took >= FETCH_PLAN_SLOW {
                         tracing::warn!(
                             ms = took.as_secs_f64() * 1e3,
                             "fetch: the approach's footstep plan was slow"
@@ -5299,6 +5308,16 @@ async fn control_loop<T: RobotIo>(
                 // The walk's own view, with the object the estimator is tracking put on it: the
                 // two are in the same odometry frame, and the console draws them on one floor.
                 fetch: fetch_state.clone(),
+                // The camera, while either of those has something on the floor to draw.
+                camera_view: camera_pose
+                    .as_ref()
+                    .filter(|_| {
+                        fetch_state.is_some()
+                            || controller
+                                .as_ref()
+                                .is_some_and(|c| c.footsteps_state().is_some())
+                    })
+                    .map(|pose| object.view(pose)),
                 footsteps: controller
                     .as_ref()
                     .and_then(Controller::footsteps_state)

@@ -646,6 +646,43 @@ impl Object {
         track.last = (m.seen.clone(), *then);
     }
 
+    /// The camera as a projection of the odometry's world, through the head as it is now: what
+    /// [`Object::pixel_of`] does, handed to a client to do for itself (`proto::CameraView`).
+    /// Needs nobody to be asking for the object.
+    pub fn view(&self, pose: &Pose) -> proto::CameraView {
+        let params = self.shared.params.load_full();
+        let camera = self.fk.camera_in_trunk_cv2(pose.head);
+        // World → trunk → the model's camera → the real one, on each axis of the world: the
+        // three are rotations, so what they do to the axes is the whole of what they do.
+        let axis = |world: [f64; 3]| {
+            uncorrect3(
+                camera.quat.conjugate().rotate(in_trunk(pose, world)),
+                params.camera_yaw_deg,
+                params.camera_pitch_deg,
+            )
+        };
+        let (x, y, z) = (
+            axis([1.0, 0.0, 0.0]),
+            axis([0.0, 1.0, 0.0]),
+            axis([0.0, 0.0, 1.0]),
+        );
+        let fine = |v: f64| (v * 1e6).round() / 1e6;
+        let radius = self.intrinsics.invertible_radius();
+        proto::CameraView {
+            width: self.intrinsics.width,
+            height: self.intrinsics.height,
+            fx: self.intrinsics.fx,
+            fy: self.intrinsics.fy,
+            cx: self.intrinsics.cx,
+            cy: self.intrinsics.cy,
+            distortion: self.intrinsics.distortion.clone(),
+            max_radius: radius.is_finite().then(|| (radius * 100.0).round() / 100.0),
+            eye: camera_origin(&self.fk, pose).map(|v| (v * 1e4).round() / 1e4),
+            rot: [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]].map(fine),
+            floor_z: floor_z(pose, self.trunk_height) + params.floor_offset_m,
+        }
+    }
+
     /// Where the world point `at`, on the plane at `plane`, is in the picture through the head
     /// as it is now — fractions of the picture's width and height.
     fn pixel_of(
@@ -726,11 +763,17 @@ pub(crate) fn correct([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<
 
 /// [`correct`], undone: a ray in the model's camera, as the real camera sees it.
 fn uncorrect([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<[f64; 2]> {
+    let [x, y, z] = uncorrect3([x, y, 1.0], yaw_deg, pitch_deg);
+    (z > 1e-6).then(|| [x / z, y / z])
+}
+
+/// [`uncorrect`] as the rotation it is: a direction in the model's camera, in the real one's
+/// axes.
+fn uncorrect3([x, y, z]: [f64; 3], yaw_deg: f64, pitch_deg: f64) -> [f64; 3] {
     let (sp, cp) = pitch_deg.to_radians().sin_cos();
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
-    let (x1, z1) = (x * cy + sy, -x * sy + cy);
-    let (y2, z2) = (y * cp - z1 * sp, y * sp + z1 * cp);
-    (z2 > 1e-6).then(|| [x1 / z2, y2 / z2])
+    let (x1, z1) = (x * cy + z * sy, -x * sy + z * cy);
+    [x1, y * cp - z1 * sp, y * sp + z1 * cp]
 }
 
 /// Where the object a box is drawn round sits on the floor: world x/y of the middle of its
@@ -1122,6 +1165,116 @@ mod tests {
             // gets; the simulation beside this covers the edges.
             edge_rays: None,
             clipped: false,
+        }
+    }
+
+    /// What a client does with a `CameraView`, as `proto::CameraView` spells it out — and as
+    /// the console's `floorPixel` does. Pixels of the frame, or `None` with no pixel.
+    fn through(view: &proto::CameraView, p: [f64; 3]) -> Option<[f64; 2]> {
+        let d = [p[0] - view.eye[0], p[1] - view.eye[1], p[2] - view.eye[2]];
+        let c: [f64; 3] = std::array::from_fn(|r| (0..3).map(|k| view.rot[3 * r + k] * d[k]).sum());
+        if c[2] <= 0.01 {
+            return None;
+        }
+        let (x, y) = (c[0] / c[2], c[1] / c[2]);
+        let r2 = x * x + y * y;
+        if view.max_radius.is_some_and(|most| r2.sqrt() >= most) {
+            return None;
+        }
+        let k = &view.distortion;
+        let (xd, yd) = if k.len() < 4 {
+            (x, y)
+        } else {
+            let k3 = k.get(4).copied().unwrap_or(0.0);
+            let radial = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k3));
+            (
+                x * radial + 2.0 * k[2] * x * y + k[3] * (r2 + 2.0 * x * x),
+                y * radial + k[2] * (r2 + 2.0 * y * y) + 2.0 * k[3] * x * y,
+            )
+        };
+        Some([view.fx * xd + view.cx, view.fy * yd + view.cy])
+    }
+
+    #[test]
+    fn the_camera_view_puts_a_floor_point_where_the_estimator_does() {
+        // A lens with distortion, a camera mounted a little off, a robot that is not at the
+        // origin, not facing +x and not upright, a head turned and tilted.
+        let mut o = Object::new(
+            ObjectParams {
+                latency_ms: 0,
+                camera_yaw_deg: 1.5,
+                camera_pitch_deg: -0.7,
+                ..Default::default()
+            },
+            None,
+        );
+        o.ask(None, HeadMode::Off, None, Instant::now());
+        assert!(o.intrinsics.distortion.len() >= 4, "the beta lens model");
+        let height = Model::alpha().trunk_height_m();
+        let yaw = 0.6f64;
+        let lean = 0.05f64;
+        // Heading `yaw`, then pitched forward by `lean`.
+        let imu = [
+            (yaw / 2.0).cos() * (lean / 2.0).cos(),
+            -(yaw / 2.0).sin() * (lean / 2.0).sin(),
+            (yaw / 2.0).cos() * (lean / 2.0).sin(),
+            (yaw / 2.0).sin() * (lean / 2.0).cos(),
+        ];
+        let mut head = HeadFk::alpha().look_at([0.35, 0.05, -height], 0.0).joints;
+        head[2] += 0.2;
+        let pose = Pose {
+            head,
+            imu,
+            odom: [1.2, -0.4, height],
+            yaw,
+        };
+        let params = o.shared.params.load_full();
+        let view = o.view(&pose);
+        assert_eq!(view.floor_z, 0.0);
+        let (c, s) = (yaw.cos(), yaw.sin());
+        let ahead = |x: f64, y: f64| [1.2 + x * c - y * s, -0.4 + x * s + y * c];
+        let mut inside = 0;
+        for (x, y) in [
+            (0.30, 0.0),
+            (0.45, 0.12),
+            (0.25, -0.10),
+            (0.80, 0.30),
+            (0.15, 0.02),
+            (1.50, -0.60),
+        ] {
+            let at = ahead(x, y);
+            let px = through(&view, [at[0], at[1], 0.0]);
+            let whole = [f64::from(view.width), f64::from(view.height)];
+            match o.pixel_of(at, 0.0, &pose, &params) {
+                Some(f) => {
+                    inside += 1;
+                    let px = px.expect("a pixel");
+                    println!("floor ({x}, {y}) -> {px:?}");
+                    assert!((px[0] - f[0] * whole[0]).abs() < 0.05, "{px:?} {f:?}");
+                    assert!((px[1] - f[1] * whole[1]).abs() < 0.05, "{px:?} {f:?}");
+                }
+                // Outside the picture, or past where the lens model holds.
+                None => assert!(px.is_none_or(|p| {
+                    p[0] < 0.0 || p[1] < 0.0 || p[0] > whole[0] || p[1] > whole[1]
+                })),
+            }
+        }
+        assert!(inside >= 3, "{inside}");
+        // Behind the camera there is no pixel, however the numbers would come out.
+        let behind = ahead(-0.5, 0.0);
+        assert_eq!(through(&view, [behind[0], behind[1], 0.0]), None);
+        println!("view {}", serde_json::to_string(&view).unwrap());
+        // And it is what goes on the wire: small.
+        assert!(serde_json::to_string(&view).unwrap().len() < 450);
+    }
+
+    #[test]
+    fn the_mount_correction_is_a_rotation() {
+        for (x, y) in [(0.0, 0.0), (0.3, -0.2), (-0.5, 0.4)] {
+            let [a, b, c] = uncorrect3([x, y, 1.0], 2.0, -1.5);
+            assert!((a * a + b * b + c * c - (x * x + y * y + 1.0)).abs() < 1e-12);
+            let back = correct([a / c, b / c], 2.0, -1.5).unwrap();
+            assert!((back[0] - x).abs() < 1e-9 && (back[1] - y).abs() < 1e-9);
         }
     }
 

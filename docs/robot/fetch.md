@@ -174,7 +174,8 @@ reason. While a fetch runs the **footsteps** panel stays up between walks and dr
 grasp is triggered in — dashed with the stance goal while the robot is walking there, solid once
 it stands, green when the object is inside it — and the object as a small diamond. During the
 approach it also draws the footsteps the walking policy is being steered along, as a line of
-dots from the robot, and the point on them the twist aims at, as a ring.
+dots from the robot, and the point on them the twist aims at, as a ring. All of it is drawn on
+the floor of the video too ([`footsteps.md`](footsteps.md), *In the picture*).
 
 The same is `fetch` in `robot.state`, present while a fetch runs and for ten seconds after:
 `gait` is `velstand` or `footsteps` while one of them is walking for the fetch, `twist` the
