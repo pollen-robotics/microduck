@@ -501,7 +501,7 @@ next one, with no restart.
 |---|---|---|
 | `skill` | `object-grasp-v2` | the grasp |
 | `aim_x_m`, `aim_y_m` | 0.10, 0.0 | where the feet are placed to put the object, in the grasp frame |
-| `accept_x_m`, `accept_y_m` | 0.03, 0.03 | half the box round the aim a grasp is triggered in; it is cut to the skill's range |
+| `accept_x_m`, `accept_y_m` | 0.015, 0.03 | half the box round the aim a grasp is triggered in; it is cut to the skill's range. Ahead and back it is tight: on the robot, grasps sent at x 0.117 and farther all came up empty, and a long object's walk ends 1.5 cm short of the aim (the simulator too), so it gets a short correction rather than a grasp at the edge of what og7 knows |
 | `max_tries` | 3 | tries a fetch |
 | `max_corrections` | 3 | corrective walks a try, after a last look outside the box or blind |
 | `handover_m` | 0.28 | how far from its standing place the robot stops the walking policy and places its feet on footsteps; 0.15 to 0.6, or 0 for footsteps all the way |

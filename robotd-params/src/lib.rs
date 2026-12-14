@@ -2206,7 +2206,7 @@ impl Default for FetchParams {
             skill: "object-grasp-v2".to_owned(),
             aim_x_m: 0.10,
             aim_y_m: 0.0,
-            accept_x_m: 0.03,
+            accept_x_m: 0.015,
             accept_y_m: 0.03,
             max_tries: 3,
             max_corrections: 3,

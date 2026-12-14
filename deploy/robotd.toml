@@ -737,7 +737,7 @@ mode = "walk"
 # its left, and how far from there, along each, the grasp is still triggered.
 # aim_x_m = 0.10
 # aim_y_m = 0.0
-# accept_x_m = 0.03
+# accept_x_m = 0.015
 # accept_y_m = 0.03
 
 # Tries before giving up; corrective walks within one try; the longest footstep goal, metres.

@@ -2272,15 +2272,19 @@ impl Fetch {
             .filter(|_| self.params.across)
             .and_then(|thing| Some((thing, thing.dir?)));
         let dir = long.map(|(_, dir)| dir);
+        // A compact object's place faces it from where the walk starts: kept while that is
+        // still roughly the way to it, chosen afresh after a turn or a detour.
+        let fresh = place(odom, from, i.yaw, aim, stance);
         if let Some(chosen) = self.chosen
             && chosen.dir == dir
             && dist(chosen.at, odom) <= STAND_MOVED_M
+            && (dir.is_some() || wrap(fresh.heading - chosen.place.heading).abs() < LIE_TURN)
         {
             return chosen.place;
         }
         let Some((thing, dir)) = long else {
             self.side = None;
-            let to = place(odom, from, i.yaw, aim, stance);
+            let to = fresh;
             self.chosen = Some(Chosen {
                 at: odom,
                 dir: None,
@@ -2899,7 +2903,7 @@ mod tests {
     fn the_box_is_round_the_aim_and_never_wider_than_what_the_skill_declares() {
         let params = FetchParams::default();
         let cut = accept_box(&params, &range()).unwrap();
-        assert_eq!(cut.x, [0.07, 0.13]);
+        assert!(near(cut.x[0], 0.085, 1e-12) && near(cut.x[1], 0.115, 1e-12));
         assert!(near(cut.y[0], -0.03, 1e-12) && near(cut.y[1], 0.03, 1e-12));
         // A narrower skill cuts it.
         let narrow = Box2 {
@@ -3828,14 +3832,14 @@ mod tests {
         assert_eq!(state.skill, "object-grasp-v2");
         assert_eq!(state.aim_m, [0.10, 0.0]);
         assert_eq!(state.range_x_m, [0.05, 0.15]);
-        assert_eq!(state.box_x_m, [0.07, 0.13]);
+        assert!(near(state.box_x_m[0], 0.085, 1e-9) && near(state.box_x_m[1], 0.115, 1e-9));
         let goal = state.goal.expect("the goal it walks to");
         let (trunk, heading) = STANCE_DEFAULT.trunk_of(goal);
         // The object is inside the box drawn for the goal, at the aim.
         let corners = state.box_odom.expect("the box");
         let xs = corners.map(|c| seen_from(c, trunk, heading)[0]);
         let ys = corners.map(|c| seen_from(c, trunk, heading)[1]);
-        assert!(near(xs[0], 0.07, 1e-3) && near(xs[1], 0.13, 1e-3));
+        assert!(near(xs[0], 0.085, 1e-3) && near(xs[1], 0.115, 1e-3));
         assert!(near(ys[0], -0.03, 1e-3) && near(ys[2], 0.03, 1e-3));
         assert_eq!(state.object_odom, Some([0.5, 0.0]));
         let at = seen_from([0.5, 0.0], trunk, heading);
