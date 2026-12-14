@@ -33,11 +33,13 @@
 //! consumer's business, because for both consumers it is free — a CSS transform in the browser, and
 //! a resample the detector was doing anyway. [`Rotation`] has the numbers.
 //!
-//! **Each branch has its own `queue`, and the raw one is leaky.** A `tee` without queues runs its
+//! **Each branch has its own `queue`, and every one is leaky.** A `tee` without queues runs its
 //! branches on one thread, so a slow consumer stalls the others — here that would mean a
 //! perception consumer pausing the video track. The raw branch drops old frames rather than
 //! applying backpressure, which is the semantics `architecture.md` §2 asks for: the *latest*
-//! snapshot, never a queue of stale ones. A stalled reader costs frames, never the encoder.
+//! snapshot, never a queue of stale ones. A stalled reader costs frames, never the encoder. The
+//! video branch drops frames too: a deadlocked `webrtcsink` once stopped the camera through a
+//! blocking video queue ([`crate::wedge`]).
 //!
 //! **And the raw branch only copies a frame somebody asked for.** Every buffer reaches the appsink
 //! and nearly all of them are dropped there unread — see [`crate::pipeline::Frames`] for what that saves and why the
@@ -542,7 +544,22 @@ pub fn start(
     //
     // Its own queue, so this branch runs on its own thread. Without one, `tee` pushes to both
     // branches from a single thread and whichever is slower holds up the other.
-    let video_queue = make("queue")?;
+    //
+    // **Leaky, and two frames deep, like the other branches.** It was a default queue — it blocks
+    // when full — and that made `webrtcsink` the camera's master: when the plugin deadlocks (see
+    // [`crate::wedge`]) its sink pad never returns, this queue fills, the tee blocks, and capture
+    // stops for everyone — the detectors, `media.frame`, the streaming branch. Leaky, a stuck or
+    // slow sink costs frames on this branch only. Two rather than the raw branch's one: the
+    // encoder is fed in real time, and one frame of slack keeps an ordinary hiccup from dropping
+    // a frame.
+    let video_queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 2u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .property_from_str("leaky", "downstream")
+        .build()
+        .map_err(|_| anyhow!("no queue element; gstreamer core is incomplete"))?;
+    watch_for_a_wedged_sink(&video_queue)?;
 
     // **Raw video in, and `webrtcsink` owns the encoder.** This used to be
     // `mpph264enc ! h264parse ! webrtcsink`, which worked and gave up two things quietly: with
@@ -2044,6 +2061,54 @@ fn meter_capture_rate(
         gst::PadProbeReturn::Ok
     })
     .context("could not add the capture-rate probe")?;
+    Ok(())
+}
+
+/// Exit when `webrtcsink` stops taking frames for good, so systemd starts a `mediad` that works.
+///
+/// See [`crate::wedge`] for the deadlock this is for and why exiting is the only way out of it.
+/// Counts frames on both sides of the video branch's queue: what reaches the queue (its sink pad)
+/// and what it hands to `webrtcsink` (its src pad — the probe runs before the push, so a push that
+/// never returns stops this count).
+///
+/// **`process::exit`, not a return through `main`.** An orderly shutdown sets the pipeline to NULL,
+/// which waits on the very locks the deadlock holds: it would hang, and systemd would wait its stop
+/// timeout out before killing it.
+fn watch_for_a_wedged_sink(queue: &gst::Element) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let fed = Arc::new(AtomicU64::new(0));
+    let taken = Arc::new(AtomicU64::new(0));
+    for (name, counter) in [("sink", fed.clone()), ("src", taken.clone())] {
+        queue
+            .static_pad(name)
+            .with_context(|| format!("queue has no {name} pad, which cannot happen"))?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .with_context(|| format!("could not add the wedge probe on the queue's {name} pad"))?;
+    }
+
+    std::thread::Builder::new()
+        .name("webrtcsink-watch".into())
+        .spawn(move || {
+            let mut watch = crate::wedge::Watch::default();
+            loop {
+                std::thread::sleep(crate::wedge::CHECK_EVERY);
+                let now = std::time::Instant::now();
+                if let Some(stuck) = watch.check(fed.load(Relaxed), taken.load(Relaxed), now) {
+                    tracing::error!(
+                        stuck_s = stuck.as_secs(),
+                        "webrtcsink has taken no frame while the camera kept delivering: it is \
+                         deadlocked (a console left while its session was being set up), no \
+                         session can start and none can end. Exiting so systemd restarts mediad"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        })
+        .context("could not start the webrtcsink watch thread")?;
     Ok(())
 }
 
