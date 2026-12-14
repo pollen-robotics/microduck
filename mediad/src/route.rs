@@ -241,7 +241,7 @@ fn permits(call: &proto::Call) -> bool {
         // annotates".
         TofStream => true,
         // The head IMU rides the same video path, for the same reason: it annotates the frames.
-        HeadImuStream => true,
+        HeadImuStream(_) => true,
         // The map and the pose in it: what a remote viewer draws the duck on. A wipe is the
         // owner's to ask for, from wherever they drive the robot.
         MapStatus | MapStream | MapGrid(_) | MapWipe => true,
@@ -549,7 +549,7 @@ mod tests {
                     | proto::Call::RobotStop
                     | proto::Call::RobotSubscribe(_)
                     | proto::Call::TofStream
-                    | proto::Call::HeadImuStream
+                    | proto::Call::HeadImuStream(_)
                     | proto::Call::PadInput
                     | proto::Call::MapStream
                     | proto::Call::MapGrid(_)

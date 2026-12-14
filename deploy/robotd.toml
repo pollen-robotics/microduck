@@ -720,12 +720,18 @@ mode = "walk"
 #   sample takes (docs/project/tof-on-demand.md). `tofd --imu-hz 50` halves that.
 # - beta: the face board's LSM6DSV16X, read by robotd. **On.** The chip fuses the orientation
 #   itself and batches gyro, accel and quaternion in its FIFO, so 60 samples a second cost
-#   15 burst reads and no fusion.
+#   `wake_hz` burst reads (15 by default) and no fusion.
 #
 # Ask the daemon that does not read it on this board and the answer names the one that does.
 # While it is off, the answer names this key rather than giving the silence of a board with no
 # sensor fitted. Depth is unaffected either way.
 # enabled = true
+#
+# How often robotd drains the beta board's LSM6DSV16X FIFO when no head_imu.stream subscriber
+# asks for lower latency, Hz (1-60). At 15 Hz each burst carries ~4 samples (0-67 ms old);
+# subscribers that need fresher orientation can pass max_latency_ms on head_imu.stream and the
+# reader reverts to this rate when they disconnect. Ignored on zero3.
+# wake_hz = 15
 
 [map]
 # The onboard map, built by mapd from the robot state and the ToF, and where the robot is in it

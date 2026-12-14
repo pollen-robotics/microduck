@@ -772,7 +772,20 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// A twist is taken only inside the range the skill's config entry declares, and a skill that
 /// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
 /// not on the wire.
-pub const API_VERSION: u32 = 77;
+///
+/// # v78 — per-subscriber latency target on `head_imu.stream`
+///
+/// [`Call::HeadImuStream`] now takes [`HeadImuStreamParams`] (`max_latency_ms`), so a subscriber
+/// that needs low-latency head orientation (for example, aligning camera frames with head motion)
+/// can ask `robotd` to drain the beta board's FIFO faster while it is connected. Optional
+/// throughout: absent, `null`, or `{}` means the daemon's configured default wake rate
+/// (`[head_imu] wake_hz`), so a v77 client works unchanged against a v78 daemon. An older beta
+/// `robotd` (pre-v78) predates parameters on this method and silently ignores `params`, keeping
+/// its fixed 15 Hz wake rate rather than refusing — which is why the version bumps (zero3 `tofd`
+/// has no FIFO batching). Best effort: values below one sample period (~17 ms at 60 Hz, including
+/// `0`) clamp to the chip's sample rate; only unknown or mistyped members return
+/// [`code::INVALID_PARAMS`].
+pub const API_VERSION: u32 = 78;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1499,8 +1512,10 @@ pub mod method {
 
     /// Subscribe to the head IMU. Served by `tofd` on `zero3` (the BMI088 on the HAT, same I²C
     /// bus as the ToF) and by `robotd` on `beta` (the face board's LSM6DSV16X); the other daemon
-    /// answers with `unavailable` naming the right one. The answer describes the sensor, then
-    /// [`HEAD_IMU_FRAME`] notifications arrive until the connection closes.
+    /// answers with `unavailable` naming the right one. Accepts optional [`HeadImuStreamParams`]
+    /// (`max_latency_ms`) so a client can ask for lower FIFO batching latency while subscribed.
+    /// The answer describes the sensor, then [`HEAD_IMU_FRAME`] notifications arrive until the
+    /// connection closes.
     pub const HEAD_IMU_STREAM: &str = "head_imu.stream";
 
     /// One head-IMU sample, pushed after [`HEAD_IMU_STREAM`].
@@ -1782,7 +1797,7 @@ pub enum Call {
     TofStream,
     /// Subscribe to the head IMU (`tofd` on zero3, `robotd` on beta); see
     /// [`method::HEAD_IMU_STREAM`].
-    HeadImuStream,
+    HeadImuStream(HeadImuStreamParams),
     /// Write a text onto the next tag touched; see [`method::NFC_WRITE`]. Answered by `nfcd`.
     NfcWrite(NfcWriteParams),
     /// Read the next tag touched; see [`method::NFC_READ`]. Answered by `nfcd`.
@@ -1960,7 +1975,7 @@ impl Call {
             Call::RobotRemoveSkill(_) => method::ROBOT_REMOVE_SKILL,
             Call::PadInput => method::PAD_INPUT,
             Call::TofStream => method::TOF_STREAM,
-            Call::HeadImuStream => method::HEAD_IMU_STREAM,
+            Call::HeadImuStream(_) => method::HEAD_IMU_STREAM,
             Call::MapStatus => method::MAP_STATUS,
             Call::MapStream => method::MAP_STREAM,
             Call::MapGrid(_) => method::MAP_GRID,
@@ -2202,7 +2217,7 @@ impl Call {
             // exists today reaches neither: what a call *is* does not depend on who may ask it.
             Call::PadInput => (Pad, Stream),
             Call::TofStream => (Tof, Stream),
-            Call::HeadImuStream => (Tof, Stream),
+            Call::HeadImuStream(_) => (Tof, Stream),
 
             // ── nfcd ────────────────────────────────────────────────────────
             //
@@ -2355,13 +2370,13 @@ impl Call {
             | Call::RobotSkills
             | Call::PadInput
             | Call::TofStream
-            | Call::HeadImuStream
             | Call::MapStatus
             | Call::MapStream
             | Call::MapWipe
             | Call::PhotoList
             | Call::PhotoTake
             | Call::ChoraleSubscribe => Value::Object(serde_json::Map::new()),
+            Call::HeadImuStream(p) => encode(p),
             Call::MapGrid(p) => encode(p),
         }
     }
@@ -2508,7 +2523,15 @@ impl Call {
             method::ROBOT_REMOVE_SKILL => Call::RobotRemoveSkill(decode(params)?),
             method::PAD_INPUT => Call::PadInput,
             method::TOF_STREAM => Call::TofStream,
-            method::HEAD_IMU_STREAM => Call::HeadImuStream,
+            // Took no parameters before v78, so `null` and an absent member still mean the
+            // configured default wake rate rather than a refusal.
+            method::HEAD_IMU_STREAM => {
+                let p: HeadImuStreamParams = match params {
+                    None | Some(Value::Null) => HeadImuStreamParams::default(),
+                    params => decode(params)?,
+                };
+                Call::HeadImuStream(p)
+            }
             method::MAP_STATUS => Call::MapStatus,
             method::MAP_STREAM => Call::MapStream,
             method::MAP_GRID => {
@@ -2748,7 +2771,9 @@ pub mod test_support {
             }),
             Call::PadInput,
             Call::TofStream,
-            Call::HeadImuStream,
+            Call::HeadImuStream(HeadImuStreamParams {
+                max_latency_ms: Some(17),
+            }),
             Call::NfcWrite(NfcWriteParams {
                 text: "walk_mode".into(),
                 timeout_s: Some(30),
@@ -7152,6 +7177,25 @@ pub struct TofFrame {
     pub status: Vec<u8>,
 }
 
+/// Parameters for [`Call::HeadImuStream`].
+///
+/// Optional throughout: an absent or empty `params` uses the daemon's configured wake rate. A
+/// subscriber that needs low-latency head orientation (for example, aligning camera frames with
+/// head motion) can request a tighter bound; on boards with a FIFO-batched IMU (`beta`), the
+/// daemon drains the FIFO fast enough for the most demanding active subscriber and reverts to its
+/// default wake rate when that subscriber disconnects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HeadImuStreamParams {
+    /// Target FIFO batching latency, milliseconds. Absent uses the daemon's configured default
+    /// (`[head_imu] wake_hz` on beta). Best effort: on beta the floor is one sample period
+    /// (~17 ms at 60 Hz; `0` asks for that maximum rate) and values looser than the configured
+    /// default keep the default. Ignored where there is no FIFO batching (`zero3`) and by older
+    /// beta `robotd` daemons (pre-v78).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_latency_ms: Option<u32>,
+}
+
 /// Answer to [`Call::HeadImuStream`]. Describes the head IMU rather than merely accepting, like
 /// [`TofStreamResult`]: a duck without the sensor still gets `accepted` with `sensor: None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -8159,7 +8203,7 @@ mod tests {
                             | Call::RobotSubscribe(_)
                             | Call::PadInput
                             | Call::TofStream
-                            | Call::HeadImuStream
+                            | Call::HeadImuStream(_)
                             | Call::MapStream
                     ),
                     "{} is on the Stream lane but is not a subscription",
@@ -9692,5 +9736,63 @@ mod tests {
             silent.details(),
             vec!["  https://huggingface.co/a/b/resolve/main/preview.mp4"]
         );
+    }
+
+    /// `head_imu.stream` took no parameters before v78, so older clients omit `params` or send
+    /// `null`/`{}`; all of them must decode as default rather than failing. `0` is accepted and
+    /// clamped by the reader to the chip's sample rate, while negative, fractional, or unknown
+    /// fields are refused with `INVALID_PARAMS`.
+    #[test]
+    fn head_imu_stream_accepts_legacy_empty_params_and_refuses_unknown_or_mistyped() {
+        for params in [
+            None,
+            Some(Value::Null),
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({ "max_latency_ms": null })),
+        ] {
+            let req = Request {
+                jsonrpc: JSONRPC_VERSION.to_owned(),
+                id: Some(Id::Number(1)),
+                method: method::HEAD_IMU_STREAM.to_owned(),
+                params: params.clone(),
+            };
+            assert_eq!(
+                req.as_call().unwrap(),
+                Call::HeadImuStream(HeadImuStreamParams::default()),
+                "params: {params:?}"
+            );
+        }
+
+        for ms in [0u32, 20] {
+            let low_latency = Request::call(
+                Id::Number(2),
+                &Call::HeadImuStream(HeadImuStreamParams {
+                    max_latency_ms: Some(ms),
+                }),
+            );
+            assert_eq!(
+                low_latency.as_call().unwrap(),
+                Call::HeadImuStream(HeadImuStreamParams {
+                    max_latency_ms: Some(ms),
+                })
+            );
+        }
+
+        for bad in [
+            serde_json::json!({ "max_latency_ms": -5 }),
+            serde_json::json!({ "max_latency_ms": 16.5 }),
+            serde_json::json!({ "unknown_field": 10 }),
+        ] {
+            let req = Request {
+                jsonrpc: JSONRPC_VERSION.to_owned(),
+                id: Some(Id::Number(3)),
+                method: method::HEAD_IMU_STREAM.to_owned(),
+                params: Some(bad.clone()),
+            };
+            let err = req
+                .as_call()
+                .expect_err(&format!("expected INVALID_PARAMS for {bad}"));
+            assert_eq!(err.code, code::INVALID_PARAMS, "bad params: {bad}");
+        }
     }
 }

@@ -10,8 +10,10 @@
 //! 100 Hz, `docs/project/tof-on-demand.md`) was almost all I²C transactions — two per sample —
 //! plus 100 wakeups a second; the Madgwick fusion was 0.3 points. Here the chip runs its SFLP
 //! fusion and batches gyro, accelerometer and the game-rotation quaternion into its FIFO at
-//! [`SAMPLE_HZ`], and this thread wakes [`WAKE_HZ`] times a second to read the FIFO level and
-//! then every queued record in **one** burst: two transactions for ~4 samples. Measured on the
+//! [`SAMPLE_HZ`], and this thread wakes at `[head_imu] wake_hz` (15 Hz by default) to read the
+//! FIFO level and then every queued record in **one** burst: two transactions for ~4 samples. A
+//! `head_imu.stream` subscriber can ask for lower latency (`max_latency_ms`), raising the wake
+//! rate while connected and reverting on disconnect. Measured on the
 //! board (2026-10-06): one read from `FIFO_DATA_OUT_TAG` returns consecutive 7-byte records,
 //! the address wrapping from `0x7E` back to `0x78`, with gyro, accel and SFLP tags interleaved.
 //!
@@ -27,6 +29,7 @@
 // The register map and decoder serve the Linux reader; off Linux only the tests reach them.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use duck_ipc_proto as proto;
@@ -37,8 +40,94 @@ use duck_ipc_proto as proto;
 /// quaternion comes with the gyro and accel sample it was computed alongside.
 pub const SAMPLE_HZ: u8 = 60;
 
-/// How often the reader drains the FIFO. Four samples a wakeup at [`SAMPLE_HZ`].
-pub const WAKE_HZ: u32 = 15;
+const _: () = assert!(robotd_params::HeadImuParams::MAX_WAKE_HZ == SAMPLE_HZ as u32);
+
+/// Resolve a subscriber's optional latency target (ms) to a FIFO wake rate, Hz.
+///
+/// Always at least `default_hz` (a lenient subscriber never slows the configured default) and at
+/// most [`SAMPLE_HZ`] (waking faster than the chip batches yields empty FIFO reads). `0` asks for
+/// the chip's full sample rate.
+pub fn wake_hz_for_latency(max_latency_ms: Option<u32>, default_hz: u32) -> u32 {
+    let min_hz = default_hz.clamp(1, u32::from(SAMPLE_HZ));
+    let Some(ms) = max_latency_ms else {
+        return min_hz;
+    };
+    if ms == 0 {
+        return u32::from(SAMPLE_HZ);
+    }
+    // Ceiling division so a 33 ms target gets 31 Hz (32.3 ms period), not 30 Hz (33.3 ms).
+    1000u32.div_ceil(ms).clamp(min_hz, u32::from(SAMPLE_HZ))
+}
+
+/// Arbitrates the beta head IMU reader's FIFO wake rate across active `head_imu.stream`
+/// subscribers.
+///
+/// The reader runs at `default_hz` (`[head_imu] wake_hz`) when nobody asks for lower latency, and
+/// drains at the highest active [`WakeLease`] demand while any demanding subscriber is connected.
+pub struct WakeSchedule {
+    default_hz: u32,
+    /// Active subscriber demands strictly above `default_hz`, refcounted by wake rate so two
+    /// subscribers asking for the same rate keep it active until both disconnect.
+    demands: Mutex<BTreeMap<u32, usize>>,
+}
+
+/// RAII lease for one `head_imu.stream` subscriber's wake-rate demand. Dropping it releases the
+/// demand so disconnects, write errors, and task cancellation always revert the wake rate.
+pub struct WakeLease<'a> {
+    schedule: &'a WakeSchedule,
+    hz: u32,
+}
+
+impl Drop for WakeLease<'_> {
+    fn drop(&mut self) {
+        if self.hz == 0 {
+            return;
+        }
+        let mut demands = self.schedule.demands.lock().unwrap();
+        if let Some(count) = demands.get_mut(&self.hz) {
+            *count -= 1;
+            if *count == 0 {
+                demands.remove(&self.hz);
+            }
+        }
+    }
+}
+
+impl WakeSchedule {
+    pub fn new(default_hz: u32) -> Self {
+        Self {
+            default_hz: default_hz.clamp(1, u32::from(SAMPLE_HZ)),
+            demands: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn default_hz(&self) -> u32 {
+        self.default_hz
+    }
+
+    pub fn effective_hz(&self) -> u32 {
+        self.demands
+            .lock()
+            .unwrap()
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(self.default_hz)
+    }
+
+    /// Hold a wake-rate demand for one subscriber until the returned lease is dropped.
+    pub fn request(&self, max_latency_ms: Option<u32>) -> WakeLease<'_> {
+        let hz = wake_hz_for_latency(max_latency_ms, self.default_hz);
+        if hz <= self.default_hz {
+            return WakeLease {
+                schedule: self,
+                hz: 0,
+            };
+        }
+        *self.demands.lock().unwrap().entry(hz).or_insert(0) += 1;
+        WakeLease { schedule: self, hz }
+    }
+}
 
 /// How far a subscriber may fall behind before it loses frames: ~2 s at [`SAMPLE_HZ`].
 pub const FRAME_BUFFER: usize = 128;
@@ -266,6 +355,7 @@ pub use reader::run;
 pub fn run(
     status: &HeadImuStatus,
     _frames: &tokio::sync::broadcast::Sender<proto::HeadImuFrame>,
+    _wake: &WakeSchedule,
     _shutdown: &std::sync::atomic::AtomicBool,
 ) {
     status.lost("the head IMU is on an I2C bus, which exists only on Linux".to_owned());
@@ -283,10 +373,13 @@ mod reader {
 
     /// `I2C_SLAVE` from linux/i2c-dev.h.
     const I2C_SLAVE: libc::c_ulong = 0x0703;
-    /// More than a wakeup ever queues (4 at 30 Hz), less than the FIFO's 512 words, so a backlog
-    /// after a stall drains over a few wakeups rather than in one long transfer.
-    const MAX_WORDS: usize = 48;
-    const TEMP_EVERY: u64 = WAKE_HZ as u64;
+    /// More than a wakeup ever queues even at `[head_imu] wake_hz = 1` (180 words/s at 60 Hz),
+    /// less than the FIFO's 512 words, so a backlog after a stall drains over a few wakeups rather
+    /// than in one long transfer.
+    const MAX_WORDS: usize = 256;
+    /// Temperature moves on a thermal timescale, not a motion one: keep reading ~once a second
+    /// even when a low-latency subscriber raises the FIFO wake rate to 60 Hz.
+    const TEMP_PERIOD: Duration = Duration::from_secs(1);
     const RETRY_MIN: Duration = Duration::from_millis(500);
     const RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -389,10 +482,10 @@ mod reader {
     pub fn run(
         status: &HeadImuStatus,
         frames: &tokio::sync::broadcast::Sender<proto::HeadImuFrame>,
+        wake: &WakeSchedule,
         shutdown: &AtomicBool,
     ) {
         let started = Instant::now();
-        let period = Duration::from_secs_f64(1.0 / f64::from(WAKE_HZ));
         let mut backoff = RETRY_MIN;
         let mut seq = 0u64;
         while !shutdown.load(Ordering::Acquire) {
@@ -415,6 +508,7 @@ mod reader {
             tracing::info!(
                 at,
                 hz = SAMPLE_HZ,
+                wake_hz = wake.default_hz(),
                 "head IMU found: LSM6DSV16X, fused on the chip"
             );
             status.found("LSM6DSV16X");
@@ -422,7 +516,7 @@ mod reader {
 
             let mut last = ([0.0; 3], [0.0; 3]);
             let mut temp_c = 0.0f32;
-            let mut wakeups = 0u64;
+            let mut last_temp: Option<Instant> = None;
             let mut burst = vec![0u8; MAX_WORDS * RECORD];
             let error = loop {
                 if shutdown.load(Ordering::Acquire) {
@@ -441,7 +535,8 @@ mod reader {
                         break e;
                     }
                     let read_ns = proto::clock::monotonic_ns();
-                    if wakeups.is_multiple_of(TEMP_EVERY) {
+                    if last_temp.is_none_or(|t| tick.saturating_duration_since(t) >= TEMP_PERIOD) {
+                        last_temp = Some(tick);
                         let mut raw = [0u8; 2];
                         if chip.read(OUT_TEMP_L, &mut raw).is_ok() {
                             temp_c = temperature_c(raw);
@@ -462,16 +557,25 @@ mod reader {
                         });
                     }
                 }
-                wakeups += 1;
-                let elapsed = tick.elapsed();
-                if elapsed < period {
-                    sleep_unless_shutdown(period - elapsed, shutdown);
-                }
+                sleep_until_next(tick, wake, shutdown);
             };
             status.lost(format!("read failed: {error}"));
             tracing::warn!(error = %error, "head IMU read failed; reopening");
             sleep_unless_shutdown(backoff, shutdown);
             backoff = (backoff * 2).min(RETRY_MAX);
+        }
+    }
+
+    /// Sleep until the next FIFO wakeup from `tick`, checking both shutdown and any new
+    /// subscriber demand at least every 50 ms so a slow resting `wake_hz` still responds promptly.
+    fn sleep_until_next(tick: Instant, wake: &WakeSchedule, shutdown: &AtomicBool) {
+        let slice = Duration::from_millis(50);
+        while !shutdown.load(Ordering::Acquire) {
+            let period = Duration::from_secs(1) / wake.effective_hz();
+            let Some(left) = period.checked_sub(tick.elapsed()) else {
+                break;
+            };
+            std::thread::sleep(left.min(slice));
         }
     }
 
@@ -631,5 +735,65 @@ mod tests {
         status.found("LSM6DSV16X");
         assert_eq!(status.result().sensor.as_deref(), Some("LSM6DSV16X"));
         assert_eq!(status.result().hz, SAMPLE_HZ);
+    }
+
+    /// A subscriber's latency bound must round up to a wake rate that meets the bound, never drop
+    /// below the configured default, and never exceed the chip's 60 Hz sample rate.
+    #[test]
+    fn latency_maps_to_clamped_wake_hz() {
+        assert_eq!(wake_hz_for_latency(None, 15), 15);
+        assert_eq!(wake_hz_for_latency(Some(1000), 15), 15);
+        assert_eq!(wake_hz_for_latency(Some(100), 15), 15);
+        assert_eq!(wake_hz_for_latency(Some(67), 15), 15);
+        assert_eq!(wake_hz_for_latency(Some(66), 15), 16);
+        assert_eq!(wake_hz_for_latency(Some(50), 15), 20);
+        // Ceiling division: 30 Hz is 33.3 ms (> 33 ms), so 33 ms requires 31 Hz.
+        assert_eq!(wake_hz_for_latency(Some(33), 15), 31);
+        assert_eq!(wake_hz_for_latency(Some(20), 15), 50);
+        assert_eq!(wake_hz_for_latency(Some(17), 15), 59);
+        assert_eq!(wake_hz_for_latency(Some(16), 15), 60);
+        assert_eq!(wake_hz_for_latency(Some(1), 15), 60);
+        assert_eq!(wake_hz_for_latency(Some(0), 15), 60);
+        assert_eq!(wake_hz_for_latency(Some(u32::MAX), 15), 15);
+
+        // Lower configured default is respected for default/lenient subscribers.
+        assert_eq!(wake_hz_for_latency(None, 5), 5);
+        assert_eq!(wake_hz_for_latency(Some(100), 5), 10);
+        assert_eq!(wake_hz_for_latency(Some(500), 5), 5);
+    }
+
+    /// Two subscribers asking for the same rate must keep it active until *both* disconnect, and
+    /// releasing the most demanding subscriber must step down to the next active one before
+    /// returning to the configured default.
+    #[test]
+    fn highest_active_demand_wins_and_reverts_on_drop() {
+        let wake = WakeSchedule::new(15);
+        assert_eq!(wake.effective_hz(), 15);
+
+        let lenient = wake.request(Some(200));
+        assert_eq!(wake.effective_hz(), 15);
+
+        let mid = wake.request(Some(33)); // 31 Hz
+        assert_eq!(wake.effective_hz(), 31);
+
+        let fast_a = wake.request(Some(16)); // 60 Hz
+        let fast_b = wake.request(Some(16)); // 60 Hz
+        assert_eq!(wake.effective_hz(), 60);
+
+        drop(fast_a);
+        assert_eq!(
+            wake.effective_hz(),
+            60,
+            "second 60 Hz subscriber must keep 60 Hz active"
+        );
+
+        drop(fast_b);
+        assert_eq!(wake.effective_hz(), 31);
+
+        drop(mid);
+        assert_eq!(wake.effective_hz(), 15);
+
+        drop(lenient);
+        assert_eq!(wake.effective_hz(), 15);
     }
 }
