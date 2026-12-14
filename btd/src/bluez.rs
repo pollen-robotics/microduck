@@ -1157,6 +1157,10 @@ async fn reconcile_advertisement(
 /// `Connected`), and a Class only comes from BR/EDR: the gamepad has one, phones and laptops that
 /// only ever reached the robot over LE do not. A failed read counts as not connected, so a BlueZ
 /// hiccup leaves the robot connectable, as it was before this check existed.
+///
+/// shortcut: an LE gamepad (Xbox, which `configd` can pair) has no Class either and would count
+/// as a central: busy robot, pad hung up every [`LINGER`]. Pads are classic for now; to support LE
+/// ones, test `!is_trusted()` instead, since `configd` trusts every pad and no phone is trusted.
 async fn le_centrals(adapter: &bluer::Adapter) -> Vec<bluer::Address> {
     let mut centrals = Vec::new();
     for address in adapter.device_addresses().await.unwrap_or_default() {
