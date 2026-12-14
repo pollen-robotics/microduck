@@ -637,6 +637,7 @@ pub fn start(
     sink.set_property("start-bitrate", bitrate);
 
     set_congestion_control(&sink, congestion_control);
+    cap_send_rate(&sink, bitrate);
 
     // A weak link drops the frame rate, never the resolution. Lowering the resolution puts a
     // software `videoscale` in front of `mpph264enc`, and a system-memory frame into
@@ -650,6 +651,7 @@ pub fn start(
     // regression rather than an improvement: `profile` defaults to High and `header-mode` to
     // first-frame, and both matter — see `wire_encoder_setup`.
     wire_encoder_setup(&sink)?;
+    keyframe_every(&sink, fps)?;
     wire_payloader_setup(&sink)?;
 
     let consumers: Consumers = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1949,6 +1951,76 @@ fn wire_encoder_setup(sink: &gst::Element) -> Result<()> {
         Some(false.to_value())
     });
     Ok(())
+}
+
+/// How often each consumer's encoder sends a keyframe whether or not anyone asked, in seconds.
+///
+/// **A stream that loses a frame stays frozen until the next keyframe, and on the robot nothing
+/// else brings one.** `webrtcsink`'s default configuration (our `mpph264enc` patch, like its own
+/// `x264enc` arm) sets a GOP of 2560 frames — 85 s at 30 fps — on the reasoning that a peer that
+/// lost a frame asks for a keyframe with a PLI. Measured on Prod-Surfphit (2026-12-14), the asking
+/// does not work: across five frozen sessions the browser sent up to six PLIs each and decoded no
+/// keyframe after the first. So every loss froze the picture until the console's watchdog tore
+/// the session down for a fresh encoder, which is the "freeze, disconnect, reconnect" every
+/// 20–30 s that made the console unusable.
+///
+/// Two seconds bounds a frozen picture by the stream itself, below the console's freeze watchdog
+/// (`FREEZE_MS` in `webclient/index.html`, 3 s), at the price of one I-frame every 60 P-frames.
+/// The PLI path is still worth fixing; this does not depend on it.
+const KEYFRAME_EVERY_S: u32 = 2;
+
+/// Give every consumer's encoder a keyframe every [`KEYFRAME_EVERY_S`].
+///
+/// **Connected `after`, which is the whole trick.** `encoder-setup`'s class handler is
+/// `webrtcsink`'s own default configuration, and it is what sets the 2560-frame GOP. Handlers
+/// connected normally (like [`wire_encoder_setup`]) run *before* it and would be overwritten;
+/// connected after, this runs once the defaults are in. Discovery encoders included: they never
+/// send a frame, so their GOP is irrelevant and setting it is harmless.
+fn keyframe_every(sink: &gst::Element, fps: u32) -> Result<()> {
+    if glib::subclass::signal::SignalId::lookup("encoder-setup", sink.type_()).is_none() {
+        return Err(anyhow!("webrtcsink has no encoder-setup signal"));
+    }
+    let frames = fps.max(1).saturating_mul(KEYFRAME_EVERY_S);
+    sink.connect("encoder-setup", true, move |values| {
+        let Some(encoder) = values.get(3).and_then(|v| v.get::<gst::Element>().ok()) else {
+            return Some(false.to_value());
+        };
+        let name = encoder
+            .factory()
+            .map(|f| f.name().to_string())
+            .unwrap_or_default();
+        // Keyed on the factory, for the panic reason `wire_encoder_setup` gives: a property the
+        // element lacks panics, and here that is an abort.
+        match name.as_str() {
+            "mpph264enc" => encoder.set_property("gop", i32::try_from(frames).unwrap_or(60)),
+            "x264enc" => encoder.set_property("key-int-max", frames),
+            _ => {}
+        }
+        Some(false.to_value())
+    });
+    Ok(())
+}
+
+/// The most congestion control may raise the send rate to: twice the starting rate.
+///
+/// **`webrtcsink`'s own ceiling is 8.192 Mbps, and on the robot the link breaks before it.**
+/// Measured on Prod-Surfphit (2026-12-14, 720p30, `start-bitrate` 2 Mbps, the robot 1 m from its
+/// access point at −54 dBm): every session's rate climbed steadily, about 0.2 Mbps a second, from
+/// 2 Mbps to 7–9 Mbps, and that is where packets started to go missing and the picture froze —
+/// five sessions out of five. A 720p30 picture is good at 2–4 Mbps; the climb past that bought
+/// nothing a person could see and cost the stream.
+///
+/// Twice the start leaves congestion control room to use a good link (4 Mbps at 720p30, 8 Mbps —
+/// the plugin's own ceiling — at 1080p30) while keeping it out of the range that broke. Ignored
+/// when congestion control is off: then `bitrate` is the rate.
+fn cap_send_rate(sink: &gst::Element, start_bitrate: u32) {
+    if sink.find_property("max-bitrate").is_none() {
+        tracing::warn!("webrtcsink has no max-bitrate property; the send rate is uncapped");
+        return;
+    }
+    let max = start_bitrate.saturating_mul(2);
+    sink.set_property("max-bitrate", max);
+    tracing::info!(max_bitrate = max, "send rate ceiling");
 }
 
 /// Live count of what the consumers see, so [`meter_capture_rate`] can report it and the camera
