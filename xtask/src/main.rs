@@ -1207,6 +1207,78 @@ mod tests {
         }
     }
 
+    /// **State lives under `/var/lib/robot`.** Beside it, a write succeeds and the shipping image
+    /// loses it at the next reboot, with nothing to see on a dev image: `mapd` lost its map that
+    /// way. Units by their `StateDirectory=`, and the code by its path literals, because
+    /// `robotctl endurance` had the same bug and no unit. `docs/design/architecture.md`, "The shape
+    /// of it".
+    #[test]
+    fn state_is_kept_under_var_lib_robot() {
+        fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        // Split, so that this line is not a finding itself.
+        let literal = concat!("\"/var", "/lib/");
+        let (mut state_dirs, mut sources) = (0, 0);
+        let mut strays = Vec::new();
+        for member in std::fs::read_dir(&root).unwrap().flatten() {
+            let units = std::fs::read_dir(member.path().join("systemd"));
+            for unit in units.into_iter().flatten().flatten() {
+                if unit.path().extension().is_none_or(|e| e != "service") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(unit.path()).unwrap();
+                for dir in text
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("StateDirectory="))
+                    .flat_map(str::split_whitespace)
+                {
+                    state_dirs += 1;
+                    if !dir.starts_with("robot/") {
+                        strays.push(format!("{}: StateDirectory={dir}", unit.path().display()));
+                    }
+                }
+            }
+
+            let mut files = Vec::new();
+            rust_files(&member.path().join("src"), &mut files);
+            for file in files {
+                sources += 1;
+                let text = std::fs::read_to_string(&file).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    let stray = line.split(literal).skip(1).any(|rest| {
+                        !rest
+                            .strip_prefix("robot")
+                            .is_some_and(|r| r.starts_with(['/', '"']))
+                    });
+                    if stray {
+                        strays.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            state_dirs > 0 && sources > 0,
+            "found nothing to check: did the units or the crates move?"
+        );
+        assert!(
+            strays.is_empty(),
+            "state outside /var/lib/robot is lost at reboot on a shipping robot; use \
+             StateDirectory=robot/<name> and /var/lib/robot/<name>:\n{}",
+            strays.join("\n")
+        );
+    }
+
     /// **The pin is in two places and they must agree.** `seed-policies.sh` runs from inside a
     /// release and cannot read Cargo.toml, so it carries the repo and the version as literals —
     /// the same trap `setup-gstreamer.sh` and `setup-board.sh` already carry, where a drift is a
