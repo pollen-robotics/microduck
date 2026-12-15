@@ -954,8 +954,8 @@ mod tests {
         stood(&mut odo, 4.0, 20, Driver::Standing);
         let before = (odo.position(), odo.yaw());
         assert!(stood(&mut odo, 4.0, 100, Driver::Standing) > 3.0);
-        for k in 0..3 {
-            assert!((odo.position()[k] - before.0[k]).abs() < 1e-9);
+        for (now, then) in odo.position().iter().zip(before.0) {
+            assert!((now - then).abs() < 1e-9);
         }
         assert_eq!(odo.yaw(), before.1);
     }
