@@ -30,6 +30,7 @@ pub mod serial;
 pub mod pad_axes;
 pub use pad_axes::{PadAxesParams, PadBodyParams, PadHeadParams, PadRollerParams};
 
+use std::f64::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -179,6 +180,17 @@ pub const FOOTSTEPS_REPO: &str = "pollen-robotics/microduck-footsteps-v2";
 /// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
 pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
 
+/// **Integration branch only: not for `main` yet** (Antoine, 2026-12-15). Revert the commit that added
+/// these before `autonomous-object-grasping` is merged there.
+///
+/// The production gait, which walks and stands, and the production sit↔stand: the walking mode's
+/// defaults once `updaterd` has them in the library, with the set's own (`velstand.onnx`,
+/// `alpha_sitstand.onnx`) until then and on a robot that cannot read the private repos.
+pub const WALK_REPO: &str = "pollen-robotics/velstand_prod";
+pub const SITSTAND_REPO: &str = "pollen-robotics/sitstand_prod";
+/// The network's name in [`WALK_REPO`] and [`SITSTAND_REPO`].
+pub const GAIT_FILE: &str = "policy.onnx";
+
 /// The revision a followed model is kept at: the repo's branch, so a push to it reaches robots at
 /// their next update or boot. Also the directory under `<repo>/` it lands in, `policy.fetch`'s
 /// layout, so `robotctl policy fetch <repo>:<file>` writes the same place.
@@ -229,8 +241,9 @@ impl FollowedModel {
     }
 }
 
-/// Every model in [`FollowedModel`]'s sense: the footstep pair and the object grasp, which is what
-/// `robotctl robot fetch` runs on besides the `object` detector ([`DETECTORS`]).
+/// Every model in [`FollowedModel`]'s sense: the footstep pair, the gait, the sit↔stand and the
+/// object grasps, which is what `robotctl robot fetch` runs on besides the `object` detector
+/// ([`DETECTORS`]).
 pub const FOLLOWED_MODELS: &[FollowedModel] = &[
     FollowedModel {
         name: "footsteps",
@@ -239,10 +252,28 @@ pub const FOLLOWED_MODELS: &[FollowedModel] = &[
         superseded: &["apirrone/microduck-footsteps-v2"],
     },
     FollowedModel {
+        name: "walk",
+        repo: WALK_REPO,
+        files: &[GAIT_FILE],
+        superseded: &[],
+    },
+    FollowedModel {
+        name: "sitstand",
+        repo: SITSTAND_REPO,
+        files: &[GAIT_FILE],
+        superseded: &[],
+    },
+    FollowedModel {
         name: GRASP_SKILL.name,
         repo: GRASP_SKILL.repo,
         files: &[GRASP_SKILL.file],
         superseded: GRASP_SKILL.superseded,
+    },
+    FollowedModel {
+        name: GRASP_SKILL_V2.name,
+        repo: GRASP_SKILL_V2.repo,
+        files: &[GRASP_SKILL_V2.file],
+        superseded: GRASP_SKILL_V2.superseded,
     },
 ];
 
@@ -267,9 +298,23 @@ pub struct HubSkill {
     pub superseded: &'static [&'static str],
 }
 
-/// The object grasp `robot.fetch` triggers (`[fetch] skill`): `[x, y, 0]` is where the object lies,
-/// in metres from the trunk origin in the heading frame. The range is the one it was trained on.
+/// The object grasp `robot.fetch` triggers (`[fetch] skill`): `[x, y, angle]` is where the object
+/// lies, in metres from the trunk origin in the heading frame, and how its long axis lies, radians
+/// from the robot's lateral axis, 0 across the beak. The range is the one it was trained on.
 pub const GRASP_SKILL: HubSkill = HubSkill {
+    name: "object-grasp-v3",
+    repo: "pollen-robotics/microduck-object-grasp-v3",
+    file: "policy.onnx",
+    command: [0.10, 0.0, 0.0],
+    command_min: [0.05, -0.05, -FRAC_PI_2],
+    command_max: [0.15, 0.05, FRAC_PI_2],
+    duration: 3.0,
+    superseded: &[],
+};
+
+/// The grasp before [`GRASP_SKILL`], which is told no angle. Still followed, so `[fetch] skill =
+/// "object-grasp-v2"` goes back to it, and a robot whose config names it keeps working.
+pub const GRASP_SKILL_V2: HubSkill = HubSkill {
     name: "object-grasp-v2",
     repo: "pollen-robotics/microduck-object-grasp-v2",
     file: "policy.onnx",
@@ -284,7 +329,7 @@ pub const GRASP_SKILL: HubSkill = HubSkill {
 };
 
 /// Every [`HubSkill`].
-pub const HUB_SKILLS: &[HubSkill] = &[GRASP_SKILL];
+pub const HUB_SKILLS: &[HubSkill] = &[GRASP_SKILL, GRASP_SKILL_V2];
 
 /// What a followed skill's `manifest.json` may say, beyond what `policy add` reads.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -2217,7 +2262,7 @@ pub struct FetchParams {
 impl Default for FetchParams {
     fn default() -> Self {
         Self {
-            skill: "object-grasp-v2".to_owned(),
+            skill: GRASP_SKILL.name.to_owned(),
             aim_x_m: 0.10,
             aim_y_m: 0.0,
             accept_x_m: 0.015,
@@ -3964,6 +4009,11 @@ impl PolicyParams {
     /// literals stay as the fallback, and a `[policy]` key still overrides either, because the
     /// file is the list of a person's decisions.
     pub fn resolved_with(&self, manifest: Option<&SetManifest>) -> ResolvedPolicy {
+        self.resolved_in(manifest, Path::new(POLICY_LIBRARY))
+    }
+
+    /// [`Self::resolved_with`], the followed gait and sit↔stand looked up in `library`.
+    fn resolved_in(&self, manifest: Option<&SetManifest>, library: &Path) -> ResolvedPolicy {
         let release = |name: &str| PathBuf::from(POLICY_DIR).join(name);
         let path = |field: &Option<PathBuf>, default: Option<&str>| -> Option<PathBuf> {
             match field {
@@ -3971,6 +4021,11 @@ impl PolicyParams {
                 Some(p) => Some(p.clone()),
                 None => default.map(release),
             }
+        };
+        // The walking mode's followed copy of a slot nobody set, when it is installed.
+        let followed = |field: &Option<PathBuf>, repo: &str| -> Option<PathBuf> {
+            let file = library_path_in(library, repo, GAIT_FILE);
+            (field.is_none() && self.mode == Mode::Walk && file.is_file()).then_some(file)
         };
 
         let (walk_default, stand, sitstand, ground_pick) = match self.mode {
@@ -4038,10 +4093,12 @@ impl PolicyParams {
             // health rule exists to prevent. `robot.loadPolicy` refuses to write it and
             // `drop_unloadable_overrides` clears it at startup and reports degraded; this is the
             // floor under both.
-            walk: path(&self.walk, Some(walk_default))
+            walk: followed(&self.walk, WALK_REPO)
+                .or_else(|| path(&self.walk, Some(walk_default)))
                 .unwrap_or_else(|| PathBuf::from(POLICY_DIR).join(walk_default)),
             stand: path(&self.stand, stand),
-            sitstand: path(&self.sitstand, sitstand),
+            sitstand: followed(&self.sitstand, SITSTAND_REPO)
+                .or_else(|| path(&self.sitstand, sitstand)),
             ground_pick: path(&self.ground_pick, ground_pick),
             kick_left: skill_file("kick_left"),
             kick_right: skill_file("kick_right"),
@@ -5234,16 +5291,20 @@ mod tests {
     /// never footsteps. And the footstep policy's scale and filter are its own — 1.0 and none —
     /// not the gait's 0.9 and 0.7, which is what October ran it with.
     fn followed_grasp(library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
-        let dir = library.join(GRASP_SKILL.repo).join(FOLLOWED_REVISION);
+        followed(&GRASP_SKILL, library, manifest)
+    }
+
+    fn followed(hub: &HubSkill, library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
+        let dir = library.join(hub.repo).join(FOLLOWED_REVISION);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(GRASP_SKILL.file), b"onnx").unwrap();
+        std::fs::write(dir.join(hub.file), b"onnx").unwrap();
         match manifest {
             Some(text) => std::fs::write(dir.join("manifest.json"), text).unwrap(),
             None => {
                 let _ = std::fs::remove_file(dir.join("manifest.json"));
             }
         }
-        dir.join(GRASP_SKILL.file)
+        dir.join(hub.file)
     }
 
     /// **The grasp is a skill as soon as `updaterd` has put its file in the library** — no
@@ -5265,17 +5326,17 @@ mod tests {
         let skill = grasp(&p).expect("installed, so a skill");
         assert_eq!(skill.path.as_deref(), Some(path.as_path()));
         assert_eq!(skill.command, [0.10, 0.0, 0.0]);
-        assert_eq!(skill.command_min, Some([0.07, -0.06, 0.0]));
-        assert_eq!(skill.command_max, Some([0.13, 0.04, 0.0]));
+        assert_eq!(skill.command_min, Some([0.05, -0.05, -FRAC_PI_2]));
+        assert_eq!(skill.command_max, Some([0.15, 0.05, FRAC_PI_2]));
         assert_eq!(skill.duration, 3.0);
         assert_eq!(skill.entry_pose, EntryPose::Standing);
         assert!(skill.command_range().is_ok());
 
-        // What the Hub's manifest says today: no machine-readable range, so ours.
+        // A manifest with no machine-readable range: ours.
         followed_grasp(
             library.path(),
             Some(
-                r#"{"name":"object-grasp-v2","kind":"episodic","entry_pose":"standing",
+                r#"{"name":"object-grasp-v3","kind":"episodic","entry_pose":"standing",
                     "duration_s":2.5,"action_scale":1.0,"mouth":"policy",
                     "command":{"encoding":"constant","idle":[0,0,0],"twist":"prose"}}"#,
             ),
@@ -5283,7 +5344,7 @@ mod tests {
         let skill = grasp(&p).unwrap();
         assert_eq!(skill.duration, 2.5);
         assert_eq!(skill.params.action_scale, Some(1.0));
-        assert_eq!(skill.command_min, Some([0.07, -0.06, 0.0]));
+        assert_eq!(skill.command_min, Some([0.05, -0.05, -FRAC_PI_2]));
 
         // A retrain that declares its range moves the robot's with it.
         followed_grasp(
@@ -5298,7 +5359,10 @@ mod tests {
 
         // Half a range is not one.
         followed_grasp(library.path(), Some(r#"{"command":{"min":[0.0,0.0,0.0]}}"#));
-        assert_eq!(grasp(&p).unwrap().command_min, Some([0.07, -0.06, 0.0]));
+        assert_eq!(
+            grasp(&p).unwrap().command_min,
+            Some([0.05, -0.05, -FRAC_PI_2])
+        );
 
         // A manifest that does not parse is no manifest, not no skill.
         followed_grasp(library.path(), Some("{not json"));
@@ -5317,7 +5381,7 @@ mod tests {
             .join("apirrone/microduck-object-grasp-v2/main/policy.onnx");
         let configured = |path: PathBuf| PolicyParams {
             skills: vec![SkillDef {
-                name: GRASP_SKILL.name.to_owned(),
+                name: GRASP_SKILL_V2.name.to_owned(),
                 path: Some(path),
                 duration: 3.0,
                 command: [0.10, 0.0, 0.0],
@@ -5330,7 +5394,7 @@ mod tests {
         let path_of = |p: &PolicyParams| {
             p.resolved_skills_in(None, library.path())
                 .into_iter()
-                .filter(|s| s.name == GRASP_SKILL.name)
+                .filter(|s| s.name == GRASP_SKILL_V2.name)
                 .map(|s| s.path.unwrap())
                 .collect::<Vec<_>>()
         };
@@ -5342,13 +5406,70 @@ mod tests {
             "nothing to give way to yet"
         );
 
-        let followed = followed_grasp(library.path(), None);
+        let followed = followed(&GRASP_SKILL_V2, library.path(), None);
         assert_eq!(path_of(&by_hand), std::slice::from_ref(&followed));
 
         let own = PathBuf::from("/home/duck/grasp_og9.onnx");
         assert_eq!(path_of(&configured(own.clone())), [own]);
         // The org's copy added by hand is the same file, and stays an entry of its own.
         assert_eq!(path_of(&configured(followed.clone())), [followed]);
+    }
+
+    /// **A fresh robot walks and sits on the production networks once they are installed**, on the
+    /// set's until then, and a slot somebody set or emptied is theirs. The roller keeps its own.
+    #[test]
+    fn the_followed_gaits_are_the_walking_modes_defaults_once_installed() {
+        let library = tempfile::tempdir().unwrap();
+        let set = |name: &str| PathBuf::from(POLICY_DIR).join(name);
+        let mut p = PolicyParams::default();
+        let before = p.resolved_in(None, library.path());
+        assert_eq!(before.walk, set("velstand.onnx"));
+        assert_eq!(before.sitstand, Some(set("alpha_sitstand.onnx")));
+
+        let install = |repo: &str| {
+            let file = library_path_in(library.path(), repo, GAIT_FILE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"onnx").unwrap();
+            file
+        };
+        let (walk, seat) = (install(WALK_REPO), install(SITSTAND_REPO));
+        let after = p.resolved_in(None, library.path());
+        assert_eq!(after.walk, walk);
+        assert_eq!(after.sitstand, Some(seat));
+        assert_eq!(after.action_scale, before.action_scale);
+        assert_eq!(after.legs_lowpass, before.legs_lowpass);
+
+        p.mode = Mode::Roller;
+        let roller = p.resolved_in(None, library.path());
+        assert_eq!(roller.walk, set("roller.onnx"));
+        assert_eq!(roller.sitstand, Some(set("alpha_sitstand.onnx")));
+
+        p.mode = Mode::Walk;
+        p.walk = Some(PathBuf::from("/home/duck/mine.onnx"));
+        p.sitstand = Some(PathBuf::from("none"));
+        let own = p.resolved_in(None, library.path());
+        assert_eq!(own.walk, PathBuf::from("/home/duck/mine.onnx"));
+        assert_eq!(own.sitstand, None);
+    }
+
+    /// **A fresh robot fetches with a grasp it has.** The default `[fetch] skill` is one `updaterd`
+    /// installs, told the object's angle; the one before stays installed, and is told none.
+    #[test]
+    fn the_default_fetch_skill_is_followed_and_the_one_before_stays() {
+        let skill = FetchParams::default().skill;
+        assert_eq!(skill, GRASP_SKILL.name);
+        assert!(HUB_SKILLS.iter().any(|hub| hub.name == skill));
+        let library = tempfile::tempdir().unwrap();
+        for hub in HUB_SKILLS {
+            followed(hub, library.path(), None);
+        }
+        let skills = PolicyParams::default().resolved_skills_in(None, library.path());
+        let third = |name: &str| {
+            let skill = skills.iter().find(|s| s.name == name).unwrap();
+            [skill.command_min.unwrap()[2], skill.command_max.unwrap()[2]]
+        };
+        assert_eq!(third(GRASP_SKILL.name), [-FRAC_PI_2, FRAC_PI_2]);
+        assert_eq!(third(GRASP_SKILL_V2.name), [0.0, 0.0]);
     }
 
     /// Every followed model is the org's, and moves off every repo it names as replaced.
@@ -5365,11 +5486,15 @@ mod tests {
                 FOLLOWED_MODELS[0].dir().join(file)
             );
         }
-        assert!(
-            FOLLOWED_MODELS
-                .iter()
-                .any(|m| m.repo == GRASP_SKILL.repo && m.files == [GRASP_SKILL.file])
-        );
+        for hub in HUB_SKILLS {
+            assert!(
+                FOLLOWED_MODELS
+                    .iter()
+                    .any(|m| m.repo == hub.repo && m.files == [hub.file]),
+                "{}",
+                hub.name
+            );
+        }
     }
 
     #[test]

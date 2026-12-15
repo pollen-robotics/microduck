@@ -34,22 +34,32 @@ every boot — it brings in, from private repos in the `pollen-robotics` org on 
 | | repo | where it lands | follows |
 |---|---|---|---|
 | the footstep walk (policy + FootstepNet planner) | `pollen-robotics/microduck-footsteps-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-footsteps-v2/main/` | the repo's `main` |
-| the grasp skill `object-grasp-v2` | `pollen-robotics/microduck-object-grasp-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v2/main/` | the repo's `main` |
+| the gait, which walks and stands | `pollen-robotics/velstand_prod` | `/var/lib/robot/policies/pollen-robotics/velstand_prod/main/` | the repo's `main` |
+| the sit↔stand | `pollen-robotics/sitstand_prod` | `/var/lib/robot/policies/pollen-robotics/sitstand_prod/main/` | the repo's `main` |
+| the grasp skill `object-grasp-v3` | `pollen-robotics/microduck-object-grasp-v3` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v3/main/` | the repo's `main` |
+| the grasp before it, `object-grasp-v2`, to go back to | `pollen-robotics/microduck-object-grasp-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v2/main/` | the repo's `main` |
 | the `object` detector | `pollen-robotics/microduck-object-detector` | `/opt/robot/detector/object/current/` | the newest version tag (`v1`, …) |
 
-and has `robotd` reload onto the first two once it is idle — never in the middle of a fetch, a
+and has `robotd` reload onto the walk and the grasps once it is idle — never in the middle of a fetch, a
 walk to a place, a skill or a sit/stand; standing or sitting still is idle — and `mediad` restart
 onto the detector once nobody is watching the camera. A grasp network that will not load is left
 out rather than costing the robot its controller: `robotctl health` says so (degraded), and the
 robot walks without the skill. Each start re-checks: one small request per model when nothing changed, a
 download when the repo moved. So **pushing a new model to one of those repos reaches the robot at
-its next update or boot** — a tag for the detector, a commit on `main` for the other two. A model
+its next update or boot** — a tag for the detector, a commit on `main` for the others. A model
 that cannot be fetched is said in the journal and retried (5 min, 30 min, 2 h, then the next
 start); the rest of the update is not affected.
 
+**The production gait and sit↔stand are for this branch only, not for `main` yet.**
+
+The gait and the sit↔stand take the place of the policy set's own (`velstand.onnx`,
+`alpha_sitstand.onnx`) once they are in the library. The set's run until then, on a robot that
+cannot read the private repos, and if one of the two will not load. A slot you set yourself
+(`robotctl policy load walk …`) stays yours: `sudo robotctl policy reset walk` goes back to these.
+
 Nothing to `configure`: `policy.footstep_control` is on by default, and the grasp skill is a
 built-in of this build that appears as soon as its file is in the library, with the command range
-it was trained on — `--command 0.10,0,0`, x 0.07 to 0.13, y −0.06 to 0.04 (the repo's
+it was trained on — `--command 0.10,0,0`, x 0.05 to 0.15, y ±0.05, angle ±π/2 (the repo's
 `manifest.json` overrides those if it gives `command.default`, `command.min` and `command.max`).
 The detector does not have to be enabled in `[object_detector]`: the estimator asks for it while
 something is looking, and a fetch is.
@@ -73,15 +83,15 @@ policy remove object-grasp-v2` goes back to the followed one.
 robotctl logs updaterd | grep -iE "model|detector"
 ```
 
-`model is the newest` / `model moved to the newest on the Hub` for `footsteps` and
-`object-grasp-v2`, `detector is the newest` / `moved` for `object`; `model not refreshed` with the
+`model is the newest` / `model moved to the newest on the Hub` for `footsteps`, `walk`, `sitstand`,
+`object-grasp-v3` and `object-grasp-v2`, `detector is the newest` / `moved` for `object`; `model not refreshed` with the
 reason otherwise (a 401 is the account).
 
 ```
 robotctl policy list
 ```
 
-lists `object-grasp-v2` among the skills, with its range.
+lists `object-grasp-v3` among the skills, with its range.
 
 ```
 robotctl detector check object
@@ -128,7 +138,7 @@ robotctl robot object --watch --head track
 ```
 
 ```
-robotctl robot do object-grasp-v2 --command 0.10,-0.01,0
+robotctl robot do object-grasp-v3 --command 0.10,0,0
 ```
 
 The middle one, with an object 10 cm ahead of the toes, should print about `x 0.10` and
@@ -334,8 +344,8 @@ four through the camera model and the floor projection; `grasp_angle` is the one
 computes it, and `robot.state.object.angle` is the same number, live.
 
 A skill that declares 0 to 0 there — `object-grasp-v2` (og7) does — is sent 0, as before. The
-skill is `[fetch] skill`: the v3 grasp (`pollen-robotics/microduck-object-grasp-v3`) is added with
-`robotctl policy add` and named there once it is published; nothing here changes for it.
+skill is `[fetch] skill`, `object-grasp-v3` by default, which takes the angle. To fetch with the
+grasp before it, set `fetch.skill` to `object-grasp-v2` in `sudo robotctl configure`.
 
 ### The decision after the last look
 
@@ -387,8 +397,8 @@ gait. The object estimate stops a second or two after either.
 | it says | what to do |
 |---|---|
 | the footstep walk's own refusal — networks not loaded, `footstep_control` off, not standing, not driving, a move running | [`footsteps.md`](footsteps.md); `robotctl robot goto 0.1 0 0` gives the same answer |
-| `the grasp skill "object-grasp-v2" is not on this robot yet` | `updaterd` has not fetched it: *Is it all there?* above (usually the account) |
-| `this robot has no skill named "…" ([fetch] skill)` | `[fetch] skill` names a skill of your own that is not added: `sudo robotctl policy add`, or put it back to `object-grasp-v2` |
+| `the grasp skill "object-grasp-v3" is not on this robot yet` | `updaterd` has not fetched it: *Is it all there?* above (usually the account) |
+| `this robot has no skill named "…" ([fetch] skill)` | `[fetch] skill` names a skill of your own that is not added: `sudo robotctl policy add`, or put it back to `object-grasp-v3` |
 | `…: it declares no command range` | add it again with `--command-min` and `--command-max` |
 | `…: its command range's third slot … does not take the 0 a grasp is sent` | the range's third slot must include 0 |
 | `… takes x … and y …, and [fetch] aims at (…): move the aim inside the range` | `aim_x_m` / `aim_y_m` are outside what the skill takes |
@@ -423,7 +433,7 @@ gait. The object estimate stops a second or two after either.
 | `the grasp did not end`, `a walk did not end` | a phase ran past its limit (`grasp_timeout_ms`; 40 s for a walk, on either network) |
 | `14 walks in one try` | it kept walking without getting to a grasp |
 | `the camera is not looking: …`, `the object detector is not running: …` | the estimator's own line for why it has no pictures |
-| `object-grasp-v2: …` | the skill lost its range mid-fetch (re-added, or policies reloaded) |
+| `object-grasp-v3: …` | the skill lost its range mid-fetch (re-added, or policies reloaded) |
 | `not done after 120 s, while …` | the whole fetch's limit, `timeout_ms` |
 
 ## In the journal
@@ -499,7 +509,7 @@ next one, with no restart.
 
 | key | default | |
 |---|---|---|
-| `skill` | `object-grasp-v2` | the grasp |
+| `skill` | `object-grasp-v3` | the grasp |
 | `aim_x_m`, `aim_y_m` | 0.10, 0.0 | where the feet are placed to put the object, in the grasp frame |
 | `accept_x_m`, `accept_y_m` | 0.015, 0.03 | half the box round the aim a grasp is triggered in; it is cut to the skill's range. Ahead and back it is tight: on the robot, grasps sent at x 0.117 and farther all came up empty, and a long object's walk ends 1.5 cm short of the aim (the simulator too), so it gets a short correction rather than a grasp at the edge of what og7 knows |
 | `max_tries` | 3 | tries a fetch |

@@ -2570,8 +2570,9 @@ fn build_controller(
     }
 }
 
-/// [`try_controller`], and when that fails, once more without the skills this build follows from
-/// the Hub (`params::HUB_SKILLS`) — the configuration that was actually loaded comes back with it,
+/// [`try_controller`], and when that fails, once more without the models this build follows from
+/// the Hub: the skills (`params::HUB_SKILLS`) left out, the gait and the sit↔stand back to the
+/// set's own — the configuration that was actually loaded comes back with it,
 /// and why it is not the one asked for.
 ///
 /// **A model `updaterd` brought in on its own must not take the robot's gait with it.** A grasp
@@ -2588,20 +2589,25 @@ fn load_controller(
         Ok(controller) => return Ok((controller, policy_cfg.clone(), None)),
         Err(e) => e,
     };
-    let Some((reduced, dropped)) = without_followed_skills(policy_cfg) else {
-        return Err(error);
-    };
-    match try_controller(&reduced, limp_fall) {
-        Ok(controller) => {
+    // The gait last: a grasp that will not load is no reason to walk on another one.
+    let skills = without_followed_skills(policy_cfg);
+    let gaits = with_the_sets_gaits(policy_cfg);
+    let both = skills.as_ref().and_then(|(reduced, dropped)| {
+        let (reduced, mut more) = with_the_sets_gaits(reduced)?;
+        more.splice(0..0, dropped.iter().cloned());
+        Some((reduced, more))
+    });
+    for (reduced, dropped) in [skills, gaits, both].into_iter().flatten() {
+        if let Ok(controller) = try_controller(&reduced, limp_fall) {
             let why = format!(
-                "{} would not load, so the robot runs without it — {error}",
+                "a model from the Hub would not load, so the robot runs without {} — {error}",
                 dropped.join(", ")
             );
-            tracing::error!(skills = ?dropped, %error, "a followed skill would not load; running without it");
-            Ok((controller, reduced, Some(why)))
+            tracing::error!(models = ?dropped, %error, "a followed model would not load; running without it");
+            return Ok((controller, reduced, Some(why)));
         }
-        Err(_) => Err(error),
     }
+    Err(error)
 }
 
 /// `policy_cfg` without the skills whose file is a followed Hub skill's, and their names; `None`
@@ -2624,6 +2630,27 @@ fn without_followed_skills(
         }
         !theirs
     });
+    (!dropped.is_empty()).then_some((reduced, dropped))
+}
+
+/// `policy_cfg` with the set's own gait and sit↔stand where it has the followed ones, and the
+/// repos given up; `None` when it has neither.
+fn with_the_sets_gaits(
+    policy_cfg: &params::ResolvedPolicy,
+) -> Option<(params::ResolvedPolicy, Vec<String>)> {
+    let mut reduced = policy_cfg.clone();
+    let mut dropped = Vec::new();
+    let set = |name: &str| PathBuf::from(params::POLICY_DIR).join(name);
+    if reduced.walk == params::library_path(params::WALK_REPO, params::GAIT_FILE) {
+        reduced.walk = set("velstand.onnx");
+        dropped.push(params::WALK_REPO.to_owned());
+    }
+    if reduced.sitstand.as_deref()
+        == Some(params::library_path(params::SITSTAND_REPO, params::GAIT_FILE).as_path())
+    {
+        reduced.sitstand = Some(set("alpha_sitstand.onnx"));
+        dropped.push(params::SITSTAND_REPO.to_owned());
+    }
     (!dropped.is_empty()).then_some((reduced, dropped))
 }
 
@@ -6954,15 +6981,15 @@ fn fetch_refusal(state: &RobotState, intents: &Intents) -> Result<params::FetchP
     let fetch = config.fetch.clone();
     let policies = state.policies.load();
     let Some(index) = policies.skills.iter().position(|s| *s == fetch.skill) else {
-        return Err(match fetch.skill == params::GRASP_SKILL.name {
-            true => format!(
+        let followed = params::HUB_SKILLS.iter().find(|s| s.name == fetch.skill);
+        return Err(match followed {
+            Some(hub) => format!(
                 "the grasp skill {:?} is not on this robot yet: updaterd fetches it from {} a \
                  minute after it starts — `robotctl logs updaterd | grep -i model` says how that \
                  went (docs/robot/fetch.md)",
-                fetch.skill,
-                params::GRASP_SKILL.repo
+                fetch.skill, hub.repo
             ),
-            false => format!(
+            None => format!(
                 "this robot has no skill named {:?} ([fetch] skill): add it with `sudo robotctl \
                  policy add {} REPO --command X,Y,0 --command-min X,Y,0 --command-max X,Y,0` \
                  (docs/robot/fetch.md)",
@@ -9121,6 +9148,26 @@ mod tests {
         assert_eq!(Busy::of(true, None), Busy::Fetching);
         assert_eq!(Busy::of(false, None), Busy::Idle);
         assert_eq!(Busy::from_u8(200), Busy::Idle);
+    }
+
+    /// And a followed gait or sit↔stand that will not load gives way to the set's, which is in the
+    /// release; one the robot does not follow is left alone.
+    #[test]
+    fn a_followed_gait_gives_way_to_the_sets() {
+        let mut cfg = params::PolicyParams::default().resolved_with(None);
+        cfg.walk = PathBuf::from("/home/duck/mine.onnx");
+        cfg.sitstand = None;
+        assert!(with_the_sets_gaits(&cfg).is_none());
+        cfg.walk = params::library_path(params::WALK_REPO, params::GAIT_FILE);
+        cfg.sitstand = Some(params::library_path(
+            params::SITSTAND_REPO,
+            params::GAIT_FILE,
+        ));
+        let (reduced, dropped) = with_the_sets_gaits(&cfg).unwrap();
+        let set = |name: &str| PathBuf::from(params::POLICY_DIR).join(name);
+        assert_eq!(reduced.walk, set("velstand.onnx"));
+        assert_eq!(reduced.sitstand, Some(set("alpha_sitstand.onnx")));
+        assert_eq!(dropped, [params::WALK_REPO, params::SITSTAND_REPO]);
     }
 
     /// A controller that will not build is retried without the followed Hub skills — and only
