@@ -6954,15 +6954,15 @@ fn fetch_refusal(state: &RobotState, intents: &Intents) -> Result<params::FetchP
     let fetch = config.fetch.clone();
     let policies = state.policies.load();
     let Some(index) = policies.skills.iter().position(|s| *s == fetch.skill) else {
-        return Err(match fetch.skill == params::GRASP_SKILL.name {
-            true => format!(
+        let followed = params::HUB_SKILLS.iter().find(|s| s.name == fetch.skill);
+        return Err(match followed {
+            Some(hub) => format!(
                 "the grasp skill {:?} is not on this robot yet: updaterd fetches it from {} a \
                  minute after it starts — `robotctl logs updaterd | grep -i model` says how that \
                  went (docs/robot/fetch.md)",
-                fetch.skill,
-                params::GRASP_SKILL.repo
+                fetch.skill, hub.repo
             ),
-            false => format!(
+            None => format!(
                 "this robot has no skill named {:?} ([fetch] skill): add it with `sudo robotctl \
                  policy add {} REPO --command X,Y,0 --command-min X,Y,0 --command-max X,Y,0` \
                  (docs/robot/fetch.md)",

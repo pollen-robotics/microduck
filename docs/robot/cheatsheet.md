@@ -426,12 +426,12 @@ when it was added:
 sudo robotctl policy add my-grasp FILE_OR_REPO --command 0.10,0,0 --command-min 0.07,-0.06,0 --command-max 0.13,0.04,0
 ```
 
-The object grasp itself, `object-grasp-v2`, needs no `add`: `updaterd` keeps it current from
-`pollen-robotics/microduck-object-grasp-v2` and it comes with that range ([`fetch.md`](fetch.md),
+The object grasp itself, `object-grasp-v3`, needs no `add`: `updaterd` keeps it current from
+`pollen-robotics/microduck-object-grasp-v3` and it comes with that range ([`fetch.md`](fetch.md),
 *What it needs*):
 
 ```
-robotctl robot do object-grasp-v2 --command 0.11,-0.02,0
+robotctl robot do object-grasp-v3 --command 0.11,-0.02,0
 ```
 
 Where the object is, in those same two numbers, as the robot sees it:
@@ -456,8 +456,8 @@ saying which slot and what it may be — never moved to the nearest allowed valu
 position that far off is wrong, not nearly right:
 
 ```
-$ robotctl robot do object-grasp-v2 --command 1.0,0,0
-error: object-grasp-v2: command x is 1, outside the allowed 0.07 to 0.13
+$ robotctl robot do object-grasp-v3 --command 1.0,0,0
+error: object-grasp-v3: command x is 1, outside the allowed 0.05 to 0.15
 ```
 
 **A skill added without a range takes no `--command` at all** — the kicks and the roulade were
