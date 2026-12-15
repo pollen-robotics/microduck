@@ -37,7 +37,7 @@ n_speeds = 20
 # A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms, plus up to
 # one 10 Hz period. 0.6 s leaves room (the laptop runs had an ssh tunnel on top); check the run's lat_ms.
 stale_s = 0.6
-# The head IMU at 60 Hz, drained every ~67 ms.
+# The head IMU at 60 Hz, drained every ~33 ms.
 imu_max_age_s = 0.15
 up_g_s = 1.0
 # The floor model flickers at the picture's bottom: a near sector counts when near in 2 of the last 3 looks (the

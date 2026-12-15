@@ -11,7 +11,7 @@
 //! plus 100 wakeups a second; the Madgwick fusion was 0.3 points. Here the chip runs its SFLP
 //! fusion and batches gyro, accelerometer and the game-rotation quaternion into its FIFO at
 //! [`SAMPLE_HZ`], and this thread wakes [`WAKE_HZ`] times a second to read the FIFO level and
-//! then every queued record in **one** burst: two transactions for ~4 samples. Measured on the
+//! then every queued record in **one** burst: two transactions for ~2 samples. Measured on the
 //! board (2026-10-06): one read from `FIFO_DATA_OUT_TAG` returns consecutive 7-byte records,
 //! the address wrapping from `0x7E` back to `0x78`, with gyro, accel and SFLP tags interleaved.
 //!
@@ -34,8 +34,8 @@ use duck_ipc_proto as proto;
 /// quaternion comes with the gyro and accel sample it was computed alongside.
 pub const SAMPLE_HZ: u8 = 60;
 
-/// How often the reader drains the FIFO. Four samples a wakeup at [`SAMPLE_HZ`].
-pub const WAKE_HZ: u32 = 15;
+/// How often the reader drains the FIFO. Two samples a wakeup at [`SAMPLE_HZ`].
+pub const WAKE_HZ: u32 = 30;
 
 /// How far a subscriber may fall behind before it loses frames: ~2 s at [`SAMPLE_HZ`].
 pub const FRAME_BUFFER: usize = 128;
@@ -280,8 +280,9 @@ mod reader {
 
     /// `I2C_SLAVE` from linux/i2c-dev.h.
     const I2C_SLAVE: libc::c_ulong = 0x0703;
-    /// More than a wakeup ever queues (4 at 30 Hz), less than the FIFO's 512 words, so a backlog
-    /// after a stall drains over a few wakeups rather than in one long transfer.
+    /// More than a wakeup ever queues (2 samples, 6 words, at 30 Hz), less than the FIFO's 512
+    /// words, so a backlog after a stall drains over a few wakeups rather than in one long
+    /// transfer.
     const MAX_WORDS: usize = 48;
     const TEMP_EVERY: u64 = WAKE_HZ as u64;
     const RETRY_MIN: Duration = Duration::from_millis(500);
