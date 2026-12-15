@@ -34,8 +34,8 @@ step = 0.02
 n_speeds = 20
 
 [perception]
-# A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms, plus up to
-# one 10 Hz period. 0.6 s leaves room (the laptop runs had an ssh tunnel on top); check the run's lat_ms.
+# A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms (measured
+# from the old stamp; ~16-32 ms less with mid-exposure dates), plus up to one 10 Hz period. 0.6 s leaves room (the laptop runs had an ssh tunnel on top); check the run's lat_ms.
 stale_s = 0.6
 # The head IMU at 60 Hz, drained every ~33 ms.
 imu_max_age_s = 0.15
@@ -134,8 +134,8 @@ floor_hz = 0
 # The camera looks this much further down than the kinematics say (deg): per duck, so 0 here and [nav]
 # camera_pitch_deg on each duck (the DVT cream-dvt-antoine: 0.81, from Navette's tools/microduck/tof_check.py --fit).
 camera_pitch_deg = 0.0
-# robot.state is stamped this much earlier than the camera and the head IMU for the same motion (measured: 21 ms
-# standing, 22 walking).
+# robot.state is stamped this much earlier than the head IMU, and than the looks, dated at mid-exposure, which
+# are on the IMU's timing (measured 2026-12-15: 21-24 ms; navd-design.md, Timing).
 state_lead_s = 0.021
 # The head's navigation pose, [neck_pitch, head_pitch, head_yaw, head_roll] in rad (robot.head): held through the
 # run, turned by the survey. All zero: the head's rest. Remove it to leave the head alone (no head: the survey then

@@ -2137,7 +2137,7 @@ pub struct NavParams {
     /// The camera looks this much further down than the kinematics say, degrees. Per duck:
     /// measured against the head ToF on a wall (Navette's `tools/microduck/tof_check.py --fit`).
     pub camera_pitch_deg: Option<f64>,
-    /// `robot.state` is stamped this much earlier than the camera and the head IMU for the same
+    /// `robot.state` is stamped this much earlier than the head IMU (and the looks) for the same
     /// motion, seconds.
     pub state_lead_s: Option<f64>,
     /// Map only standing still, and stop now and then to sweep the head (Navette's `[survey]`).

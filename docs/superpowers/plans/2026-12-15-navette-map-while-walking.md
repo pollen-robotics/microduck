@@ -245,7 +245,13 @@ by its time. The filter returns `at(t)` and ignores the rest.
   Expected: the board readable in ≥ 70 % of images above 1 rad/s; pitch ≤ 0.6° and roll ≤ 1° rms.
 - [ ] **Step 5: A 60 s walk with `nav.mode watch`.** Expected: `looks_before_imu` at 0. Also compare `robotd`'s CPU
   with the build before Task 3; more than 1 point of a core is a question for Steve.
-- [ ] **Step 6: Write the results in the spec and commit.** A check that fails stops the plan here.
+- [ ] **Step 6: Looks against the measured `head_yaw`, during a survey head sweep (go needed: the head moves).**
+  Expected: no heading offset that grows with the sweep rate. Must pass before `map_moving`.
+- [ ] **Step 7: Standing, compare the chip's "up" with Navette's own filter.** Expected: under 0.2° apart. More
+  means `camera_pitch_deg`, fitted with Navette's filter, must be refitted.
+- [ ] **Step 8: Restart `robotd` during `nav.mode watch` and look at the first samples.** Expected: no "up"
+  about 90° off.
+- [ ] **Step 9: Write the results in the spec and commit.** A check that fails stops the plan here.
 
 ---
 

@@ -110,8 +110,8 @@ On one DVT duck on 2026-12-04, unless noted.
 |---|---|---|
 | Camera while walking | Pitch and roll ±7° at ~1.5 Hz, head gyro peaks of 5–7 rad/s | Map only standing still |
 | Camera height, standing | ~0.24 m | – |
-| Camera and head IMU clocks | Agree within ±5 ms | No correction |
-| `robot.state` (joints, odometry) | Stamped ~21 ms earlier than both for the same motion | `state_lead_s = 0.021` |
+| Camera and head IMU clocks | Agree within ±5 ms | Superseded: looks are now dated at mid-exposure, see [`navd-design.md`](../design/navd-design.md) Timing |
+| `robot.state` (joints, odometry) | Stamped ~21 ms earlier than both for the same motion | `state_lead_s = 0.021`. Superseded: earlier than the head IMU, not "both", see [`navd-design.md`](../design/navd-design.md) Timing |
 | Camera pitch on this duck | 0.81° further down than the model says | `camera_pitch_deg = 0.81` |
 | Wall distance, camera minus ToF | Before: about +1, +7, +20 cm at 0.5, 1, 1.5 m. After: +0.7, −1.2, +0.9 cm | – |
 | Head IMU's "up" | Drifts ~0.6° over its first 10 s | Wait 10 s before trusting far ranges |

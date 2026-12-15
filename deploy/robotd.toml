@@ -806,7 +806,7 @@ mode = "walk"
 # map_size_m = 24.0
 # robot.move messages per second while driving. Must outrun [safety] deadman_ms.
 # cmd_hz = 20.0
-# robot.state is stamped this much earlier than the camera for the same motion, s.
+# robot.state is stamped this much earlier than the head IMU (and the looks) for the same motion, s.
 # state_lead_s = 0.021
 
 [chorale]

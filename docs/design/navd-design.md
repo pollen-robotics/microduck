@@ -103,8 +103,10 @@ the adapter.
     `stamp + lag - exposure / 2`. Measured on the GC2093 against the head IMU (2026-12-15):
     `lag` 36 ms, one line 29.6 µs. `mediad` applies it, reading the sensor's `exposure` at most every
     500 ms. The IMX219 is not measured and keeps the stamp as it is.
-  - `robot.state` is stamped about 21 ms earlier than both for the same motion
-    (`[adapter] state_lead_s`).
+  - `robot.state` is stamped about 21 ms earlier than the head IMU for the same motion
+    (`[adapter] state_lead_s`). Measured on Ducky (2026-12-15), head rate from the encoders against
+    the head IMU's gyro: 21-24 ms on nod, roll and turn. Looks, dated at mid-exposure, are on the
+    IMU's timing, so one value serves both.
   - Everything is `CLOCK_MONOTONIC`, the runtime's clock too.
 - **The head.** `robotd`'s idle look-around starts after 2 s without a head command, so `navd`
   resends the navigation pose at 20 Hz while the runtime is up.
