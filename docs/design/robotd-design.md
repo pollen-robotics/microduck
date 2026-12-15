@@ -1229,7 +1229,11 @@ short of its target. The next step is planned from where the feet really are and
 centre, or with `foot` for one sole's centre, given in the robot's frame at the moment of asking
 and anchored in the odometry's world (`odom: true` gives it in that world directly). When the
 goal foot stands on the goal within the planner's tolerance (2 cm, 5°) the other foot squares up
-beside it and the gait takes the robot back. A goal more than 1 m from where the robot stands
+beside it and the gait takes the robot back. That counts from the walk's second change of support
+on (`FIRST_ARRIVAL`): the first is the weight shift above, not a step, and a goal foot that was
+within tolerance from the start would otherwise have the walk end on it, mid-sway, for the gait to
+catch a robot that then turns. So the shortest walk is the shift and a step of each foot. A goal
+more than 1 m from where the robot stands
 is refused, in either frame — FootstepNet was trained on ±1 m, and an odometry-world goal's own
 coordinates say nothing about how far it is. A goal that arrives during a walk replaces it at the
 next touchdown, never mid-swing: the swing foot's target is fixed for the swing, as in training.
