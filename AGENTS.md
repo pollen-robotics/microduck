@@ -34,6 +34,14 @@ One user, one robot. An old component's limits are a question to raise, not some
 around — bump `API_VERSION` and name the install consequence. A version skew is logged and served,
 never refused; only a genuinely missing route or an unknown parameter may refuse.
 
+## State goes under `/var/lib/robot`, nowhere else
+
+Anything written at runtime that must still be there later goes in `/var/lib/robot/<name>/`, and a
+unit says `StateDirectory=robot/<name>`. On the shipping image `/` is read-only and the rest of
+`/var/lib` is RAM: the write succeeds and the next reboot loses it, with no error and nothing to see
+on a dev image. `docs/design/architecture.md`, "The shape of it", has the rule and what goes in
+`/run` instead.
+
 ## Releases are how a fix reaches a robot
 
 `main` being fixed is not a robot being fixed. Robots on the stable channel move when a release is
