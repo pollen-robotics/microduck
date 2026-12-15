@@ -51,7 +51,7 @@
 
 use std::time::{Duration, Instant};
 
-use duck_footstep_control::{relative, stance_frame};
+use duck_footstep_control::{FEET_SPACING, compose, relative, stance_frame};
 use duck_ipc_proto as proto;
 use kinematics::head::HeadFk;
 use robotd_params::{CommandRange, FetchParams};
@@ -236,6 +236,294 @@ fn leg(from: [f64; 2], towards: [f64; 2], leg: f64, stance: Stance) -> [f64; 3] 
     stance.goal(trunk, bearing)
 }
 
+/// A sole's length and width, metres: FootstepNet's own, the ones its plans are drawn with.
+const SOLE_M: [f64; 2] = [0.054, 0.041];
+/// What is taken for the size of an object whose shape was never seen, and the longest one
+/// believed, metres.
+const THING_DEFAULT_M: f64 = 0.03;
+const THING_MAX_M: f64 = 0.30;
+/// Two sides of a long object cost the same when one is this much nearer per radian the robot
+/// would turn less for the other, metres; and the side once chosen is kept until the other is
+/// this much better, so that an estimate that wobbles does not send the robot round and back.
+const SIDE_TURN_M: f64 = 0.05;
+const SIDE_KEEP_M: f64 = 0.10;
+/// How far behind where it will stand the walk goes first when the straight way there crosses
+/// the object, metres; and how close to that point counts as being there.
+const VIA_BACK_M: f64 = 0.16;
+const VIA_THERE_M: f64 = 0.04;
+/// Going round an end of the object: how far past the end, beyond the robot's own half width
+/// and `clear_m`, metres.
+const ROUND_M: f64 = 0.05;
+/// The way to a goal is checked for the soles every this far, metres; not within this of
+/// where the robot stands now, which it cannot change; and within this of the goal the robot
+/// is taken to face as the goal does.
+const PATH_STEP_M: f64 = 0.02;
+const PATH_FROM_M: f64 = 0.04;
+const PATH_TURN_M: f64 = 0.06;
+/// The planner's obstacle stays this far from the soles of where the robot will stand and of
+/// where it stands, metres, and is not given at all under this radius.
+const KEEP_GAP_M: f64 = 0.006;
+const KEEP_MIN_M: f64 = 0.012;
+/// How many of a walk's next landings are checked against the object. The first is the swing
+/// foot's, which nothing can move any more; the others the planner moves at its next
+/// touchdown, once it is told to keep the feet off the object.
+const STEPS_CHECKED: usize = 3;
+/// What the soles keep from the object's own footprint when the way and the landings are
+/// checked, metres: the footprint, not `clear_m`, which is for choosing where to stand.
+const FOOT_MARGIN_M: f64 = 0.005;
+/// A landing is checked only this long after the walk began: before, the footsteps state can
+/// still be the last walk's.
+const LANDINGS_AFTER: Duration = Duration::from_millis(500);
+/// The standing place, once chosen, is kept until the object is this far from where it was
+/// chosen for, metres.
+const STAND_MOVED_M: f64 = 0.03;
+/// What one re-aim may move a walk's goal by, metres and radians: a better estimate moves the
+/// feet a little at each touchdown, not across the floor at once.
+const REAIM_STEP_M: f64 = 0.04;
+const REAIM_STEP_YAW: f64 = 0.26;
+/// How the object's shape is held on to: a long object's direction changes only when this many
+/// looks in a row put it farther than [`LIE_TURN`] from the one kept, and what it is — long or
+/// compact — only when that many in a row say the other.
+const LIE_LOOKS: u32 = 3;
+const LIE_TURN: f64 = 0.52;
+
+/// The object on the floor as far as its shape is known, in the odometry's world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thing {
+    pub at: [f64; 2],
+    /// The direction of its long axis, when it is a long one.
+    pub dir: Option<f64>,
+    pub length: f64,
+    pub width: f64,
+}
+
+impl Thing {
+    /// From the estimate. Without a direction it is taken for a square of its length: whichever
+    /// way it lies, it is inside that.
+    pub fn of(o: &proto::ObjectState, at: [f64; 2], dir: Option<f64>) -> Self {
+        let [length, width] = o
+            .extent_m
+            .unwrap_or([THING_DEFAULT_M; 2])
+            .map(|v| v.clamp(0.005, THING_MAX_M));
+        Self {
+            at,
+            dir,
+            length,
+            width: if dir.is_some() { width } else { length },
+        }
+    }
+
+    /// Its footprint grown by `grow` on every side: what the soles stay out of.
+    fn rect(&self, grow: f64) -> Rect {
+        Rect {
+            at: self.at,
+            dir: self.dir.unwrap_or(0.0),
+            half: [self.length / 2.0 + grow, self.width / 2.0 + grow],
+        }
+    }
+}
+
+/// What the fetch keeps of the object's shape over a try: whether it is long, and which way it
+/// lies — classified at the first look that measures it, changed only when [`LIE_LOOKS`] looks
+/// in a row disagree. The estimator's own answer moves with every look, and a standing place
+/// that follows it turns the robot a quarter turn and back.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Latch {
+    long: Option<bool>,
+    dir: Option<f64>,
+    against: u32,
+    looks: u32,
+}
+
+impl Latch {
+    fn see(&mut self, o: &proto::ObjectState) {
+        if o.looks == self.looks || o.elongation.is_none() {
+            return;
+        }
+        self.looks = o.looks;
+        let long = o.axis_odom.is_some();
+        let Some(was) = self.long else {
+            (self.long, self.dir, self.against) = (Some(long), o.axis_odom, 0);
+            return;
+        };
+        let turned = match (self.dir, o.axis_odom) {
+            (Some(a), Some(b)) => wrap(2.0 * (a - b)).abs() / 2.0 > LIE_TURN,
+            _ => false,
+        };
+        if was != long || turned {
+            self.against += 1;
+            if self.against >= LIE_LOOKS {
+                (self.long, self.dir, self.against) = (Some(long), o.axis_odom, 0);
+            }
+        } else {
+            self.against = 0;
+        }
+    }
+
+    /// The long axis's direction, for an object held to be long.
+    fn dir(&self) -> Option<f64> {
+        self.dir.filter(|_| self.long == Some(true))
+    }
+}
+
+/// A standing place and what it was chosen for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Chosen {
+    at: [f64; 2],
+    dir: Option<f64>,
+    place: Place,
+}
+
+/// `to`, moved from `from` by no more than [`REAIM_STEP_M`] and [`REAIM_STEP_YAW`].
+fn step_towards(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
+    let far = dist([from[0], from[1]], [to[0], to[1]]);
+    let k = if far > REAIM_STEP_M {
+        REAIM_STEP_M / far
+    } else {
+        1.0
+    };
+    let turn = wrap(to[2] - from[2]).clamp(-REAIM_STEP_YAW, REAIM_STEP_YAW);
+    [
+        from[0] + k * (to[0] - from[0]),
+        from[1] + k * (to[1] - from[1]),
+        wrap(from[2] + turn),
+    ]
+}
+
+/// A rectangle on the floor: its centre, the direction of its first side, and its half sides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect {
+    at: [f64; 2],
+    dir: f64,
+    half: [f64; 2],
+}
+
+impl Rect {
+    fn sole(pose: [f64; 3]) -> Self {
+        Self {
+            at: [pose[0], pose[1]],
+            dir: pose[2],
+            half: [SOLE_M[0] / 2.0, SOLE_M[1] / 2.0],
+        }
+    }
+
+    fn axes(&self) -> [[f64; 2]; 2] {
+        let (s, c) = self.dir.sin_cos();
+        [[c, s], [-s, c]]
+    }
+
+    /// Two rectangles overlap unless some side of one has the other wholly beyond it.
+    fn overlaps(&self, other: &Rect) -> bool {
+        let between = [other.at[0] - self.at[0], other.at[1] - self.at[1]];
+        let (mine, theirs) = (self.axes(), other.axes());
+        mine.iter().chain(theirs.iter()).all(|axis| {
+            let reach = |r: &Rect, axes: &[[f64; 2]; 2]| {
+                (0..2)
+                    .map(|k| r.half[k] * (axes[k][0] * axis[0] + axes[k][1] * axis[1]).abs())
+                    .sum::<f64>()
+            };
+            (between[0] * axis[0] + between[1] * axis[1]).abs()
+                <= reach(self, &mine) + reach(other, &theirs)
+        })
+    }
+
+    /// How far a point is from it; 0 inside.
+    fn away(&self, point: [f64; 2]) -> f64 {
+        let local = rot([point[0] - self.at[0], point[1] - self.at[1]], -self.dir);
+        (local[0].abs() - self.half[0])
+            .max(0.0)
+            .hypot((local[1].abs() - self.half[1]).max(0.0))
+    }
+}
+
+/// The two soles of a stance pose, left then right.
+fn soles_of(stance: [f64; 3]) -> [[f64; 3]; 2] {
+    [
+        compose(stance, [0.0, FEET_SPACING / 2.0, 0.0]),
+        compose(stance, [0.0, -FEET_SPACING / 2.0, 0.0]),
+    ]
+}
+
+fn steps_on(stance: [f64; 3], keep: &Rect) -> bool {
+    soles_of(stance)
+        .iter()
+        .any(|sole| Rect::sole(*sole).overlaps(keep))
+}
+
+/// Walking straight from `from` to the stance pose `to` would put a sole on `keep`: the stance
+/// every [`PATH_STEP_M`] of the way, facing along it until it turns into the goal.
+fn blocked(from: [f64; 2], to: [f64; 3], keep: &Rect) -> bool {
+    let far = dist(from, [to[0], to[1]]);
+    if far < 1e-6 {
+        return false;
+    }
+    let along = (to[1] - from[1]).atan2(to[0] - from[0]);
+    let n = (far / PATH_STEP_M).ceil() as usize;
+    (1..=n).any(|k| {
+        let t = k as f64 / n as f64;
+        if far * t < PATH_FROM_M {
+            return false;
+        }
+        let yaw = if far * (1.0 - t) < PATH_TURN_M {
+            to[2]
+        } else {
+            along
+        };
+        let pose = [
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+            yaw,
+        ];
+        steps_on(pose, keep)
+    })
+}
+
+/// Where the walk to the stance pose `goal` goes first, from `from`, to keep the soles off
+/// `thing`: `None` when the straight way is clear.
+///
+/// A place [`VIA_BACK_M`] behind the goal, facing as the goal does — from there the last of the
+/// walk is straight ahead at the object, which is how the standing place was chosen to be
+/// clear. When the way to *that* is across the object too (the robot is on its far side), a
+/// place past whichever end of the object makes the shorter way round.
+pub fn route(thing: &Thing, from: [f64; 2], goal: [f64; 3], clear: f64) -> Option<[f64; 3]> {
+    let keep = thing.rect(clear.min(FOOT_MARGIN_M));
+    // Nowhere to stand clear of it: no way round makes that better.
+    if steps_on(goal, &keep) || !blocked(from, goal, &keep) {
+        return None;
+    }
+    let (s, c) = goal[2].sin_cos();
+    let via = [goal[0] - VIA_BACK_M * c, goal[1] - VIA_BACK_M * s, goal[2]];
+    if dist(from, [via[0], via[1]]) < VIA_THERE_M {
+        return None;
+    }
+    if !blocked(from, via, &keep) {
+        return Some(via);
+    }
+    let dir = thing
+        .dir
+        .unwrap_or((via[1] - from[1]).atan2(via[0] - from[0]) + std::f64::consts::FRAC_PI_2);
+    let out = thing.length / 2.0 + clear + FEET_SPACING / 2.0 + SOLE_M[1] / 2.0 + ROUND_M;
+    let corner = |k: f64| {
+        let at = [
+            thing.at[0] + k * out * dir.cos(),
+            thing.at[1] + k * out * dir.sin(),
+        ];
+        let facing = (via[1] - at[1]).atan2(via[0] - at[0]);
+        let pose = [at[0], at[1], facing];
+        let cost = dist(from, at)
+            + dist(at, [via[0], via[1]])
+            + if blocked(from, pose, &keep) {
+                10.0
+            } else {
+                0.0
+            };
+        (pose, cost)
+    };
+    let (a, b) = (corner(1.0), corner(-1.0));
+    let (pose, _) = if a.1 <= b.1 { a } else { b };
+    (dist(from, [pose[0], pose[1]]) >= VIA_THERE_M).then_some(pose)
+}
+
 /// A footstep plan the approach steers by: the two soles it was planned from, left then right,
 /// and the landings in order, each with the foot that lands (0 left, 1 right) — poses
 /// `[x, y, yaw]` of sole centres in the odometry's world. `id` tells one plan from the next.
@@ -355,6 +643,16 @@ pub fn declared(range: &Result<Option<CommandRange>, String>) -> Result<Box2, St
     }
 }
 
+/// The range a skill declares for its command's third slot, when it is a range: the angle of a
+/// long object ([`crate::object::grasp_angle`]). A skill that declares 0 to 0 there is not told
+/// one.
+pub fn declared_angle(range: &Result<Option<CommandRange>, String>) -> Option<[f64; 2]> {
+    match range {
+        Ok(Some(range)) if range.max[2] - range.min[2] > 1e-6 => Some([range.min[2], range.max[2]]),
+        _ => None,
+    }
+}
+
 /// The box a grasp is triggered in: `accept` round the aim, cut to what the skill declares.
 /// `None` when the two do not meet — an aim the skill does not take.
 pub fn accept_box(params: &FetchParams, declared: &Box2) -> Option<Box2> {
@@ -418,6 +716,12 @@ pub struct Inputs<'a> {
     pub busy: bool,
     /// What the grasp skill declares now, or why it cannot be used.
     pub range: Result<Box2, String>,
+    /// The range it declares for its command's third slot, when that is more than the one
+    /// value 0: a skill that is told which way the object lies.
+    pub angle_range: Option<[f64; 2]>,
+    /// The running footstep walk's next landings, soonest first: sole poses in the odometry's
+    /// world.
+    pub landings: &'a [[f64; 3]],
     /// The two soles in the odometry's world, left then right, for the picture.
     pub soles: Option<[[f64; 3]; 2]>,
     /// The footstep plan last made for [`Drive::plan_to`], when the planner made one.
@@ -443,6 +747,9 @@ pub struct Drive {
     /// Plan footsteps from where the feet are to this stance pose in the odometry's world;
     /// the plan comes back as [`Inputs::plan`].
     pub plan_to: Option<[f64; 3]>,
+    /// The disc the footstep planner keeps the feet out of, `[x, y, radius]` in the odometry's
+    /// world: the object. For the walk on footsteps and for [`Self::plan_to`] alike.
+    pub obstacle: Option<[f64; 3]>,
     pub state: proto::FetchState,
 }
 
@@ -599,6 +906,20 @@ struct Try {
     sigma: Option<f64>,
     seen: Option<bool>,
     command: Option<[f64; 2]>,
+    /// The angle the grasp was told, its command's third slot.
+    command_angle: Option<f64>,
+    /// The place at the first last-look of the try: where the walk put the object, before any
+    /// correction.
+    first: Option<[f64; 2]>,
+    /// The object's shape at the last look: length, width, and for a long one how it lay to
+    /// the beak ([`proto::ObjectState::angle`]).
+    extent: Option<[f64; 2]>,
+    angle: Option<f64>,
+    score: Option<f32>,
+    /// Corrective walks that were for the angle alone.
+    turned: u32,
+    /// Footstep goals sent, re-aims included.
+    goals: u32,
     /// Where the object really was when the grasp was sent, when something knows (duck-sim).
     truth: Option<[f64; 2]>,
     mouth_deg: Option<f64>,
@@ -648,6 +969,21 @@ pub struct Fetch {
     /// Answers the loop owes: a footstep goal, a grasp.
     goal_asked: bool,
     grasp_asked: bool,
+    /// The object's shape as last known, and for a long one the heading of the side it is
+    /// being stood at from.
+    thing: Option<Thing>,
+    side: Option<f64>,
+    lie: Latch,
+    chosen: Option<Chosen>,
+    /// The planner is told to keep the feet off the object for the rest of the try: a landing
+    /// on it was planned.
+    keep_feet: bool,
+    /// Where the walk is going first, round the object.
+    via: Option<[f64; 3]>,
+    /// The planner's obstacle this tick.
+    keep_out: Option<[f64; 3]>,
+    /// Tries not yet written to the record, one JSON object each.
+    records: Vec<String>,
     last_state: proto::FetchState,
 }
 
@@ -685,6 +1021,14 @@ impl Fetch {
             ahead: None,
             goal_asked: false,
             grasp_asked: false,
+            thing: None,
+            side: None,
+            lie: Latch::default(),
+            chosen: None,
+            keep_feet: false,
+            via: None,
+            keep_out: None,
+            records: Vec::new(),
             last_state: proto::FetchState::default(),
         }
     }
@@ -724,8 +1068,15 @@ impl Fetch {
             started: now,
             try_started: now,
             tries: 1,
+            records: std::mem::take(&mut self.records),
             ..Self::new(self.home_head)
         };
+    }
+
+    /// The tries that ended since this was last asked, one JSON object each, for the record
+    /// (`robotctl robot fetch --stats`).
+    pub fn take_records(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.records)
     }
 
     /// End it at the next tick, for `why`. Nothing to do with none running.
@@ -796,7 +1147,9 @@ impl Fetch {
             self.stance = Stance::measured(stance, i.trunk, i.yaw);
         }
         let object = i.object.and_then(|o| Some((o, o.target_m?, o.odom_m?)));
-        if let Some((_, _, odom)) = object {
+        if let Some((o, _, odom)) = object {
+            self.lie.see(o);
+            self.thing = Some(Thing::of(o, odom, self.lie.dir()));
             self.object_odom = Some(odom);
         }
 
@@ -864,9 +1217,9 @@ impl Fetch {
             grasp: None,
             twist: None,
             plan_to: None,
+            obstacle: None,
             state: proto::FetchState::default(),
         };
-        let aim = [self.params.aim_x_m, self.params.aim_y_m];
         let fresh = |o: &proto::ObjectState| {
             o.seen && o.age_ms.is_some_and(|ms| ms <= FRESH.as_millis() as u64)
         };
@@ -908,7 +1261,7 @@ impl Fetch {
                         sigma = o.sigma_m,
                         "fetch: found it"
                     );
-                    self.walk_to(odom, i, &mut drive);
+                    self.walk_to(odom, i, &mut drive, true);
                 } else if let Some(camera) = i
                     .object
                     .map(|o| o.camera.as_str())
@@ -1030,36 +1383,94 @@ impl Fetch {
                         let why = "a walk did not end".to_owned();
                         return Some(self.end("aborted", why, i));
                     }
-                    // Re-aim from a fresh sighting: the estimate gets better as it gets nearer.
+                    // A landing on the object's footprint. One the planner can still move: it is
+                    // told to keep the feet off the object from now on. The swing foot's, which
+                    // nothing can move: the walk stops short of it, and a look decides the next
+                    // walk. (Where it will stand is checked when it is chosen; a goal with no
+                    // clear place to stand is walked to all the same.)
+                    let mut stopped = false;
                     if matches!(kind, Walk::Approach | Walk::Place)
+                        && began
+                        && since >= LANDINGS_AFTER
+                        && let Some(thing) = self.thing
+                    {
+                        let keep = thing.rect(FOOT_MARGIN_M);
+                        let on = |sole: &[f64; 3]| Rect::sole(*sole).overlaps(&keep);
+                        if !steps_on(goal, &keep) {
+                            let mut next = i.landings.iter().take(STEPS_CHECKED);
+                            let swing = next.next().is_some_and(on);
+                            if next.any(on) && !self.keep_feet {
+                                tracing::info!(
+                                    "fetch: a planned landing is on the object; \
+                                                the planner keeps the feet off it from now on"
+                                );
+                                self.keep_feet = true;
+                            }
+                            if swing {
+                                drive.stop_walk = true;
+                                self.keep_feet = true;
+                                if self.this.corrections >= self.params.max_corrections {
+                                    let why = "the next footstep would have landed on the \
+                                               object"
+                                        .to_owned();
+                                    return Some(self.fail(why, i));
+                                }
+                                self.this.corrections += 1;
+                                self.detail = "stopped short of stepping on it".to_owned();
+                                tracing::info!(
+                                    "fetch: the next footstep would land on the object; \
+                                     stopped, looking again"
+                                );
+                                self.goal = None;
+                                self.phase = Some(Phase::Settling {
+                                    since: now,
+                                    look: Look::Place,
+                                });
+                                stopped = true;
+                            }
+                        }
+                    }
+                    // Re-aim from a fresh sighting: the estimate gets better as it gets nearer.
+                    // The standing place is kept unless the object moved (`stand`), and a
+                    // re-aim moves the goal a step at a time.
+                    if !stopped
+                        && matches!(kind, Walk::Approach | Walk::Place)
                         && reaims < REAIM_MAX
                         && now.saturating_duration_since(reaimed) >= REAIM_EVERY
                         && let Some((o, _, odom)) = object
                         && fresh(o)
                     {
-                        let to = place(odom, from, i.yaw, aim, self.stance);
+                        let to = self.stand(odom, from, i, false);
                         let moved = dist([to.goal[0], to.goal[1]], [goal[0], goal[1]])
                             > self.params.reaim_m
                             || wrap(to.goal[2] - goal[2]).abs() > REAIM_YAW;
-                        let within = dist(i.trunk, to.trunk) <= self.params.leg_m;
+                        let next = step_towards(goal, to.goal);
+                        // Not while the way there is round the object: that walk ends first.
+                        let within = dist(i.trunk, to.trunk) <= self.params.leg_m
+                            && self.way(i, &to).is_none();
                         let resend = match kind {
                             Walk::Approach => within,
                             _ => moved,
                         };
                         if resend {
+                            let next = match kind {
+                                Walk::Approach => to.goal,
+                                _ => next,
+                            };
+                            self.this.goals += 1;
                             self.phase = Some(Phase::Walking {
                                 kind: Walk::Place,
                                 sent,
                                 taken,
                                 began,
-                                goal: to.goal,
+                                goal: next,
                                 from,
                                 reaimed: now,
                                 reaims: reaims + 1,
                             });
-                            self.goal = Some(to.goal);
+                            self.goal = Some(next);
                             self.goal_asked = true;
-                            drive.goal = Some(world_goal(to.goal));
+                            drive.goal = Some(world_goal(next));
                         }
                     }
                 } else if let Some(done) = i.walk_done.filter(|_| began) {
@@ -1134,10 +1545,16 @@ impl Fetch {
                             None
                         }
                         Some((o, _, odom)) => {
-                            let to = place(odom, i.trunk, i.yaw, aim, self.stance);
+                            let to = self.stand(odom, i.trunk, i, false);
                             let far = dist(i.trunk, to.trunk);
                             self.goal = Some(to.goal);
-                            if far <= self.params.handover_m {
+                            // Round the object first, when the straight way crosses it: the
+                            // feet are handed over only on the clear side.
+                            let via = self.way(i, &to);
+                            self.via = via;
+                            let towards = via.unwrap_or(to.goal);
+                            let (towards_trunk, _) = self.stance.trunk_of(towards);
+                            if far <= self.params.handover_m && via.is_none() {
                                 None
                             } else {
                                 // Face it first when it is well off to a side: the camera
@@ -1161,7 +1578,7 @@ impl Fetch {
                                 {
                                     planned = Some(now);
                                     drive.plan_to =
-                                        Some(plan_goal(self.stance.goal(i.trunk, i.yaw), to.goal));
+                                        Some(plan_goal(self.stance.goal(i.trunk, i.yaw), towards));
                                 }
                                 if let Some(plan) = i.plan
                                     && self.plan_id != Some(plan.id)
@@ -1198,9 +1615,13 @@ impl Fetch {
                                     // none): straight at where it will stand.
                                     self.detail = "straight at it".to_owned();
                                     let ahead = rot(
-                                        [to.trunk[0] - i.trunk[0], to.trunk[1] - i.trunk[1]],
+                                        [
+                                            towards_trunk[0] - i.trunk[0],
+                                            towards_trunk[1] - i.trunk[1],
+                                        ],
                                         -i.yaw,
                                     );
+                                    let far = ahead[0].hypot(ahead[1]);
                                     let speed = self.params.drive_vx_max * slow / far.max(1e-6);
                                     [ahead[0] * speed, ahead[1] * speed, TURN_GAIN * bearing]
                                 })
@@ -1411,7 +1832,9 @@ impl Fetch {
                             && o.age_ms
                                 .is_some_and(|ms| ms <= self.params.remembered_max_ms);
                         if seen || remembered {
-                            self.walk_to(odom, i, &mut drive);
+                            // From a look standing still: the place afresh, on the same side.
+                            self.chosen = None;
+                            self.walk_to(odom, i, &mut drive, false);
                         } else if over {
                             self.detail = "not seen at the hand-over".to_owned();
                             self.find_again(now);
@@ -1464,10 +1887,24 @@ impl Fetch {
                             self.this.target = Some(target);
                             self.this.sigma = Some(sigma);
                             self.this.seen = Some(seen);
-                            if accept.contains(target) {
+                            self.this.first.get_or_insert(target);
+                            self.this.extent = o.extent_m;
+                            self.this.angle = self.lying(o, i.yaw);
+                            self.this.score = o.score;
+                            // A long object that lies too far from across the beak is worth a
+                            // walk, while there are walks left; after that it is grasped as
+                            // it lies.
+                            let inside = accept.contains(target);
+                            let more = self.this.corrections < self.params.max_corrections;
+                            let askew = self.params.across
+                                && self.lying(o, i.yaw).is_some_and(|a| {
+                                    a.abs() > self.params.across_max_deg.to_radians()
+                                });
+                            if inside && !(askew && more) {
                                 self.ready(i, now);
-                            } else if self.this.corrections < self.params.max_corrections {
+                            } else if more {
                                 self.this.corrections += 1;
+                                self.this.turned += u32::from(inside);
                                 self.detail = format!(
                                     "correction {} of {}",
                                     self.this.corrections, self.params.max_corrections
@@ -1475,10 +1912,14 @@ impl Fetch {
                                 tracing::info!(
                                     x = target[0],
                                     y = target[1],
+                                    angle_deg = self.lying(o, i.yaw).map(f64::to_degrees),
                                     correction = self.this.corrections,
-                                    "fetch: outside the box at the last look; correcting"
+                                    "fetch: outside the box, or lying wrong, at the last look; \
+                                     correcting"
                                 );
-                                self.walk_to(odom, i, &mut drive);
+                                // From a look standing still: the place afresh, on the same side.
+                                self.chosen = None;
+                                self.walk_to(odom, i, &mut drive, false);
                             } else {
                                 let why = format!(
                                     "the object is at ({:.3}, {:.3}), outside the box, after {} \
@@ -1539,8 +1980,18 @@ impl Fetch {
                     // The place as it is now, asked against the range as it is now.
                     match object {
                         Some((o, target, odom)) if accept.contains(target) => {
+                            // Which way it lies, for a skill that takes it; 0 for one that
+                            // does not, and for an object that lies no way in particular.
+                            let lies = self.lying(o, i.yaw);
+                            let angle = match (i.angle_range, lies) {
+                                (Some([low, high]), Some(angle)) => angle.clamp(low, high),
+                                _ => 0.0,
+                            };
                             self.this.target = Some(target);
                             self.this.command = Some(target);
+                            self.this.command_angle = Some(angle);
+                            self.this.extent = o.extent_m;
+                            self.this.angle = lies;
                             self.this.truth = o.truth_m;
                             self.grasped_at = Some(odom);
                             self.phase = Some(Phase::Grasping {
@@ -1552,7 +2003,7 @@ impl Fetch {
                             self.grasp_asked = true;
                             self.disturbed = true;
                             drive.grasp =
-                                Some((self.params.skill.clone(), [target[0], target[1], 0.0]));
+                                Some((self.params.skill.clone(), [target[0], target[1], angle]));
                             drive.object = Some(HeadMode::Off);
                         }
                         Some(_) => {
@@ -1690,6 +2141,22 @@ impl Fetch {
             Phase::Ended { .. } => unreachable!("returned above"),
         }
 
+        if !matches!(
+            self.phase,
+            Some(
+                Phase::Driving {
+                    kind: Go::Approach,
+                    ..
+                } | Phase::Walking {
+                    kind: Walk::Approach,
+                    ..
+                } | Phase::Stopping { .. }
+            )
+        ) {
+            self.via = None;
+        }
+        drive.obstacle = self.obstacle(i);
+        self.keep_out = drive.obstacle;
         drive.state = self.state(i, Some(&accept), Some(&range));
         self.last_state = drive.state.clone();
         Some(drive)
@@ -1705,6 +2172,7 @@ impl Fetch {
             grasp: None,
             twist: None,
             plan_to: None,
+            obstacle: None,
             state: self.last_state.clone(),
         }
     }
@@ -1720,6 +2188,7 @@ impl Fetch {
         drive: &mut Drive,
     ) {
         self.this.walks += 1;
+        self.this.goals += 1;
         self.goal = Some(world);
         self.goal_asked = true;
         drive.goal = Some(goal);
@@ -1737,14 +2206,18 @@ impl Fetch {
 
     /// Walk towards the object at `odom`: the placing goal when it is within a leg, a leg
     /// towards it otherwise — or straight to the last look when it is already there.
-    fn walk_to(&mut self, odom: [f64; 2], i: &Inputs<'_>, drive: &mut Drive) {
-        let aim = [self.params.aim_x_m, self.params.aim_y_m];
+    ///
+    /// `switch`: the side of a long object may be chosen afresh — at the first walk of a try,
+    /// not between the walks of one approach.
+    fn walk_to(&mut self, odom: [f64; 2], i: &Inputs<'_>, drive: &mut Drive, switch: bool) {
         if self.walks() >= WALKS_MAX {
             self.stop = Some(format!("{WALKS_MAX} walks in one try"));
             return;
         }
-        let to = place(odom, i.trunk, i.yaw, aim, self.stance);
+        let to = self.stand(odom, i.trunk, i, switch);
         let far = dist(i.trunk, to.trunk);
+        let via = self.way(i, &to);
+        self.via = via;
         // No hand-over distance, or a walking policy that would not walk: footsteps all the way.
         let handover = if self.stuck[Stuck::Approach as usize] {
             0.0
@@ -1755,6 +2228,15 @@ impl Fetch {
             // Too far for footsteps: the walking policy takes it to the hand-over.
             self.goal = Some(to.goal);
             self.go(Go::Approach, i, drive);
+        } else if let Some(via) = via {
+            // Round the object first, on footsteps: the place to stand comes after.
+            let (trunk, _) = self.stance.trunk_of(via);
+            let goal = if dist(i.trunk, trunk) > self.params.leg_m {
+                leg(i.trunk, trunk, self.params.leg_m, self.stance)
+            } else {
+                via
+            };
+            self.send(Walk::Approach, world_goal(goal), goal, i, drive);
         } else if handover <= 0.0 && far > self.params.leg_m {
             let goal = leg(i.trunk, to.trunk, self.params.leg_m, self.stance);
             self.send(Walk::Approach, world_goal(goal), goal, i, drive);
@@ -1767,6 +2249,125 @@ impl Fetch {
         } else {
             self.send(Walk::Place, world_goal(to.goal), to.goal, i, drive);
         }
+    }
+
+    /// Where to stand for the object at `odom`.
+    ///
+    /// A long one, so that it lies **across the beak**: the beak is wide from side to side and
+    /// closes from above, so a pen along it is under one corner and a pen across it is under
+    /// all of it. There are two such places, one on each side of the object; the nearer is
+    /// taken — nearer in metres, with the turn it costs counted in — unless a sole would be on
+    /// the object there, and the side once taken is kept while the other is not clearly better
+    /// — and, unless `switch`, kept whatever the other is. Anything else is walked straight at,
+    /// from `from` ([`place`]).
+    ///
+    /// **Once chosen, the place is kept** while the object stays within [`STAND_MOVED_M`] of
+    /// where it was chosen for and its direction is the one held ([`Latch`]): a fresh estimate
+    /// at every look would move the goal at every touchdown.
+    fn stand(&mut self, odom: [f64; 2], from: [f64; 2], i: &Inputs<'_>, switch: bool) -> Place {
+        let aim = [self.params.aim_x_m, self.params.aim_y_m];
+        let (stance, clear, kept) = (self.stance, self.params.clear_m, self.side);
+        let long = self
+            .thing
+            .filter(|_| self.params.across)
+            .and_then(|thing| Some((thing, thing.dir?)));
+        let dir = long.map(|(_, dir)| dir);
+        // A compact object's place faces it from where the walk starts: kept while that is
+        // still roughly the way to it, chosen afresh after a turn or a detour.
+        let fresh = place(odom, from, i.yaw, aim, stance);
+        if let Some(chosen) = self.chosen
+            && chosen.dir == dir
+            && dist(chosen.at, odom) <= STAND_MOVED_M
+            && (dir.is_some() || wrap(fresh.heading - chosen.place.heading).abs() < LIE_TURN)
+        {
+            return chosen.place;
+        }
+        let Some((thing, dir)) = long else {
+            self.side = None;
+            let to = fresh;
+            self.chosen = Some(Chosen {
+                at: odom,
+                dir: None,
+                place: to,
+            });
+            return to;
+        };
+        let keep = Thing { at: odom, ..thing }.rect(clear);
+        let side = |heading: f64| {
+            let heading = wrap(heading);
+            let reach = rot(aim, heading);
+            let trunk = [odom[0] - reach[0], odom[1] - reach[1]];
+            let to = Place {
+                trunk,
+                heading,
+                goal: stance.goal(trunk, heading),
+            };
+            let mut cost = dist(i.trunk, trunk) + SIDE_TURN_M * wrap(heading - i.yaw).abs();
+            if kept.is_some_and(|was| wrap(heading - was).abs() < std::f64::consts::FRAC_PI_2) {
+                // Kept while the other is not clearly better; mid-approach, kept.
+                cost -= if switch { SIDE_KEEP_M } else { 5.0 };
+            }
+            if steps_on(to.goal, &keep) {
+                cost += 10.0;
+            }
+            (to, cost)
+        };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let (a, b) = (side(dir - quarter), side(dir + quarter));
+        let (to, _) = if a.1 <= b.1 { a } else { b };
+        self.side = Some(to.heading);
+        self.chosen = Some(Chosen {
+            at: odom,
+            dir: Some(dir),
+            place: to,
+        });
+        to
+    }
+
+    /// Where the walk to `to` goes first to keep the soles off the object ([`route`]), from
+    /// where the stance is now.
+    fn way(&self, i: &Inputs<'_>, to: &Place) -> Option<[f64; 3]> {
+        let thing = self.thing?;
+        let from = i.stance.unwrap_or(self.stance.goal(i.trunk, i.yaw));
+        route(&thing, [from[0], from[1]], to.goal, self.params.clear_m)
+    }
+
+    /// The disc the footstep planner is told to keep the feet out of: the object, as far out
+    /// as half its length and `clear_m` — but never over the soles where the robot will stand,
+    /// nor over the ones it stands on, which a disc round a long object would cover. (The
+    /// rectangle is what the fetch itself checks landings against.)
+    ///
+    /// **Only when it is in the way**: the straight walk to where the robot will stand crosses
+    /// the object's footprint, or a landing on it was planned. Otherwise the object is in front
+    /// of the feet where they stop, and FootstepNet, which keeps a margin round its obstacle,
+    /// stops them short of it — 2 cm of reach the grasp does not have.
+    fn obstacle(&self, i: &Inputs<'_>) -> Option<[f64; 3]> {
+        let thing = self.thing?;
+        let from = i.stance.unwrap_or(self.stance.goal(i.trunk, i.yaw));
+        let in_way = self
+            .goal
+            .is_some_and(|goal| blocked([from[0], from[1]], goal, &thing.rect(FOOT_MARGIN_M)));
+        if !self.keep_feet && !in_way {
+            return None;
+        }
+        let mut radius = thing.length / 2.0 + self.params.clear_m;
+        let standing = self.goal.map(soles_of).into_iter().flatten();
+        for sole in standing.chain(i.soles.into_iter().flatten()) {
+            radius = radius.min(Rect::sole(sole).away(thing.at) - KEEP_GAP_M);
+        }
+        (radius >= KEEP_MIN_M).then_some([thing.at[0], thing.at[1], radius])
+    }
+
+    /// How a long object lies to the beak, as the grasp is told it ([`crate::object::grasp_angle`]):
+    /// the estimator's latest angle — the closest to how it lies now — for an object the fetch
+    /// holds to be long, the held direction when the estimator has just stopped saying one, and
+    /// nothing for a compact one.
+    fn lying(&self, o: &proto::ObjectState, yaw: f64) -> Option<f64> {
+        let held = self.lie.dir()?;
+        Some(
+            o.angle
+                .unwrap_or_else(|| crate::object::grasp_angle(held, yaw)),
+        )
     }
 
     /// Footstep walks and walks on the walking policy this try has started.
@@ -1857,7 +2458,14 @@ impl Fetch {
                     look_since: now,
                 });
             }
-            Walk::Approach | Walk::Place | Walk::Back => {
+            // A walk round the object, or a leg of a long one: a look, and on to the place.
+            Walk::Approach => {
+                self.phase = Some(Phase::Settling {
+                    since: now,
+                    look: Look::Place,
+                });
+            }
+            Walk::Place | Walk::Back => {
                 self.phase = Some(Phase::Settling {
                     since: now,
                     look: Look::Decide,
@@ -1897,6 +2505,9 @@ impl Fetch {
         self.tries += 1;
         self.back_first = self.this.command.is_some() && self.params.retry_back_m >= GOAL_MIN_M;
         self.this = Try::default();
+        self.side = None;
+        self.chosen = None;
+        self.keep_feet = false;
         self.stepped_back = false;
         self.try_started = i.now;
         self.grasped_at = None;
@@ -1931,11 +2542,24 @@ impl Fetch {
         }
     }
 
-    /// The try's line in the journal.
-    fn log(&self, outcome: &str, why: &str, now: Instant) {
+    /// The try's line in the journal, and in the record.
+    fn log(&mut self, outcome: &str, why: &str, now: Instant) {
         let t = &self.this;
         let cm = |v: Option<f64>| v.map(|v| (v * 1000.0).round() / 10.0);
         let at = |p: Option<[f64; 2]>, k: usize| p.map(|p| (p[k] * 1000.0).round() / 1000.0);
+        let deg = |v: Option<f64>| v.map(|v| (v.to_degrees() * 10.0).round() / 10.0);
+        let secs = (now
+            .saturating_duration_since(self.try_started)
+            .as_secs_f64()
+            * 10.0)
+            .round()
+            / 10.0;
+        // What kind of object it was, as far as the shape was seen.
+        let kind = match (t.extent, t.angle) {
+            (None, _) => "unknown",
+            (Some(_), Some(_)) => "long",
+            (Some(_), None) => "compact",
+        };
         tracing::warn!(
             n = self.tries,
             of = self.params.max_tries,
@@ -1945,27 +2569,68 @@ impl Fetch {
             walks = t.walks,
             steps = t.steps,
             corrections = t.corrections,
+            turned = t.turned,
+            goals = t.goals,
             drives = t.drives,
             drive_s = (t.drive_s * 10.0).round() / 10.0,
             drive_m = (t.drive_m * 100.0).round() / 100.0,
+            first_x = at(t.first, 0),
+            first_y = at(t.first, 1),
             target_x = at(t.target, 0),
             target_y = at(t.target, 1),
             sigma_cm = cm(t.sigma),
             seen = t.seen,
             cmd_x = at(t.command, 0),
             cmd_y = at(t.command, 1),
+            cmd_angle_deg = deg(t.command_angle),
+            kind,
+            length_cm = cm(t.extent.map(|e| e[0])),
+            width_cm = cm(t.extent.map(|e| e[1])),
+            angle_deg = deg(t.angle),
             truth_x = at(t.truth, 0),
             truth_y = at(t.truth, 1),
             mouth_deg = t.mouth_deg.map(|v| (v * 10.0).round() / 10.0),
             floor = t.floor,
-            secs = (now
-                .saturating_duration_since(self.try_started)
-                .as_secs_f64()
-                * 10.0)
-                .round()
-                / 10.0,
+            secs,
             "fetch: try"
         );
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let record = serde_json::json!({
+            "unix": unix,
+            "try": self.tries,
+            "of": self.params.max_tries,
+            "outcome": outcome,
+            "reason": why,
+            "skill": self.params.skill,
+            "aim": [self.params.aim_x_m, self.params.aim_y_m],
+            "kind": kind,
+            "length_cm": cm(t.extent.map(|e| e[0])),
+            "width_cm": cm(t.extent.map(|e| e[1])),
+            "angle_deg": deg(t.angle),
+            "score": t.score.map(|v| (f64::from(v) * 100.0).round() / 100.0),
+            "start_cm": cm(t.start_m),
+            "walks": t.walks,
+            "steps": t.steps,
+            "corrections": t.corrections,
+            "turned": t.turned,
+            "goals": t.goals,
+            "drives": t.drives,
+            "drive_s": (t.drive_s * 10.0).round() / 10.0,
+            "drive_m": (t.drive_m * 100.0).round() / 100.0,
+            "first": t.first.map(|p| [at(Some(p), 0), at(Some(p), 1)]),
+            "target": t.target.map(|p| [at(Some(p), 0), at(Some(p), 1)]),
+            "sigma_cm": cm(t.sigma),
+            "seen": t.seen,
+            "cmd": t.command.map(|p| [at(Some(p), 0), at(Some(p), 1)]),
+            "cmd_angle_deg": deg(t.command_angle),
+            "truth": t.truth.map(|p| [at(Some(p), 0), at(Some(p), 1)]),
+            "mouth_deg": t.mouth_deg.map(|v| (v * 10.0).round() / 10.0),
+            "floor": t.floor,
+            "secs": secs,
+        });
+        self.records.push(record.to_string());
     }
 
     fn state(
@@ -2024,10 +2689,65 @@ impl Fetch {
             soles: i.soles.filter(|_| running).map(|s| s.map(|p| p.map(round))),
             drive_s: (self.this.drive_s * 10.0).round() / 10.0,
             drive_m: (self.this.drive_m * 100.0).round() / 100.0,
+            object_shape: self
+                .thing
+                .filter(|_| running && self.object_odom.is_some())
+                .map(|t| [t.dir.unwrap_or(0.0), t.length, t.width].map(round)),
+            long: running && self.thing.is_some_and(|t| t.dir.is_some()),
+            command_angle: self.this.command_angle.map(round),
+            keep_out: self.keep_out.filter(|_| running).map(|d| d.map(round)),
+            via: self.via.filter(|_| running).map(|p| p.map(round)),
             elapsed_s: (i.now.saturating_duration_since(self.started).as_secs_f64() * 10.0).round()
                 / 10.0,
         }
     }
+}
+
+/// Where the tries are recorded on a robot: one JSON object a line, readable by anybody
+/// (`robotctl robot fetch --stats`). Beside the vet book, in the one tree an update keeps.
+pub const RECORD_PATH: &str = "/var/lib/robot/fetch.jsonl";
+/// The record is started over past this size, the old one kept beside it as `.1`: years of
+/// fetching at 600 bytes a try.
+const RECORD_MAX_BYTES: u64 = 8 << 20;
+
+/// The file tries are recorded in: `DUCK_FETCH_RECORD` when set (the simulator's), the robot's
+/// own where there is a `/var/lib/robot`, and nowhere on a laptop.
+pub fn record_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("DUCK_FETCH_RECORD") {
+        return Some(path.into());
+    }
+    let path = std::path::Path::new(RECORD_PATH);
+    path.parent()
+        .is_some_and(std::path::Path::is_dir)
+        .then(|| path.to_owned())
+}
+
+/// Add tries to the record, off the control loop: a write to flash is not a thing to wait for
+/// between two ticks. A record that cannot be written is said once a try and costs nothing
+/// else.
+pub fn record(path: Option<&std::path::Path>, lines: Vec<String>) {
+    let Some(path) = path
+        .filter(|_| !lines.is_empty())
+        .map(std::path::Path::to_owned)
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_MAX_BYTES) {
+            let mut old = path.clone().into_os_string();
+            old.push(".1");
+            let _ = std::fs::rename(&path, old);
+        }
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| lines.iter().try_for_each(|line| writeln!(file, "{line}")));
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "fetch: the try was not recorded");
+        }
+    });
 }
 
 /// The turn rate that closes a heading error of `off` radians: proportional, never slower than
@@ -2098,7 +2818,6 @@ fn name(phase: &Phase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use duck_footstep_control::compose;
 
     const TICK: Duration = Duration::from_millis(20);
     const HOME: [f64; 4] = [0.3491, 0.3491, 0.0, 0.0];
@@ -2184,8 +2903,8 @@ mod tests {
     fn the_box_is_round_the_aim_and_never_wider_than_what_the_skill_declares() {
         let params = FetchParams::default();
         let cut = accept_box(&params, &range()).unwrap();
-        assert_eq!(cut.x, [0.07, 0.13]);
-        assert!(near(cut.y[0], -0.04, 1e-12) && near(cut.y[1], 0.02, 1e-12));
+        assert!(near(cut.x[0], 0.085, 1e-12) && near(cut.x[1], 0.115, 1e-12));
+        assert!(near(cut.y[0], -0.03, 1e-12) && near(cut.y[1], 0.03, 1e-12));
         // A narrower skill cuts it.
         let narrow = Box2 {
             x: [0.09, 0.11],
@@ -2275,6 +2994,19 @@ mod tests {
         other: Option<&'static str>,
         busy_other: bool,
         range: Result<Box2, String>,
+        /// The range the skill declares for the angle, when it takes one.
+        angle_range: Option<[f64; 2]>,
+        /// How the object lies, when the estimator says: its long axis's direction in the
+        /// world, its length and its width.
+        lies: Option<(f64, f64, f64)>,
+        /// What the estimate of how it lies does from one look to the next: its direction
+        /// swings this far either way, and every other look it says compact.
+        wobble: f64,
+        flips: bool,
+        /// The running walk's next landings, as the loop would hand them over.
+        landings: Vec<[f64; 3]>,
+        /// Every obstacle the planner was given.
+        obstacles: Vec<[f64; 3]>,
         goals: Vec<proto::FootstepGoalParams>,
         /// Every twist the fetch sent the walking policy, and the one it is walking on.
         twists: Vec<[f64; 3]>,
@@ -2321,6 +3053,12 @@ mod tests {
                 other: None,
                 busy_other: false,
                 range: Ok(range()),
+                angle_range: None,
+                lies: None,
+                wobble: 0.0,
+                flips: false,
+                landings: Vec::new(),
+                obstacles: Vec::new(),
                 goals: Vec::new(),
                 twists: Vec::new(),
                 twist: None,
@@ -2356,8 +3094,23 @@ mod tests {
                 seen: age < 300,
                 clipped: self.clipped,
                 looks: self.looks,
+                extent_m: self.lies.map(|(_, length, width)| [length, width]),
+                elongation: self.lies.map(|(_, length, width)| length / width),
+                axis_odom: self.said().map(|dir| dir.rem_euclid(std::f64::consts::PI)),
+                angle: self
+                    .said()
+                    .map(|dir| crate::object::grasp_angle(dir, self.yaw)),
                 ..Default::default()
             })
+        }
+
+        /// The long axis's direction as this look's estimate says it, for a long object.
+        fn said(&self) -> Option<f64> {
+            let odd = self.looks % 2 == 1;
+            self.lies
+                .filter(|(_, length, width)| length / width >= 2.0)
+                .filter(|_| !(self.flips && odd))
+                .map(|(dir, _, _)| dir + if odd { self.wobble } else { -self.wobble })
         }
 
         fn soles(&self) -> [[f64; 3]; 2] {
@@ -2466,10 +3219,13 @@ mod tests {
                 other: self.other,
                 busy: self.busy_until.is_some() || self.busy_other,
                 range: self.range.clone(),
+                angle_range: self.angle_range,
+                landings: &self.landings,
                 soles: Some(self.soles()),
                 plan: self.plan.as_ref(),
             };
             let drive = fetch.tick(&inputs)?;
+            self.obstacles.extend(drive.obstacle);
             self.twist = drive.twist;
             if let Some(twist) = drive.twist {
                 assert!(self.walk.is_none(), "a twist during a footstep walk");
@@ -2590,14 +3346,14 @@ mod tests {
         assert_eq!(world.grasps.len(), 1);
         let [x, y, z] = world.grasps[0];
         assert!(
-            near(x, 0.10, 1e-6) && near(y, -0.01, 1e-6) && z == 0.0,
+            near(x, 0.10, 1e-6) && near(y, 0.0, 1e-6) && z == 0.0,
             "{x} {y}"
         );
-        assert_eq!(end.command_m, Some([0.1, -0.01]));
+        assert_eq!(end.command_m, Some([0.1, 0.0]));
         assert!(near(end.mouth_deg.unwrap(), 12.0, 0.05));
         // The robot faces it: the object is ahead, a centimetre to the right.
         let at = seen_from([0.4, 0.15], world.trunk, world.yaw);
-        assert!(near(at[0], 0.10, 1e-6) && near(at[1], -0.01, 1e-6));
+        assert!(near(at[0], 0.10, 1e-6) && near(at[1], 0.0, 1e-6));
         // Ended: the lease lapses, and the state is published for a while and then gone.
         let after = world.step(&mut fetch).unwrap();
         assert_eq!(after.object, None);
@@ -2984,6 +3740,8 @@ mod tests {
                 other: None,
                 busy: false,
                 range: Ok(range()),
+                angle_range: None,
+                landings: &[],
                 soles: None,
                 plan: None,
             };
@@ -3072,20 +3830,20 @@ mod tests {
         world.until(&mut fetch, "placing");
         let state = world.last.clone().unwrap().state;
         assert_eq!(state.skill, "object-grasp-v2");
-        assert_eq!(state.aim_m, [0.10, -0.01]);
+        assert_eq!(state.aim_m, [0.10, 0.0]);
         assert_eq!(state.range_x_m, [0.05, 0.15]);
-        assert_eq!(state.box_x_m, [0.07, 0.13]);
+        assert!(near(state.box_x_m[0], 0.085, 1e-9) && near(state.box_x_m[1], 0.115, 1e-9));
         let goal = state.goal.expect("the goal it walks to");
         let (trunk, heading) = STANCE_DEFAULT.trunk_of(goal);
         // The object is inside the box drawn for the goal, at the aim.
         let corners = state.box_odom.expect("the box");
         let xs = corners.map(|c| seen_from(c, trunk, heading)[0]);
         let ys = corners.map(|c| seen_from(c, trunk, heading)[1]);
-        assert!(near(xs[0], 0.07, 1e-3) && near(xs[1], 0.13, 1e-3));
-        assert!(near(ys[0], -0.04, 1e-3) && near(ys[2], 0.02, 1e-3));
+        assert!(near(xs[0], 0.085, 1e-3) && near(xs[1], 0.115, 1e-3));
+        assert!(near(ys[0], -0.03, 1e-3) && near(ys[2], 0.03, 1e-3));
         assert_eq!(state.object_odom, Some([0.5, 0.0]));
         let at = seen_from([0.5, 0.0], trunk, heading);
-        assert!(near(at[0], 0.10, 1e-3) && near(at[1], -0.01, 1e-3));
+        assert!(near(at[0], 0.10, 1e-3) && near(at[1], 0.0, 1e-3));
     }
 
     #[test]
@@ -3542,5 +4300,409 @@ mod tests {
         let end = world.run(&mut fetch, 120);
         assert_eq!(end.phase, "held", "{end:?}");
         assert_eq!(world.goals.len(), 1);
+    }
+
+    // ---- long objects, and feet off the object ----
+
+    /// A world whose grasp takes the object and holds it.
+    fn taking(object: Option<[f64; 2]>) -> World {
+        let mut world = World::new(object);
+        world.beak_after = 12.0f64.to_radians();
+        world.takes = true;
+        world
+    }
+
+    fn pen(at: [f64; 2], dir: f64) -> Thing {
+        Thing {
+            at,
+            dir: Some(dir),
+            length: 0.14,
+            width: 0.01,
+        }
+    }
+
+    #[test]
+    fn two_rectangles_overlap_when_no_side_separates_them() {
+        let sole = Rect::sole([0.0, 0.0, 0.0]);
+        let long = |at: [f64; 2], dir: f64| pen(at, dir).rect(0.0);
+        assert!(sole.overlaps(&long([0.0, 0.0], 1.0)));
+        // A pen across the toes, a centimetre ahead of them; and the same pen touching.
+        assert!(!sole.overlaps(&long([0.043, 0.0], std::f64::consts::FRAC_PI_2)));
+        assert!(sole.overlaps(&long([0.030, 0.0], std::f64::consts::FRAC_PI_2)));
+        // Beside the corner, on a diagonal that clears it and one that does not.
+        assert!(!sole.overlaps(&long([0.09, 0.09], -0.8)));
+        assert!(sole.overlaps(&long([0.02, 0.015], -0.8)));
+        assert!(near(sole.away([0.047, 0.0]), 0.02, 1e-12));
+        assert!(near(sole.away([0.0, 0.0]), 0.0, 1e-12));
+    }
+
+    #[test]
+    fn a_long_object_is_stood_at_across_the_beak_from_its_nearer_side() {
+        // A pen 40 cm ahead, lying along the robot's heading: pointing at the beak.
+        let mut world = taking(Some([0.4, 0.0]));
+        world.lies = Some((0.0, 0.14, 0.01));
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        // It stood beside the pen, facing across it, the pen's middle at the aim.
+        let pen_from = seen_from([0.4, 0.0], world.trunk, world.yaw);
+        assert!(
+            near(pen_from[0], 0.10, 0.02) && near(pen_from[1], 0.0, 0.02),
+            "{pen_from:?}"
+        );
+        let across = wrap(world.yaw).abs();
+        assert!(
+            near(across, std::f64::consts::FRAC_PI_2, 0.1),
+            "heading {}",
+            world.yaw
+        );
+        // og7 is told no angle.
+        assert_eq!(world.grasps.last().unwrap()[2], 0.0);
+        // No sole was ever asked onto it.
+        let thing = pen([0.4, 0.0], 0.0);
+        for goal in &world.goals {
+            assert!(goal.odom);
+            assert!(
+                !steps_on([goal.x, goal.y, goal.yaw], &thing.rect(0.0)),
+                "{goal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_nearer_side_is_the_one_the_robot_is_on_and_it_is_kept() {
+        let mut world = taking(Some([0.4, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2, 0.14, 0.01));
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        // A pen already across: walked straight at, as a cube would be.
+        assert!(
+            wrap(world.yaw).abs() < 0.1 && world.trunk[0] < 0.4,
+            "{:?}",
+            world.trunk
+        );
+
+        // From a little to one side of a pen that points at the robot: that side's place.
+        for side in [1.0, -1.0] {
+            let mut world = taking(Some([0.4, 0.03 * side]));
+            world.lies = Some((0.0, 0.14, 0.01));
+            let mut fetch = started(&world);
+            let end = world.run(&mut fetch, 90);
+            assert_eq!(end.phase, "held", "{:?}", end.reason);
+            assert!(
+                (world.trunk[1] - 0.03 * side) * side < -0.05,
+                "side {side}: {:?}",
+                world.trunk
+            );
+        }
+    }
+
+    #[test]
+    fn a_compact_object_is_walked_straight_at_whatever_its_shape_reads() {
+        let mut world = taking(Some([0.4, 0.1]));
+        world.lies = Some((0.3, 0.03, 0.025));
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        let bearing = 0.1f64.atan2(0.4);
+        assert!(near(world.yaw, bearing, 0.08), "{}", world.yaw);
+        let state = world.last.clone().unwrap().state;
+        assert!(!state.long);
+    }
+
+    #[test]
+    fn a_skill_that_takes_an_angle_is_told_how_the_object_lies() {
+        // Lying 20° off across the beak, and left so (`across` off): told as it lies.
+        let mut world = taking(Some([0.10, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2 + 0.35, 0.14, 0.01));
+        world.angle_range = Some([-1.5, 1.5]);
+        let params = FetchParams {
+            across: false,
+            ..FetchParams::default()
+        };
+        let mut fetch = started_with(&world, params);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        let [_, _, angle] = *world.grasps.last().unwrap();
+        let lies = crate::object::grasp_angle(std::f64::consts::FRAC_PI_2 + 0.35, world.yaw);
+        assert!(
+            near(angle, lies, 1e-9) && angle.abs() > 0.05,
+            "{angle} {lies}"
+        );
+        assert_eq!(end.command_angle, Some((angle * 1e4).round() / 1e4));
+
+        // The same object and a skill that declares no angle: zero.
+        let mut world = taking(Some([0.10, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2 + 0.35, 0.14, 0.01));
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert_eq!(world.grasps.last().unwrap()[2], 0.0);
+    }
+
+    #[test]
+    fn the_angle_is_from_the_lateral_axis_and_wraps_at_a_quarter_turn() {
+        use crate::object::grasp_angle;
+        use std::f64::consts::FRAC_PI_2;
+        // Across the beak is 0, whichever end is called the first.
+        assert!(near(grasp_angle(FRAC_PI_2, 0.0), 0.0, 1e-12));
+        assert!(near(grasp_angle(-FRAC_PI_2, 0.0), 0.0, 1e-12));
+        // Counter-clockwise from across is positive; straight ahead is -π/2, never +π/2.
+        assert!(near(grasp_angle(FRAC_PI_2 + 0.3, 0.0), 0.3, 1e-12));
+        assert!(near(grasp_angle(FRAC_PI_2 - 0.3, 0.0), -0.3, 1e-12));
+        assert!(near(grasp_angle(0.0, 0.0), -FRAC_PI_2, 1e-12));
+        assert!(near(
+            grasp_angle(std::f64::consts::PI, 0.0),
+            -FRAC_PI_2,
+            1e-12
+        ));
+        // In the robot's frame: the robot turned, the object did not.
+        assert!(near(grasp_angle(FRAC_PI_2, 0.4), -0.4, 1e-12));
+    }
+
+    #[test]
+    fn a_long_object_lying_wrong_at_the_last_look_is_walked_round_before_the_grasp() {
+        // Standing right at a pen that points at the beak: in the box, and not to be grasped
+        // like that while a walk can fix it.
+        let mut world = taking(Some([0.10, 0.0]));
+        world.lies = Some((0.0, 0.14, 0.01));
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert!(!world.goals.is_empty());
+        let lies = crate::object::grasp_angle(0.0, world.yaw);
+        assert!(lies.abs() < 0.3, "{lies}");
+
+        // With `across` off it is grasped as it lies.
+        let mut world = taking(Some([0.10, 0.0]));
+        world.lies = Some((0.0, 0.14, 0.01));
+        let params = FetchParams {
+            across: false,
+            ..FetchParams::default()
+        };
+        let mut fetch = started_with(&world, params);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert!(world.goals.is_empty());
+        assert_eq!(world.grasps.len(), 1);
+    }
+
+    #[test]
+    fn the_way_goes_round_an_object_that_is_between_the_robot_and_its_place() {
+        use std::f64::consts::FRAC_PI_2;
+        // A pen across the world's x axis at 30 cm; the place to stand is beyond it, facing
+        // back — and the robot at the origin would walk over it.
+        let thing = pen([0.30, 0.0], FRAC_PI_2);
+        let beyond = STANCE_DEFAULT.goal([0.40, 0.0], std::f64::consts::PI);
+        let via = route(&thing, [0.0, 0.0], beyond, 0.015).expect("a way round");
+        let keep = thing.rect(0.015);
+        // Past an end of the pen, and clear to get to.
+        assert!(via[1].abs() > 0.07 + 0.068, "{via:?}");
+        assert!(!blocked([0.0, 0.0], via, &keep));
+        // From there, behind the place; and from behind the place, straight in.
+        let behind = route(&thing, [via[0], via[1]], beyond, 0.015).expect("behind the place");
+        assert!(behind[0] > 0.5 && behind[1].abs() < 1e-6, "{behind:?}");
+        assert!(!blocked([via[0], via[1]], behind, &keep));
+        assert_eq!(route(&thing, [behind[0], behind[1]], beyond, 0.015), None);
+
+        // On the near side there is nothing to go round.
+        let near_side = STANCE_DEFAULT.goal([0.20, 0.0], 0.0);
+        assert_eq!(route(&thing, [0.0, 0.0], near_side, 0.015), None);
+        // A pen pointing at the robot, stood at from its side: the straight way grazes its
+        // near end, so the walk goes behind the place first.
+        let thing = pen([0.30, 0.0], 0.0);
+        let beside = STANCE_DEFAULT.goal([0.30, 0.10], -FRAC_PI_2);
+        let via = route(&thing, [0.0, 0.0], beside, 0.015);
+        if let Some(via) = via {
+            assert!(via[1] > 0.2, "{via:?}");
+            assert!(!blocked([0.0, 0.0], via, &thing.rect(0.015)));
+        }
+        assert!(!steps_on(beside, &thing.rect(0.015)));
+    }
+
+    #[test]
+    fn the_planner_is_given_the_object_and_never_a_disc_over_the_soles() {
+        let mut world = taking(Some([0.5, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2, 0.14, 0.01));
+        let mut fetch = started(&world);
+        // Walked straight at, the pen is never in the way: no disc, which FootstepNet would
+        // stop the feet short of.
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert!(world.obstacles.is_empty(), "{:?}", world.obstacles);
+
+        // Told to keep the feet off it (a landing on it was planned): the disc, never over a sole.
+        let mut world = taking(Some([0.5, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2, 0.14, 0.01));
+        let mut fetch = started(&world);
+        fetch.keep_feet = true;
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert!(!world.obstacles.is_empty());
+        for [x, y, radius] in &world.obstacles {
+            assert!(near(*x, 0.5, 1e-9) && near(*y, 0.0, 1e-9));
+            assert!(
+                *radius >= KEEP_MIN_M && *radius <= 0.07 + 0.015 + 1e-9,
+                "{radius}"
+            );
+        }
+        // Far away the disc is the whole pen, and where the robot stands it covers no sole.
+        assert!(near(world.obstacles[0][2], 0.085, 1e-9));
+        let last = *world.obstacles.last().unwrap();
+        for sole in world.soles() {
+            assert!(
+                Rect::sole(sole).away([last[0], last[1]]) > last[2],
+                "{sole:?} {last:?}"
+            );
+        }
+        // And next to a sole it is cut to stop short of it.
+        world.object = Some([0.5, 0.0]);
+        world.trunk = [0.44, 0.0];
+        world.obstacles.clear();
+        let mut fetch = started(&world);
+        fetch.keep_feet = true;
+        world.step(&mut fetch);
+        let near_one = *world.obstacles.last().expect("an obstacle");
+        let gap = world
+            .soles()
+            .iter()
+            .map(|sole| Rect::sole(*sole).away([0.5, 0.0]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            near(near_one[2], gap - KEEP_GAP_M, 1e-9) && near_one[2] < 0.085,
+            "{near_one:?}"
+        );
+        let state = world.last.clone().unwrap().state;
+        assert!(state.long);
+        let [dir, length, width] = state.object_shape.unwrap();
+        assert!(
+            near(dir, std::f64::consts::FRAC_PI_2, 1e-3)
+                && near(length, 0.14, 1e-9)
+                && near(width, 0.01, 1e-9)
+        );
+    }
+
+    #[test]
+    fn a_landing_on_the_object_stops_the_walk_short_and_only_fails_when_it_keeps_on() {
+        // The swing foot's landing on the pen: the walk stops, a look, another walk — and only
+        // when every walk would step on it, after the corrections, does the try fail.
+        let mut world = taking(Some([0.25, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2, 0.14, 0.01));
+        let params = FetchParams {
+            max_tries: 1,
+            ..footsteps_only()
+        };
+        let mut fetch = started_with(&world, params);
+        world.until(&mut fetch, "placing");
+        world.landings = vec![[0.25, 0.02, 0.0]];
+        let end = world.run(&mut fetch, 30);
+        assert_eq!(end.phase, "failed");
+        assert!(end.reason.unwrap().contains("landed on the object"));
+        assert_eq!(end.corrections, FetchParams::default().max_corrections);
+        assert!(world.grasps.is_empty());
+        // From the first stop on, the planner was told to keep the feet off it.
+        assert!(!world.obstacles.is_empty());
+
+        // A planned landing on it, not the swing foot's: the planner is told, nothing stops.
+        let mut world = taking(Some([0.25, 0.0]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2, 0.14, 0.01));
+        let mut fetch = started_with(&world, footsteps_only());
+        world.until(&mut fetch, "placing");
+        world.landings = vec![[0.0, 0.3, 0.0], [0.25, 0.02, 0.0]];
+        for _ in 0..40 {
+            world.step(&mut fetch);
+        }
+        world.landings.clear();
+        assert!(fetch.keep_feet && !world.obstacles.is_empty());
+        let end = world.run(&mut fetch, 60);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert_eq!(end.corrections, 0);
+    }
+
+    #[test]
+    fn every_try_leaves_a_line_for_the_record() {
+        let mut world = taking(Some([0.4, 0.0]));
+        world.lies = Some((0.0, 0.14, 0.01));
+        let mut fetch = started(&world);
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        let records = fetch.take_records();
+        assert_eq!(records.len(), 1);
+        let line: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
+        assert_eq!(line["outcome"], "held");
+        assert_eq!(line["kind"], "long");
+        assert_eq!(line["length_cm"], 14.0);
+        assert_eq!(line["skill"], "object-grasp-v2");
+        assert!(line["angle_deg"].as_f64().unwrap().abs() < 20.0);
+        assert!(line["cmd"][0].as_f64().is_some() && line["secs"].as_f64().is_some());
+        assert!(fetch.take_records().is_empty());
+    }
+
+    #[test]
+    fn a_wavering_estimate_does_not_move_where_the_robot_stands() {
+        // From far: the direction swings 25° either way at every look, and every other look
+        // says compact. The standing place is what the first look said, kept the whole walk.
+        let mut world = taking(Some([0.5, 0.1]));
+        world.lies = Some((std::f64::consts::FRAC_PI_2, 0.095, 0.04));
+        world.wobble = 25f64.to_radians();
+        world.flips = true;
+        let mut fetch = started_with(&world, footsteps_only());
+        let end = world.run(&mut fetch, 90);
+        assert_eq!(end.phase, "held", "{:?}", end.reason);
+        assert_eq!(world.goals.len(), 1, "{:?}", world.goals);
+        // It stood across the object, as the first look had it.
+        assert!(wrap(world.yaw).abs() < 0.2, "{}", world.yaw);
+    }
+
+    #[test]
+    fn the_shape_held_changes_only_when_looks_in_a_row_say_so() {
+        let state = |looks: u32, dir: Option<f64>| proto::ObjectState {
+            looks,
+            elongation: Some(if dir.is_some() { 3.0 } else { 1.5 }),
+            axis_odom: dir,
+            ..Default::default()
+        };
+        let mut lie = Latch::default();
+        // No shape measured yet: nothing held.
+        lie.see(&proto::ObjectState {
+            looks: 1,
+            ..Default::default()
+        });
+        assert_eq!(lie.long, None);
+        lie.see(&state(2, Some(0.3)));
+        assert_eq!(lie.dir(), Some(0.3));
+        // Two looks that say compact, one that agrees: still long, still 0.3.
+        lie.see(&state(3, None));
+        lie.see(&state(4, None));
+        lie.see(&state(5, Some(0.35)));
+        assert_eq!(lie.dir(), Some(0.3));
+        // The same look twice counts once.
+        lie.see(&state(6, Some(1.2)));
+        lie.see(&state(6, Some(1.2)));
+        lie.see(&state(7, Some(1.2)));
+        assert_eq!(lie.dir(), Some(0.3));
+        lie.see(&state(8, Some(1.25)));
+        assert_eq!(lie.dir(), Some(1.25));
+        // Across the wrap a direction is the same line: 3.1 and 0.0 do not differ.
+        let mut lie = Latch::default();
+        lie.see(&state(1, Some(3.1)));
+        for k in 2..6 {
+            lie.see(&state(k, Some(0.0)));
+        }
+        assert_eq!(lie.dir(), Some(3.1));
+    }
+
+    #[test]
+    fn a_re_aim_moves_the_goal_a_step_at_a_time() {
+        let from = [0.0, 0.0, 0.0];
+        let to = step_towards(from, [0.3, 0.0, 1.0]);
+        assert!(near(to[0], REAIM_STEP_M, 1e-12) && near(to[2], REAIM_STEP_YAW, 1e-12));
+        let small = step_towards(from, [0.01, 0.01, 0.1]);
+        assert!(
+            near(small[0], 0.01, 1e-12)
+                && near(small[1], 0.01, 1e-12)
+                && near(small[2], 0.1, 1e-12)
+        );
     }
 }

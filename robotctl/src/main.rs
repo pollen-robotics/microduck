@@ -47,6 +47,7 @@ mod configure;
 mod dev_daemon;
 mod duck;
 mod endurance;
+mod fetch_stats;
 mod frame;
 mod imu_view;
 mod led;
@@ -849,6 +850,17 @@ enum RobotCommand {
         /// Return as soon as the robot has accepted.
         #[arg(long)]
         no_wait: bool,
+        /// Start nothing: count the tries the robot has recorded (`/var/lib/robot/fetch.jsonl`,
+        /// one line a try) — held, by kind and length of object, by how a long one lay, why
+        /// the others failed, and how much walking a try took.
+        #[arg(long)]
+        stats: bool,
+        /// With `--stats`: only the tries of the last this many hours.
+        #[arg(long, requires = "stats")]
+        hours: Option<f64>,
+        /// With `--stats`: the record to read instead of the robot's.
+        #[arg(long, requires = "stats")]
+        record: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -4545,6 +4557,52 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             "this cuts power to the joints and the robot will collapse. Re-run with --yes if              that is what you want."
                 .to_owned(),
         ));
+    }
+
+    if let RobotCommand::Fetch {
+        stats: true,
+        hours,
+        record,
+        json,
+        ..
+    } = &command
+    {
+        let path = record
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/var/lib/robot/fetch.jsonl"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let since = hours.map_or(0, |h| now.saturating_sub((h.max(0.0) * 3600.0) as u64));
+        let (tries, bad) = fetch_stats::read(&path, since).map_err(|e| {
+            Failure::new(
+                exit::FAILED,
+                format!(
+                    "{}: {e} — no fetch has ended on this robot since the record began",
+                    path.display()
+                ),
+            )
+        })?;
+        if *json {
+            for t in &tries {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "unix": t.unix, "outcome": t.outcome, "reason": t.reason, "kind": t.kind,
+                        "length_cm": t.length_cm, "width_cm": t.width_cm, "angle_deg": t.angle_deg,
+                        "corrections": t.corrections, "secs": t.secs,
+                    })
+                );
+            }
+            return Ok(());
+        }
+        for line in fetch_stats::summary(&tries) {
+            println!("{line}");
+        }
+        if bad > 0 {
+            println!("({bad} lines of the record did not read)");
+        }
+        return Ok(());
     }
 
     if let RobotCommand::Object {

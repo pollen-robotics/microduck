@@ -73,6 +73,10 @@ pub(super) enum Shape {
     Cube,
     /// A pen lying on the floor, 14 cm by 1 cm, at this angle to the robot's heading, radians.
     Pen(f64),
+    /// A stubby block, 9.5 by 4 cm and 1.5 cm tall, at this angle: about as long over wide as
+    /// what a robot measured for its pens (2 to 2.5), so on the edge of `[object] long_min` —
+    /// the shape that makes the fetch's classification and its standing place waver.
+    Stub(f64),
 }
 
 impl Shape {
@@ -93,6 +97,22 @@ impl Shape {
                     for dy in [-0.0125, 0.0125] {
                         for z in [0.0, 0.025] {
                             points.push([at[0] + dx, at[1] + dy, z]);
+                        }
+                    }
+                }
+            }
+            Shape::Stub(angle) => {
+                let (s, c) = angle.sin_cos();
+                for i in 0..=19 {
+                    let along = -0.0475 + 0.005 * f64::from(i);
+                    for j in 0..=8 {
+                        let across = -0.02 + 0.005 * f64::from(j);
+                        for z in [0.0, 0.015] {
+                            points.push([
+                                at[0] + along * c - across * s,
+                                at[1] + along * s + across * c,
+                                z,
+                            ]);
                         }
                     }
                 }
@@ -150,6 +170,7 @@ pub(super) fn look(
         f64::NEG_INFINITY,
     ];
     let mut inside = 0;
+    let mut pixels: Vec<[f64; 2]> = Vec::new();
     for point in shape.surface(at) {
         // The real camera: the model's, turned by the mount error.
         let model = ray_to(pose, point);
@@ -169,6 +190,7 @@ pub(super) fn look(
         if (0.0..FRAME[0]).contains(&u) && (0.0..FRAME[1]).contains(&v) {
             inside += 1;
         }
+        pixels.push([u, v]);
         edges = [
             edges[0].min(u),
             edges[1].min(v),
@@ -204,8 +226,49 @@ pub(super) fn look(
             ]
             .map(|at| ray_of(k, at)),
         ),
+        axis_rays: axes(&pixels, spoil.jitter_px, rng).map(|ends| ends.map(|at| ray_of(k, at))),
         clipped: y1 >= FRAME[1] - 2.0,
     })
+}
+
+/// The ends of the long and short axes of the patch a thing's surface points make in the
+/// picture, as `uyvy::shape` finds them on real pixels: the direction of most spread, and
+/// where the points stop along it and across it — each end moved by up to `jitter` pixels.
+fn axes(pixels: &[[f64; 2]], jitter: f64, rng: &mut Rng) -> Option<[[f64; 2]; 4]> {
+    if pixels.len() < 4 {
+        return None;
+    }
+    let n = pixels.len() as f64;
+    let centre = pixels
+        .iter()
+        .fold([0.0, 0.0], |c, p| [c[0] + p[0] / n, c[1] + p[1] / n]);
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for p in pixels {
+        let (dx, dy) = (p[0] - centre[0], p[1] - centre[1]);
+        xx += dx * dx;
+        xy += dx * dy;
+        yy += dy * dy;
+    }
+    let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let long = [angle.cos(), angle.sin()];
+    let short = [-long[1], long[0]];
+    let span = |axis: [f64; 2]| {
+        pixels
+            .iter()
+            .map(|p| (p[0] - centre[0]) * axis[0] + (p[1] - centre[1]) * axis[1])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
+                (low.min(v), high.max(v))
+            })
+    };
+    let (a, b) = (span(long), span(short));
+    let (am, bm) = ((a.0 + a.1) / 2.0, (b.0 + b.1) / 2.0);
+    let mut at = |along: f64, across: f64| {
+        [
+            centre[0] + along * long[0] + across * short[0] + jitter * rng.unit(),
+            centre[1] + along * long[1] + across * short[1] + jitter * rng.unit(),
+        ]
+    };
+    Some([at(a.0, bm), at(a.1, bm), at(am, b.0), at(am, b.1)])
 }
 
 /// How often the simulated detector looks — `mediad`'s tracking rate — and how long its
@@ -217,9 +280,10 @@ const SIM_RELOAD: Duration = Duration::from_millis(500);
 
 /// The simulated robot's `object` detector — see the module header.
 ///
-/// The file is one line, `X Y [YAW_DEG PITCH_DEG] [cap|cube|pen|pen45|pen90]`: the object's
+/// The file is one line, `X Y [YAW_DEG PITCH_DEG] [cap|cube|pen|penDEGREES]`: the object's
 /// place in the simulator's world, metres; optionally how far the real camera points off the
-/// head model, degrees (a mount error the estimator does not know about); and optionally its
+/// head model, degrees (the fleet's, [`robotd_params::FLEET_CAMERA_YAW_DEG`] and 0, unless
+/// said); and optionally its
 /// shape, a 2.5 cm cube unless said. An empty or missing file is no object.
 pub(super) struct SimObject {
     file: PathBuf,
@@ -275,13 +339,27 @@ impl SimObject {
             .collect();
         self.shape = match text.split_whitespace().find(|v| v.parse::<f64>().is_err()) {
             Some("cap") => Shape::Cap,
-            Some("pen") => Shape::Pen(0.0),
-            Some("pen45") => Shape::Pen(std::f64::consts::FRAC_PI_4),
-            Some("pen90") => Shape::Pen(std::f64::consts::FRAC_PI_2),
-            _ => Shape::Cube,
+            None => Shape::Cube,
+            // `pen`, or `pen` and the angle of its long axis to the world's x, degrees.
+            // `stub` the same way.
+            Some(word) => {
+                let angled = |rest: &str| match rest {
+                    "" => Some(0.0),
+                    degrees => degrees.parse::<f64>().ok().map(f64::to_radians),
+                };
+                if let Some(a) = word.strip_prefix("pen").and_then(angled) {
+                    Shape::Pen(a)
+                } else if let Some(a) = word.strip_prefix("stub").and_then(angled) {
+                    Shape::Stub(a)
+                } else {
+                    Shape::Cube
+                }
+            }
         };
         let at = match numbers[..] {
-            [x, y] => Some(([x, y], [0.0, 0.0])),
+            // Unsaid, the camera is mounted like the fleet's, which the default correction
+            // cancels: a simulated robot is a production one.
+            [x, y] => Some(([x, y], [robotd_params::FLEET_CAMERA_YAW_DEG, 0.0])),
             [x, y, yaw, pitch] => Some(([x, y], [yaw, pitch])),
             _ => None,
         };

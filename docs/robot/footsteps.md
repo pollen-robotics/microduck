@@ -120,6 +120,12 @@ the one before it is refused, and the refusal names it.
 A second `goto` while the robot is walking replaces the first at the next touchdown, not
 mid-swing.
 
+**One obstacle.** FootstepNet was trained to keep its landings out of one disc on the floor, and
+the planner takes one (`Obstacle {x, y, radius}`, capped at the planner's `obstacle_max_radius`).
+A `goto` sends none. The fetch sends the object it is fetching, so that the feet stay off it
+([`fetch.md`](fetch.md), *Feet off the object*); it is cleared when the fetch is not walking to
+an object.
+
 ## Stopping it
 
 Any of these ends the walk:

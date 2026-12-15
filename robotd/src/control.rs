@@ -502,6 +502,7 @@ impl Controller {
         goal: Pose2,
         max_steps: usize,
     ) -> Option<Vec<(Pose2, usize)>> {
+        let obstacle = self.footsteps.obstacle();
         let planner = self.policy.planner_mut()?;
         // The stance centre on the goal is the left sole half a spacing to its left, as a
         // footstep goal with no foot named puts it.
@@ -513,7 +514,7 @@ impl Controller {
             support,
             left,
             Foot::Left,
-            None,
+            obstacle,
             max_steps,
         ) {
             Ok(plan) => Some(
@@ -527,6 +528,21 @@ impl Controller {
                 None
             }
         }
+    }
+
+    /// What footstep plans keep the feet out of from now on — the walk's and
+    /// [`Self::plan_footsteps`]'s: a disc `[x, y, radius]` in the odometry's world, no larger
+    /// than FootstepNet was trained with. `None` for nothing. Whoever sets one sets it every
+    /// tick, and nothing keeps it for them.
+    pub fn set_footstep_obstacle(&mut self, disc: Option<[f64; 3]>) {
+        let most = self
+            .policy
+            .planner_mut()
+            .map_or(0.0, |planner| planner.options().obstacle_max_radius);
+        self.footsteps.set_obstacle(disc.and_then(|[x, y, radius]| {
+            let radius = radius.min(most);
+            (radius > 0.0).then_some(duck_footstep_control::Obstacle { x, y, radius })
+        }));
     }
 
     /// End the walk now (`robot.footstepStop`) — see [`Footsteps::stop`].

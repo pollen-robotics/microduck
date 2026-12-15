@@ -1131,6 +1131,17 @@ pub struct MediaParams {
     pub sensor: MediaSensor,
 }
 
+/// How far left of the head model the camera looks on the production robots (beta family,
+/// `face-board-v1`), degrees: `[object] camera_yaw_deg`'s default.
+///
+/// Measured 2026-12-15 on a 36h11 tag sheet the robot stood on, the tag's AprilTag pose against
+/// head and leg FK in the frame of the feet, 7 head poses per placement: 2.6° (one robot), 2.0°
+/// (another), and 5.5, 3.7 and 5.6° over three placements of a third (4.9°). Placing a robot by
+/// hand repeats within about a degree. The mean is about 3.2°; 3.0 leaves every unit measured
+/// within about 2° of it, 6 mm at grasp distance, where 0 left 6 to 15 mm. The pitch had no
+/// consistent error, so `camera_pitch_deg` stays 0.
+pub const FLEET_CAMERA_YAW_DEG: f64 = 3.0;
+
 /// A camera calibration, as OpenCV's `calibrateCamera` produces one.
 ///
 /// **The resolution it was measured at is part of the record**, because intrinsics are in pixels:
@@ -1996,7 +2007,10 @@ pub struct ObjectParams {
     /// floor, its top edge onto the plane at this height, its sides at half of it.
     pub height_m: f64,
     /// The real camera looks this far to the LEFT of where the head model puts it, degrees.
-    /// Zero until measured on the robot (`robotctl robot object --truth`).
+    ///
+    /// The default, [`FLEET_CAMERA_YAW_DEG`], is the family's: measured on production robots,
+    /// not per unit. A value in the user layer overrides it for one robot
+    /// (`docs/design/object-position.md` §6).
     pub camera_yaw_deg: f64,
     /// The real camera looks this far further DOWN than the head model puts it, degrees.
     pub camera_pitch_deg: f64,
@@ -2025,6 +2039,10 @@ pub struct ObjectParams {
     pub down_m: f64,
     /// Head mode `track` with nothing in sight: the point of the floor looked at, metres ahead.
     pub search_m: f64,
+    /// An object at least this many times longer than wide, on the floor, is a long one: it
+    /// has a direction (`robot.state.object.angle`), and the fetch stands so that it lies
+    /// across the beak.
+    pub long_min: f64,
 }
 
 impl Default for ObjectParams {
@@ -2035,7 +2053,7 @@ impl Default for ObjectParams {
             search_hz: detect.search_hz,
             track_hz: detect.track_hz,
             height_m: 0.02,
-            camera_yaw_deg: 0.0,
+            camera_yaw_deg: FLEET_CAMERA_YAW_DEG,
             camera_pitch_deg: 0.0,
             latency_ms: 60,
             angle_sigma_deg: 2.0,
@@ -2047,6 +2065,7 @@ impl Default for ObjectParams {
             floor_offset_m: 0.0,
             down_m: 0.10,
             search_m: 0.35,
+            long_min: 2.0,
         }
     }
 }
@@ -2182,6 +2201,15 @@ pub struct FetchParams {
     /// The object this far off the robot's heading, degrees, and it turns on the spot to face
     /// it before it walks.
     pub turn_first_deg: f64,
+    /// A long object ([object] long_min) is stood at so that it lies across the beak, from
+    /// whichever of its two sides is nearer. Off: every object is walked straight at.
+    pub across: bool,
+    /// At the last look, a long object lying more than this far from across the beak, degrees,
+    /// is worth a corrective walk before the grasp.
+    pub across_max_deg: f64,
+    /// How far the soles stay from the object's footprint, metres: the standing place, the
+    /// footsteps planned to it and the way the walking policy is steered there.
+    pub clear_m: f64,
     /// The longest a whole fetch may take, milliseconds.
     pub timeout_ms: u64,
 }
@@ -2191,8 +2219,8 @@ impl Default for FetchParams {
         Self {
             skill: "object-grasp-v2".to_owned(),
             aim_x_m: 0.10,
-            aim_y_m: -0.01,
-            accept_x_m: 0.03,
+            aim_y_m: 0.0,
+            accept_x_m: 0.015,
             accept_y_m: 0.03,
             max_tries: 3,
             max_corrections: 3,
@@ -2218,6 +2246,9 @@ impl Default for FetchParams {
             drive_wz_max: 0.8,
             drive_accel: 0.5,
             turn_first_deg: 35.0,
+            across: true,
+            across_max_deg: 35.0,
+            clear_m: 0.015,
             timeout_ms: 120_000,
         }
     }
@@ -2275,6 +2306,12 @@ impl FetchParams {
         }
         if !(10.0..=90.0).contains(&self.turn_first_deg) {
             return Some(("turn_first_deg", "must be between 10 and 90"));
+        }
+        if !(5.0..=90.0).contains(&self.across_max_deg) {
+            return Some(("across_max_deg", "must be between 5 and 90"));
+        }
+        if !(0.0..=0.05).contains(&self.clear_m) {
+            return Some(("clear_m", "must be between 0 and 0.05"));
         }
         if !(0.1..=1.0).contains(&self.leg_m) {
             return Some(("leg_m", "must be 0.1 to 1: FootstepNet plans up to 1 m"));
@@ -5174,6 +5211,16 @@ pub fn alsa_card_ids(proc_asound_cards: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The camera's yaw ships as the fleet's measured value, and pitch as none: changing either
+    /// is a new fleet measurement, recorded with [`FLEET_CAMERA_YAW_DEG`].
+    #[test]
+    fn the_camera_correction_defaults_to_the_fleet_calibration() {
+        let object = ObjectParams::default();
+        assert_eq!(FLEET_CAMERA_YAW_DEG, 3.0);
+        assert_eq!(object.camera_yaw_deg, 3.0);
+        assert_eq!(object.camera_pitch_deg, 0.0);
+    }
+
     /// `footstep_control` is the one switch: off is a robot without footsteps whatever the paths
     /// say; on (the default, so a fetch needs no `configure`) resolves both files to the org
     /// repo's place in the library, where `updaterd` keeps them; a path overrides; the roller

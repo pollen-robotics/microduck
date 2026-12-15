@@ -2943,6 +2943,7 @@ async fn control_loop<T: RobotIo>(
     // until `robot.fetch` starts one.
     let mut fetch = fetch::Fetch::new(mapping::head_joints_of(&DEFAULT_POSITION));
     // The footstep plan its approach steers the walking policy by, made when it asks.
+    let fetch_record = fetch::record_path();
     let mut fetch_plan: Option<fetch::Plan> = None;
     let mut fetch_plans: u64 = 0;
     // The robot was picked up last tick — the pick-up watch runs further down the tick than
@@ -3315,15 +3316,18 @@ async fn control_loop<T: RobotIo>(
             None => {}
         }
         // `in_range` of the object block follows what the fetch's grasp skill declares.
-        let fetch_range = {
+        let (fetch_range, fetch_angle_range) = {
             let policies = state.policies.load();
             let skill = fetch.skill().unwrap_or(params.fetch.skill.as_str());
-            match policies.skills.iter().position(|s| s == skill) {
-                Some(index) => policies
-                    .command_ranges
-                    .get(index)
-                    .map_or_else(|| Err("no such skill".to_owned()), fetch::declared),
-                None => Err("this robot has no such skill".to_owned()),
+            let declared = policies
+                .skills
+                .iter()
+                .position(|s| s == skill)
+                .map(|index| policies.command_ranges.get(index));
+            match declared {
+                Some(Some(range)) => (fetch::declared(range), fetch::declared_angle(range)),
+                Some(None) => (Err("no such skill".to_owned()), None),
+                None => (Err("this robot has no such skill".to_owned()), None),
             }
         };
         object.set_grasp_range(fetch_range.as_ref().ok().map(|range| (range.x, range.y)));
@@ -3331,10 +3335,22 @@ async fn control_loop<T: RobotIo>(
         let mut fetch_goal_asked = false;
         let mut fetch_grasp: Option<String> = None;
         let mut fetch_grasp_result: Option<Result<(), String>> = None;
+        let mut fetch_obstacle = None;
         if let Some(sample) = sensors.as_ref()
             && fetch.active()
         {
             let walk = controller.as_ref().and_then(Controller::footsteps_state);
+            // The walk's next landings: the swing foot's, then the plan's.
+            let landings: Vec<[f64; 3]> = walk
+                .as_ref()
+                .filter(|w| w.done.is_none())
+                .map(|w| {
+                    std::iter::once(w.target)
+                        .chain(w.plan.iter().map(|step| step.pose))
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
             let client_twist = snapshot.twist_age < Duration::from_millis(params.safety.deadman_ms)
                 && snapshot.command.twist.iter().any(|v| *v != 0.0);
             let client_head = snapshot.head_age < LASER_CLIENT_HEAD
@@ -3377,10 +3393,17 @@ async fn control_loop<T: RobotIo>(
                 },
                 busy: controller.as_ref().is_some_and(|c| c.busy()),
                 range: fetch_range.clone(),
+                angle_range: fetch_angle_range,
+                landings: &landings,
                 soles: safety.imu_ready().then(|| odometry.sole_poses()),
                 plan: fetch_plan.as_ref(),
             };
             if let Some(drive) = fetch.tick(&inputs) {
+                fetch_obstacle = drive.obstacle;
+                // Before the plan below and the walk's own, both of which go round it.
+                if let Some(c) = controller.as_mut() {
+                    c.set_footstep_obstacle(drive.obstacle);
+                }
                 // The lease on the estimate, a little longer than a tick so a late tick does
                 // not drop it: letting go is not asking any more.
                 if let Some(mode) = drive.object {
@@ -3463,6 +3486,13 @@ async fn control_loop<T: RobotIo>(
                 }
                 fetch_state = Some(drive.state);
             }
+            fetch::record(fetch_record.as_deref(), fetch.take_records());
+        }
+        // Nobody else gives the planner an obstacle: without a fetch there is none.
+        if fetch_obstacle.is_none()
+            && let Some(c) = controller.as_mut()
+        {
+            c.set_footstep_obstacle(None);
         }
 
         // An emotion in progress has the head, the body and the beak, and holds the robot still.

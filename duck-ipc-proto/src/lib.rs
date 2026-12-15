@@ -813,7 +813,15 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`RobotState::camera_view`] ([`CameraView`]): where the head camera is and how it projects,
 /// while a footstep walk or a fetch has something on the floor worth drawing — so a client can
 /// put the planned footsteps into the video. Additive; an older client ignores it.
-pub const API_VERSION: u32 = 82;
+///
+/// # v83 — which way a long object lies
+///
+/// [`SeenObject::axis_rays`]: the ends of the long and short axes of the thing in an `object`
+/// box, from its pixels. [`ObjectState::angle`], `axis_odom`, `elongation` and `extent_m`: that
+/// shape on the floor, smoothed. [`FetchState::object_shape`], `command_angle`, `keep_out` and
+/// `via`: what the fetch does with it — stands so that a long object lies across the beak, tells
+/// a grasp skill that takes one the angle, and keeps its feet off the object. Additive.
+pub const API_VERSION: u32 = 83;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -3557,6 +3565,24 @@ pub struct ObjectState {
     /// uncertainty and age too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub odom_m: Option<[f64; 2]>,
+    /// Which way a long object lies, as a grasp is told it: the angle of its long axis in the
+    /// grasp frame, from the robot's lateral (y) axis, counter-clockwise seen from above,
+    /// radians in [-π/2, π/2) — 0 across the beak, ±π/2 pointing straight ahead. Absent for a
+    /// compact object (`elongation` under `[object] long_min`) and before a shape is seen. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f64>,
+    /// The same axis in the odometry's world: its direction from the world's x axis, radians in
+    /// [0, π). It does not turn as the robot does. Absent as `angle` is. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_odom: Option<f64>,
+    /// How long the object is for its width, on the floor: 1 for a cube or a coin. Smoothed
+    /// over the sightings like the place. Absent before a shape is seen. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elongation: Option<f64>,
+    /// `[length, width]` of the object on the floor, metres, along its long axis and across
+    /// it. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extent_m: Option<[f64; 2]>,
     /// Something to measure from: `[x of the front of the toes, y of the midline between the
     /// feet]` in the grasp frame, metres, from the leg joints as they are now. The trunk origin
     /// is inside the robot; the toes are where a tape measure can start.
@@ -3681,6 +3707,26 @@ pub struct FetchState {
     /// How long and how far this try has walked on the walking policy, seconds and metres. (v81)
     pub drive_s: f64,
     pub drive_m: f64,
+    /// The object's shape on the floor as the fetch last knew it: `[direction of its long axis
+    /// in the odometry's world (rad), length, width]`, metres — a rectangle round
+    /// `object_odom`, for drawing. Absent until a shape is seen. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_shape: Option<[f64; 3]>,
+    /// The object is long enough for its direction to choose where the robot stands. (v83)
+    #[serde(skip_serializing_if = "not")]
+    pub long: bool,
+    /// The angle the grasp was given on this try, its `command`'s third slot: [`ObjectState::angle`]
+    /// when the skill declares a range for it, 0 otherwise. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_angle: Option<f64>,
+    /// What the feet are kept off: `[x, y, radius]` in the odometry's world, the disc the
+    /// footstep planner is given as its obstacle. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_out: Option<[f64; 3]>,
+    /// Where the walk goes first when the straight way to `goal` would cross the object: a
+    /// stance pose `[x, y, yaw]` in the odometry's world. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<[f64; 3]>,
     /// Seconds since the fetch started.
     pub elapsed_s: f64,
 }
@@ -4221,6 +4267,11 @@ pub struct SeenObject {
     /// is its middle in bent pixels, not on the floor. Absent from a `mediad` predating it. (v79)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_rays: Option<[[f64; 2]; 4]>,
+    /// The thing inside the box, from its pixels (`uyvy::shape`): the two ends of its long axis
+    /// and then the two ends of its short one, as rays like the others. Only for the `object`
+    /// detector, and absent when nothing in the box stands out from the floor round it. (v83)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_rays: Option<[[f64; 2]; 4]>,
     /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
     /// it is *nearer* than `foot_ray` lands, never farther.
     #[serde(default, skip_serializing_if = "not")]

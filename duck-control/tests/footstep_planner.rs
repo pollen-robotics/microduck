@@ -98,7 +98,7 @@ fn goto_reaches_goals_in_the_robot_frame() {
         let mut support = Foot::Right;
         let mut steps = 0;
         while let Some(command) = run
-            .tick(&mut follower, &mut planner, support, soles)
+            .tick(&mut follower, &mut planner, support, soles, None)
             .unwrap()
         {
             let swing = support.other();
