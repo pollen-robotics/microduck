@@ -34,6 +34,10 @@ does `robotctl vetbook` on the robot, where `s` shares it:
   `?season=halloween|winter|valentine|none` previews a seasonal skin.
 - `/d/<user>/<duck>/story.png`: the same duck as a 1080 × 1920 story, for Instagram and TikTok.
 
+The duck on a card wears the shell colour and stickers its owner picked in the app, which the robot
+puts in the book (`share.looks`): `head-<colour>-<pattern>.webp`, drawn from the app's own code by
+`make_heads.py`. A book without looks gets `sticker.webp`.
+
 What a card says — the mood, the badges, the fun facts, the personality and star sign, the palette
 and the season — is `traits.py`, arithmetic on the book; `python test_traits.py` checks it. Each
 design is a `card_<name>.html` extending `card.html`.

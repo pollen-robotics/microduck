@@ -378,6 +378,14 @@ const UPSIDE_DOWN_DEG: f64 = 120.0;
 /// so a tilt at the very end of one window still has a whole window to be disowned by a fall.
 const TILT_WINDOW_TICKS: u32 = 100;
 
+/// Within about 26° of upright: standing, for the fall count. Between this and the fall verdict's
+/// 60° is neither, so a robot resting near the verdict's threshold cannot cross back and forth.
+const UPRIGHT_GRAVITY_Z: f64 = -0.9;
+
+/// How long the robot has to stand before a fall can count, seconds. Longer than a get-up attempt
+/// that passes through upright on its way back down.
+const UPRIGHT_S: f64 = 1.0;
+
 /// Personal records and counters gathered between handoffs, typed here and named on the way out
 /// ([`key`]) so the tick touches no map and no string.
 #[derive(Default)]
@@ -460,6 +468,10 @@ pub struct Tracker {
     flashlight: bool,
     beak_open: bool,
     sounds_seen: Option<u64>,
+    /// How long the robot has stood on its own, and whether that was long enough for the next fall
+    /// to count. Spent by the fall, so one tumble is one fall however often the verdict flips.
+    upright_s: f64,
+    can_fall: bool,
     /// Metres walked since the last fall, and in the current second.
     streak_m: f64,
     speed_window_m: f64,
@@ -545,10 +557,30 @@ impl Tracker {
             life.wake_ups += 1;
         }
         self.torqued = f.torqued;
-        if f.fallen && !self.fallen {
+        // **A fall happens to a robot that was standing**, with torque on and nobody holding it.
+        // The verdict alone is only a tilt: it also goes up for a duck turned over in the hand or
+        // laid down limp, and flips while one lies near the threshold.
+        if !f.torqued || f.in_hands {
+            self.upright_s = 0.0;
+            self.can_fall = false;
+        } else if let Some(sensors) = f.fresh {
+            if sensors.imu.gravity[2] < UPRIGHT_GRAVITY_Z {
+                self.upright_s += dt;
+                self.can_fall |= self.upright_s >= UPRIGHT_S;
+            } else {
+                self.upright_s = 0.0;
+            }
+        }
+        // A skill is judged when it ends: a roulade goes over on purpose and comes back up, a kick
+        // that toppled the robot leaves it down.
+        if f.fallen && self.can_fall && !is_skill(f.label) {
             life.falls += 1;
-            // A fall ends the walk streak, and disowns every tilt still waiting to count.
+            self.upright_s = 0.0;
+            self.can_fall = false;
             self.streak_m = 0.0;
+        }
+        if f.fallen && !self.fallen {
+            // Down, for whatever reason: disowns every tilt still waiting to count.
             self.tilt_now = 0.0;
             self.tilt_before = 0.0;
             self.tilt_ticks = 0;
@@ -838,9 +870,82 @@ mod tests {
         s
     }
 
+    /// Long enough on its feet for the next fall to count.
+    fn stand(t: &mut Tracker) {
+        let upright = tilted(0.0);
+        for _ in 0..60 {
+            t.tick(&facts("stand", Some(&upright)));
+        }
+    }
+
+    /// Ticks at `deg`, with the verdict a robot at that tilt would have.
+    fn lie(t: &mut Tracker, label: &str, deg: f64, ticks: usize) {
+        let s = tilted(deg);
+        let mut f = facts(label, Some(&s));
+        f.fallen = deg > 60.0;
+        for _ in 0..ticks {
+            t.tick(&f);
+        }
+    }
+
+    #[test]
+    fn one_tumble_is_one_fall_however_often_the_verdict_flips() {
+        let mut t = Tracker::default();
+        stand(&mut t);
+        for _ in 0..10 {
+            lie(&mut t, "walk", 62.0, 5);
+            lie(&mut t, "walk", 58.0, 5);
+        }
+        // Get-up attempts that pass through upright and go back down.
+        for _ in 0..3 {
+            lie(&mut t, "walk", 5.0, 20);
+            lie(&mut t, "walk", 80.0, 20);
+        }
+        assert_eq!(t.life.falls, 1);
+        stand(&mut t);
+        lie(&mut t, "walk", 80.0, 20);
+        assert_eq!(t.life.falls, 2);
+    }
+
+    #[test]
+    fn a_tilt_in_the_hand_or_limp_or_at_startup_is_not_a_fall() {
+        // Started lying down.
+        let mut t = Tracker::default();
+        lie(&mut t, "walk", 90.0, 100);
+        assert_eq!(t.life.falls, 0);
+
+        let down = tilted(90.0);
+        for (torqued, in_hands) in [(false, false), (true, true)] {
+            let mut t = Tracker::default();
+            stand(&mut t);
+            let mut f = facts("held", Some(&down));
+            f.torqued = torqued;
+            f.in_hands = in_hands;
+            f.fallen = true;
+            t.tick(&f);
+            // Let go of, or torqued, while still down: not a fall either.
+            lie(&mut t, "walk", 90.0, 20);
+            assert_eq!(t.life.falls, 0);
+        }
+    }
+
+    #[test]
+    fn a_skill_counts_a_fall_only_if_it_ends_down() {
+        let mut t = Tracker::default();
+        stand(&mut t);
+        lie(&mut t, "roulade", 150.0, 40);
+        stand(&mut t);
+        assert_eq!(t.life.falls, 0);
+        lie(&mut t, "kick", 90.0, 40);
+        assert_eq!(t.life.falls, 0);
+        lie(&mut t, "walk", 90.0, 40);
+        assert_eq!(t.life.falls, 1);
+    }
+
     #[test]
     fn a_fall_ends_the_walk_streak_but_not_the_record() {
         let mut t = Tracker::default();
+        stand(&mut t);
         let mut f = facts("walk", None);
         t.tick(&f);
         f.odom = ([3.0, 0.0, 0.0], 0.0);
@@ -1074,15 +1179,13 @@ mod tests {
     }
 
     #[test]
-    fn edges_count_falls_and_pickups_once() {
+    fn edges_count_pickups_once() {
         let mut t = Tracker::default();
         let mut f = facts("held", None);
-        for fallen in [false, true, true, false, true] {
-            f.fallen = fallen;
-            f.in_hands = fallen;
+        for in_hands in [false, true, true, false, true] {
+            f.in_hands = in_hands;
             t.tick(&f);
         }
-        assert_eq!(t.life.falls, 2);
         assert_eq!(t.life.pickups, 2);
     }
 

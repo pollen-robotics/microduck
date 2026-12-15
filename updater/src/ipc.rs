@@ -1039,6 +1039,7 @@ impl Server {
             | Call::SystemServices
             | Call::SystemLogs(_)
             | Call::SystemSetName(_)
+            | Call::SystemSetLooks(_)
             | Call::SystemReboot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)

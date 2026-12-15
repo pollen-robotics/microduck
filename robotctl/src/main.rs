@@ -4126,6 +4126,9 @@ fn run_system(socket: &Path, command: SystemCommand) -> Result<(), Failure> {
                 // identity is derived from the hardware rather than assigned.
                 info.serial.as_deref().unwrap_or("unknown on this board")
             );
+            if let Some(looks) = &info.looks {
+                println!("looks   {} / {}", looks.colour, looks.pattern);
+            }
             println!("uptime  {}", format_uptime(info.uptime_seconds));
         }
         SystemCommand::SetName { .. } => {

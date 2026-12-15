@@ -702,7 +702,7 @@ duck back out. On a robot signed in to Hugging Face (`robotctl account login`), 
 publishes the book to a **public** dataset on that account, `<user>/<robot name>-vetbook`, and the
 page shows a link to its card on the `microduck-vetbook` Space, with a QR code to open it on a
 phone. The card is one of eight designs, drawn at random each share, in a palette the duck's name
-picks, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
+picks, on the duck's own shell colour and stickers when its owner chose them in the app, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
 duck's mood (from "Feeling great!" to "Vet time!"), its rarest badges and its most remarkable fun
 facts. A 1080 × 1920 story for Instagram and TikTok sits beside it; the Space's page has the buttons to
 post it, and a pasted link unfurls as the card. Diary notes stay on the robot. Renaming the duck
@@ -710,7 +710,8 @@ shares to a new dataset; the old one stays. The Space's source is `spaces/vetboo
 
 **Life**: hours awake, with torque, walking, standing, sitting, held in hands and on the floor —
 walking is the gait being asked to move, so velstand standing still counts as standing; metres
-walked (contact odometry, only while walking); falls, soft landings, pickups,
+walked (contact odometry, only while walking); falls (from standing, with torque on and out of
+hands, and one per tumble: it has to stand for a second before the next one counts), soft landings, pickups,
 pets, ground picks, sit-downs, stand-ups, songs and every skill by name; boots, updates and
 guessed charges; the hottest servo and board and the battery's range. **Motors**: per joint, the
 torque hours, shaft travel, current carried and heat of the servo in it now; every
