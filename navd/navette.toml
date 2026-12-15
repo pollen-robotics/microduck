@@ -44,7 +44,7 @@ up_g_s = 1.0
 # Reachy Mini's measured setting).
 near_k = 2
 near_n = 3
-# Odometry at each frame's capture (the adapter dates robot.state on the camera's clock).
+# Odometry at each frame's capture (the adapter dates robot.state on the looks' and IMU's timing).
 pose_at_capture = true
 map_size_m = 24.0
 

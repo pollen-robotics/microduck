@@ -1043,7 +1043,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "nav.state_lead_s",
         Kind::OptionalFloat,
-        "robot.state stamped this much earlier than the camera, s",
+        "robot.state stamped this much earlier than the head IMU, s",
     ),
     entry(
         "nav.survey",
