@@ -86,7 +86,7 @@ pub struct Life {
     pub starts: u64,
     /// Starts on a different release from the previous one.
     pub updates: u64,
-    /// Falls: the fall verdict going up.
+    /// Falls from standing, once each: torque on, not in hands, and not a skill that comes back up.
     pub falls: u64,
     /// Falls the limp-fall sequence rode down.
     pub soft_landings: u64,
