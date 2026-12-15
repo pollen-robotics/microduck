@@ -212,3 +212,9 @@ Two keys exist for comparing on a robot, and both are right as they are:
 scaled down it lands every step short) and `policy.footsteps_legs_lowpass` (unset is none — it
 is trained on unfiltered actions). Neither follows the walking policy's `action_scale` or
 `legs_lowpass`.
+
+`policy.footsteps_level_feet` (on by default) is the switch for how a footstep walk tells which
+foot carries it: against the floor the robot last stood still on, or with `false` against the IMU's
+vertical, as before. A robot whose IMU is mounted a few degrees off starts late or stalls without
+it. The walking policies are not concerned. Why and how:
+[`robotd-design.md`](../design/robotd-design.md) §4.4.

@@ -1169,6 +1169,23 @@ policy's training uses (`odometry/src/anchors.rs`, generated from microduck_rl's
 runtime have to agree on which point of a rolling foot is "the ground", or a touchdown here is not
 a touchdown there.
 
+**While a footstep walk drives, "lowest" is judged against the floor**, which is not where the IMU
+says it is. A production robot standing with both soles flat can read several degrees of roll, from
+the IMU's mounting or a sloped floor, and 3° over the width of the stance is about 5 mm between two
+feet at one height. The foot reading low then keeps the anchor through any step that lifts it less,
+and the walk starts late or stalls. So the odometry learns the tilt that puts both soles at one
+height, and turns the vertical by it for that comparison only (`odometry/src/level.rs`). It learns
+while the walking or standing policy has the robot with nothing asking it to move, over half a
+second in which the legs and the attitude hold still, and is frozen the rest of the time. A tilt
+over 8° teaches nothing, and neither does one the soles' own lean does not share to within 3°: that
+is a lifted foot. Two feet levelled this way tie, so the other one takes the support only once it
+is 0.3 mm lower (`FOOT_MARGIN`). A slope is learnt in the trunk's axes, so a robot that turns on one
+is wrong until it next stands still.
+
+**Under every other policy the rule is the plain one, bit for bit** (`odometry::Driver`, and a test
+holds it to that), and so is the attitude `odom` is computed with and the gravity the policies
+observe, always. `[policy] footsteps_level_feet = false` is the plain rule for footsteps too.
+
 #### 4.4.1 Footsteps: walking to a place
 
 Walk mode only: `[policy] footstep_control`, on by default. On, `robotd` loads a

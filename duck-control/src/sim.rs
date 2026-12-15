@@ -149,6 +149,50 @@ pub struct RemoteIo {
     /// nothing is connected until the first read, so there is no earlier moment at which this
     /// could be known.
     load_reported: bool,
+    /// How far the simulated IMU is mounted off the trunk, in roll — see [`mounted`].
+    imu_roll: f64,
+}
+
+/// `DUCK_SIM_IMU_ROLL_DEG`, radians: how far the simulated IMU is mounted off the trunk.
+///
+/// MuJoCo's IMU is the trunk's attitude exactly and no robot's is: the production robots' reads
+/// 2° to 5° of roll with both feet flat. What a controller does about that can only be tried
+/// here if the simulated one can be wrong too.
+fn imu_roll_from_env() -> f64 {
+    let Ok(text) = std::env::var("DUCK_SIM_IMU_ROLL_DEG") else {
+        return 0.0;
+    };
+    match text.trim().parse::<f64>() {
+        Ok(deg) if deg.is_finite() => {
+            if deg != 0.0 {
+                tracing::warn!(deg, "the simulated IMU is mounted off in roll");
+            }
+            deg.to_radians()
+        }
+        _ => {
+            tracing::warn!(text, "DUCK_SIM_IMU_ROLL_DEG is not a number; ignored");
+            0.0
+        }
+    }
+}
+
+/// What an IMU mounted `roll` radians off, about the trunk's x, says where a true one says
+/// `imu`: every vector it measures is in its own turned axes, and so is the attitude.
+fn mounted(imu: &ImuFrame, roll: f64) -> ImuData {
+    let (s, c) = roll.sin_cos();
+    let turned = |[x, y, z]: [f64; 3]| [x, c * y + s * z, -s * y + c * z];
+    let (hs, hc) = (roll / 2.0).sin_cos();
+    let [w, x, y, z] = imu.quat;
+    ImuData {
+        gyro: turned(imu.gyro),
+        gravity: turned(imu.gravity),
+        quat: [
+            w * hc - x * hs,
+            w * hs + x * hc,
+            y * hc + z * hs,
+            z * hc - y * hs,
+        ],
+    }
 }
 
 struct Link {
@@ -165,6 +209,7 @@ impl RemoteIo {
             link: None,
             complained: false,
             load_reported: false,
+            imu_roll: imu_roll_from_env(),
         }
     }
 
@@ -305,11 +350,7 @@ impl RobotIo for RemoteIo {
             positions: frame.positions,
             velocities: frame.velocities,
             currents_ma: frame.currents_ma.unwrap_or([0.0; NUM_JOINTS]),
-            imu: ImuData {
-                gyro: frame.imu.gyro,
-                gravity: frame.imu.gravity,
-                quat: frame.imu.quat,
-            },
+            imu: mounted(&frame.imu, self.imu_roll),
         })
     }
 
@@ -509,5 +550,30 @@ mod tests {
 
         let heard = sim.join().expect("the simulator thread");
         assert_eq!(heard.iter().filter(|l| l.contains("hello")).count(), 2);
+    }
+
+    /// The attitude and the gravity an IMU reports are one thing said twice, however it is
+    /// mounted: gravity is the world's down in the axes of the attitude.
+    #[test]
+    fn an_imu_mounted_off_stays_consistent_with_itself() {
+        let true_imu = ImuFrame {
+            gyro: [0.1, 0.0, 0.0],
+            gravity: [0.0, 0.0, -1.0],
+            quat: [0.8, 0.0, 0.0, 0.6],
+        };
+        assert_eq!(mounted(&true_imu, 0.0).quat, true_imu.quat);
+        let imu = mounted(&true_imu, 5f64.to_radians());
+        let [w, x, y, z] = imu.quat;
+        let down = [
+            -2.0 * (x * z - w * y),
+            -2.0 * (y * z + w * x),
+            -(1.0 - 2.0 * (x * x + y * y)),
+        ];
+        for (a, b) in down.iter().zip(imu.gravity) {
+            assert!((a - b).abs() < 1e-12, "{down:?} {:?}", imu.gravity);
+        }
+        assert!((imu.gravity[1] + 5f64.to_radians().sin()).abs() < 1e-12);
+        // Roll about the axis it is mounted off in reads the same.
+        assert_eq!(imu.gyro, true_imu.gyro);
     }
 }
