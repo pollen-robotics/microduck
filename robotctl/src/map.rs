@@ -226,7 +226,7 @@ mod tests {
                 keyframes: 12,
                 ..Default::default()
             },
-            path: "/var/lib/mapd/map.json".into(),
+            path: "/var/lib/robot/mapd/map.json".into(),
             ..Default::default()
         };
         let text = render_status(&s);

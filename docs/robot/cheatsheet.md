@@ -772,11 +772,11 @@ an idle pad sends zero velocities that cancel these.
 
 At 0% `robotd` sits the robot down and powers off by itself; from 2% on the test stops driving so as
 not to fight that, and only logs. Every row is on disk as it is written, so after the reboot the run
-is in `/var/lib/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
+is in `/var/lib/robot/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
 off and draw it on your machine:
 
 ```
-scp -r microduck@<duck>:/var/lib/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
+scp -r microduck@<duck>:/var/lib/robot/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
 ```
 
 `stop` leaves the robot standing. `--dry-run` logs without moving — the idle-drain baseline — and
