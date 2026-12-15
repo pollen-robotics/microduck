@@ -36,6 +36,17 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 /// bundle must be allowed to take as long as it takes.
 const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Longest wait for a download's response to *start* — the status line and headers, across
+/// whatever redirects the URL takes.
+///
+/// The connect timeout ends when the connection is made and the stall timeout starts with the
+/// body, so without this a server (or the CDN a Hub file redirects to) that accepts the request
+/// and then says nothing held a download open for ever, with nothing logged.
+#[cfg(not(test))]
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RESPONSE_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Attempts per artifact, including the first. Retries resume via `Range`.
 const DOWNLOAD_ATTEMPTS: usize = 4;
 
@@ -236,9 +247,14 @@ async fn attempt_download(
             request = request.header(reqwest::header::ACCEPT, accept);
         }
         async move {
-            authorize(request, url, credential)
-                .send()
+            tokio::time::timeout(RESPONSE_TIMEOUT, authorize(request, url, credential).send())
                 .await
+                .map_err(|_elapsed| {
+                    AttemptError::transient(Error::Network(format!(
+                        "GET {url}: connected, but no answer for {}s",
+                        RESPONSE_TIMEOUT.as_secs()
+                    )))
+                })?
                 .map_err(|e| {
                     AttemptError::transient(Error::Network(format!(
                         "GET {url}: {}",
@@ -303,6 +319,14 @@ async fn attempt_download(
             })?;
     }
 
+    // Who is actually sending the bytes: a Hub file redirects to a CDN, and "the Hub stalled" and
+    // "the CDN stalled" are different problems. The host only — the rest of that URL is signed.
+    let served_by = response
+        .url()
+        .host_str()
+        .filter(|host| !url.contains(*host))
+        .map(|host| format!(" (served by {host})"))
+        .unwrap_or_default();
     let mut written = start;
     let mut stream = response.bytes_stream();
 
@@ -314,14 +338,14 @@ async fn attempt_download(
             Ok(Some(Ok(chunk))) => chunk,
             Ok(Some(Err(e))) => {
                 return Err(AttemptError::transient(Error::Network(format!(
-                    "reading {url}: {}",
+                    "reading {url}{served_by}: {}",
                     describe_error(e)
                 ))));
             }
             Ok(None) => break,
             Err(_elapsed) => {
                 return Err(AttemptError::transient(Error::Network(format!(
-                    "{url}: no data for {}s; treating as stalled",
+                    "{url}{served_by}: no data for {}s after {written} bytes; treating as stalled",
                     CHUNK_STALL_TIMEOUT.as_secs()
                 ))));
             }
@@ -569,6 +593,48 @@ mod tests {
             1,
             "the URL once, not twice: {msg}"
         );
+    }
+
+    /// A server that takes the request and never answers ends the attempt, as something worth
+    /// retrying. It used to hold the download — and the engine's lock — open for ever, silently:
+    /// the connect timeout was already spent and the stall timeout only starts with the body.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_a_timeout_not_a_hang() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept, read nothing, say nothing, and keep the socket open.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                if let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (progress, _drain) = tokio::sync::mpsc::unbounded_channel();
+        let url = format!("http://127.0.0.1:{port}/model.rknn");
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(10),
+            attempt_download(
+                &client().unwrap(),
+                &url,
+                &dir.path().join("model.rknn"),
+                0,
+                None,
+                &progress,
+            ),
+        )
+        .await
+        .expect("the attempt must end on its own");
+        server.abort();
+        let Err(failed) = attempt else {
+            panic!("a server that says nothing is not a download");
+        };
+        assert_eq!(failed.retry, Retry::Worth);
+        let msg = failed.error.to_string();
+        assert!(msg.contains("no answer"), "{msg}");
+        assert!(msg.contains(&url), "{msg}");
     }
 
     #[test]

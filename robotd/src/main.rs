@@ -21,12 +21,15 @@
 mod chorale;
 mod control;
 mod emotion;
+mod fetch;
 mod follow;
+mod footsteps;
 mod head_imu;
 mod idle_head;
 mod intents;
 mod laser;
 mod leds;
+mod object;
 mod params;
 mod pickup;
 mod posture;
@@ -117,6 +120,10 @@ const CHORALE_MOUTH_TAU_S: f64 = 0.09;
 /// minute ago is not steering the head now, and the dot should have it; one whose stick is pushed
 /// re-sends every tick, well inside this.
 const LASER_CLIENT_HEAD: Duration = Duration::from_secs(1);
+
+/// How long each tick of a fetch keeps the object estimate asked for: long enough that a late
+/// tick does not drop it, short enough that it is gone a second after the fetch.
+const FETCH_OBJECT_HOLD: Duration = Duration::from_millis(1500);
 
 /// How far a subscriber may fall behind before it starts losing frames.
 ///
@@ -964,6 +971,20 @@ struct RobotState {
     /// client can act on neither: the answer to both is "wait, or press Start". The journal
     /// distinguishes them.
     homed: AtomicBool,
+    /// The footstep policy and its planner are loaded in the running controller. Published by
+    /// the loop every tick, so `robot.footstepGoal` refuses exactly what the loop would drop.
+    footsteps_ready: AtomicBool,
+    /// What the robot is in the middle of that a restart or a reload must not cut short, as a
+    /// [`Busy`] byte. Published by the loop every tick; read by `robot.safeToRestart`, which is
+    /// what `updaterd` waits on before an update restarts this daemon or a model refresh asks it
+    /// to reload.
+    busy: AtomicU8,
+    /// The footstep files a reload was last asked for because they arrived after the controller
+    /// was built, by modification time, and when — [`footsteps_arrived`].
+    footsteps_reload_asked: std::sync::Mutex<Option<FootstepsAsked>>,
+    /// Where the odometry puts the trunk, x and y in metres, as `f64` bits. Published by the
+    /// loop every tick, for `robot.footstepGoal` to measure a goal given in that world from.
+    odom_xy: [AtomicU64; 2],
 
     /// Where the duck is in the sit↔stand cycle, as a [`control::Seat`] byte.
     ///
@@ -1054,6 +1075,10 @@ impl RobotState {
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
+            footsteps_ready: AtomicBool::new(false),
+            busy: AtomicU8::new(Busy::Idle as u8),
+            footsteps_reload_asked: std::sync::Mutex::new(None),
+            odom_xy: [AtomicU64::new(0), AtomicU64::new(0)],
             seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
@@ -1301,6 +1326,14 @@ impl RobotState {
             return proto::SafeToRestartResult {
                 safe: false,
                 reason: Some("the robot is walking".into()),
+            };
+        }
+        // A fetch, a walk to a place, a skill or a scripted move: each runs on a network whose
+        // swap sends the robot home first, and a robot sent home mid-grasp has dropped the thing.
+        if let Some(reason) = Busy::from_u8(self.busy.load(Ordering::Relaxed)).reason() {
+            return proto::SafeToRestartResult {
+                safe: false,
+                reason: Some(reason.into()),
             };
         }
         proto::SafeToRestartResult {
@@ -2225,19 +2258,22 @@ async fn adopt_startup_pose<T: RobotIo>(
 /// swap used to happen only at the home pose, where a stalled command stream cost nothing, but
 /// a change to a network that is not driving now happens wherever the robot is — mid-sit,
 /// mid-stride — and a walking robot whose targets stop arriving for a second falls over.
+/// What a policy-loading thread built: the controller, the configuration it was built from (the
+/// one asked for, or that without a followed skill that would not load), and why not the first.
+type Loaded = (Option<Controller>, params::ResolvedPolicy, Option<String>);
+
 struct PendingSwap {
     change: intents::PolicyChange,
     /// The config the change asks for, from the one that is running.
     candidate: params::PolicyParams,
-    cfg: params::ResolvedPolicy,
     /// The network that was driving when the request landed is one this change replaces. The
     /// robot goes home first and the new controller starts fresh there, as every change used to.
     /// Otherwise the new controller is swapped in wherever the robot is and continues from the
     /// old one's state — see [`Controller::carry_over`].
     disturbs: bool,
-    loading: std::sync::mpsc::Receiver<Result<Option<Controller>, String>>,
+    loading: std::sync::mpsc::Receiver<Result<Loaded, String>>,
     /// What the thread came back with, once it has.
-    built: Option<Result<Option<Controller>, String>>,
+    built: Option<Result<Loaded, String>>,
 }
 
 impl PendingSwap {
@@ -2308,6 +2344,9 @@ fn change_disturbs(
         Driving::SitStand => before.sitstand != after.sitstand,
         Driving::Seated => false,
         Driving::GroundPick => before.ground_pick != after.ground_pick,
+        Driving::Footsteps => {
+            before.footsteps != after.footsteps || before.footstep_planner != after.footstep_planner
+        }
         Driving::Skill(_) => before.skills != after.skills,
     }
 }
@@ -2377,6 +2416,8 @@ fn try_controller(
             gain: policy_cfg.gain,
             head_lowpass: policy_cfg.head_lowpass,
             legs_lowpass: policy_cfg.legs_lowpass,
+            footsteps_action_scale: policy_cfg.footsteps_action_scale,
+            footsteps_legs_lowpass: policy_cfg.footsteps_legs_lowpass,
         };
         let skills = SkillTuning {
             ground_pick_period: policy_cfg.ground_pick_period,
@@ -2387,11 +2428,45 @@ fn try_controller(
             sitstand_ramp_s: policy_cfg.sitstand_ramp_s,
             skills: policy_cfg.skills.clone(),
         };
+        // `footstep_control` on before its files are there is a robot that walks as before and
+        // says why, not one that holds a pose: the switch is on by default, and a missing file
+        // here is not a broken bundle — the networks are fetched after an install, they do not
+        // ship in the release. `updaterd` asks for a reload when they arrive, and so does a goal
+        // refused for want of them (`footsteps_arrived`).
+        let (footsteps, footstep_planner) = match (
+            &policy_cfg.footsteps,
+            &policy_cfg.footstep_planner,
+        ) {
+            (Some(policy), Some(planner)) if !policy.exists() || !planner.exists() => {
+                // Once a start at warning level, then quietly: footstep control is on by
+                // default, so a robot (or a simulator) without the networks rebuilds its
+                // controller without them at every reload, and that is not news each time.
+                static SAID: AtomicBool = AtomicBool::new(false);
+                let level_warn = !SAID.swap(true, Ordering::Relaxed);
+                let say = |text: &str| match level_warn {
+                    true => {
+                        tracing::warn!(policy = %policy.display(), planner = %planner.display(), "{text}")
+                    }
+                    false => {
+                        tracing::debug!(policy = %policy.display(), planner = %planner.display(), "{text}")
+                    }
+                };
+                say(
+                    "footstep_control is on but its networks are not on this robot yet; \
+                         walking without it until updaterd has fetched them \
+                         (docs/robot/footsteps.md)",
+                );
+                (None, None)
+            }
+            (policy, planner) => (policy.clone(), planner.clone()),
+        };
         let paths = PolicyPaths {
             walk: policy_cfg.walk.clone(),
             stand: policy_cfg.stand.clone(),
             sitstand: policy_cfg.sitstand.clone(),
             ground_pick: policy_cfg.ground_pick.clone(),
+            footsteps,
+            footstep_planner,
             // Only the skills whose file resolves — a slot switched off with `"none"` is
             // already filtered out by `resolved_skills`.
             skills: policy_cfg
@@ -2416,6 +2491,7 @@ fn try_controller(
                     ground_pick = ?policy_cfg.ground_pick.as_ref().map(|p| p.display().to_string()),
                     kicks = policy_cfg.kick_left.is_some() || policy_cfg.kick_right.is_some(),
                     roulade = ?policy_cfg.roulade.as_ref().map(|p| p.display().to_string()),
+                    footsteps = policy.has_footsteps(),
                     limp_fall,
                     "policy loaded"
                 );
@@ -2467,9 +2543,9 @@ fn load_mode(
     slot_errors: &SlotErrors,
 ) {
     policy_params.mode = target;
-    let cfg = policy_params.resolved();
+    let mut cfg = policy_params.resolved();
     state.policy_error.store(None);
-    *controller = build_controller(&cfg, limp_fall, state);
+    *controller = build_controller(&mut cfg, limp_fall, state);
     // Published together with the mode, and only after the load: a client that reads
     // `robot.mode` and gets the new one must not then be told the old mode's networks.
     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
@@ -2491,12 +2567,18 @@ fn load_mode(
 /// unhealthy, which is what gets a bad release rolled back rather than leaving a duck that holds
 /// a pose and never walks again.
 fn build_controller(
-    policy_cfg: &params::ResolvedPolicy,
+    policy_cfg: &mut params::ResolvedPolicy,
     limp_fall: bool,
     state: &RobotState,
 ) -> Option<Controller> {
-    match try_controller(policy_cfg, limp_fall) {
-        Ok(controller) => controller,
+    match load_controller(policy_cfg, limp_fall) {
+        Ok((controller, loaded, dropped)) => {
+            if let Some(why) = dropped {
+                state.policy_change_error.store(Some(Arc::new(why)));
+            }
+            *policy_cfg = loaded;
+            controller
+        }
         Err(e) => {
             tracing::error!(error = %e, "policy unavailable; holding the pose");
             state.policy_error.store(Some(Arc::new(e.to_string())));
@@ -2504,6 +2586,72 @@ fn build_controller(
         }
     }
 }
+
+/// [`try_controller`], and when that fails, once more without the skills this build follows from
+/// the Hub (`params::HUB_SKILLS`) — the configuration that was actually loaded comes back with it,
+/// and why it is not the one asked for.
+///
+/// **A model `updaterd` brought in on its own must not take the robot's gait with it.** A grasp
+/// network that will not load fails the whole controller, which at startup is a robot holding a
+/// pose and unhealthy — for a file nobody chose by hand, downloaded in the background. Without
+/// it the robot walks, and says which skill it is missing and why. Any other failure is the
+/// configuration's, and stays a failure. The footstep pair needs none of this: it is optional in
+/// the controller already.
+fn load_controller(
+    policy_cfg: &params::ResolvedPolicy,
+    limp_fall: bool,
+) -> Result<(Option<Controller>, params::ResolvedPolicy, Option<String>), PolicyError> {
+    let error = match try_controller(policy_cfg, limp_fall) {
+        Ok(controller) => return Ok((controller, policy_cfg.clone(), None)),
+        Err(e) => e,
+    };
+    let Some((reduced, dropped)) = without_followed_skills(policy_cfg) else {
+        return Err(error);
+    };
+    match try_controller(&reduced, limp_fall) {
+        Ok(controller) => {
+            let why = format!(
+                "{} would not load, so the robot runs without it — {error}",
+                dropped.join(", ")
+            );
+            tracing::error!(skills = ?dropped, %error, "a followed skill would not load; running without it");
+            Ok((controller, reduced, Some(why)))
+        }
+        Err(_) => Err(error),
+    }
+}
+
+/// `policy_cfg` without the skills whose file is a followed Hub skill's, and their names; `None`
+/// when it has none.
+fn without_followed_skills(
+    policy_cfg: &params::ResolvedPolicy,
+) -> Option<(params::ResolvedPolicy, Vec<String>)> {
+    let followed: Vec<PathBuf> = params::HUB_SKILLS
+        .iter()
+        .map(|hub| params::library_path(hub.repo, hub.file))
+        .collect();
+    let mut reduced = policy_cfg.clone();
+    let mut dropped = Vec::new();
+    reduced.skills.retain(|skill| {
+        let theirs = skill
+            .resolved_path()
+            .is_some_and(|path| followed.contains(&path));
+        if theirs {
+            dropped.push(skill.name.clone());
+        }
+        !theirs
+    });
+    (!dropped.is_empty()).then_some((reduced, dropped))
+}
+
+/// The most steps the fetch's approach has planned ahead: 1.2 m of walking, more than the
+/// planner is asked for, and a bound on what one tick spends planning.
+const FETCH_PLAN_STEPS: usize = 24;
+
+/// A plan for the fetch's approach that takes this long is worth a line: a whole tick, so the
+/// loop ran late for it, and a tenth of the 200 ms between two plans. Under it — the 5 to 10 ms
+/// a robot takes — it fits in the tick's slack and is nothing to report five times a second.
+const FETCH_PLAN_SLOW: Duration = Duration::from_millis(20);
 
 async fn control_loop<T: RobotIo>(
     io: T,
@@ -2557,7 +2705,9 @@ async fn control_loop<T: RobotIo>(
     // different from every other bring-up.
 
     // Loaded once here and again on a mode switch — see `build_controller`.
-    let mut controller = build_controller(&policy_cfg, params.safety.limp_fall, &state);
+    let mut controller = build_controller(&mut policy_cfg, params.safety.limp_fall, &state);
+    // Again: a followed skill that would not load is not one the robot has.
+    state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
 
     // The vet book's tally for this process, and what each servo says it is. Read once, here,
     // before the loop has a deadline to keep: a servo is not going to change model mid-run.
@@ -2799,6 +2949,26 @@ async fn control_loop<T: RobotIo>(
     // Following a duck or a person, the laser's sibling again: one sleeping thread until `[follow]`
     // is on, and `[follow]` re-read live while it is — `enabled` included.
     let mut follow = follow::Follow::spawn(params.follow.clone(), params_path.clone());
+    // Where the object on the floor is, for the grasp: the follower's sibling, and asleep until
+    // somebody asks (`robot.object`) — it has no `enabled`.
+    let mut object = object::Object::spawn(
+        params.object.clone(),
+        params.media.intrinsics.clone(),
+        params_path.clone(),
+    );
+    // The fetch: the object's place, a walk on footsteps and the grasp skill, in order. Nothing
+    // until `robot.fetch` starts one.
+    let mut fetch = fetch::Fetch::new(mapping::head_joints_of(&DEFAULT_POSITION));
+    // The footstep plan its approach steers the walking policy by, made when it asks.
+    let fetch_record = fetch::record_path();
+    let mut fetch_plan: Option<fetch::Plan> = None;
+    let mut fetch_plans: u64 = 0;
+    // The robot was picked up last tick — the pick-up watch runs further down the tick than
+    // the fetch does.
+    let mut was_picked_up = false;
+    // What had the robot last tick, for the odometry's choice of the support foot. The gait with
+    // nothing asking it to move is a robot standing on both feet.
+    let mut driver = odometry::Driver::Other;
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -2941,7 +3111,10 @@ async fn control_loop<T: RobotIo>(
             // robot never was. A coasted tick is skipped too — repeating a stale sample
             // into the estimator would tell it the robot froze, which it did not.
             if safety.imu_ready() {
-                odometry.update(&fresh.positions, fresh.imu.quat);
+                if safety.fallen() || !policy_cfg.footsteps_level_feet {
+                    driver = odometry::Driver::Other;
+                }
+                odometry.update(&fresh.positions, fresh.imu.quat, driver);
             }
         }
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
@@ -3106,6 +3279,243 @@ async fn control_loop<T: RobotIo>(
                 }
                 follow_state = Some(block);
             }
+        }
+
+        // Where the object on the floor is, while somebody is asking. It walks nothing; its head
+        // mode takes the head last of all, so the laser, soccer and the follower — which leave a
+        // fresh head pose — and any client keep it.
+        if let Some(ask) = intents.take_object_request() {
+            object.ask(
+                ask.hold_ms.map(Duration::from_millis),
+                ask.head
+                    .as_deref()
+                    .and_then(object::HeadMode::parse)
+                    .unwrap_or_default(),
+                ask.truth_m,
+                tick_start,
+            );
+        }
+        let mut object_state = None;
+        let mut object_world = None;
+        // The camera, for whoever draws the floor into its picture — worked out further down,
+        // and only when there is something on the floor to draw.
+        let mut camera_pose = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            camera_pose = Some(pose);
+            if let Some(drive) = object.tick(
+                &pose,
+                &sample.positions,
+                snapshot.command.head[0],
+                tick_start,
+            ) {
+                object_world = drive.world;
+                let mut block = drive.state;
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.looking = true;
+                }
+                object_state = Some(block);
+            }
+        }
+
+        // The fetch, after everything it reads and before everything it asks: the estimate above
+        // is this tick's, and the footstep goal and the grasp it queues are taken further down
+        // this same tick, by the code `robot.footstepGoal` and `robot.do` are taken by. Its
+        // answers come back the same way ([`fetch::Fetch::goal_outcome`], `grasp_outcome`).
+        match intents.take_fetch() {
+            Some(intents::FetchRequest::Start(params)) => fetch.start(*params, tick_start),
+            Some(intents::FetchRequest::Stop) => fetch.stop("stopped"),
+            None => {}
+        }
+        // `in_range` of the object block follows what the fetch's grasp skill declares.
+        let (fetch_range, fetch_angle_range) = {
+            let policies = state.policies.load();
+            let skill = fetch.skill().unwrap_or(params.fetch.skill.as_str());
+            let declared = policies
+                .skills
+                .iter()
+                .position(|s| s == skill)
+                .map(|index| policies.command_ranges.get(index));
+            match declared {
+                Some(Some(range)) => (fetch::declared(range), fetch::declared_angle(range)),
+                Some(None) => (Err("no such skill".to_owned()), None),
+                None => (Err("this robot has no such skill".to_owned()), None),
+            }
+        };
+        object.set_grasp_range(fetch_range.as_ref().ok().map(|range| (range.x, range.y)));
+        let mut fetch_state = None;
+        let mut fetch_goal_asked = false;
+        let mut fetch_grasp: Option<String> = None;
+        let mut fetch_grasp_result: Option<Result<(), String>> = None;
+        let mut fetch_obstacle = None;
+        if let Some(sample) = sensors.as_ref()
+            && fetch.active()
+        {
+            let walk = controller.as_ref().and_then(Controller::footsteps_state);
+            // The walk's next landings: the swing foot's, then the plan's.
+            let landings: Vec<[f64; 3]> = walk
+                .as_ref()
+                .filter(|w| w.done.is_none())
+                .map(|w| {
+                    std::iter::once(w.target)
+                        .chain(w.plan.iter().map(|step| step.pose))
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let client_twist = snapshot.twist_age < Duration::from_millis(params.safety.deadman_ms)
+                && snapshot.command.twist.iter().any(|v| *v != 0.0);
+            let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                && snapshot.command.head.iter().any(|v| v.abs() > 1e-3)
+                && !object_state.as_ref().is_some_and(|o| o.looking);
+            let at = odometry.position();
+            let inputs = fetch::Inputs {
+                now: tick_start,
+                trunk: [at[0], at[1]],
+                yaw: odometry.yaw(),
+                stance: safety
+                    .imu_ready()
+                    .then(|| duck_footstep_control::stance_frame(odometry.sole_poses())),
+                head: mapping::head_joints_of(&sample.positions),
+                head_command: snapshot.command.head,
+                mouth: sample.positions[duck_control::model::MOUTH_INDEX],
+                object: object_state.as_ref(),
+                walking: controller.as_ref().is_some_and(Controller::footstepping),
+                walk_done: walk.as_ref().and_then(|w| w.done.as_ref()),
+                driving: snapshot.enabled
+                    && bringup == Bringup::Ready
+                    && shutdown_sit.is_none()
+                    && !was_picked_up,
+                fallen: safety.fallen(),
+                stick: client_twist,
+                other: if soccer_switch.autonomous {
+                    Some("soccer")
+                } else if laser_state.is_some() {
+                    Some("laser tracking")
+                } else if follow_state.as_ref().is_some_and(|f| f.walk) {
+                    Some("following")
+                } else if snapshot.pose.active {
+                    Some("body-pose mode")
+                } else if controller.as_ref().is_some_and(|c| c.is_sitting()) {
+                    Some("the seat")
+                } else if playing.is_some() {
+                    Some("an emotion")
+                } else {
+                    None
+                },
+                busy: controller.as_ref().is_some_and(|c| c.busy()),
+                range: fetch_range.clone(),
+                angle_range: fetch_angle_range,
+                landings: &landings,
+                soles: safety.imu_ready().then(|| odometry.sole_poses()),
+                plan: fetch_plan.as_ref(),
+            };
+            if let Some(drive) = fetch.tick(&inputs) {
+                fetch_obstacle = drive.obstacle;
+                // Before the plan below and the walk's own, both of which go round it.
+                if let Some(c) = controller.as_mut() {
+                    c.set_footstep_obstacle(drive.obstacle);
+                }
+                // The lease on the estimate, a little longer than a tick so a late tick does
+                // not drop it: letting go is not asking any more.
+                if let Some(mode) = drive.object {
+                    object.ask(Some(FETCH_OBJECT_HOLD), mode, None, tick_start);
+                }
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                }
+                if drive.stop_walk {
+                    intents.request_footstep_stop();
+                }
+                // The approach: the walking policy, on the fetch's twist — the stick's place,
+                // which a stick takes back by being pushed (that ends the fetch above).
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    snapshot.twist_age = Duration::ZERO;
+                }
+                // The plan that twist is read off, from where the feet are now. A few dozen
+                // evaluations of a small network, a few times a second.
+                if let Some(goal) = drive.plan_to {
+                    let asked = Instant::now();
+                    let steps = controller
+                        .as_mut()
+                        .filter(|_| safety.imu_ready())
+                        .and_then(|c| {
+                            c.plan_footsteps(
+                                odometry.anchor_foot(),
+                                odometry.sole_poses(),
+                                goal,
+                                FETCH_PLAN_STEPS,
+                            )
+                        });
+                    // Planned inside the tick: said when it is a share of one worth knowing.
+                    let took = asked.elapsed();
+                    if took >= FETCH_PLAN_SLOW {
+                        tracing::warn!(
+                            ms = took.as_secs_f64() * 1e3,
+                            "fetch: the approach's footstep plan was slow"
+                        );
+                    } else {
+                        tracing::debug!(us = took.as_micros(), "fetch: approach plan");
+                    }
+                    fetch_plans += 1;
+                    fetch_plan = steps.map(|steps| fetch::Plan {
+                        id: fetch_plans,
+                        soles: odometry.sole_poses(),
+                        steps,
+                    });
+                }
+                if let Some(goal) = drive.goal {
+                    intents.request_footstep_goal(goal);
+                    fetch_goal_asked = true;
+                }
+                // Queued like a `robot.do --command`, and asked the same question at the door:
+                // a place outside what the skill declares is refused here, whatever the fetch
+                // thought of it.
+                if let Some((skill, command)) = drive.grasp {
+                    let policies = state.policies.load();
+                    let refusal = match policies.skills.iter().position(|s| *s == skill) {
+                        Some(index) => policies
+                            .command_ranges
+                            .get(index)
+                            .and_then(|range| params::command_refusal(range, command)),
+                        None => Some(format!("this robot has no {skill} skill configured")),
+                    };
+                    if let Some(reason) = refusal {
+                        fetch_grasp_result = Some(Err(reason));
+                    } else if client_twist {
+                        fetch_grasp_result = Some(Err("a stick is pushed".to_owned()));
+                    } else if !queue_skill(&state, &intents, &skill, Some(command)) {
+                        fetch_grasp_result =
+                            Some(Err(format!("this robot has no {skill} skill configured")));
+                    }
+                    fetch_grasp = Some(skill);
+                }
+                fetch_state = Some(drive.state);
+            }
+            fetch::record(fetch_record.as_deref(), fetch.take_records());
+        }
+        // Nobody else gives the planner an obstacle: without a fetch there is none.
+        if fetch_obstacle.is_none()
+            && let Some(c) = controller.as_mut()
+        {
+            c.set_footstep_obstacle(None);
         }
 
         // An emotion in progress has the head, the body and the beak, and holds the robot still.
@@ -3279,6 +3689,18 @@ async fn control_loop<T: RobotIo>(
                         if soccer_kick == Some(name.as_str()) {
                             soccer_kick_result = Some(started.map(|_| ()).map_err(str::to_owned));
                         }
+                        if fetch_grasp.as_deref() == Some(name.as_str())
+                            && fetch_grasp_result.is_none()
+                        {
+                            fetch_grasp_result = Some(started.map(|_| ()).map_err(|reason| {
+                                match aimed {
+                                    Some(command) => controller
+                                        .aim_refusal(index, command)
+                                        .unwrap_or_else(|| reason.to_owned()),
+                                    None => reason.to_owned(),
+                                }
+                            }));
+                        }
                         match started {
                             Ok(true) => match aimed {
                                 Some(command) => {
@@ -3315,6 +3737,14 @@ async fn control_loop<T: RobotIo>(
                 Err(format!("{kick} was not started: the policy is not driving"))
             });
             soccer.kick_outcome(outcome, tick_start);
+        }
+        if let Some(skill) = fetch_grasp {
+            let outcome = fetch_grasp_result.unwrap_or_else(|| {
+                Err(format!(
+                    "{skill} was not started: the policy is not driving"
+                ))
+            });
+            fetch.grasp_outcome(outcome, tick_start);
         }
 
         // Emotions, like the skills above: started on a robot the policy drove last tick with no
@@ -3574,7 +4004,7 @@ async fn control_loop<T: RobotIo>(
                         // A receiver that has gone away is a loop that has stopped; nothing
                         // to do with the result then.
                         let _ = tx
-                            .send(try_controller(&load_cfg, limp_fall).map_err(|e| e.to_string()));
+                            .send(load_controller(&load_cfg, limp_fall).map_err(|e| e.to_string()));
                     });
                 match spawned {
                     Err(e) => tracing::error!(
@@ -3615,7 +4045,6 @@ async fn control_loop<T: RobotIo>(
                         pending_swap = Some(PendingSwap {
                             change,
                             candidate,
-                            cfg,
                             disturbs,
                             loading: rx,
                             built: None,
@@ -3981,7 +4410,11 @@ async fn control_loop<T: RobotIo>(
                     && !powered_off
                     && controller
                         .as_ref()
-                        .is_some_and(|c| !c.busy() && !c.is_sitting());
+                        // Not a walk on footsteps either: the classifier learned the gait and
+                        // the stand, and that policy's stepping is neither. It is not `busy()`,
+                        // on purpose — `busy()` is what disarms the limp-fall predictor, and a
+                        // walk on footsteps keeps its fall reflex.
+                        .is_some_and(|c| !c.busy() && !c.is_sitting() && !c.footstepping());
                 let p_held = watch.p_held().map(|p| format!("{p:.2}"));
                 match watch.tick(watching, fresh.as_ref(), period) {
                     Some(pickup::Edge::Pause) => {
@@ -4008,6 +4441,7 @@ async fn control_loop<T: RobotIo>(
             }
             None => false,
         };
+        was_picked_up = pickup_paused;
 
         // Smooth the command. The limp-fall sequence holds the twist at zero outright, so
         // the robot is not handed back mid-command; and leaving body-pose mode snaps the
@@ -4187,20 +4621,29 @@ async fn control_loop<T: RobotIo>(
             let PendingSwap {
                 change,
                 candidate,
-                cfg,
                 disturbs,
                 built,
                 ..
             } = swap;
             match built.expect("take_if checked the load has finished") {
-                Ok(mut built) => {
+                Ok((mut built, cfg, dropped)) => {
                     // The network driving is unchanged, so the robot need not notice: the
                     // new controller takes over the old one's seat, skill and filter state
                     // and the next tick is the same network from the same place.
-                    if !disturbs
-                        && let (Some(new), Some(old)) = (built.as_mut(), controller.as_ref())
-                    {
-                        new.carry_over(old);
+                    //
+                    // A walk on footsteps does not carry across either way — the networks
+                    // under it may be other networks, and half a swing on a plan made for the
+                    // old ones is nobody's training. It is ended here, by name, and the new
+                    // controller takes over its ending so that whoever is waiting on the walk
+                    // hears it stopped instead of watching it vanish.
+                    if let Some(old) = controller.as_mut() {
+                        old.drop_footsteps("a policy was loaded");
+                    }
+                    if let (Some(new), Some(old)) = (built.as_mut(), controller.as_ref()) {
+                        new.inherit_footsteps(old);
+                        if !disturbs {
+                            new.carry_over(old);
+                        }
                     }
                     controller = built;
                     policy_params = candidate;
@@ -4214,7 +4657,7 @@ async fn control_loop<T: RobotIo>(
                         }
                     }
                     state.policy_error.store(None);
-                    state.policy_change_error.store(None);
+                    state.policy_change_error.store(dropped.map(Arc::new));
                     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
                     state.policy_slots.store(Arc::new(slot_report(
                         &policy_params,
@@ -4453,6 +4896,36 @@ async fn control_loop<T: RobotIo>(
         // command instead. Any other network — legacy, or mouth-family without the claim, which
         // is every export to date — leaves the servo to the loop.
         let mut policy_mouth = false;
+        // A walk on footsteps does not outlive the policy driving: a fall, a pick-up, a disable
+        // or a shutdown each take the robot, and none of them hands it back to a goal. Requests
+        // that arrived meanwhile are dropped too, not kept for whenever driving resumes.
+        //
+        // **The fall verdict ends it by itself**, limp-fall or not: with `limp_fall` off the
+        // policy keeps driving a robot that is down, and the gait doing that is the old
+        // behaviour, but a footstep policy stepping towards a goal from its back is not a walk.
+        //
+        // The clock of a walk that ended runs here and not in the policy step, so its ending
+        // leaves the state stream on time whoever has the robot.
+        if let Some(controller) = controller.as_mut() {
+            controller.footsteps_elapsed(dt);
+        }
+        let fell = safety.fallen();
+        if !driving || in_limp_fall || pickup_paused || shutdown_rest.is_some() || fell {
+            if let Some(controller) = controller.as_mut() {
+                controller.drop_footsteps(if fell || in_limp_fall {
+                    "the robot fell"
+                } else if pickup_paused {
+                    "the robot was picked up"
+                } else {
+                    "the policy stopped driving"
+                });
+            }
+            let _ = (
+                intents.take_footstep_goal(),
+                intents.take_footsteps(),
+                intents.take_footstep_stop(),
+            );
+        }
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -4509,14 +4982,51 @@ async fn control_loop<T: RobotIo>(
             }
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
+                // The footstep follower reads the estimate the state stream reports, from this
+                // tick's sample: the support foot is the odometry's anchor foot, as in training.
+                controller.set_odometry(safety.imu_ready().then(|| {
+                    (
+                        odometry.anchor_foot(),
+                        odometry.sole_poses(),
+                        odometry.yaw(),
+                    )
+                }));
+                let foot = footstep_foot;
+                // The stop first: a stop and a goal that arrive on the same tick are "not that
+                // walk, this one", and the other order would cancel the walk just asked for.
+                if intents.take_footstep_stop() {
+                    controller.stop_footsteps();
+                }
+                if let Some(g) = intents.take_footstep_goal() {
+                    let started =
+                        controller.start_goal([g.x, g.y, g.yaw], g.foot.map(foot), g.odom);
+                    if let Err(why) = &started {
+                        tracing::warn!(why, "footstep goal dropped");
+                    }
+                    // The fetch's own goal, answered on the tick it asked.
+                    if std::mem::take(&mut fetch_goal_asked) {
+                        fetch.goal_outcome(started);
+                    }
+                }
+                if let Some(steps) = intents.take_footsteps()
+                    && let Err(why) = controller.start_pattern(
+                        steps
+                            .iter()
+                            .map(|s| ([s.x, s.y, s.yaw], foot(s.foot)))
+                            .collect(),
+                    )
+                {
+                    tracing::warn!(why, "footstep pattern dropped");
+                }
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
                     Ok(step) => {
                         policy_mouth = step.drives_mouth;
                         (
                             step.targets,
                             step.gain,
-                            // A scripted move is motion whatever the twist says; so is walking.
-                            step.busy || command.twist_magnitude() > 0.0,
+                            // A scripted move is motion whatever the twist says; so is walking,
+                            // by twist or on footsteps.
+                            step.busy || step.walking || command.twist_magnitude() > 0.0,
                             step.label,
                         )
                     }
@@ -4539,6 +5049,25 @@ async fn control_loop<T: RobotIo>(
             _ => (hold, policy_cfg.gain, false, "held".into()),
         };
         state.moving.store(moving, Ordering::Relaxed);
+        driver = match controller.as_ref().and_then(Controller::driving) {
+            Some(control::Driving::Footsteps) if driving => odometry::Driver::Footsteps,
+            Some(control::Driving::Walk | control::Driving::Stand) if driving && !moving => {
+                odometry::Driver::Standing
+            }
+            _ => odometry::Driver::Other,
+        };
+        state.footsteps_ready.store(
+            controller.as_ref().is_some_and(Controller::has_footsteps),
+            Ordering::Relaxed,
+        );
+        state.busy.store(
+            Busy::of(fetch.active(), controller.as_ref()) as u8,
+            Ordering::Relaxed,
+        );
+        let at = odometry.position();
+        for (slot, v) in state.odom_xy.iter().zip(at) {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
 
         // The theremin: a hand's distance in front of the beak, turned into a note and a
         // mouth opening. Before the mouth is written, because while an instrument is up it
@@ -4836,6 +5365,27 @@ async fn control_loop<T: RobotIo>(
                 laser: laser_state.clone(),
                 soccer: soccer_state.clone(),
                 follow: follow_state.clone(),
+                // The walk's own view, with the object the estimator is tracking put on it: the
+                // two are in the same odometry frame, and the console draws them on one floor.
+                fetch: fetch_state.clone(),
+                // The camera, while either of those has something on the floor to draw.
+                camera_view: camera_pose
+                    .as_ref()
+                    .filter(|_| {
+                        fetch_state.is_some()
+                            || controller
+                                .as_ref()
+                                .is_some_and(|c| c.footsteps_state().is_some())
+                    })
+                    .map(|pose| object.view(pose)),
+                footsteps: controller
+                    .as_ref()
+                    .and_then(Controller::footsteps_state)
+                    .map(|mut view| {
+                        view.object = view.object.or(object_world);
+                        view
+                    }),
+                object: object_state.clone(),
                 autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
@@ -6237,6 +6787,243 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
     control::pose_blocks(seat_of(state), entry)
 }
 
+/// Why a walk on footsteps (goal or pattern) cannot start now, if it cannot: the policy not
+/// driving, the robot still homing or in its seat, or no footstep networks — what this side can
+/// know, like a skill. The loop still arbitrates against whatever move is mid-flight.
+fn footstep_foot(side: proto::FootSide) -> duck_footstep_control::Foot {
+    match side {
+        proto::FootSide::Left => duck_footstep_control::Foot::Left,
+        proto::FootSide::Right => duck_footstep_control::Foot::Right,
+    }
+}
+
+/// How far `goal` is from the robot, metres: its norm in the robot's frame, its distance from
+/// the odometry's trunk position in the odometry's world.
+fn footstep_goal_distance(state: &RobotState, goal: &proto::FootstepGoalParams) -> f64 {
+    if !goal.odom {
+        return goal.x.hypot(goal.y);
+    }
+    let [x, y] = [0, 1].map(|i| f64::from_bits(state.odom_xy[i].load(Ordering::Relaxed)));
+    (goal.x - x).hypot(goal.y - y)
+}
+
+fn footstep_refusal(state: &RobotState, intents: &Intents) -> Option<proto::IntentResult> {
+    let seat = control::Seat::from_u8(state.seat.load(Ordering::Relaxed));
+    if !intents.enabled() {
+        Some(proto::IntentResult::refused(
+            "the policy is not driving — press Start on the pad",
+        ))
+    } else if !state.homed.load(Ordering::Relaxed) {
+        Some(proto::IntentResult::refused(
+            "the robot is still going to its home pose; try again in a moment",
+        ))
+    } else if state.fallen.load(Ordering::Relaxed) {
+        // Unlike a skill, which a fallen robot is not refused: a skill there is the human's
+        // call, and a walk to a pose from a robot on its back is not one anybody means.
+        Some(proto::IntentResult::refused(
+            "the robot is down — stand it up before walking it somewhere",
+        ))
+    } else if !state.footsteps_ready.load(Ordering::Relaxed) {
+        Some(proto::IntentResult::refused(
+            match footsteps_arrived(state, intents, Instant::now()) {
+                true => {
+                    "the footstep networks arrived after the controller was built; loading them \
+                     now — try again in a few seconds"
+                }
+                false => {
+                    "no footstep networks loaded: [policy] footstep_control must be on and its \
+                     two networks installed (updaterd fetches them a minute after it starts) — \
+                     `robotctl logs robotd | grep -i footstep` says what is missing \
+                     (docs/robot/footsteps.md)"
+                }
+            },
+        ))
+    } else {
+        control::pose_blocks(seat, params::EntryPose::Standing).map(proto::IntentResult::refused)
+    }
+}
+
+/// What the robot is in the middle of, for `robot.safeToRestart`: anything here is a reason not
+/// to restart `robotd` or reload its policies now. Standing, sitting and walking on the stick are
+/// not here (walking is `moving`'s): a reload goes home from those and nothing is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Busy {
+    Idle = 0,
+    Fetching = 1,
+    Footsteps = 2,
+    Skill = 3,
+    Move = 4,
+}
+
+impl Busy {
+    fn of(fetching: bool, controller: Option<&Controller>) -> Busy {
+        if fetching {
+            return Busy::Fetching;
+        }
+        let Some(controller) = controller else {
+            return Busy::Idle;
+        };
+        if controller.footstepping() {
+            return Busy::Footsteps;
+        }
+        match controller.driving() {
+            Some(Driving::Skill(_)) => Busy::Skill,
+            Some(Driving::GroundPick | Driving::SitStand) => Busy::Move,
+            _ => Busy::Idle,
+        }
+    }
+
+    fn from_u8(code: u8) -> Busy {
+        match code {
+            1 => Busy::Fetching,
+            2 => Busy::Footsteps,
+            3 => Busy::Skill,
+            4 => Busy::Move,
+            _ => Busy::Idle,
+        }
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Busy::Idle => None,
+            Busy::Fetching => Some("a fetch is running"),
+            Busy::Footsteps => Some("the robot is walking to a place"),
+            Busy::Skill => Some("a skill is running"),
+            Busy::Move => Some("the robot is sitting down, standing up or picking something up"),
+        }
+    }
+}
+
+/// The footstep files a reload was asked for, and when.
+#[derive(Debug, Clone, PartialEq)]
+struct FootstepsAsked {
+    files: [Option<std::time::SystemTime>; 2],
+    at: Instant,
+}
+
+/// How long after asking for a reload onto newly arrived footstep networks a refusal still says
+/// they are loading. Past it, they did not load, and the ordinary answer points at the journal.
+const FOOTSTEPS_LOADING: Duration = Duration::from_secs(20);
+
+/// **The footstep networks are on disk now but were not when the controller was built**: ask the
+/// loop to rebuild, once per arrival, and say so.
+///
+/// The trap this closes: footstep control on before the networks exist is a controller built
+/// without them, and nothing rebuilt it when `updaterd` (or `robotctl policy fetch`) put them in
+/// place — `goto` stayed refused until `robotd` restarted. `updaterd` asks for a reload itself
+/// after it fetches them; this is the same thing from the side that refuses, so it holds however
+/// the files arrived. Asked once per pair of files (by modification time), so networks that are
+/// there and will not load are not rebuilt on every refused goal.
+fn footsteps_arrived(state: &RobotState, intents: &Intents, now: Instant) -> bool {
+    // Never a reload under a robot that is in the middle of something: the next goal asks again.
+    if !state.safe_to_restart().safe {
+        return false;
+    }
+    let Ok(config) = params::Params::load(&state.config_path, false) else {
+        return false;
+    };
+    let resolved = config.policy.resolved();
+    let (Some(policy), Some(planner)) = (resolved.footsteps, resolved.footstep_planner) else {
+        return false;
+    };
+    let files = [&policy, &planner].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    if files.iter().any(Option::is_none) {
+        return false;
+    }
+    let mut asked = state
+        .footsteps_reload_asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*asked {
+        Some(last) if last.files == files => now.duration_since(last.at) < FOOTSTEPS_LOADING,
+        _ => {
+            if intents.request_reload_unless_pending() {
+                tracing::warn!(
+                    policy = %policy.display(),
+                    planner = %planner.display(),
+                    "the footstep networks are here now; reloading onto them"
+                );
+            }
+            *asked = Some(FootstepsAsked { files, at: now });
+            true
+        }
+    }
+}
+
+/// Why a fetch cannot start now, or the `[fetch]` section it starts with.
+///
+/// Everything it needs, asked in the order somebody setting a robot up meets them: the policy
+/// driving a robot on its feet with the footstep networks loaded (the walk's own refusal), no
+/// other game on, a `[fetch]` that loads, the grasp skill it names — configured, with a command
+/// range, and an aim inside it — and the `object` detector's model on the disk.
+fn fetch_refusal(state: &RobotState, intents: &Intents) -> Result<params::FetchParams, String> {
+    if let Some(refused) = footstep_refusal(state, intents) {
+        return Err(refused
+            .reason
+            .unwrap_or_else(|| "the robot cannot walk on footsteps now".to_owned()));
+    }
+    if intents.soccer().autonomous {
+        return Err("autonomous soccer is on — switch it off first".to_owned());
+    }
+    let config = params::Params::load(&state.config_path, false)
+        .map_err(|e| format!("the configuration will not load: {e}"))?;
+    let fetch = config.fetch.clone();
+    let policies = state.policies.load();
+    let Some(index) = policies.skills.iter().position(|s| *s == fetch.skill) else {
+        return Err(match fetch.skill == params::GRASP_SKILL.name {
+            true => format!(
+                "the grasp skill {:?} is not on this robot yet: updaterd fetches it from {} a \
+                 minute after it starts — `robotctl logs updaterd | grep -i model` says how that \
+                 went (docs/robot/fetch.md)",
+                fetch.skill,
+                params::GRASP_SKILL.repo
+            ),
+            false => format!(
+                "this robot has no skill named {:?} ([fetch] skill): add it with `sudo robotctl \
+                 policy add {} REPO --command X,Y,0 --command-min X,Y,0 --command-max X,Y,0` \
+                 (docs/robot/fetch.md)",
+                fetch.skill, fetch.skill
+            ),
+        });
+    };
+    let range = policies
+        .command_ranges
+        .get(index)
+        .map_or_else(|| Err("it has no entry".to_owned()), fetch::declared)
+        .map_err(|why| format!("{}: {why}", fetch.skill))?;
+    if fetch::accept_box(&fetch, &range).is_none() {
+        return Err(format!(
+            "{} takes x {} to {} and y {} to {}, and [fetch] aims at ({}, {}): move the aim \
+             inside the range",
+            fetch.skill,
+            range.x[0],
+            range.x[1],
+            range.y[0],
+            range.y[1],
+            fetch.aim_x_m,
+            fetch.aim_y_m
+        ));
+    }
+    // A robot in MuJoCo has no detector: its object is `DUCK_SIM_OBJECT`'s.
+    if std::env::var_os("DUCK_SIM_OBJECT").is_none()
+        && let Some(kind) = params::detector_kind(Some("object"))
+    {
+        let models = config.object_detector.models_for(kind);
+        if !models.iter().any(|model| model.exists()) {
+            return Err(format!(
+                "the object detector is not installed ({}): updaterd fetches it a minute after \
+                 it starts, `sudo robotctl detector update object` at once",
+                models.first().map_or_else(
+                    || "no model configured".to_owned(),
+                    |m| m.display().to_string()
+                )
+            ));
+        }
+    }
+    Ok(fetch)
+}
+
 /// Why `robot.do`'s `command` cannot be honoured for this request, or `None` when it can — which
 /// includes every request that carries none.
 ///
@@ -6398,6 +7185,75 @@ fn dispatch(
             proto::Response::ok(Some(id), &result)
         }
 
+        // A goal to walk to on planned footsteps. Refused for what this side can know, like a
+        // skill; a goal out of FootstepNet's trained range (±1 m starts and goals) is refused
+        // rather than planned into the unknown.
+        proto::Call::RobotFootstepGoal(g) => {
+            let result = match footstep_refusal(state, intents) {
+                Some(refused) => refused,
+                None if !(g.x.is_finite() && g.y.is_finite() && g.yaw.is_finite()) => {
+                    proto::IntentResult::refused("the goal is not a number")
+                }
+                // In the robot's frame the goal's norm is its distance. In the odometry's world
+                // it is measured from where the odometry has the trunk — a few centimetres from
+                // the stance centre the loop measures from, hence the margin; the loop's answer
+                // is the one that counts (`Footsteps::start_goal`).
+                None if footstep_goal_distance(state, g) > footsteps::GOAL_MAX_M + 0.05 => {
+                    proto::IntentResult::refused(format!(
+                        "the goal is {:.2} m from the robot; FootstepNet plans up to {} m",
+                        footstep_goal_distance(state, g),
+                        footsteps::GOAL_MAX_M
+                    ))
+                }
+                None => {
+                    intents.request_footstep_goal(*g);
+                    proto::IntentResult::accepted()
+                }
+            };
+            proto::Response::ok(Some(id), &result)
+        }
+
+        // A footstep pattern for the bench: the same refusals, and a pattern too long to be a
+        // sheet of paper.
+        proto::Call::RobotFootsteps(p) => {
+            let result = match footstep_refusal(state, intents) {
+                Some(refused) => refused,
+                None if p.steps.is_empty() || p.steps.len() > 64 => proto::IntentResult::refused(
+                    format!("{} steps; a pattern has 1 to 64", p.steps.len()),
+                ),
+                None if !p
+                    .steps
+                    .iter()
+                    .all(|s| s.x.is_finite() && s.y.is_finite() && s.yaw.is_finite()) =>
+                {
+                    proto::IntentResult::refused("a step is not a number")
+                }
+                // A mark more than a step from the one before it: said here, by number, and
+                // not left to be clipped into a pattern that is no longer the one on the floor.
+                None => match footsteps::pattern_refusal(
+                    &p.steps
+                        .iter()
+                        .map(|s| ([s.x, s.y, s.yaw], footstep_foot(s.foot)))
+                        .collect::<Vec<_>>(),
+                    duck_footstep_control::FEET_SPACING,
+                ) {
+                    Some(reason) => proto::IntentResult::refused(reason),
+                    None => {
+                        intents.request_footsteps(p.steps.clone());
+                        proto::IntentResult::accepted()
+                    }
+                },
+            };
+            proto::Response::ok(Some(id), &result)
+        }
+
+        // Never refused: with nothing walking there is nothing to stop, and that is not an error
+        // to whoever is reaching for the way out.
+        proto::Call::RobotFootstepStop => {
+            intents.request_footstep_stop();
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+
         // Picking the theremin up, or putting it down. Refused here for what this side can
         // already know — no voice, no depth frames, the feature switched off — and *not* for
         // circumstance: the loop puts the instrument down by itself when the robot starts
@@ -6451,6 +7307,51 @@ fn dispatch(
                 intents.set_soccer(false, false);
             }
             proto::Response::ok(Some(id), &proto::LaserTrackResult::default())
+        }
+
+        // Where the object on the floor is, for the next few seconds. Refused only for a head
+        // mode that does not exist; whether `mediad` answers and whether the model is installed
+        // are circumstances, and the object block in `robot.state` says which.
+        proto::Call::RobotObject(p) => {
+            let result = match p.head.as_deref() {
+                Some(mode) if object::HeadMode::parse(mode).is_none() => proto::IntentResult {
+                    accepted: false,
+                    reason: Some(format!(
+                        "no head mode {mode:?}: {}",
+                        proto::OBJECT_HEAD_MODES.join(", ")
+                    )),
+                },
+                _ if p.truth_m.is_some_and(|t| t.iter().any(|v| !v.is_finite())) => {
+                    proto::IntentResult {
+                        accepted: false,
+                        reason: Some("truth_m must be two numbers, metres".to_owned()),
+                    }
+                }
+                _ => {
+                    intents.request_object(p.clone());
+                    proto::IntentResult::accepted()
+                }
+            };
+            proto::Response::ok(Some(id), &result)
+        }
+
+        // Fetch the object, or stop fetching. A stop is always taken. A start is refused for
+        // everything this side can know is missing — the loop then only has circumstances left
+        // to abort on, and each of those is a reason in the fetch block of `robot.state`.
+        proto::Call::RobotFetch(p) => {
+            let result = if p.stop {
+                intents.request_fetch(intents::FetchRequest::Stop);
+                proto::IntentResult::accepted()
+            } else {
+                match fetch_refusal(state, intents) {
+                    Err(reason) => proto::IntentResult::refused(reason),
+                    Ok(params) => {
+                        intents.request_fetch(intents::FetchRequest::Start(Box::new(params)));
+                        proto::IntentResult::accepted()
+                    }
+                }
+            };
+            proto::Response::ok(Some(id), &result)
         }
 
         // Soccer mode, and autonomous soccer on it. Nothing to refuse at the door, for the
@@ -7726,6 +8627,194 @@ mod tests {
         )
     }
 
+    /// **Footstep networks that arrive after the controller was built are loaded, not ignored
+    /// until a restart** — the trap of switching footstep control on before they were fetched.
+    /// A refused goal that finds them on disk asks the loop for one reload and says they are
+    /// loading; asking again does not queue another, and neither does the same pair once the
+    /// reload has had its time — that pair did not load, and the answer points at the journal.
+    /// A new pair (a refresh) is asked for again.
+    #[test]
+    fn footstep_networks_that_arrive_later_are_reloaded_onto() {
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, planner) = (dir.path().join("f.onnx"), dir.path().join("p.onnx"));
+        let config = dir.path().join("robotd.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[policy]\nfootsteps = {:?}\nfootstep_planner = {:?}\n",
+                policy.display().to_string(),
+                planner.display().to_string()
+            ),
+        )
+        .unwrap();
+        let params = Params::load(&config, false).unwrap();
+        assert!(params.policy.footstep_control, "on by default");
+        let state = RobotState::new(&params, &config, false, false);
+        state.homed.store(true, Ordering::Relaxed);
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let goal = proto::Call::RobotFootstepGoal(proto::FootstepGoalParams {
+            x: 0.3,
+            y: 0.0,
+            yaw: 0.0,
+            foot: None,
+            odom: false,
+        });
+        let reason = || {
+            dispatch(&state, &intents, proto::Id::Number(1), &goal)
+                .result_as::<proto::IntentResult>()
+                .unwrap()
+                .reason
+                .unwrap()
+        };
+
+        assert!(reason().contains("footstep_control"));
+        assert!(intents.take_policy_change().is_none(), "nothing there yet");
+
+        std::fs::write(&policy, b"policy").unwrap();
+        assert!(
+            reason().contains("footstep_control"),
+            "half a pair is no pair"
+        );
+        std::fs::write(&planner, b"planner").unwrap();
+        assert!(reason().contains("arrived"));
+        assert!(matches!(
+            intents.take_policy_change(),
+            Some(intents::PolicyChange::Reload)
+        ));
+        assert!(reason().contains("arrived"), "still loading");
+        assert!(intents.take_policy_change().is_none(), "asked once");
+
+        // The reload has had its time and the pair is still not in: it did not load.
+        let later = Instant::now() + FOOTSTEPS_LOADING + Duration::from_secs(1);
+        assert!(!footsteps_arrived(&state, &intents, later));
+        assert!(intents.take_policy_change().is_none());
+
+        // A new pair is worth another try.
+        std::fs::File::options()
+            .write(true)
+            .open(&planner)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(footsteps_arrived(&state, &intents, later));
+        assert!(intents.take_policy_change().is_some());
+
+        // A change somebody asked for is never replaced by this one.
+        intents.request_policy_change(intents::PolicyChange::ResetAll);
+        assert!(!intents.request_reload_unless_pending());
+        assert!(matches!(
+            intents.take_policy_change(),
+            Some(intents::PolicyChange::ResetAll)
+        ));
+    }
+
+    /// A walk on footsteps is refused at the door on a robot whose footstep networks did not
+    /// load — the default — and queued for the loop on one where they did. Accepted and then
+    /// dropped is the failure this guards: `robotctl robot goto` would wait on a walk that
+    /// never starts.
+    #[test]
+    fn footstep_calls_need_the_footstep_networks() {
+        let pattern = || {
+            proto::Call::RobotFootsteps(proto::FootstepsParams {
+                steps: vec![proto::Footstep {
+                    foot: proto::FootSide::Left,
+                    x: 0.05,
+                    y: 0.0475,
+                    yaw: 0.0,
+                }],
+            })
+        };
+        let goal = |x: f64, odom: bool| {
+            proto::Call::RobotFootstepGoal(proto::FootstepGoalParams {
+                x,
+                y: 0.1,
+                yaw: 0.5,
+                foot: Some(proto::FootSide::Left),
+                odom,
+            })
+        };
+        let id = || proto::Id::Number(1);
+        let ask = |state: &RobotState, intents: &Intents, call: &proto::Call| {
+            dispatch(state, intents, id(), call)
+                .result_as::<proto::IntentResult>()
+                .unwrap()
+        };
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let state = state();
+        state.homed.store(true, Ordering::Relaxed);
+
+        for call in [pattern(), goal(0.3, false)] {
+            let refused = ask(&state, &intents, &call);
+            assert!(!refused.accepted);
+            assert!(refused.reason.unwrap().contains("footstep_control"));
+        }
+        assert!(intents.take_footsteps().is_none());
+        assert!(intents.take_footstep_goal().is_none());
+
+        // The loop publishes this once the controller holds both networks.
+        state.footsteps_ready.store(true, Ordering::Relaxed);
+        let accepted = ask(&state, &intents, &pattern());
+        assert!(accepted.accepted, "{:?}", accepted.reason);
+        assert_eq!(intents.take_footsteps().map(|s| s.len()), Some(1));
+
+        let accepted = ask(&state, &intents, &goal(0.3, false));
+        assert!(accepted.accepted, "{:?}", accepted.reason);
+        assert_eq!(intents.take_footstep_goal().map(|g| g.x), Some(0.3));
+        // Past what FootstepNet was trained to plan.
+        assert!(!ask(&state, &intents, &goal(3.0, false)).accepted);
+        assert!(intents.take_footstep_goal().is_none());
+        // A goal in the odometry's world is measured from where the robot is, not from the
+        // world's origin: refused from 3 m away, taken by a robot that has walked there.
+        assert!(!ask(&state, &intents, &goal(3.0, true)).accepted);
+        state.odom_xy[0].store(2.8f64.to_bits(), Ordering::Relaxed);
+        assert!(ask(&state, &intents, &goal(3.0, true)).accepted);
+        assert!(intents.take_footstep_goal().is_some());
+        assert!(
+            !ask(&state, &intents, &goal(0.3, true)).accepted,
+            "the origin is now far"
+        );
+
+        // A pattern whose second mark is two steps from its first is refused, by number.
+        let far = proto::Call::RobotFootsteps(proto::FootstepsParams {
+            steps: vec![
+                proto::Footstep {
+                    foot: proto::FootSide::Left,
+                    x: 0.05,
+                    y: 0.0475,
+                    yaw: 0.0,
+                },
+                proto::Footstep {
+                    foot: proto::FootSide::Right,
+                    x: 0.20,
+                    y: -0.0475,
+                    yaw: 0.0,
+                },
+            ],
+        });
+        let refused = ask(&state, &intents, &far);
+        assert!(
+            refused
+                .reason
+                .unwrap()
+                .starts_with("mark 2 is out of reach")
+        );
+        assert!(intents.take_footsteps().is_none());
+
+        // A robot that is down is not walked anywhere.
+        state.fallen.store(true, Ordering::Relaxed);
+        let refused = ask(&state, &intents, &goal(2.9, true));
+        assert!(refused.reason.unwrap().contains("down"));
+        state.fallen.store(false, Ordering::Relaxed);
+
+        // Not driving: refused, whatever is installed. Stopping is never refused.
+        intents.set_enabled(false);
+        assert!(!ask(&state, &intents, &goal(0.3, false)).accepted);
+        assert!(ask(&state, &intents, &proto::Call::RobotFootstepStop).accepted);
+        assert!(intents.take_footstep_stop());
+    }
+
     /// A poweroff that powers nothing off — the loop under test must never reach the real
     /// one, and a test that wants to observe the call builds its own counter.
     fn noop_poweroff() -> PowerOff {
@@ -8022,6 +9111,69 @@ mod tests {
         ticked(&s, 100);
         assert!(!s.health().healthy);
         assert!(s.health().reason.unwrap().contains("--unhealthy"));
+    }
+
+    /// **Not while the robot is in the middle of something.** A fetch, a walk to a place, a skill
+    /// or a scripted move each make `robot.safeToRestart` say no, naming it — which is what an
+    /// update and a background model refresh wait on before restarting or reloading `robotd`.
+    /// Standing still is safe.
+    #[test]
+    fn not_safe_to_restart_mid_fetch_walk_or_skill() {
+        let s = state();
+        assert!(s.safe_to_restart().safe);
+        for (busy, word) in [
+            (Busy::Fetching, "fetch"),
+            (Busy::Footsteps, "walking to a place"),
+            (Busy::Skill, "skill"),
+            (Busy::Move, "picking"),
+        ] {
+            assert_eq!(Busy::from_u8(busy as u8), busy);
+            s.busy.store(busy as u8, Ordering::Relaxed);
+            let answer = s.safe_to_restart();
+            assert!(!answer.safe, "{busy:?}");
+            assert!(answer.reason.unwrap().contains(word), "{busy:?}");
+        }
+        s.busy.store(Busy::Idle as u8, Ordering::Relaxed);
+        assert!(s.safe_to_restart().safe);
+        assert_eq!(Busy::of(true, None), Busy::Fetching);
+        assert_eq!(Busy::of(false, None), Busy::Idle);
+        assert_eq!(Busy::from_u8(200), Busy::Idle);
+    }
+
+    /// A controller that will not build is retried without the followed Hub skills — and only
+    /// those: a grasp `updaterd` downloaded must not cost the robot its gait. Nothing to drop is
+    /// no second try.
+    #[test]
+    fn only_followed_skills_are_dropped_from_a_failed_build() {
+        let mut cfg = params::PolicyParams::default().resolved_with(None);
+        cfg.skills.retain(|s| s.name != params::GRASP_SKILL.name);
+        assert!(without_followed_skills(&cfg).is_none());
+        let others = cfg.skills.len();
+        cfg.skills.push(params::SkillDef {
+            name: params::GRASP_SKILL.name.to_owned(),
+            path: Some(params::library_path(
+                params::GRASP_SKILL.repo,
+                params::GRASP_SKILL.file,
+            )),
+            duration: 3.0,
+            ..Default::default()
+        });
+        cfg.skills.push(params::SkillDef {
+            name: "my-grasp".to_owned(),
+            path: Some(PathBuf::from("/home/duck/grasp.onnx")),
+            duration: 3.0,
+            ..Default::default()
+        });
+        let (reduced, dropped) = without_followed_skills(&cfg).unwrap();
+        assert_eq!(dropped, [params::GRASP_SKILL.name]);
+        assert_eq!(reduced.skills.len(), others + 1);
+        assert!(reduced.skills.iter().any(|s| s.name == "my-grasp"));
+        assert!(
+            reduced
+                .skills
+                .iter()
+                .all(|s| s.name != params::GRASP_SKILL.name)
+        );
     }
 
     #[test]

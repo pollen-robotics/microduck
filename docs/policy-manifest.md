@@ -63,9 +63,13 @@ any axis is refused, naming the axis, the value and the range — refused, not c
 aim that is 40 cm off is not an aim at the edge of the policy's reach. **Without a range the
 skill takes no `command` at all**, only its stored constant: every one-shot published before
 this was trained on one twist. So say the trained range in `command.twist` and the README — it
-is what whoever adds the skill types, and without it the skill cannot be aimed. For the object grasp that is x 0.05 to 0.15 m, y −0.05 to 0.05 m and a
-third value of exactly 0 — trained on x 0.07 to 0.13 and y ±0.03, with the few centimetres beyond
-that it tolerates. The manifest carries no range of its own; this is the robot's config.
+is what whoever adds the skill types, and without it the skill cannot be aimed. For `object-grasp-v2` that is x 0.07 to 0.13 m, y −0.06 to 0.04 m and a
+third value of exactly 0. That grasp needs no `policy add`: it is one of the skills a build
+follows from its repo (`policy-channel-design.md` §9.4), with that range compiled in — and for
+such a skill **the manifest may carry the range**, as `command.default`, `command.min` and
+`command.max` (each `[x, y, z]`; the range only when both bounds are given), which then win, so
+a retrain with a wider reach widens the robot's with it. For any other skill the range is the
+robot's config.
 
 ## Fields
 
@@ -93,6 +97,7 @@ a policy only on a claim that is present and wrong.
 | `entry_pose` | str | skills | `standing` (default) or `seated`: the pose it starts from, and the only one the robot starts it in — see above |
 | `command.encoding` | str | skills | see above |
 | `command.idle` | [3] | skills | the twist that means "stop doing the thing" |
+| `command.default`, `command.min`, `command.max` | [3] | followed skills | the twist it runs on, and the range a `robot.do` `command` may take; read only for a skill the build follows (`object-grasp-v2`) |
 | `command.period_s`, `command.end_phase` | float | ground pick | the phase cycle |
 | `command.sit`, `command.stand`, `command.slot` | | display | the flag's values and where it rides |
 | `mouth` | str | fetch | who writes the mouth servo: `robot` (default) or `policy`; refused if `policy` on a 14-action network, or anything else |
