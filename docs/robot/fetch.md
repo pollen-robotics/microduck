@@ -34,6 +34,8 @@ every boot — it brings in, from private repos in the `pollen-robotics` org on 
 | | repo | where it lands | follows |
 |---|---|---|---|
 | the footstep walk (policy + FootstepNet planner) | `pollen-robotics/microduck-footsteps-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-footsteps-v2/main/` | the repo's `main` |
+| the gait, which walks and stands | `pollen-robotics/velstand_prod` | `/var/lib/robot/policies/pollen-robotics/velstand_prod/main/` | the repo's `main` |
+| the sit↔stand | `pollen-robotics/sitstand_prod` | `/var/lib/robot/policies/pollen-robotics/sitstand_prod/main/` | the repo's `main` |
 | the grasp skill `object-grasp-v3` | `pollen-robotics/microduck-object-grasp-v3` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v3/main/` | the repo's `main` |
 | the grasp before it, `object-grasp-v2`, to go back to | `pollen-robotics/microduck-object-grasp-v2` | `/var/lib/robot/policies/pollen-robotics/microduck-object-grasp-v2/main/` | the repo's `main` |
 | the `object` detector | `pollen-robotics/microduck-object-detector` | `/opt/robot/detector/object/current/` | the newest version tag (`v1`, …) |
@@ -47,6 +49,13 @@ download when the repo moved. So **pushing a new model to one of those repos rea
 its next update or boot** — a tag for the detector, a commit on `main` for the others. A model
 that cannot be fetched is said in the journal and retried (5 min, 30 min, 2 h, then the next
 start); the rest of the update is not affected.
+
+**The production gait and sit↔stand are for this branch only, not for `main` yet.**
+
+The gait and the sit↔stand take the place of the policy set's own (`velstand.onnx`,
+`alpha_sitstand.onnx`) once they are in the library. The set's run until then, on a robot that
+cannot read the private repos, and if one of the two will not load. A slot you set yourself
+(`robotctl policy load walk …`) stays yours: `sudo robotctl policy reset walk` goes back to these.
 
 Nothing to `configure`: `policy.footstep_control` is on by default, and the grasp skill is a
 built-in of this build that appears as soon as its file is in the library, with the command range
@@ -74,8 +83,8 @@ policy remove object-grasp-v2` goes back to the followed one.
 robotctl logs updaterd | grep -iE "model|detector"
 ```
 
-`model is the newest` / `model moved to the newest on the Hub` for `footsteps` and
-`object-grasp-v3`, `detector is the newest` / `moved` for `object`; `model not refreshed` with the
+`model is the newest` / `model moved to the newest on the Hub` for `footsteps`, `walk`, `sitstand`,
+`object-grasp-v3` and `object-grasp-v2`, `detector is the newest` / `moved` for `object`; `model not refreshed` with the
 reason otherwise (a 401 is the account).
 
 ```

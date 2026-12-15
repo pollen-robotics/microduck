@@ -180,6 +180,17 @@ pub const FOOTSTEPS_REPO: &str = "pollen-robotics/microduck-footsteps-v2";
 /// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
 pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
 
+/// **Integration branch only: not for `main` yet** (Antoine, 2026-12-15). Revert the commit that added
+/// these before `autonomous-object-grasping` is merged there.
+///
+/// The production gait, which walks and stands, and the production sit↔stand: the walking mode's
+/// defaults once `updaterd` has them in the library, with the set's own (`velstand.onnx`,
+/// `alpha_sitstand.onnx`) until then and on a robot that cannot read the private repos.
+pub const WALK_REPO: &str = "pollen-robotics/velstand_prod";
+pub const SITSTAND_REPO: &str = "pollen-robotics/sitstand_prod";
+/// The network's name in [`WALK_REPO`] and [`SITSTAND_REPO`].
+pub const GAIT_FILE: &str = "policy.onnx";
+
 /// The revision a followed model is kept at: the repo's branch, so a push to it reaches robots at
 /// their next update or boot. Also the directory under `<repo>/` it lands in, `policy.fetch`'s
 /// layout, so `robotctl policy fetch <repo>:<file>` writes the same place.
@@ -230,14 +241,27 @@ impl FollowedModel {
     }
 }
 
-/// Every model in [`FollowedModel`]'s sense: the footstep pair and the object grasps, which is what
-/// `robotctl robot fetch` runs on besides the `object` detector ([`DETECTORS`]).
+/// Every model in [`FollowedModel`]'s sense: the footstep pair, the gait, the sit↔stand and the
+/// object grasps, which is what `robotctl robot fetch` runs on besides the `object` detector
+/// ([`DETECTORS`]).
 pub const FOLLOWED_MODELS: &[FollowedModel] = &[
     FollowedModel {
         name: "footsteps",
         repo: FOOTSTEPS_REPO,
         files: &FOOTSTEPS_FILES,
         superseded: &["apirrone/microduck-footsteps-v2"],
+    },
+    FollowedModel {
+        name: "walk",
+        repo: WALK_REPO,
+        files: &[GAIT_FILE],
+        superseded: &[],
+    },
+    FollowedModel {
+        name: "sitstand",
+        repo: SITSTAND_REPO,
+        files: &[GAIT_FILE],
+        superseded: &[],
     },
     FollowedModel {
         name: GRASP_SKILL.name,
@@ -3985,6 +4009,11 @@ impl PolicyParams {
     /// literals stay as the fallback, and a `[policy]` key still overrides either, because the
     /// file is the list of a person's decisions.
     pub fn resolved_with(&self, manifest: Option<&SetManifest>) -> ResolvedPolicy {
+        self.resolved_in(manifest, Path::new(POLICY_LIBRARY))
+    }
+
+    /// [`Self::resolved_with`], the followed gait and sit↔stand looked up in `library`.
+    fn resolved_in(&self, manifest: Option<&SetManifest>, library: &Path) -> ResolvedPolicy {
         let release = |name: &str| PathBuf::from(POLICY_DIR).join(name);
         let path = |field: &Option<PathBuf>, default: Option<&str>| -> Option<PathBuf> {
             match field {
@@ -3992,6 +4021,11 @@ impl PolicyParams {
                 Some(p) => Some(p.clone()),
                 None => default.map(release),
             }
+        };
+        // The walking mode's followed copy of a slot nobody set, when it is installed.
+        let followed = |field: &Option<PathBuf>, repo: &str| -> Option<PathBuf> {
+            let file = library_path_in(library, repo, GAIT_FILE);
+            (field.is_none() && self.mode == Mode::Walk && file.is_file()).then_some(file)
         };
 
         let (walk_default, stand, sitstand, ground_pick) = match self.mode {
@@ -4059,10 +4093,12 @@ impl PolicyParams {
             // health rule exists to prevent. `robot.loadPolicy` refuses to write it and
             // `drop_unloadable_overrides` clears it at startup and reports degraded; this is the
             // floor under both.
-            walk: path(&self.walk, Some(walk_default))
+            walk: followed(&self.walk, WALK_REPO)
+                .or_else(|| path(&self.walk, Some(walk_default)))
                 .unwrap_or_else(|| PathBuf::from(POLICY_DIR).join(walk_default)),
             stand: path(&self.stand, stand),
-            sitstand: path(&self.sitstand, sitstand),
+            sitstand: followed(&self.sitstand, SITSTAND_REPO)
+                .or_else(|| path(&self.sitstand, sitstand)),
             ground_pick: path(&self.ground_pick, ground_pick),
             kick_left: skill_file("kick_left"),
             kick_right: skill_file("kick_right"),
@@ -5377,6 +5413,43 @@ mod tests {
         assert_eq!(path_of(&configured(own.clone())), [own]);
         // The org's copy added by hand is the same file, and stays an entry of its own.
         assert_eq!(path_of(&configured(followed.clone())), [followed]);
+    }
+
+    /// **A fresh robot walks and sits on the production networks once they are installed**, on the
+    /// set's until then, and a slot somebody set or emptied is theirs. The roller keeps its own.
+    #[test]
+    fn the_followed_gaits_are_the_walking_modes_defaults_once_installed() {
+        let library = tempfile::tempdir().unwrap();
+        let set = |name: &str| PathBuf::from(POLICY_DIR).join(name);
+        let mut p = PolicyParams::default();
+        let before = p.resolved_in(None, library.path());
+        assert_eq!(before.walk, set("velstand.onnx"));
+        assert_eq!(before.sitstand, Some(set("alpha_sitstand.onnx")));
+
+        let install = |repo: &str| {
+            let file = library_path_in(library.path(), repo, GAIT_FILE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"onnx").unwrap();
+            file
+        };
+        let (walk, seat) = (install(WALK_REPO), install(SITSTAND_REPO));
+        let after = p.resolved_in(None, library.path());
+        assert_eq!(after.walk, walk);
+        assert_eq!(after.sitstand, Some(seat));
+        assert_eq!(after.action_scale, before.action_scale);
+        assert_eq!(after.legs_lowpass, before.legs_lowpass);
+
+        p.mode = Mode::Roller;
+        let roller = p.resolved_in(None, library.path());
+        assert_eq!(roller.walk, set("roller.onnx"));
+        assert_eq!(roller.sitstand, Some(set("alpha_sitstand.onnx")));
+
+        p.mode = Mode::Walk;
+        p.walk = Some(PathBuf::from("/home/duck/mine.onnx"));
+        p.sitstand = Some(PathBuf::from("none"));
+        let own = p.resolved_in(None, library.path());
+        assert_eq!(own.walk, PathBuf::from("/home/duck/mine.onnx"));
+        assert_eq!(own.sitstand, None);
     }
 
     /// **A fresh robot fetches with a grasp it has.** The default `[fetch] skill` is one `updaterd`
