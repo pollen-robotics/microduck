@@ -605,6 +605,11 @@ fn main() -> ExitCode {
             } else {
                 turn
             },
+            // The capture node, whose `exposure` dates each look at mid-exposure.
+            match &source {
+                mediad::pipeline::Source::Camera(camera) => Some(camera.device.clone()),
+                _ => None,
+            },
         );
 
         // What every peer is told about the picture. The geometry is the *encoded* frame — the

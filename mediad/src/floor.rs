@@ -302,13 +302,15 @@ where
 ///
 /// Never fails: a model that was asked for and will not load is a warning, and the rest of
 /// `mediad` carries on without it — the detectors' rule. `turn` is the sampler's: none when the
-/// pipeline already flipped the frames.
+/// pipeline already flipped the frames. `device` is the camera's capture node, where the shutter of
+/// each look is read to date it; `None` for a source with no sensor.
 #[cfg(any(target_os = "linux", feature = "gstreamer"))]
 pub fn start(
     params: &robotd_params::FloorSegParams,
     frames: crate::pipeline::Frames,
     hub: std::sync::Arc<Hub>,
     turn: Turn,
+    device: Option<String>,
 ) {
     // Every candidate that is there: an absent file is not a model that refused to load, and a
     // robot without the set says so once, at info, rather than warning on every start.
@@ -341,6 +343,7 @@ pub fn start(
                     frames,
                     hub: std::sync::Arc::clone(&hub),
                     turn,
+                    shutter: runtime::Shutter::new(device.clone()),
                     hz,
                     always: params.enabled,
                     floor_threshold: params.floor_threshold(),
@@ -380,6 +383,7 @@ pub fn start(
 
 #[cfg(any(target_os = "linux", feature = "gstreamer"))]
 mod runtime {
+    use std::fs::File;
     use std::path::Path;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -390,6 +394,7 @@ mod runtime {
     use uyvy::{Turn, stretch_from_uyvy};
 
     use crate::laser::Hub;
+    use crate::sensor::ImageTiming;
 
     /// How often to say what the floor model is doing, in looks: ten seconds at 10 Hz. At info, for
     /// the detectors' reason ([`crate::detect`]'s `REPORT_LOOKS`): "is it alive?" should not need a
@@ -462,11 +467,98 @@ mod runtime {
         }
     }
 
+    /// How often the shutter is read: it moves with the light, not with the frame.
+    const SHUTTER_EVERY: Duration = Duration::from_millis(500);
+
+    /// When the picture was taken: the driver's `stamp_ns` moved to the middle of the exposure when
+    /// the sensor has been measured and its shutter is known, and left alone otherwise.
+    pub(super) fn dated(
+        stamp_ns: u64,
+        timing: Option<ImageTiming>,
+        lines: Option<u32>,
+        now_ns: u64,
+    ) -> u64 {
+        match (timing, lines) {
+            (Some(timing), Some(lines)) => timing.image_time(stamp_ns, lines, now_ns),
+            _ => stamp_ns,
+        }
+    }
+
+    /// The sensor's shutter, read off the capture node at most every [`SHUTTER_EVERY`].
+    pub(super) struct Shutter {
+        device: Option<String>,
+        file: Option<File>,
+        read_at: Option<Instant>,
+        lines: Option<u32>,
+        /// The last failure said, so a node that stays unreadable is said once.
+        warned: Option<String>,
+    }
+
+    impl Shutter {
+        pub(super) fn new(device: Option<String>) -> Self {
+            Self {
+                device,
+                file: None,
+                read_at: None,
+                lines: None,
+                warned: None,
+            }
+        }
+
+        /// The shutter in lines, or `None` when there is no node or it cannot be read now — and
+        /// then the look keeps its stamp.
+        fn lines(&mut self) -> Option<u32> {
+            self.device.as_ref()?;
+            if self.read_at.is_some_and(|at| at.elapsed() < SHUTTER_EVERY) {
+                return self.lines;
+            }
+            self.read_at = Some(Instant::now());
+            self.lines = match self.read() {
+                Ok(lines) => {
+                    self.warned = None;
+                    Some(lines)
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    if self.warned.as_deref() != Some(text.as_str()) {
+                        tracing::warn!(
+                            error = %text,
+                            "the sensor's exposure cannot be read; looks keep the driver's stamp"
+                        );
+                        self.warned = Some(text);
+                    }
+                    // Opened again next time, in case the node itself went away.
+                    self.file = None;
+                    None
+                }
+            };
+            self.lines
+        }
+
+        #[cfg(target_os = "linux")]
+        fn read(&mut self) -> std::io::Result<u32> {
+            let file = match &self.file {
+                Some(file) => file,
+                None => self
+                    .file
+                    .insert(File::open(self.device.as_deref().unwrap_or_default())?),
+            };
+            crate::exposure::exposure_lines(file)
+        }
+
+        /// `exposure` is Linux's V4L2; elsewhere there is no sensor to read.
+        #[cfg(not(target_os = "linux"))]
+        fn read(&mut self) -> std::io::Result<u32> {
+            Err(std::io::Error::other("no V4L2 here"))
+        }
+    }
+
     pub(super) struct Looker {
         pub backend: Backend,
         pub frames: crate::pipeline::Frames,
         pub hub: Arc<Hub>,
         pub turn: Turn,
+        pub shutter: Shutter,
         pub hz: f64,
         /// `[floor_seg] enabled`: look whether or not anybody subscribed, for the overlay.
         pub always: bool,
@@ -543,7 +635,7 @@ mod runtime {
                     stretch_from_uyvy(&frame.data, w, h, mask_w, mask_h, turn, &mut rgb);
                     Some((frame.captured_t_ns, frame.running_ns, w, h))
                 });
-                let (t_ns, running_ns, width, height) = match looked {
+                let (stamp_ns, running_ns, width, height) = match looked {
                     Some(Some(look)) => look,
                     Some(None) => {
                         tracing::warn!(
@@ -558,6 +650,16 @@ mod runtime {
                         continue;
                     }
                 };
+
+                // Dated now, close to the frame, whatever the model takes: the shutter read is the
+                // one nearest the picture. `FloorSeen.t_ns` is when the picture was taken; the
+                // stamp is not, and `rtp_ts` is the stream's own and stays as it was.
+                let t_ns = dated(
+                    stamp_ns,
+                    crate::pipeline::sensor().and_then(|found| found.sensor.timing),
+                    self.shutter.lines(),
+                    duck_ipc_proto::clock::monotonic_ns(),
+                );
 
                 let started = Instant::now();
                 let result = self.backend.infer(&rgb, &mut raw).and_then(|()| {
@@ -856,5 +958,17 @@ mod tests {
         let answer = line(&mut client).await;
         assert_eq!(answer["error"]["code"], proto::code::INVALID_PARAMS);
         task.await.unwrap().unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", feature = "gstreamer"))]
+    #[test]
+    fn a_look_keeps_its_stamp_without_a_timing_or_an_exposure() {
+        let t = crate::sensor::GC2093.timing;
+        assert_eq!(runtime::dated(5_000, None, Some(270), 1_000_000_000), 5_000);
+        assert_eq!(runtime::dated(5_000, t, None, 1_000_000_000), 5_000);
+        assert_eq!(
+            runtime::dated(5_000, t, Some(270), 1_000_000_000),
+            32_009_000
+        );
     }
 }

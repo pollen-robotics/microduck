@@ -42,6 +42,34 @@ pub struct Sensor {
     /// A solve of this sensor behind its lens, shared by every robot built with that part. `None`
     /// for a part nobody has calibrated.
     pub family: Option<fn() -> robotd_params::CameraIntrinsics>,
+    /// How far the driver's frame stamp is from the picture's real instant. `None` for a sensor
+    /// nobody has measured, and then a look keeps the stamp it was given.
+    pub timing: Option<ImageTiming>,
+}
+
+/// What the driver's frame stamp is worth, for a sensor that has been measured against the head
+/// IMU.
+///
+/// The stamp is earlier than the picture, and by an amount that depends on the shutter: the stamp
+/// is a fixed lag before the **middle of the sensor's rows**, and a longer exposure reaches back
+/// further from that instant. So the picture's instant is `stamp + lag - exposure / 2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTiming {
+    /// From the stamp to the end of the middle row's exposure, ns.
+    pub lag_ns: u64,
+    /// One sensor line, ns — what turns the exposure control's lines into time.
+    pub line_ns: u64,
+}
+
+impl ImageTiming {
+    /// When the picture was taken, ns on the stamp's clock: the middle of the exposure, never later
+    /// than `now_ns` — a look is not dated in the future, whatever the lag says.
+    pub fn image_time(&self, stamp_ns: u64, exposure_lines: u32, now_ns: u64) -> u64 {
+        let half_exposure = u64::from(exposure_lines) * self.line_ns / 2;
+        (stamp_ns + self.lag_ns)
+            .saturating_sub(half_exposure)
+            .min(now_ns)
+    }
 }
 
 impl Sensor {
@@ -119,6 +147,7 @@ pub const IMX219: Sensor = Sensor {
     metering: Metering::Mediad,
     hfov_deg: Some(62.0),
     family: Some(robotd_params::CameraIntrinsics::alpha),
+    timing: None,
 };
 
 /// The beta board's head camera: GalaxyCore's GC2093 on Seeed's main board.
@@ -151,6 +180,13 @@ pub const GC2093: Sensor = Sensor {
     // 2·atan(640 / fx) on the 1280-wide solve.
     hfov_deg: Some(85.2),
     family: Some(robotd_params::CameraIntrinsics::beta),
+    // Measured on Ducky (2026-12-15) against the head IMU: the stamp was 16 ms early at 40 ms of
+    // shutter and 31 ms early at 8 ms, which is 36 ms less half the exposure — the stamp is a lag
+    // before the middle of the rows. The line is the 29.6 µs above.
+    timing: Some(ImageTiming {
+        lag_ns: 36_000_000,
+        line_ns: 29_600,
+    }),
 };
 
 // The GC2093's exposure control stops at 1121 lines. A hard cap above it would be refused by the
@@ -435,5 +471,28 @@ mod tests {
     fn the_starting_gain_is_in_the_sensors_own_units() {
         assert_eq!(IMX219.exposure.start_gain(), 1024);
         assert_eq!(GC2093.exposure.start_gain(), 256);
+    }
+
+    #[test]
+    fn a_look_is_dated_at_mid_exposure() {
+        let t = GC2093.timing.expect("measured");
+        let (stamp, later) = (10_000_000_000, 11_000_000_000);
+        // 270 lines = 7.992 ms: 36 - 3.996; 1350 lines = 39.96 ms: 36 - 19.98
+        assert_eq!(t.image_time(stamp, 270, later), stamp + 32_004_000);
+        assert_eq!(t.image_time(stamp, 1350, later), stamp + 16_020_000);
+    }
+
+    #[test]
+    fn a_look_is_never_dated_in_the_future() {
+        let t = GC2093.timing.expect("measured");
+        assert_eq!(
+            t.image_time(10_000_000_000, 270, 10_005_000_000),
+            10_005_000_000
+        );
+    }
+
+    #[test]
+    fn a_sensor_nobody_measured_has_no_timing() {
+        assert!(IMX219.timing.is_none());
     }
 }

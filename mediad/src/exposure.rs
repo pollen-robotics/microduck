@@ -502,6 +502,35 @@ fn read_exposure(device: &str) -> Option<u32> {
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
+/// The shutter the sensor is using now, in lines, from the capture node `device`.
+///
+/// An ioctl here rather than `v4l2-ctl` as above: this one repeats (the floor looker, twice a
+/// second) and the tool costs ~43 ms of CPU a call. `VIDIOC_G_CTRL` is one flat struct, so there is
+/// no layout to get wrong.
+pub fn exposure_lines(device: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+
+    /// `struct v4l2_control`.
+    #[repr(C)]
+    struct Control {
+        id: u32,
+        value: i32,
+    }
+    /// `_IOWR('V', 27, struct v4l2_control)`.
+    const VIDIOC_G_CTRL: libc::c_ulong = 0xC008_561B;
+    const V4L2_CID_EXPOSURE: u32 = 0x0098_0911;
+
+    let mut control = Control {
+        id: V4L2_CID_EXPOSURE,
+        value: 0,
+    };
+    // SAFETY: `control` is a live `v4l2_control` the kernel fills in, and the fd is open.
+    if unsafe { libc::ioctl(device.as_raw_fd(), VIDIOC_G_CTRL, &mut control) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    u32::try_from(control.value).map_err(|_| std::io::Error::other("negative exposure"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

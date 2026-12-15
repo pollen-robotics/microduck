@@ -95,7 +95,11 @@ the adapter.
   settled: more measurements first, and nothing in navd depends on it (the ToF only checked the
   camera's pitch).
 - **Timing.**
-  - The looks' capture stamps and the head IMU's agree within ±5 ms.
+  - A look's `t_ns` is when its picture was taken: the driver's stamp, moved to the middle of the
+    exposure. The stamp is a fixed lag before the middle row, so the instant is
+    `stamp + lag - exposure / 2`. Measured on the GC2093 against the head IMU (2026-12-15):
+    `lag` 36 ms, one line 29.6 µs. `mediad` applies it, reading the sensor's `exposure` at most every
+    500 ms. The IMX219 is not measured and keeps the stamp as it is.
   - `robot.state` is stamped about 21 ms earlier than both for the same motion
     (`[adapter] state_lead_s`).
   - Everything is `CLOCK_MONOTONIC`, the runtime's clock too.
