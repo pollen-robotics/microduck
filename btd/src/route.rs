@@ -181,6 +181,8 @@ fn permits(call: &proto::Call) -> bool {
         // Name and identity. Renaming from the app is the reason `system.setName` exists.
         SystemInfo => true,
         SystemSetName(_) => true,
+        // The colour and stickers picked on the same screen of the app as the name.
+        SystemSetLooks(_) => true,
 
         // Which daemons are up and which release each is running. Routed because an app that can
         // trigger an update should be able to show whether it took — and because the one daemon it
@@ -699,6 +701,9 @@ mod tests {
                 proto::method::NET_CONNECT,
                 proto::method::NET_FORGET,
                 proto::method::SYSTEM_SET_NAME,
+                // Picked on the same screen as the name, and no more consequential: it changes a
+                // drawing.
+                proto::method::SYSTEM_SET_LOOKS,
                 proto::method::SYSTEM_REBOOT,
                 // Bonding a gamepad, which afterwards can enable the walking policy. Allowed for
                 // the same reason as provisioning: it takes a pad held in pairing mode next to the
@@ -764,6 +769,10 @@ mod tests {
             proto::Call::SystemInfo,
             proto::Call::SystemSetName(proto::SetNameParams {
                 name: "duck".into(),
+            }),
+            proto::Call::SystemSetLooks(proto::SetLooksParams {
+                colour: "sky".into(),
+                pattern: "none".into(),
             }),
             proto::Call::SystemReboot,
         ] {

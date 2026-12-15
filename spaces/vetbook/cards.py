@@ -106,6 +106,9 @@ class Card:
     energy: int = 1
     cuddliness: int = 1
     clumsiness: int = 1
+    # What its owner said it looks like, in the app: which head the card draws (`make_heads.py`).
+    colour: str | None = None
+    pattern: str = "none"
 
 
 # 2026-10-01 UTC: no vet book is older than the vet book (`duck_ipc_proto::vetbook::FIRST_BOOK`).
@@ -137,6 +140,7 @@ def card_for(
     life = book.get("life") or {}
     share = book.get("share") or {}
     motors = book.get("motors") or []
+    looks = share.get("looks") or {}
 
     shared_at = int(_num(share.get("shared_at")))
     opened = opened_at(book, shared_at)
@@ -215,6 +219,8 @@ def card_for(
         style=chosen,
         robot=robot,
         owner=owner,
+        colour=looks.get("colour"),
+        pattern=looks.get("pattern") or "none",
         dataset=f"{user}/{duck}-vetbook",
         number=f"{int(hashlib.sha1(f'{user}/{duck}'.encode()).hexdigest(), 16) % 10000:04d}",
         birthday=dt.datetime.fromtimestamp(opened, dt.timezone.utc).strftime("%Y.%m.%d") if opened else "—",
