@@ -89,8 +89,8 @@ passes.
 
 ### 4.3 IMU (`robotd`, `navd`)
 
-- **The sample must have arrived.** `robotd` drains the head IMU every ~33 ms. With looks dated ~31 ms later, the
-  sample after a look may not be there yet, and Navette then silently uses the last one it has. `WAKE_HZ` went from
+- **The sample must have arrived.** `robotd` drains the head IMU every ~67 ms. With looks dated ~31 ms later, the
+  sample after a look may not be there yet, and Navette then silently uses the last one it has. `WAKE_HZ` goes from
   15 to 30, and `navd` logs how often a look was newer than the newest sample.
 - **The chip's orientation.** Navette's runtime always builds its own filter (`runtime.rs`, `default_up_filter`).
   It gets an option to be given another; the default stays what it is. `navd` passes one that returns the chip's
