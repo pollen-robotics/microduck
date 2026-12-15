@@ -170,6 +170,7 @@ Environment variables, all optional:
 | `DUCK_SIM_FOOTSTEP_PLANNER` | the test fixture | The FootstepNet planner that goes with it. |
 | `DUCK_SIM_GRASP` | none | An object-grasp policy file: adds the `object-grasp-v2` skill with a command range, and a simulated object in the detector's place, so `duck-sim ctl robot fetch` and `scripts/fetch-sim` run ([`fetch.md`](fetch.md)). Needs `DUCK_SIM_FOOTSTEPS`. |
 | `DUCK_SIM_OBJECT` | `object` in the state directory | The file that says where the simulated object is. |
+| `DUCK_SIM_IMU_ROLL_DEG` | `0` | Mounts every duck's IMU this many degrees off in roll. MuJoCo's is exact; the robots read 2° to 5° standing. |
 | `DUCK_SIM_PORT` | `7801` | The first duck's body port; +1 per duck. |
 | `DUCK_SIM_FRAME_PORT` | `7901` | The first camera's frame port; +1 per camera. |
 

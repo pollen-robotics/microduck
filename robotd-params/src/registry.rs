@@ -295,6 +295,11 @@ pub const REGISTRY: &[Entry] = &[
         "Low-pass on leg targets under the footstep policy; unset = none (trained unfiltered)",
     ),
     entry(
+        "policy.footsteps_level_feet",
+        Kind::Bool,
+        "Choose a footstep walk's support foot against the floor, not the IMU's vertical",
+    ),
+    entry(
         "policy.ground_pick_period",
         Kind::OptionalFloat,
         "One ground-pick cycle, seconds; unset resolves per mode",

@@ -2949,6 +2949,9 @@ async fn control_loop<T: RobotIo>(
     // The robot was picked up last tick — the pick-up watch runs further down the tick than
     // the fetch does.
     let mut was_picked_up = false;
+    // What had the robot last tick, for the odometry's choice of the support foot. The gait with
+    // nothing asking it to move is a robot standing on both feet.
+    let mut driver = odometry::Driver::Other;
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -3091,7 +3094,10 @@ async fn control_loop<T: RobotIo>(
             // robot never was. A coasted tick is skipped too — repeating a stale sample
             // into the estimator would tell it the robot froze, which it did not.
             if safety.imu_ready() {
-                odometry.update(&fresh.positions, fresh.imu.quat);
+                if safety.fallen() || !policy_cfg.footsteps_level_feet {
+                    driver = odometry::Driver::Other;
+                }
+                odometry.update(&fresh.positions, fresh.imu.quat, driver);
             }
         }
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
@@ -5026,6 +5032,13 @@ async fn control_loop<T: RobotIo>(
             _ => (hold, policy_cfg.gain, false, "held".into()),
         };
         state.moving.store(moving, Ordering::Relaxed);
+        driver = match controller.as_ref().and_then(Controller::driving) {
+            Some(control::Driving::Footsteps) if driving => odometry::Driver::Footsteps,
+            Some(control::Driving::Walk | control::Driving::Stand) if driving && !moving => {
+                odometry::Driver::Standing
+            }
+            _ => odometry::Driver::Other,
+        };
         state.footsteps_ready.store(
             controller.as_ref().is_some_and(Controller::has_footsteps),
             Ordering::Relaxed,

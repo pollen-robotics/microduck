@@ -2942,6 +2942,10 @@ pub struct PolicyParams {
     /// Low-pass on the leg targets while the footstep policy drives, `1.0` = pass-through. Unset
     /// is pass-through, whatever `legs_lowpass` says: the policy is trained on unfiltered actions.
     pub footsteps_legs_lowpass: Option<f64>,
+    /// Choose the support foot of a footstep walk against the floor, as the robot last stood on
+    /// it, instead of the IMU's vertical: an IMU mounted a few degrees off otherwise hides the
+    /// first steps. `false` is the plain rule. No other policy is concerned.
+    pub footsteps_level_feet: bool,
     /// One ground-pick cycle, seconds. The move ends at the set's `end_phase` (70% of the
     /// cycle, as the prototype does). Absent resolves from the installed set's phase-encoded
     /// entry for this mode, else 4.0 walking, 3.0 roller (the crouch).
@@ -3774,6 +3778,7 @@ pub struct ResolvedPolicy {
     pub footstep_planner: Option<PathBuf>,
     pub footsteps_action_scale: f64,
     pub footsteps_legs_lowpass: Option<f64>,
+    pub footsteps_level_feet: bool,
     pub ground_pick_period: f64,
     /// Fraction of the cycle at which the ground pick hands back.
     pub ground_pick_end_phase: f64,
@@ -4056,6 +4061,7 @@ impl PolicyParams {
             footstep_planner: footstep_path(&self.footstep_planner, FOOTSTEPS_FILES[1]),
             footsteps_action_scale: self.footsteps_action_scale.unwrap_or(1.0),
             footsteps_legs_lowpass: self.footsteps_legs_lowpass.filter(|a| *a < 1.0),
+            footsteps_level_feet: self.footsteps_level_feet,
             ground_pick_period: self
                 .ground_pick_period
                 .or(pick.map(|t| t.period_s))
@@ -4190,6 +4196,7 @@ impl Default for PolicyParams {
             footstep_planner: None,
             footsteps_action_scale: None,
             footsteps_legs_lowpass: None,
+            footsteps_level_feet: true,
             ground_pick_period: None,
             ground_pick_action_scale: None,
             ground_pick_gain_ratio: 1.0,
@@ -5401,6 +5408,7 @@ mod tests {
         assert_eq!(on.legs_lowpass, Some(0.7));
         assert_eq!(on.footsteps_action_scale, 1.0);
         assert_eq!(on.footsteps_legs_lowpass, None);
+        assert!(on.footsteps_level_feet, "on by default");
 
         p.footsteps = Some(PathBuf::from("/tmp/f.onnx"));
         p.footsteps_legs_lowpass = Some(0.7);

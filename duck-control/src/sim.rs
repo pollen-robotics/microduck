@@ -551,4 +551,29 @@ mod tests {
         let heard = sim.join().expect("the simulator thread");
         assert_eq!(heard.iter().filter(|l| l.contains("hello")).count(), 2);
     }
+
+    /// The attitude and the gravity an IMU reports are one thing said twice, however it is
+    /// mounted: gravity is the world's down in the axes of the attitude.
+    #[test]
+    fn an_imu_mounted_off_stays_consistent_with_itself() {
+        let true_imu = ImuFrame {
+            gyro: [0.1, 0.0, 0.0],
+            gravity: [0.0, 0.0, -1.0],
+            quat: [0.8, 0.0, 0.0, 0.6],
+        };
+        assert_eq!(mounted(&true_imu, 0.0).quat, true_imu.quat);
+        let imu = mounted(&true_imu, 5f64.to_radians());
+        let [w, x, y, z] = imu.quat;
+        let down = [
+            -2.0 * (x * z - w * y),
+            -2.0 * (y * z + w * x),
+            -(1.0 - 2.0 * (x * x + y * y)),
+        ];
+        for (a, b) in down.iter().zip(imu.gravity) {
+            assert!((a - b).abs() < 1e-12, "{down:?} {:?}", imu.gravity);
+        }
+        assert!((imu.gravity[1] + 5f64.to_radians().sin()).abs() < 1e-12);
+        // Roll about the axis it is mounted off in reads the same.
+        assert_eq!(imu.gyro, true_imu.gyro);
+    }
 }
