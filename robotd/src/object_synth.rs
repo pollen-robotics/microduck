@@ -282,7 +282,8 @@ const SIM_RELOAD: Duration = Duration::from_millis(500);
 ///
 /// The file is one line, `X Y [YAW_DEG PITCH_DEG] [cap|cube|pen|penDEGREES]`: the object's
 /// place in the simulator's world, metres; optionally how far the real camera points off the
-/// head model, degrees (a mount error the estimator does not know about); and optionally its
+/// head model, degrees (the fleet's, [`robotd_params::FLEET_CAMERA_YAW_DEG`] and 0, unless
+/// said); and optionally its
 /// shape, a 2.5 cm cube unless said. An empty or missing file is no object.
 pub(super) struct SimObject {
     file: PathBuf,
@@ -356,7 +357,9 @@ impl SimObject {
             }
         };
         let at = match numbers[..] {
-            [x, y] => Some(([x, y], [0.0, 0.0])),
+            // Unsaid, the camera is mounted like the fleet's, which the default correction
+            // cancels: a simulated robot is a production one.
+            [x, y] => Some(([x, y], [robotd_params::FLEET_CAMERA_YAW_DEG, 0.0])),
             [x, y, yaw, pitch] => Some(([x, y], [yaw, pitch])),
             _ => None,
         };

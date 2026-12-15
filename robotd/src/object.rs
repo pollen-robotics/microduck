@@ -1328,6 +1328,17 @@ mod synth;
 #[path = "object_sim.rs"]
 mod sim;
 
+/// The parameters with a camera mounted exactly as the head model says: the tests draw their
+/// looks with a perfect camera, so the fleet's correction would put them 3° off.
+#[cfg(test)]
+fn ideal() -> ObjectParams {
+    ObjectParams {
+        camera_yaw_deg: 0.0,
+        camera_pitch_deg: 0.0,
+        ..ObjectParams::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::synth::ray_to;
@@ -1342,7 +1353,7 @@ mod tests {
         let mut o = Object::new(
             ObjectParams {
                 latency_ms: 0,
-                ..Default::default()
+                ..ideal()
             },
             None,
         );
@@ -1414,7 +1425,7 @@ mod tests {
                 latency_ms: 0,
                 camera_yaw_deg: 1.5,
                 camera_pitch_deg: -0.7,
-                ..Default::default()
+                ..ideal()
             },
             None,
         );
@@ -1542,7 +1553,7 @@ mod tests {
     /// hold and no longer, and a zero hold stops at once.
     #[test]
     fn it_runs_only_while_somebody_asks() {
-        let mut o = Object::new(ObjectParams::default(), None);
+        let mut o = Object::new(ideal(), None);
         let t = Instant::now();
         let pose = looking_at(0.10);
         assert_eq!(o.tick(&pose, &JOINTS, 0.0, t), None);
@@ -1570,7 +1581,7 @@ mod tests {
     /// the pose of now the object lands centimetres off, with the pose of the frame it does not.
     #[test]
     fn a_look_is_projected_with_the_pose_of_its_frame() {
-        let mut o = Object::new(ObjectParams::default(), None);
+        let mut o = Object::new(ideal(), None);
         let t0 = Instant::now();
         o.ask(None, HeadMode::Off, None, t0);
         let then = looking_at(0.30);
@@ -1609,7 +1620,7 @@ mod tests {
             [1280, 720],
             &pose,
             0.0,
-            &ObjectParams::default(),
+            &ideal(),
         )
         .unwrap();
         assert!(wrong.at[1] > 0.015, "{:?}", wrong.at);
@@ -1679,7 +1690,7 @@ mod tests {
     /// away the ordinary memory applies.
     #[test]
     fn close_in_it_is_remembered_and_carried_by_odometry() {
-        let p = ObjectParams::default();
+        let p = ideal();
         let mut o = object();
         let pose = looking_at(0.20);
         let t0 = Instant::now();
@@ -1762,7 +1773,7 @@ mod tests {
     #[test]
     fn the_uncertainty_grows_with_range_and_at_the_edge() {
         let fk = HeadFk::alpha();
-        let p = ObjectParams::default();
+        let p = ideal();
         let near = looking_at(0.10);
         let far = looking_at(0.60);
         let at = |pose: &Pose, world| {
@@ -1830,15 +1841,7 @@ mod tests {
                 ray: real_ray,
                 ..seen_at(&pose, truth)
             };
-            let raw = measure(
-                &fk,
-                &seen,
-                [1280, 720],
-                &pose,
-                0.0,
-                &ObjectParams::default(),
-            )
-            .unwrap();
+            let raw = measure(&fk, &seen, [1280, 720], &pose, 0.0, &ideal()).unwrap();
             if yaw > 0.0 {
                 assert!(raw.at[1] < truth[1] - 0.005, "reads right: {:?}", raw.at);
             }

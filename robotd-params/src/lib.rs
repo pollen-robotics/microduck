@@ -1131,6 +1131,17 @@ pub struct MediaParams {
     pub sensor: MediaSensor,
 }
 
+/// How far left of the head model the camera looks on the production robots (beta family,
+/// `face-board-v1`), degrees: `[object] camera_yaw_deg`'s default.
+///
+/// Measured 2026-12-15 on a 36h11 tag sheet the robot stood on, the tag's AprilTag pose against
+/// head and leg FK in the frame of the feet, 7 head poses per placement: 2.6° (one robot), 2.0°
+/// (another), and 5.5, 3.7 and 5.6° over three placements of a third (4.9°). Placing a robot by
+/// hand repeats within about a degree. The mean is about 3.2°; 3.0 leaves every unit measured
+/// within about 2° of it, 6 mm at grasp distance, where 0 left 6 to 15 mm. The pitch had no
+/// consistent error, so `camera_pitch_deg` stays 0.
+pub const FLEET_CAMERA_YAW_DEG: f64 = 3.0;
+
 /// A camera calibration, as OpenCV's `calibrateCamera` produces one.
 ///
 /// **The resolution it was measured at is part of the record**, because intrinsics are in pixels:
@@ -1996,7 +2007,10 @@ pub struct ObjectParams {
     /// floor, its top edge onto the plane at this height, its sides at half of it.
     pub height_m: f64,
     /// The real camera looks this far to the LEFT of where the head model puts it, degrees.
-    /// Zero until measured on the robot (`robotctl robot object --truth`).
+    ///
+    /// The default, [`FLEET_CAMERA_YAW_DEG`], is the family's: measured on production robots,
+    /// not per unit. A value in the user layer overrides it for one robot
+    /// (`docs/design/object-position.md` §6).
     pub camera_yaw_deg: f64,
     /// The real camera looks this far further DOWN than the head model puts it, degrees.
     pub camera_pitch_deg: f64,
@@ -2039,7 +2053,7 @@ impl Default for ObjectParams {
             search_hz: detect.search_hz,
             track_hz: detect.track_hz,
             height_m: 0.02,
-            camera_yaw_deg: 0.0,
+            camera_yaw_deg: FLEET_CAMERA_YAW_DEG,
             camera_pitch_deg: 0.0,
             latency_ms: 60,
             angle_sigma_deg: 2.0,
@@ -5197,6 +5211,16 @@ pub fn alsa_card_ids(proc_asound_cards: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The camera's yaw ships as the fleet's measured value, and pitch as none: changing either
+    /// is a new fleet measurement, recorded with [`FLEET_CAMERA_YAW_DEG`].
+    #[test]
+    fn the_camera_correction_defaults_to_the_fleet_calibration() {
+        let object = ObjectParams::default();
+        assert_eq!(FLEET_CAMERA_YAW_DEG, 3.0);
+        assert_eq!(object.camera_yaw_deg, 3.0);
+        assert_eq!(object.camera_pitch_deg, 0.0);
+    }
+
     /// `footstep_control` is the one switch: off is a robot without footsteps whatever the paths
     /// say; on (the default, so a fetch needs no `configure`) resolves both files to the org
     /// repo's place in the library, where `updaterd` keeps them; a path overrides; the roller

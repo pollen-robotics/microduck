@@ -122,7 +122,7 @@ fn row(
     let k = CameraIntrinsics::beta();
     let fk = HeadFk::alpha();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let mut params = ObjectParams::default();
+    let mut params = ideal();
     if corrected {
         params.camera_yaw_deg = spoil.yaw_deg;
         params.camera_pitch_deg = spoil.pitch_deg;
@@ -404,7 +404,7 @@ fn the_filter_beats_one_look_on_box_noise() {
             let mut o = Object::new(
                 ObjectParams {
                     latency_ms: 0,
-                    ..Default::default()
+                    ..ideal()
                 },
                 None,
             );
@@ -416,14 +416,7 @@ fn the_filter_beats_one_look_on_box_noise() {
                 let Some(seen) = look(&k, Shape::Cap, at, &pose, spoil, &mut rng) else {
                     continue;
                 };
-                if let Some(m) = measure(
-                    &fk,
-                    &seen,
-                    [1280, 720],
-                    &pose,
-                    0.0,
-                    &ObjectParams::default(),
-                ) {
+                if let Some(m) = measure(&fk, &seen, [1280, 720], &pose, 0.0, &ideal()) {
                     single += (m.at[0] - at[0]).hypot(m.at[1] - at[1]);
                     n += 1;
                 }

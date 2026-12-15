@@ -236,7 +236,28 @@ under load; the beak in the picture; motion blur while walking; the true capture
 with the head fixed down, most of the ±20 cm band is cut by the picture (60 % of boxes in the
 7–13 cm band, 22 % inside the grasp's own range) — tracking keeps the object in the middle, 7 %.
 
-## 6. Measuring it on a robot — ten minutes
+## 6. The camera's mount, and measuring it on a robot
+
+**The default is the fleet's.** The real camera looks about 3° left of where the head model puts
+it, on every production robot measured, so `[object] camera_yaw_deg` defaults to 3.0 and
+`camera_pitch_deg` to 0 — nobody has to measure their own. Measured 2026-12-15 on a tag sheet
+(36h11 #2) the robot stood on, the tag's AprilTag pose against head and leg FK in the frame of
+the feet, 7 head poses per placement:
+
+| robot | camera yaw |
+|---|---|
+| one | 2.6° |
+| another | 2.0° |
+| a third, three placements | 5.5, 3.7, 5.6° (4.9°) |
+
+Placing a robot by hand repeats within about a degree. The mean is about 3.2°: 3.0 leaves every
+unit measured within about 2° (6 mm at grasp distance), where 0 left 6 to 15 mm. The pitch had
+no consistent error. The numbers are kept with `FLEET_CAMERA_YAW_DEG` in `robotd-params`; a new
+fleet measurement changes them there.
+
+**Per unit is optional:** for checking one robot, or one that grasps off to a side. What is
+written in the user layer overrides the default for that robot, and stays across updates. Ten
+minutes:
 
 Needs: a robot on this release standing on a flat floor (**Start** pressed), the `object`
 detector fetched (`sudo robotctl detector update object`), a bottle cap, a ruler, and tape.
@@ -270,4 +291,5 @@ detector fetched (`sudo robotctl detector update object`), a bottle cap, a ruler
 
 `--truth X,Y` takes the truth in the grasp's frame directly, when that is what was measured.
 
-The two angles are per robot. They stay in the user layer across updates.
+Written values are per robot, over the fleet default. They stay in the user layer across
+updates; removing them goes back to the default.

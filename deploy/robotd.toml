@@ -680,9 +680,10 @@ mode = "walk"
 # and how to measure the two that matter on a robot.
 
 # Where the real camera points, against the head model: degrees to the LEFT, and degrees further
-# DOWN. Zero until measured: `robotctl robot object --watch --head down --truth-from-toes X,Y`
-# prints the two values to write here. One degree is 3 mm on the floor at grasp distance.
-# camera_yaw_deg = 0.0
+# DOWN. The defaults are the production fleet's, measured (docs/design/object-position.md §6);
+# set them here only for a unit measured on its own. One degree is 3 mm on the floor at grasp
+# distance.
+# camera_yaw_deg = 3.0
 # camera_pitch_deg = 0.0
 
 # How tall the object is taken to be, metres.
