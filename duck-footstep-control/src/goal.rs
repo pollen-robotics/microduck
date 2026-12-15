@@ -9,6 +9,13 @@ use crate::pose::{Foot, Pose2, compose, relative};
 /// three times that is a plan going round in circles, not a long walk.
 const MAX_TOUCHDOWNS: u32 = 70;
 
+/// Changes of support, the start included, before the goal foot can be *on* the goal. A walk from
+/// rest starts on one foot and first shifts its weight to the other, which is a change of support
+/// and no step. A goal foot already within tolerance at the start, or put there by that shift,
+/// would have the walk end on the next change: mid-sway, with nothing squared up. The robot then
+/// turned by up to 30° in the gait's hands (`goto 0 -0.02 0`, robot .146).
+const FIRST_ARRIVAL: u32 = 3;
+
 /// How the goal ended: reached, or given up.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GoalOutcome {
@@ -85,7 +92,8 @@ impl GoalRun {
     ///
     /// At each touchdown FootstepNet plans from the support sole to the goal and the swing foot gets the plan's
     /// first step. A plan with no step means the goal foot is standing on the goal: the follower then steps the
-    /// other foot to its neutral place beside it, and that touchdown ends the run.
+    /// other foot to its neutral place beside it, and that touchdown ends the run — from [`FIRST_ARRIVAL`] on.
+    /// Before it, the same step is taken and the run goes on.
     pub fn tick<N: StepNet>(
         &mut self,
         follower: &mut Follower,
@@ -142,7 +150,9 @@ impl GoalRun {
         }
         if follower.plan().steps.is_empty() {
             // The goal foot is on the goal; the swing foot is going to its neutral place.
-            self.squaring = Some((miss[0].hypot(miss[1]), miss[2].abs()));
+            if self.touchdowns >= FIRST_ARRIVAL {
+                self.squaring = Some((miss[0].hypot(miss[1]), miss[2].abs()));
+            }
         } else if self.touchdowns > MAX_TOUCHDOWNS {
             self.outcome = Some(GoalOutcome::GaveUp {
                 touchdowns: self.touchdowns,
@@ -263,6 +273,45 @@ mod tests {
                 assert!(
                     apart[0].abs() < 1e-6 && (apart[1] - FEET_SPACING).abs() < 1e-6,
                     "squared up: {apart:?}"
+                );
+            }
+        }
+    }
+
+    /// **The weight shift a walk starts with is not a step, and does not end one.** The first
+    /// change of support moves no foot here, as on the robot; a goal within the planner's
+    /// tolerance of the goal foot — at once, or after that shift — still gets a landing of the
+    /// goal foot and then one of the other.
+    #[test]
+    fn a_goal_already_underfoot_is_still_stepped_to() {
+        for start in [Foot::Left, Foot::Right] {
+            for goal in [[0.0, -0.015, 0.0], [0.0, 0.0, 0.0], [0.0, 0.015, 0.05]] {
+                let mut run = GoalRun::new(goal, None);
+                let mut planner = Planner::new(Greedy, options());
+                let mut follower = Follower::new();
+                let (mut soles, mut support) = (soles_at(START), start);
+                let mut steps = [0, 0];
+                let mut changes = 0;
+                while let Some(command) = run
+                    .tick(&mut follower, &mut planner, support, soles, None)
+                    .unwrap()
+                {
+                    let swing = support.other();
+                    if changes > 0 {
+                        soles[swing.index()] = compose(soles[support.index()], command);
+                        steps[swing.index()] += 1;
+                    }
+                    support = swing;
+                    changes += 1;
+                    assert!(changes < 6, "{start:?} {goal:?}: still walking");
+                }
+                assert!(
+                    matches!(run.outcome(), Some(GoalOutcome::Reached { .. })),
+                    "{start:?} {goal:?}"
+                );
+                assert!(
+                    steps[0] >= 1 && steps[1] >= 1,
+                    "{start:?} {goal:?}: {steps:?}"
                 );
             }
         }
