@@ -466,4 +466,49 @@ mod map_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// **Navette steps on the chip's "up", not on its own accelerometer filter.** The fake's
+    /// accelerometer says level and its quaternion says tilted: `steps.csv` records the "up" each
+    /// step used, in the camera frame (level is -y).
+    #[test]
+    fn the_run_steps_on_the_chips_up() {
+        let dir = std::env::temp_dir().join(format!("navd-up-{}", std::process::id()));
+        let (duck_cfg, policy, _told) = crate::duck::tests::duck_turning(&dir, 0.81, 0.0);
+        *lock(&policy) = "walk".to_owned();
+        let nav = robotd_params::NavParams::default();
+        let (cfg, _, _) =
+            crate::config::build(&nav, &duck_cfg.robot_socket, &duck_cfg.media_socket).unwrap();
+        let s = Session::with_open_timeout(cfg, duck_cfg, dir.join("runs"), Duration::from_secs(3));
+        s.set_mode(proto::NavMode::Watch).unwrap();
+        let out = s
+            .handle()
+            .expect("the runtime is up")
+            .out_dir()
+            .to_path_buf();
+        // A map means steps were taken.
+        let end = Instant::now() + Duration::from_secs(8);
+        while crate::server::grid(&s).width == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        s.set_mode(proto::NavMode::Off).unwrap();
+        let steps = std::fs::read_to_string(out.join("steps.csv")).unwrap();
+        let mut lines = steps.lines();
+        let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let col = |name: &str| header.iter().position(|c| *c == name).expect(name);
+        let (uy, uz) = (col("up_y"), col("up_z"));
+        let mut rows = 0;
+        for line in lines {
+            let cells: Vec<&str> = line.split(',').collect();
+            let (y, z): (f64, f64) = (cells[uy].parse().unwrap(), cells[uz].parse().unwrap());
+            // The angle between this step's "up" and a level duck's.
+            let off = (-y).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(
+                (off - crate::duck::tests::FAKE_CHIP_TILT_DEG).abs() < 1.0,
+                "up is {off:.2} deg off level (y {y}, z {z}): not the chip's"
+            );
+            rows += 1;
+        }
+        assert!(rows > 0, "no step recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

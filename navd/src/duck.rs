@@ -12,10 +12,9 @@
 //! - **head**: held at the navigation pose (`robot.head` at [`HEAD_HZ`], which also keeps
 //!   `robotd`'s idle look-around off), turned by the survey's sweep. It does not glance down.
 //!
-//! Timing, measured on the DVT (2026-12-04, `robotctl nav record`): the looks' capture stamps and
-//! the head IMU's agree within ±5 ms, and `robot.state` is stamped ~21 ms earlier than both for
-//! the same motion (`state_lead_s`). Everything is `CLOCK_MONOTONIC`, the runtime's clock too, so
-//! a stamp is a time here as it is.
+//! Timing: `robot.state` is stamped ~21 ms earlier than the head IMU for the same motion
+//! (`state_lead_s`), and the looks are on the IMU's timing (`docs/design/navd-design.md`, Timing).
+//! Everything is `CLOCK_MONOTONIC`, the runtime's clock too, so a stamp is a time here as it is.
 //!
 //! A frame of mind the Python adapter (Navette's `navette.robots.microduck`, run from a laptop)
 //! had first: this is its port, on the duck.
@@ -592,8 +591,8 @@ impl Camera for DuckCamera {
             }
         };
         self.last_t_ns = look.t_ns;
-        // A look newer than the IMU has no "up" of its own yet: the runtime interpolates up to the
-        // newest sample (counted, and said once a minute).
+        // A look newer than the IMU has no "up" of its own yet: Navette's `LiveUp::up_at` holds
+        // the newest one, neither interpolating nor extrapolating (counted, and said once a minute).
         if look.t_ns > self.imu_ns.load(Ordering::Relaxed) {
             let n = self.before_imu.fetch_add(1, Ordering::Relaxed) + 1;
             if self
@@ -1120,6 +1119,8 @@ pub(crate) mod tests {
 
     const CAM_Q: [f64; 4] = [0.5, -0.5, 0.5, -0.5]; // OpenCV camera looking along the trunk's +x
     const CAM_POS: [f64; 3] = [0.065, 0.0, 0.12];
+    /// How far the fake chip's quaternion tilts the head from what its accelerometer says.
+    pub(crate) const FAKE_CHIP_TILT_DEG: f64 = 10.0;
 
     fn now_ns() -> u64 {
         (navette_runtime::clock::monotonic() * 1e9) as u64
@@ -1230,7 +1231,15 @@ pub(crate) mod tests {
                                 t_ns: now_ns(),
                                 gyro: [0.1, 0.0, 0.0],
                                 accel: [0.0, 0.0, 9.81],
-                                quat: [1.0, 0.0, 0.0, 0.0],
+                                // The accelerometer says level; the chip's fusion says the head is
+                                // tilted [`FAKE_CHIP_TILT_DEG`] about its x axis. They disagree so
+                                // that a run shows which one Navette was given.
+                                quat: [
+                                    (FAKE_CHIP_TILT_DEG.to_radians() / 2.0).cos() as f32,
+                                    (FAKE_CHIP_TILT_DEG.to_radians() / 2.0).sin() as f32,
+                                    0.0,
+                                    0.0,
+                                ],
                                 ..Default::default()
                             };
                             if line(&mut w, &note(proto::method::HEAD_IMU_FRAME, f)).is_err() {
@@ -1409,14 +1418,18 @@ pub(crate) mod tests {
         );
         let s = lock(&samples);
         assert_eq!(s.len(), 2);
-        // the identity mount of `state`'s head_imu and camera: up is whatever the quaternion says
-        assert!(chip.at(s[0].t).is_some());
+        // A level duck (identity quaternion) is up along the camera's -y: the camera is `CAM_Q`,
+        // OpenCV axes, y pointing down.
+        let up = chip.at(s[0].t).expect("the first sample has its up");
+        for (got, want) in up.iter().zip([0.0, -1.0, 0.0]) {
+            assert!((got - want).abs() < 1e-9, "up {up:?}");
+        }
         assert_eq!(chip.at(s[1].t), None);
         assert_eq!(imu_ns.load(Ordering::Relaxed), 2_016_000_000);
     }
 
-    /// A look dated after the newest IMU sample is counted (the filter would have to extrapolate);
-    /// one before it is not.
+    /// A look dated after the newest IMU sample is counted (Navette's `LiveUp::up_at` holds the
+    /// newest "up" for it); one before it is not.
     #[test]
     fn looks_newer_than_the_imu_are_counted() {
         let states = Arc::new(States::new(0.0, 0.0));

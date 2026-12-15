@@ -651,13 +651,16 @@ mod runtime {
                     }
                 };
 
-                // Dated now, close to the frame, whatever the model takes: the shutter read is the
-                // one nearest the picture. `FloorSeen.t_ns` is when the picture was taken; the
-                // stamp is not, and `rtp_ts` is the stream's own and stays as it was.
+                // Dated now, close to the frame, whatever the model takes. The shutter is the last
+                // read, up to `SHUTTER_EVERY` old: after a 40 -> 8 ms change, dates are up to 16 ms
+                // off until the next read. A sensor with no timing has its exposure not read at
+                // all. `FloorSeen.t_ns` is when the picture was taken; the stamp is not, and
+                // `rtp_ts` is the stream's own and stays as it was.
+                let timing = crate::pipeline::sensor().and_then(|found| found.sensor.timing);
                 let t_ns = dated(
                     stamp_ns,
-                    crate::pipeline::sensor().and_then(|found| found.sensor.timing),
-                    self.shutter.lines(),
+                    timing,
+                    timing.and_then(|_| self.shutter.lines()),
                     duck_ipc_proto::clock::monotonic_ns(),
                 );
 
