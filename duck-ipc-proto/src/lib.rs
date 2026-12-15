@@ -772,7 +772,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// A twist is taken only inside the range the skill's config entry declares, and a skill that
 /// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
 /// not on the wire.
-pub const API_VERSION: u32 = 77;
+///
+/// # v78 — a configured skill that would not load
+///
+/// [`SkillParams::error`]: why a `[[policy.skill]]` entry was left out of what the robot is running.
+/// Such an entry used to take every policy down with it; now it costs its own skill, and this is
+/// where `robot.skills` says so. Absent when the skill is fine. A v77 client reading a robot with
+/// such an entry refuses the unknown field, and needs this release to list that robot's skills.
+pub const API_VERSION: u32 = 78;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -6623,6 +6630,10 @@ pub struct SkillParams {
     /// Ignored on the way in — a client cannot make a built-in an override by saying so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
+    /// Read-only: why this entry is configured and not running — its file is gone, or is not a
+    /// policy. Ignored on the way in, so a client can still edit an entry and send it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Parameters for [`Call::RobotRemoveSkill`].
