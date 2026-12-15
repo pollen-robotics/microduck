@@ -74,6 +74,7 @@ Dated records rather than reference. They describe a moment, and go stale on pur
 | [`pad-minimal-pairing.md`](project/pad-minimal-pairing.md) | The smallest board configuration a gamepad will bond under, found by taking one away at a time. |
 | [`idle-cpu.md`](project/idle-cpu.md) | What the daemons do when nobody is asking them to: four things that stopped, two that were measured and left alone, and what still wants a board. |
 | [`tof-on-demand.md`](project/tof-on-demand.md) | `tofd`'s idle 5% is nine parts head IMU to one part depth, and the IMU has no consumer. Why the laser and the unit were left alone and the IMU got a switch. |
+| [`navette-handoff.md`](project/navette-handoff.md) | Navette on the duck, 2026-12-15: where the branches stand, how to run it, what was measured, and what is next. |
 
 ## `ideas/` — not designed yet
 

@@ -1,0 +1,189 @@
+# Navette on the Microduck: handoff
+
+For Steve, 2026-12-15. Where the work stands, how to run it, what was measured, and what to do next.
+How it works is [`navd-design.md`](../design/navd-design.md)'s; the model on the NPU is
+[`floor-seg-npu.md`](floor-seg-npu.md)'s. This page doesn't repeat them.
+
+## In short
+
+- **Navette runs entirely on the duck, in Rust.** A daemon, `navd`, embeds `navette-runtime`. `mediad`
+  runs your floor model on the RK3566's NPU (fp16, ~38 ms a look, 10 Hz). No Python on the duck, no
+  laptop, no tunnel: the robot's console shows the map and switches the modes.
+- **It has explored on a real duck**: one short run on 2026-12-08 surveyed, then drove. Your Python
+  runtime, with a duck adapter on a laptop, was tested more and works well.
+- **The last fix has not been tried on a robot.** In that run the console's map stayed empty. The fix is
+  built and published. Start there ([Next steps](#next-steps)).
+- **The duck maps only while standing still**, because the camera shakes too much when it walks.
+- Nothing is merged: two pull requests are waiting for you on Navette, and the microduck branch has none.
+
+## Where the code is
+
+### [pollen-robotics/Navette](https://github.com/pollen-robotics/Navette)
+
+| Branch | What it is | State |
+|---|---|---|
+| `rust-runtime` | The Python runtime ported to Rust | [PR 1](https://github.com/pollen-robotics/Navette/pull/1), into `main`, open |
+| `rust-everywhere` | The SLAM in Rust too; the Python package becomes bindings | [PR 2](https://github.com/pollen-robotics/Navette/pull/2), into `rust-runtime`, open |
+| `microduck-rust` | **What `navd` uses.** Adds the survey changes and the status page in Rust | No PR. Has 6 commits `rust-everywhere` lacks, and lacks 6 of its newer ones; they merge cleanly |
+| `microduck-python` | The Python adapter for the duck, its config, and `tools/microduck/tof_check.py` | No PR. From `main`; still needed to calibrate a camera |
+
+Behaviour changes are behind parameters whose defaults keep the old behaviour, and no golden file was
+regenerated.
+
+### [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck), branch `navette`
+
+Last code commit `dc0d1703`, CI green. It pins Navette to commit `c27385b` in `navd/Cargo.toml`.
+
+| Where | What |
+|---|---|
+| `navd/src/duck.rs` | The duck behind your robot contract: camera, IMU, base, head. Start here |
+| `navd/src/session.rs` | The modes, and starting and stopping the runtime |
+| `navd/src/server.rs` | What the console and `robotctl nav` read: status, map, goal |
+| `navd/navette.toml` | The duck's Navette config, with the reason for each number |
+| `mediad/src/floor.rs` | Runs the floor model, only while someone needs it |
+| `mediad/webclient/index.html` | The console, with its navigation panel |
+| `scripts/seed-floor.sh` | Installs the floor model from `pollen-robotics/floor_seg` at each update |
+
+## Run it
+
+Ask Antoine for a duck and its address.
+
+**1. Install**, on the duck:
+
+```bash
+sudo robotctl update apply daemon --ref navette
+```
+
+This also downloads the floor model if none is there. Check with
+`ls /opt/robot/detector/floor/current/`: `floor_seg.rknn` and `floor_seg.onnx`.
+
+**2. Watch.** Stand the duck up, open its console, and pick **watch** in the navigation panel. The legs
+don't move, but the head goes to its navigation pose. You should see the floor overlay on the video, the
+scan, and the map once the duck has been still for a second.
+
+**3. Explore or goto.** First switch off autonomous mode (`robotctl autonomous off`) and switch off the
+gamepad: a connected pad holds the legs even at rest. If something blocks a start, the panel says what.
+**explore** begins with a survey of about 20 s (head sweep, half turn, second sweep), then drives and
+surveys again every 1.5 m. For **goto**, click a point on the map.
+
+**4. Stop** with **off** in the panel, or `robotctl nav mode off`. **Closing the console does not stop the
+duck**: Navette's page dead-man is off, because the console sends no heartbeat.
+
+On the duck:
+
+| | |
+|---|---|
+| `robotctl nav status` | Mode, pose, command, and why it isn't driving |
+| `robotctl nav show` | Draws the map in the terminal, without going through the console |
+| `robotctl nav record DIR --seconds 30` | Records what navigation is fed, to check offline |
+| `sudo journalctl -u navd -f` | navd's log |
+| `/var/lib/navd/runs/` | The last 10 runs: `steps.csv`, `commands.csv`, `meta.json`, keyframes |
+
+Settings for one duck go under `[nav]` in `/etc/robot/robotd.toml`; `deploy/robotd.toml` describes each key.
+navd reads them when it starts: `sudo systemctl restart navd`.
+
+## Change it
+
+- **On the microduck side:** push to `navette`. CI builds and publishes it, then run the install command
+  again. `cargo test -p navd` runs on a laptop, against a fake duck. Most of `mediad`'s camera code builds
+  only where GStreamer is installed, so CI is its real check.
+- **On the Navette side:** push to `microduck-rust`, then put the new commit in both `rev =` lines of
+  `navd/Cargo.toml`. To try a local checkout first, without editing anything:
+
+```bash
+N=~/path/to/Navette/crates
+P='patch."https://github.com/pollen-robotics/Navette"'
+cargo test -p navd --config "$P.navette-core.path=\"$N/navette-core\"" \
+    --config "$P.navette-runtime.path=\"$N/navette-runtime\""
+```
+
+This edits `Cargo.lock`; undo that with `git checkout Cargo.lock`.
+
+Navette's rules hold here too: nobody moves a robot without a go from the person next to it, and recorded
+runs are never committed or uploaded.
+
+## What we measured
+
+On one DVT duck on 2026-12-04, unless noted.
+
+| What | Result | What we did |
+|---|---|---|
+| Camera while walking | Pitch and roll ±7° at ~1.5 Hz, head gyro peaks of 5–7 rad/s | Map only standing still |
+| Camera height, standing | ~0.24 m | – |
+| Camera and head IMU clocks | Agree within ±5 ms | No correction |
+| `robot.state` (joints, odometry) | Stamped ~21 ms earlier than both for the same motion | `state_lead_s = 0.021` |
+| Camera pitch on this duck | 0.81° further down than the model says | `camera_pitch_deg = 0.81` |
+| Wall distance, camera minus ToF | Before: about +1, +7, +20 cm at 0.5, 1, 1.5 m. After: +0.7, −1.2, +0.9 cm | – |
+| Head IMU's "up" | Drifts ~0.6° over its first 10 s | Wait 10 s before trusting far ranges |
+| Floor model, fp16 on the NPU | Same masks as the CPU (IoU 1.000), 38 ms against 87 ms | Used |
+| Floor model, INT8 | 21 ms, but marks up to 10% false floor | Rejected |
+
+## Next steps
+
+In this order.
+
+1. **Check that the map now shows in the console.**
+   - **What happened:** the runtime mapped during the survey, but the console said "nothing mapped yet".
+   - **Likely cause:** navd sent the whole 480 × 480 map, ~230 kB in one message, probably more than the
+     console's WebRTC channel carries. The first navd cropped the map and did show it; the rewrite had
+     lost the crop. `dc0d1703` puts it back. This explanation has not been confirmed on a robot.
+   - **If it is still empty,** compare with `robotctl nav show`. A map there means the problem is between
+     navd and the console. No map there means the duck isn't mapping: see step 2.
+2. **Check that `watch` maps on a real duck.** A frame is mapped only after 1 s with the legs' odometry
+   under 2 cm/s and about 3°/s. If a standing duck's odometry is noisier than that, `watch` never maps.
+   The limits are `still_v` and `still_w` in `navd/navette.toml`.
+3. **Calibrate the second duck's camera.** The one used on 2026-12-08 has the first duck's 0.81° copied into
+   its config. The error differs from one camera to the next, so measure it ([below](#calibrate-a-camera)).
+4. **Look into a start that stopped by itself.** In the 2026-12-08 run, the first explore start ended after
+   0.6 s with "watchdog: no navigator output for 0.6 s". The second start, 4 s later, worked. Not explained.
+5. **Review PRs 1 and 2**, then bring `microduck-rust` up to date with `rust-everywhere` and open its PR.
+   `navd` should then pin a commit of Navette's `main`.
+6. **Merge `main` into the microduck branch.** It is 51 commits behind. The one conflict is in
+   `duck-ipc-proto/src/lib.rs`: both sides used API version 73. `main` is now at 77, so navigation becomes
+   the next free number.
+7. **Measure how the duck stops.** `decel` and `base_lag_s` are assumed, not measured, and the collision
+   monitor relies on them. Until then, stay next to the duck when it drives.
+
+## Open questions
+
+- **Does the head ToF give distance along its axis, or along each beam?** Our wall tests and ST's forum
+  answers point to its axis; `kinematics/src/tof.rs` assumes each beam. Antoine isn't convinced yet, so leave
+  that file alone until there are more measurements. The 0.81° fit assumed "along its axis"; navd itself
+  doesn't use the ToF.
+- **Which way is up?** Standing still, the head IMU and the trunk IMU plus kinematics disagreed by ~3.3° in
+  one recording. Navette uses the head IMU. A box at a taped distance would settle it.
+- **Are the masks good from a duck's height?** The model was trained from a similar height but never on a
+  duck's view, and we compared it only with itself, mostly in one office.
+
+## Later
+
+- **Mapping while walking.** Antoine is training a walking policy that keeps the head steady. Then try
+  `map_moving = true` under `[nav]`: the code is ready.
+- **SLAM on the duck.** It is ported to Rust but off, so odometry drift goes straight into the map, and
+  switching navigation off loses the map.
+- **Automatic camera calibration:** face a wall, let the ToF give the distance, store the result per duck.
+- **Navette or the existing mapper?** `mapd` already maps with the ToF. Both stay for now, to compare them on
+  the same robot and keep the better one.
+
+## Calibrate a camera
+
+This needs the Python adapter: Navette's `microduck-python` branch, on a laptop. Stand the duck 0.8–1.5 m
+from a wall with some floor in front, and set navigation to **off**. The tool moves only the head.
+
+1. In `robots/microduck.toml`, set `camera_pitch_deg` to the value on that duck (0 for a new one).
+2. Open the tunnel and leave it running:
+
+```bash
+ssh -N -o StreamLocalBindUnlink=yes -L /tmp/duck-robotd.sock:/run/robotd.sock \
+    -L /tmp/duck-mediad.sock:/run/mediad/media.sock -L /tmp/duck-tof.sock:/run/tofd/tof.sock microduck@<duck>
+```
+
+3. In the Navette checkout:
+
+```bash
+uv run python tools/microduck/tof_check.py robots/microduck.toml --fit --seconds 30
+```
+
+4. It prints the new `camera_pitch_deg`. Put it in `robots/microduck.toml` and run again without `--fit`, at
+   0.5, 1 and 1.5 m: camera and ToF should agree within about 1 cm.
+5. Put it under `[nav]` in the duck's `/etc/robot/robotd.toml`, and restart navd.
