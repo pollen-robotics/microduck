@@ -237,11 +237,12 @@ impl Session {
     }
 
     fn open(&self) -> Result<(RuntimeHandle, Arc<AtomicU64>), String> {
-        let (robot, last_look) =
+        let (robot, last_look, chip) =
             duck::open(&self.duck, self.open_timeout).map_err(|e| e.to_string())?;
         prune_runs(&self.runs, KEEP_RUNS - 1);
         let mut options = Options::new(&self.runs);
         options.record = Record::Keyframes;
+        options.up_filter = Some(chip.filter());
         options.log = Some(Arc::new(
             |line: &str| tracing::info!(target: "navette", "{line}"),
         ));

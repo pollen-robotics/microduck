@@ -8,8 +8,10 @@
 //! - **the rays** — [`FloorIntrinsics`], which `mediad` sends with every mask already scaled to the
 //!   mask's pixels. Undistorted with the Brown–Conrady model OpenCV calibrates (`k1 k2 p1 p2 k3`),
 //!   by the fixed-point iteration `cv2.undistortPoints` uses, once per intrinsics.
-//! - **up** and **the height** — Navette's runtime: from the head IMU and the camera's pose in the
-//!   trunk (`crate::duck`), as on every robot it runs on.
+//! - **up** — the head IMU chip's own orientation, in the camera frame by the kinematic mount
+//!   (`crate::up`), handed to Navette's runtime in place of its accelerometer filter.
+//! - **the height** — Navette's runtime: from the camera's pose in the trunk (`crate::duck`), as on
+//!   every robot it runs on.
 //!
 //! Frames, once: the camera frame is OpenCV's (x right, y down, z along the optical axis), as
 //! `FramesState::camera` and Navette both speak it. A mask pixel's centre is at integer `(u, v)`

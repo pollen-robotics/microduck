@@ -30,6 +30,9 @@ compared on the same robot, not merged.
   - the **camera** is `mediad`'s floor looks, each with the camera pose from `robot.state`'s
     kinematics at its capture;
   - the **IMU** is the head IMU (`head_imu.stream`), rotated into the camera frame;
+  - Navette's "up" is the chip's own orientation (`HeadImuFrame.quat`, in `navd/src/up.rs`), not
+    its attitude filter on the accelerometer, which the steps shake; the robot meta counts the
+    looks dated after the newest IMU sample (`looks_before_imu`);
   - the **base** is the legs (`robot.move`; odometry from `robot.state`);
   - the **head** is held at the navigation pose and turned by the survey.
 - **`navd/src/session.rs`** — the mode, and the runtime's life (§2).
@@ -108,8 +111,9 @@ the adapter.
   - The survey turns the head.
   - `is_back` reads the measured head yaw.
   - The head cannot glance down.
-- **The head IMU's "up" settles** by about 0.6° over its first ~10 s. Give a fresh `watch` that long
-  before trusting far ranges.
+- **The head IMU's "up" settled** by about 0.6° over its first ~10 s with Navette's own filter;
+  the chip's fusion that replaced it is not measured. Give a fresh `watch` that long before
+  trusting far ranges.
 
 ## 4. The legs, and who else has them
 

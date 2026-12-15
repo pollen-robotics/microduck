@@ -12,6 +12,7 @@ mod geometry;
 mod mask;
 mod server;
 mod session;
+mod up;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

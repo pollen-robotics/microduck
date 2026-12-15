@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,7 @@ use navette_runtime::interfaces::{
 
 use crate::geometry::Lens;
 use crate::mask;
+use crate::up::{ChipUp, up_in_camera};
 
 /// The name `navd` gives `robotd`: `movement.source` says it while it drives.
 pub const CLIENT: &str = "navd";
@@ -58,6 +59,8 @@ const LOOK_QUEUE: usize = 4;
 const RECONNECT: Duration = Duration::from_secs(2);
 /// A blocking read wakes this often to notice it should stop.
 const WAKE: Duration = Duration::from_millis(300);
+/// Looks newer than the IMU are logged at most this often.
+const LOOKS_BEFORE_IMU_LOG: Duration = Duration::from_secs(60);
 
 /// What `[nav]` and the Navette config's `[adapter]` give the adapter.
 #[derive(Clone, Debug)]
@@ -77,9 +80,9 @@ pub struct DuckCfg {
 // ---------------------------------------------------------------------------------------------
 // Rotations
 
-type M3 = [[f64; 3]; 3];
+pub(crate) type M3 = [[f64; 3]; 3];
 
-fn qmat(q: [f64; 4]) -> M3 {
+pub(crate) fn qmat(q: [f64; 4]) -> M3 {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     let (w, x, y, z) = (q[0] / n, q[1] / n, q[2] / n, q[3] / n);
     [
@@ -121,7 +124,7 @@ fn transpose(a: &M3) -> M3 {
     m
 }
 
-fn apply(a: &M3, v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn apply(a: &M3, v: [f64; 3]) -> [f64; 3] {
     [0, 1, 2].map(|i| a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2])
 }
 
@@ -525,6 +528,12 @@ pub struct DuckCamera {
     index: i64,
     last_t_ns: u64,
     pending: Option<Vec<bool>>,
+    /// The newest IMU sample's time, ns (0: none yet).
+    imu_ns: Arc<AtomicU64>,
+    /// Looks dated after the newest IMU sample.
+    before_imu: Arc<AtomicU64>,
+    /// When that was last logged.
+    warned: Option<Instant>,
 }
 
 impl Camera for DuckCamera {
@@ -583,6 +592,18 @@ impl Camera for DuckCamera {
             }
         };
         self.last_t_ns = look.t_ns;
+        // A look newer than the IMU has no "up" of its own yet: the runtime interpolates up to the
+        // newest sample (counted, and said once a minute).
+        if look.t_ns > self.imu_ns.load(Ordering::Relaxed) {
+            let n = self.before_imu.fetch_add(1, Ordering::Relaxed) + 1;
+            if self
+                .warned
+                .is_none_or(|t| t.elapsed() >= LOOKS_BEFORE_IMU_LOG)
+            {
+                tracing::warn!(looks = n, "floor looks dated after the newest IMU sample");
+                self.warned = Some(Instant::now());
+            }
+        }
         let mut frame = Frame::new(look.t_ns as f64 * 1e-9, self.index, s.t_base_cam());
         frame.ms.push(("model".into(), look.took_ms));
         self.index += 1;
@@ -617,6 +638,8 @@ impl Imu for DuckImu {
 fn on_imu(
     states: &States,
     samples: &Mutex<Vec<ImuSample>>,
+    chip: &ChipUp,
+    imu_ns: &AtomicU64,
     last_t: &mut f64,
     p: serde_json::Value,
 ) {
@@ -633,6 +656,11 @@ fn on_imu(
         return;
     }
     *last_t = t;
+    // The chip's own "up", before the sample it belongs to: Navette's filter looks it up by `t`.
+    if let Some(up) = up_in_camera(f.quat.map(f64::from), &r) {
+        chip.push(t, up);
+    }
+    imu_ns.store(f.t_ns, Ordering::Relaxed);
     let mut s = lock(samples);
     s.push(ImuSample::new(t, gyro, acc));
     // Nobody reading (the runtime not up yet): keep the last few seconds only.
@@ -821,6 +849,7 @@ pub struct Hooks {
     head: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     meta: serde_json::Value,
     dropped: Arc<std::sync::atomic::AtomicU64>,
+    before_imu: Arc<AtomicU64>,
 }
 
 impl RobotHooks for Hooks {
@@ -830,6 +859,10 @@ impl RobotHooks for Hooks {
             o.insert(
                 "frames_dropped".into(),
                 self.dropped.load(Ordering::Relaxed).into(),
+            );
+            o.insert(
+                "looks_before_imu".into(),
+                self.before_imu.load(Ordering::Relaxed).into(),
             );
             let feeds: serde_json::Map<_, _> = self
                 .feeds
@@ -870,11 +903,12 @@ impl std::fmt::Display for OpenError {
 
 /// Subscribe, wait for the first state, look and IMU sample, and hand the runtime its robot. The
 /// legs only move after a START; the head is held at `head_nav` from here on.
-/// Also returns the newest floor look's capture time (`CLOCK_MONOTONIC` ns), for `nav.status`.
+/// Also returns the newest floor look's capture time (`CLOCK_MONOTONIC` ns), for `nav.status`, and
+/// the chip's "up", for the runtime's attitude filter.
 pub fn open(
     cfg: &DuckCfg,
     timeout: Duration,
-) -> Result<(Robot, Arc<std::sync::atomic::AtomicU64>), OpenError> {
+) -> Result<(Robot, Arc<std::sync::atomic::AtomicU64>, Arc<ChipUp>), OpenError> {
     let states = Arc::new(States::new(cfg.state_lead_s, cfg.camera_pitch_deg));
     let mut feeds = Vec::new();
     {
@@ -942,15 +976,22 @@ pub fn open(
         ));
     }
     let samples = Arc::new(Mutex::new(Vec::new()));
+    let chip = Arc::new(ChipUp::default());
+    let imu_ns = Arc::new(AtomicU64::new(0));
     {
-        let (states, samples) = (states.clone(), samples.clone());
+        let (states, samples, chip, imu_ns) = (
+            states.clone(),
+            samples.clone(),
+            chip.clone(),
+            imu_ns.clone(),
+        );
         let mut last_t = f64::NEG_INFINITY;
         feeds.push(Feed::spawn(
             "head_imu",
             cfg.robot_socket.clone(),
             proto::Request::call(proto::Id::Number(1), &proto::Call::HeadImuStream),
             proto::method::HEAD_IMU_FRAME,
-            move |p| on_imu(&states, &samples, &mut last_t, p),
+            move |p| on_imu(&states, &samples, &chip, &imu_ns, &mut last_t, p),
         ));
     }
     let wait = |what: &str, ok: &dyn Fn() -> bool| -> Result<(), OpenError> {
@@ -982,6 +1023,7 @@ pub fn open(
     let lens =
         Lens::of(&k).ok_or_else(|| OpenError(format!("unusable camera intrinsics {k:?}")))?;
     let (w, h) = (first.width as usize, first.height as usize);
+    let before_imu = Arc::new(AtomicU64::new(0));
     let camera = DuckCamera {
         states: states.clone(),
         looks,
@@ -992,6 +1034,9 @@ pub fn open(
         index: 0,
         last_t_ns: first.t_ns,
         pending: None,
+        imu_ns,
+        before_imu: before_imu.clone(),
+        warned: None,
     };
     let commands = Arc::new(Commands::new(cfg.robot_socket.clone()));
     let base = DuckBase {
@@ -1057,9 +1102,10 @@ pub fn open(
             head: head_thread,
             meta,
             dropped,
+            before_imu,
         }),
     };
-    Ok((robot, last_look))
+    Ok((robot, last_look, chip))
 }
 
 #[cfg(test)]
@@ -1184,6 +1230,7 @@ pub(crate) mod tests {
                                 t_ns: now_ns(),
                                 gyro: [0.1, 0.0, 0.0],
                                 accel: [0.0, 0.0, 9.81],
+                                quat: [1.0, 0.0, 0.0, 0.0],
                                 ..Default::default()
                             };
                             if line(&mut w, &note(proto::method::HEAD_IMU_FRAME, f)).is_err() {
@@ -1289,7 +1336,7 @@ pub(crate) mod tests {
     fn the_camera_and_the_imu_from_the_daemons() {
         let dir = std::env::temp_dir().join(format!("navd-duck-{}", std::process::id()));
         let (cfg, _, _) = duck(&dir, 1.0);
-        let (mut robot, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         assert_eq!(robot.camera.mask_shape(), (6, 8));
         assert_eq!(robot.camera.rays().len(), 48);
         let frame = loop {
@@ -1326,6 +1373,97 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The chip's "up" is pushed for the sample it belongs to, at the sample's own time; a zero
+    /// quaternion leaves that sample without one.
+    #[test]
+    fn the_imu_sample_comes_with_its_up() {
+        let states = States::new(0.0, 0.0);
+        states.push(&state(1_000, "walk", 0.0));
+        let (samples, chip, imu_ns) =
+            (Mutex::new(Vec::new()), ChipUp::default(), AtomicU64::new(0));
+        let mut last_t = f64::NEG_INFINITY;
+        let frame = |t_ns: u64, quat: [f32; 4]| {
+            serde_json::to_value(proto::HeadImuFrame {
+                t_ns,
+                accel: [0.0, 0.0, 9.81],
+                quat,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        on_imu(
+            &states,
+            &samples,
+            &chip,
+            &imu_ns,
+            &mut last_t,
+            frame(2_000_000_000, [1.0, 0.0, 0.0, 0.0]),
+        );
+        on_imu(
+            &states,
+            &samples,
+            &chip,
+            &imu_ns,
+            &mut last_t,
+            frame(2_016_000_000, [0.0; 4]),
+        );
+        let s = lock(&samples);
+        assert_eq!(s.len(), 2);
+        // the identity mount of `state`'s head_imu and camera: up is whatever the quaternion says
+        assert!(chip.at(s[0].t).is_some());
+        assert_eq!(chip.at(s[1].t), None);
+        assert_eq!(imu_ns.load(Ordering::Relaxed), 2_016_000_000);
+    }
+
+    /// A look dated after the newest IMU sample is counted (the filter would have to extrapolate);
+    /// one before it is not.
+    #[test]
+    fn looks_newer_than_the_imu_are_counted() {
+        let states = Arc::new(States::new(0.0, 0.0));
+        states.push(&state(1_000_000_000, "walk", 0.0));
+        let intrinsics = proto::FloorIntrinsics {
+            fx: 5.0,
+            fy: 5.0,
+            cx: 3.5,
+            cy: 2.5,
+            ..Default::default()
+        };
+        let looks = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let (imu_ns, before_imu) = (
+            Arc::new(AtomicU64::new(1_000_000_000)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut cam = DuckCamera {
+            states,
+            looks: looks.clone(),
+            shape: (6, 8),
+            intrinsics: intrinsics.clone(),
+            rays: Vec::new(),
+            rays_low: Vec::new(),
+            index: 0,
+            last_t_ns: 0,
+            pending: None,
+            imu_ns,
+            before_imu: before_imu.clone(),
+            warned: None,
+        };
+        let mut look = |t_ns: u64| {
+            lock(&looks.0).push_back(proto::FloorSeen {
+                t_ns,
+                width: 8,
+                height: 6,
+                runs: vec![24, 24],
+                intrinsics: Some(intrinsics.clone()),
+                ..Default::default()
+            });
+            assert!(cam.read().unwrap().is_some());
+        };
+        look(999_000_000);
+        assert_eq!(before_imu.load(Ordering::Relaxed), 0);
+        look(1_020_000_000);
+        assert_eq!(before_imu.load(Ordering::Relaxed), 1);
+    }
+
     /// The legs: refused unless the robot walks, a twist while driving, one zero twist on a stop;
     /// the head held at the navigation pose and turned by the survey, back on close.
     #[test]
@@ -1333,7 +1471,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("navd-legs-{}", std::process::id()));
         let (cfg, policy, t) = duck(&dir, 0.0);
         *lock(&policy) = "held".to_owned();
-        let (mut robot, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         let base = robot.base.clone().unwrap();
         let e = base.start().unwrap_err();
         assert!(e.to_string().contains("not walking"), "{e}");
