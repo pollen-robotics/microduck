@@ -12,14 +12,21 @@
 //! 2. **Move the pitch into this duck's register**: every pitch times the ratio of the two voices'
 //!    pitch centres, so a contour the designer put a fifth above the source's centre lands a fifth
 //!    above this duck's.
-//! 3. **Sing it again** with this duck's harmonics, buzz, breath, vibrato and jitter — the shared
-//!    core every recipe of the bank uses — under the source's loudness, starting and stopping on
-//!    the source's own samples. Each call keeps its own pitch line to its edges, and a moment with
-//!    no pitch read inside a call (a ragged onset, a glide too fast to read) is sung across. A noise
+//! 3. **Sing it again** with this duck's harmonics, buzz, vibrato and jitter — the shared core
+//!    every recipe of the bank uses — under the source's loudness, starting and stopping on the
+//!    source's own samples. Each call keeps its own pitch line to its edges, and a moment with no
+//!    pitch read inside a call (a ragged onset, a glide too fast to read) is sung across. A noise
 //!    standing on its own (a huff, no call within 30 ms) has no voice in it, so it stays as it was.
-//! 4. **Keep the source's noise.** The synth's voice is seven harmonics, so everything in the source
-//!    above its seventh harmonic is breath, crackle or a click: what the design added, not whose
-//!    voice it is. That band is added back as it was.
+//! 4. **Keep the source's noise, and add none.** The synth's voice is seven harmonics, so
+//!    everything in the source above its seventh harmonic is breath, crackle or a click: what the
+//!    design added, not whose voice it is. That band is added back as it was, and it is the only
+//!    breath in the result.
+//!
+//! This duck's own breath is left out on purpose. How breathy an emotion is was decided sound by
+//! sound when it was designed — a closed-mouth hum has none, a lament has a lot — and the bank's
+//! recipes do the same, each scaling the voice's breath to its call (a chirp takes 0.4 of it). Sung
+//! with a voice's full breath, every emotion of a breathy duck sat on a bed of hiss: 9 dB over the
+//! design between the harmonics for a breath of 0.13, 20 dB for one of 0.30, and it was heard.
 //!
 //! The pitch track already carries the source's vibrato and jitter, so this duck's own are added
 //! only for the part they exceed the source's: a steady voice re-voicing a wobbly one stays as
@@ -112,7 +119,8 @@ pub fn revoice(input: &[f32], from: &Personality, to: &Personality) -> Vec<f32> 
     voice_of.jitter_depth = (to.jitter_depth - from.jitter_depth).max(0.0);
     let mut rng = to.variant_rng("revoice", 0);
     let t: Vec<f32> = (0..n).map(|i| i as f32 / SR as f32).collect();
-    let mut sung = crate::voices::voice(&voice_of, &t, &freq, &mut rng, 1.0, 1.0);
+    // No breath of this duck's own: the design's, handed over below, is the emotion's breath.
+    let mut sung = crate::voices::voice(&voice_of, &t, &freq, &mut rng, 1.0, 0.0);
     unit_rms(&mut sung);
 
     let mut out: Vec<f32> = (0..n)
@@ -623,6 +631,23 @@ mod tests {
             "the call is there from its first 10 ms"
         );
         assert!(loud(&y[off - 480..off]) > 0.1, "and to its last 10 ms");
+    }
+
+    /// The breathiest voice there is adds no hiss of its own: what is above the voice's harmonics
+    /// in the result is what was there in the source, and a plain tone has nothing there.
+    #[test]
+    fn a_breathy_voice_adds_no_hiss() {
+        let from = Personality::from_seed(4_145_077_059);
+        let to = (0..200)
+            .map(Personality::from_seed)
+            .find(|p| p.breath > 0.28 && p.pitch_center_hz < 300.0)
+            .expect("a breathy duck");
+        let y = revoice(&tone(200.0, 0.6), &from, &to);
+        let power = |v: &[f32]| v.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>();
+        // Its seventh harmonic is under 2.2 kHz; the middle of the sound, clear of the edges.
+        let mid = &y[y.len() / 4..3 * y.len() / 4];
+        let hiss = 10.0 * (power(&high_pass(mid, 6000.0)) / power(mid)).log10();
+        assert!(hiss < -50.0, "{hiss:.1} dB of the sound is above 6 kHz");
     }
 
     fn frame(hz: Option<f64>) -> FrameRead {
