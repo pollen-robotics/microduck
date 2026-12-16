@@ -1609,8 +1609,8 @@ fn drive(
                 head: Some("off".to_owned()),
                 truth_m: None,
             });
-            commands.write_all(&line_of(&proto::Request::notify(&look))?)?;
-            commands.flush()?;
+            // Answered, not a notification: `robotd` takes it no other way.
+            switch(commands, next_id, look)?;
         }
 
         if step.ground_pick {
