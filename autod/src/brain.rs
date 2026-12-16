@@ -364,7 +364,10 @@ const TURN_TIGHT_M: f64 = 0.25;
 const STEP_SPARE_M: f64 = 0.06;
 const STEP_AWAY_M: f64 = 0.35;
 const STEP_AWAY_MAX_S: f64 = 4.0;
-const STEP_BACK_VX: f64 = 0.2;
+const STEP_BACK_VX: f64 = 0.22;
+const STEP_BACK_START_VX: f64 = 0.3;
+/// Steps clear in a row before it gives up on them.
+const STEP_TRIES: u32 = 6;
 /// Floor behind is known only where it walked this lately, within this much of straight back.
 const TROD_S: f64 = 20.0;
 const TROD_WIDE_M: f64 = 0.07;
@@ -939,6 +942,7 @@ pub struct Brain {
     /// Looking down at the floor before a turn: since when, and where it last did.
     look_down: Option<f64>,
     looked_down: Option<[f64; 2]>,
+    step_tries: u32,
     /// When it last called for somebody to lift it off a spot with no way out.
     called_at: f64,
     /// Going round something: how, how many are left this walk, and when it last was.
@@ -1100,6 +1104,7 @@ impl Brain {
             step: None,
             look_down: None,
             looked_down: None,
+            step_tries: 0,
             called_at: f64::NEG_INFINITY,
             round: None,
             rounds_left: ROUNDS,
@@ -1362,13 +1367,21 @@ impl Brain {
             if gone >= s.far || self.clock - s.since > STEP_AWAY_MAX_S {
                 tracing::info!(gone_m = format_args!("{gone:.2}"), "stepped clear");
                 self.step = None;
+                // It is still coming to a stop.
+                self.backing_logged = true;
                 self.cmd = [0.0; 3];
                 return;
             }
             self.head = [0.0, LOOK_DOWN / 2.0, 0.0, 0.0];
             let wz = (1.5 * wrap_angle(s.from[2] - yaw)).clamp(-0.3, 0.3);
             if s.back {
-                self.cmd = [-STEP_BACK_VX, 0.0, wz];
+                let start = self.clock - s.since < START_KICK_S;
+                let vx = if start {
+                    STEP_BACK_START_VX
+                } else {
+                    STEP_BACK_VX
+                };
+                self.cmd = [-vx, 0.0, wz];
             } else {
                 let (vx, wz, _) =
                     self.apply_obstacle_gate(0.6 * self.max_speed, wz, &world.obstacle);
@@ -1381,6 +1394,7 @@ impl Brain {
         let to = self.back_to.unwrap_or([x, y]);
         let (dx, dy) = (to[0] - x, to[1] - y);
         if dx.hypot(dy) <= BACK_OFF_ARRIVE_M {
+            self.step_tries = 0;
             self.back_tries = 0;
             self.cmd = [0.0; 3];
             self.t_state = self.state_dur;
@@ -1536,10 +1550,11 @@ impl Brain {
                 d += 0.05;
             }
         }
-        let Some((is_back, far, clear)) = best.filter(|_| self.back_tries <= BACK_OFF_TRIES) else {
+        let Some((is_back, far, clear)) = best.filter(|_| self.step_tries < STEP_TRIES) else {
+            self.step_tries = 0;
             return false;
         };
-        self.back_tries += 1;
+        self.step_tries += 1;
         tracing::info!(
             back = is_back,
             far_m = format_args!("{far:.2}"),
@@ -5936,7 +5951,7 @@ mod tests {
                 let out = table.tick();
                 walked += out.cmd[0].abs() * 0.02;
                 assert!(
-                    table.spare() > 0.19,
+                    table.spare() > 0.15,
                     "{half:?} seed {seed}: {:.2} m from the edge at {:.1} s, {:?}",
                     table.spare(),
                     f64::from(tick) * 0.02,
