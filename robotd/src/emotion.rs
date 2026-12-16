@@ -23,18 +23,34 @@
 //!                 "body_pitch": 0.0, "body_z": 0.0, "mouth": 0.0, "skill": null}, ...]}
 //! ```
 //!
+//! **Whose voice.** The sounds were designed by ear on one duck, so as files they are in that duck's
+//! voice, and every other duck playing them would sing its emotions in somebody else's. A file that
+//! says which voice its sound was made in — `"voice_seed": 4145077059` beside the keyframes, the
+//! seed the bank derives a voice from — is sung again in this duck's own voice at startup
+//! ([`Library::revoice`], `sounds::revoice`): the same calls, timing, loudness and contour, moved
+//! into this duck's register and timbre. Until that is done, and for a file that does not say, the
+//! wav plays as it is.
+//!
+//! **The beak is sent ahead of its sound** by [`MOUTH_LEAD_S`]: the keyframes put it on the sound, and
+//! the servo takes that long to get there.
+//!
 //! Head values are the head command (radians, `head_pitch` > 0 is beak down), the body pitch and
 //! height are the body pose, the mouth is 0..1. A missing field is 0, other fields are ignored, and
 //! the emotion ends at the last keyframe. `"skill": "sit"` sits the robot at that keyframe, if it is
 //! standing; it stays seated afterwards, and the sit toggle stands it up.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use duck_ipc_proto as proto;
 use serde::Deserialize;
 
 use crate::intents::{PoseIntent, Snapshot};
+
+/// How far ahead of the keyframes the beak is commanded, seconds, so that it is seen to open with the
+/// sound. An estimate, not a measurement: the mouth's 35° take an XL330 about 0.1 s flat out.
+const MOUTH_LEAD_S: f64 = 0.1;
 
 /// One keyframe as the file has it.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -54,6 +70,9 @@ struct Key {
 #[derive(Debug, Deserialize)]
 struct File {
     keyframes: Vec<Key>,
+    /// The seed of the voice the wav was made in, when the file says.
+    #[serde(default)]
+    voice_seed: Option<u32>,
 }
 
 /// What an emotion asks for at one instant.
@@ -94,6 +113,10 @@ pub struct Emotion {
     sit_at: Option<f64>,
     /// Its sound, played from the start. `None` for a silent one.
     sound: Option<PathBuf>,
+    /// The voice `sound` was made in, when the file says: what makes it worth re-voicing.
+    voice_seed: Option<u32>,
+    /// `sound` sung again in this duck's voice, once [`Library::revoice`] has made it.
+    revoiced: OnceLock<PathBuf>,
 }
 
 impl Emotion {
@@ -131,43 +154,55 @@ impl Emotion {
             keys,
             sit_at,
             sound,
+            voice_seed: file.voice_seed,
+            revoiced: OnceLock::new(),
         })
     }
 
+    /// What to play: the sound in this duck's voice once it has been made, the file until then.
     pub fn sound(&self) -> Option<&Path> {
-        self.sound.as_deref()
+        self.revoiced
+            .get()
+            .map(PathBuf::as_path)
+            .or(self.sound.as_deref())
     }
 
-    /// The frame `t` seconds in, interpolated between keyframes, or `None` past the last one.
-    pub fn frame_at(&self, t: f64) -> Option<Frame> {
-        let last = self.keys.last()?;
-        if t > last.t {
-            return None;
-        }
+    /// The keyframes either side of `t`, and how far between them it is, 0..1. Past either end it
+    /// is that end's keyframe.
+    fn around(&self, t: f64) -> Option<(&Key, &Key, f64)> {
         let next = self.keys.partition_point(|k| k.t < t);
-        let (a, b) = match next {
-            0 => (&self.keys[0], &self.keys[0]),
-            i => (&self.keys[i - 1], &self.keys[i]),
-        };
+        let b = self.keys.get(next).or(self.keys.last())?;
+        let a = self.keys.get(next.saturating_sub(1))?;
         let w = if b.t > a.t {
             (t - a.t) / (b.t - a.t)
         } else {
             0.0
         };
-        let lerp = |x: f64, y: f64| x + (y - x) * w;
+        Some((a, b, w))
+    }
+
+    /// The frame `t` seconds in, interpolated between keyframes, or `None` past the last one. The
+    /// mouth is the one [`MOUTH_LEAD_S`] later.
+    pub fn frame_at(&self, t: f64) -> Option<Frame> {
+        if t > self.keys.last()?.t {
+            return None;
+        }
+        let lerp = |x: f64, y: f64, w: f64| x + (y - x) * w;
+        let (a, b, w) = self.around(t)?;
+        let (mouth_a, mouth_b, mouth_w) = self.around(t + MOUTH_LEAD_S)?;
         Some(Frame {
             head: [
-                lerp(a.neck, b.neck),
-                lerp(a.head_pitch, b.head_pitch),
-                lerp(a.head_yaw, b.head_yaw),
-                lerp(a.head_roll, b.head_roll),
+                lerp(a.neck, b.neck, w),
+                lerp(a.head_pitch, b.head_pitch, w),
+                lerp(a.head_yaw, b.head_yaw, w),
+                lerp(a.head_roll, b.head_roll, w),
             ],
             body: [
-                lerp(a.body_z, b.body_z),
+                lerp(a.body_z, b.body_z, w),
                 0.0,
-                lerp(a.body_pitch, b.body_pitch),
+                lerp(a.body_pitch, b.body_pitch, w),
             ],
-            mouth: lerp(a.mouth, b.mouth).clamp(0.0, 1.0),
+            mouth: lerp(mouth_a.mouth, mouth_b.mouth, mouth_w).clamp(0.0, 1.0),
         })
     }
 }
@@ -249,6 +284,80 @@ impl Library {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|(n, _)| n.as_str())
     }
+
+    /// Sing every sound made in another voice again in `own`, into `dir`, on a thread of its own.
+    ///
+    /// A few seconds of work on the board for the whole set, so not on the loop and not before the
+    /// robot can stand: an emotion played before its turn comes plays its file as it is, and the
+    /// next one is in this duck's voice. A sound that cannot be read or re-voiced stays as it is,
+    /// with a warning naming it.
+    pub fn revoice(
+        &self,
+        own: sounds::Personality,
+        dir: PathBuf,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let todo: Vec<(String, Arc<Emotion>, PathBuf, u32)> = self
+            .0
+            .iter()
+            .filter_map(|(name, e)| {
+                let from = e.voice_seed.filter(|&seed| seed != own.seed)?;
+                Some((name.clone(), Arc::clone(e), e.sound.clone()?, from))
+            })
+            .collect();
+        if todo.is_empty() {
+            return None;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("emotion-voice".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut done = 0;
+                for (name, emotion, wav, from) in todo {
+                    let out = dir.join(format!("{name}.wav"));
+                    let part = dir.join(format!(".{name}.wav.part"));
+                    let made = sounds::revoice_file(
+                        &wav,
+                        &part,
+                        &sounds::Personality::from_seed(from),
+                        &own,
+                    )
+                    .and_then(|()| Ok(std::fs::rename(&part, &out)?));
+                    match made {
+                        Ok(()) => {
+                            let _ = emotion.revoiced.set(out);
+                            done += 1;
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&part);
+                            tracing::warn!(emotion = name, error = %e, "emotion left in the voice it was made in");
+                        }
+                    }
+                }
+                tracing::info!(
+                    emotions = done,
+                    seed = own.seed,
+                    ms = started.elapsed().as_millis() as u64,
+                    "emotions sung in this duck's voice"
+                );
+            });
+        match spawned {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                tracing::warn!(error = %e, "emotions left in the voice they were made in");
+                None
+            }
+        }
+    }
+}
+
+/// Where this duck's re-voiced emotion sounds go: the daemon's runtime directory, which systemd
+/// empties when it stops, so nothing outlives the release or the voice it was made for. One folder
+/// per voice, because the simulator runs several ducks over one runtime directory.
+pub fn voice_dir(seed: u32) -> PathBuf {
+    proto::runtime_root()
+        .join("robotd")
+        .join("emotion-voice")
+        .join(seed.to_string())
 }
 
 /// The emotion being played.
@@ -305,10 +414,46 @@ mod tests {
         );
         let mid = e.frame_at(0.05).expect("playing");
         assert!((mid.head[1] - 0.2).abs() < 1e-9);
-        assert!((mid.mouth - 0.5).abs() < 1e-9);
         assert!((mid.body[2] - 0.05).abs() < 1e-9);
         assert_eq!(e.frame_at(0.1).expect("last keyframe").head[1], 0.4);
         assert_eq!(e.frame_at(0.11), None, "over after the last keyframe");
+    }
+
+    /// The beak runs ahead of the head by the servo's lag, and holds its last opening at the end.
+    #[test]
+    fn the_mouth_leads_the_rest_of_the_frame() {
+        let e =
+            emotion(r#"{"keyframes": [{"t": 0.0}, {"t": 1.0, "head_pitch": 1.0, "mouth": 1.0}]}"#);
+        let f = e.frame_at(0.5).expect("playing");
+        assert!((f.head[1] - 0.5).abs() < 1e-9);
+        assert!((f.mouth - (0.5 + MOUTH_LEAD_S)).abs() < 1e-9);
+        assert_eq!(e.frame_at(1.0).expect("last keyframe").mouth, 1.0);
+    }
+
+    /// The shipped beaks are on their sounds: what the keyframes open follows the wav's loudness
+    /// better where it is than 0.1 s earlier or later. They were vendored 0.16 s late once, and
+    /// every duck's beak trailed its voice.
+    #[test]
+    fn the_shipped_beaks_are_on_their_sounds() {
+        const STEP: f64 = 0.02;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("emotions");
+        for (name, e) in &Library::load(&dir).0 {
+            let wav = sounds::read_wav(e.sound.as_deref().expect("a sound")).expect("a wav");
+            let loudness: Vec<f64> = wav
+                .chunks((f64::from(sounds::SR) * STEP) as usize)
+                .map(|c| (c.iter().map(|&x| f64::from(x * x)).sum::<f64>() / c.len() as f64).sqrt())
+                .collect();
+            let follows = |shift: f64| -> f64 {
+                let mouth = |i: usize| {
+                    let (a, b, w) = e.around(i as f64 * STEP + shift).expect("keyframes");
+                    a.mouth + (b.mouth - a.mouth) * w
+                };
+                loudness.iter().enumerate().map(|(i, l)| l * mouth(i)).sum()
+            };
+            let on = follows(0.0);
+            assert!(on > follows(0.1), "{name}: the beak is late");
+            assert!(on > follows(-0.1), "{name}: the beak is early");
+        }
     }
 
     /// The format is the emotions repo's, which carries fields this player has no use for
@@ -420,5 +565,64 @@ mod tests {
             let (_, e) = library.get(library.index(name).expect(name)).unwrap();
             assert!(e.sound().is_some(), "{name} has no sound");
         }
+        // Every shipped sound says the voice it was made in, or a duck would sing it in that one.
+        for name in library.names() {
+            let (_, e) = library.get(library.index(name).unwrap()).unwrap();
+            assert_eq!(
+                e.voice_seed,
+                Some(4_145_077_059),
+                "{name} does not say its voice"
+            );
+        }
+    }
+
+    /// A sound made in another voice is sung again in this duck's, and played from there once it
+    /// is; one in this duck's own voice, or one that does not say, plays as it is.
+    #[test]
+    fn a_sound_made_in_another_voice_is_sung_in_this_ducks() {
+        let (shipped, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let tone: Vec<f32> = (0..sounds::SR as usize / 2)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 238.0 * i as f32 / sounds::SR as f32).sin())
+            .collect();
+        let own = sounds::Personality::from_seed(21);
+        let key = r#""keyframes": [{"t": 0.0}]"#;
+        for (name, seed) in [("other", "4145077059"), ("mine", "21"), ("unsaid", "")] {
+            let json = if seed.is_empty() {
+                format!("{{{key}}}")
+            } else {
+                format!(r#"{{"voice_seed": {seed}, {key}}}"#)
+            };
+            std::fs::write(shipped.path().join(format!("{name}.json")), json).unwrap();
+            sounds::to_wav(&tone, &shipped.path().join(format!("{name}.wav"))).unwrap();
+        }
+        let library = Library::load(shipped.path());
+        library
+            .revoice(own, out.path().to_owned())
+            .expect("one to re-voice")
+            .join()
+            .unwrap();
+
+        let sound = |name: &str| {
+            let (_, e) = library.get(library.index(name).unwrap()).unwrap();
+            e.sound().unwrap().to_owned()
+        };
+        assert_eq!(sound("other"), out.path().join("other.wav"));
+        let sung = sounds::read_wav(&sound("other")).unwrap();
+        assert_eq!(
+            sung.len(),
+            tone.len(),
+            "the same length, so it stays on its keyframes"
+        );
+        assert_ne!(
+            sung,
+            sounds::read_wav(&shipped.path().join("other.wav")).unwrap()
+        );
+        assert_eq!(sound("mine"), shipped.path().join("mine.wav"));
+        assert_eq!(sound("unsaid"), shipped.path().join("unsaid.wav"));
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "nothing else written"
+        );
     }
 }
