@@ -159,7 +159,8 @@ states come over:
 | Fetch | picking up a small object it saw on the floor: `robot.fetch`, `robotd` drives (below) |
 | Carry | something in the beak: stands and looks for somebody to bring it to |
 | Offered | something is held out to the beak: stands still, beak open, takes it (below) |
-| RunOff | runs off with what it was given |
+| RunOff | runs off with what it was given, now and then |
+| BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
 
 Across all states:
@@ -323,11 +324,14 @@ got, and how `autod` keeps out of the way.
   due later, it keeps a `robot.object` lease with the head left alone: the camera looks, the duck
   does not search. It keeps it too whenever it stands about, for what lands in front of it (below),
   and when it may smell something.
-- **Small and compact.** The object must be whole in the picture, seen in 6 looks at a score of 0.6,
-  1 to 6 cm long and at most 1.7 times longer than wide. Long and flat things mostly fail. Each
-  object is logged once as `an object on the floor`, with `not_taken` saying why it was left.
-- **Five minutes apart at least.** 10 minutes after a failure, doubling up to 40. The spot where
-  one failed, and the spot where something was put down, are left alone for 30 minutes.
+- **Small enough for the beak.** Seen in 6 looks at a score of 0.6, 1 to 20 cm long and at most 6 cm
+  across. The grasp mostly misses long thin things; the duck tries a pen anyway. Each object is logged
+  once as `an object on the floor`, with `not_taken` saying why it was left.
+- **A better look first.** Half out of the picture, or with no shape yet, it is not turned down: the duck
+  stops, turns its head to it and its body if it is far to the side, for at most 3 s (`having a better
+  look at it`), and goes as soon as the object is whole. The same one is looked at so every 20 s at most.
+- **Five minutes apart at least**, whether it got it or not. The spot where one failed, and the spot where
+  something was put down, are left alone for 10 minutes.
 - **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
   person in view is walked to, or a duck when there is no person, map or no map. There the duck looks
   at their face (up, or level for a duck) and quacks with the beak shut,
@@ -359,16 +363,20 @@ has the gesture and its thresholds); here is what the duck does around them.
   beak has been measured shut on nothing for 0.6 s, which is what a grab is judged against.
 - **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
   Petting and quacks wait.
-- **It runs off with it.** It turns its back on the giver, for at most 3 s, then runs 1.5 to 2.5 m with
-  the wheee. It puts the object down there, or where a wall, an edge or no progress in 4 s stopped it,
-  and smells it. It does not bring it to anybody: the giver is the nearest person.
+- **Three times in ten, it runs off with it.** It turns its back on the giver, for at most 3 s, then runs
+  5 to 8 m with the wheee. A wall turns it about 70° toward the clearer side and it runs on, up to 8
+  times. It puts the object down at the end, or where an edge, no progress in 4 s or 45 s of running
+  stopped it, and smells it. It does not bring it to anybody: the giver is the nearest person.
+- **Otherwise** it looks around with it for 5 s, then half the time puts it down there and smells it, half
+  the time carries it to somebody, as it does what it fetched.
 - **A thin object counts.** A gift is called lost when the beak reads shut to within half the offer's own
   margin, not at the fetch's wider `held_mouth_deg`.
 
-**Smelling an object.** One it does not fetch, too long or too soon after the last, is walked up to
-and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. At most one a minute,
-the same spot not again for 10 minutes, and nothing the duck put down itself. It needs six looks, as a
-fetch does, energy above 0.3, and no known edge next to it.
+**Smelling an object.** One it does not fetch, too big or too soon after the last, is walked up to
+and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. At most one every 20 s,
+the same spot not again for 3 minutes, and nothing the duck put down itself. It needs six looks, as a
+fetch does, energy above 0.2, and no known edge next to it. Something in the way stops it on the spot
+for up to 2.5 s before it gives up: a hand or a stray return is gone by then.
 
 **Something lands in front of it.** An object that turns up on floor the camera had been on for 1.2 s,
 the duck standing still, was put or thrown there (`something just landed there`). 85 times in 100 the
@@ -451,8 +459,11 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    floor seen earlier on the same bearing within the last 0.5 m walked. With neither, and no drop
    already known up to its edge, the edge may be under the beak: in the path, the drop is kept at
    the sensor, which stops the duck until it has turned well away.
-4. **Confirm before believing.** A hit counts only if a second hit, in the same frame or the one
-   before, lies within 8 cm of it. A single noisy zone stops nothing. A drop is confirmed by its
+4. **Confirm before believing.** A hit counts only where there was one within 8 cm in 3 of the last 6
+   frames, this one included: 0.13 s at 15 Hz. Two neighbours in one frame used to be enough, and on a
+   DVT's clear floor stray returns did that often enough to end most walks. Lower than 6 cm it takes 5 of
+   6: that is the floor read short, or an object the duck wants to walk up to. Replayed on two 3-minute
+   recordings of 2026-12-16, separate stops went from 7 to 4 and from 19 to 13. A drop is confirmed by its
    neighbour and seen twice instead.
 5. **Remember in the world.** Confirmed hits are stored in the odometry frame and re-expressed in
    the *current* body frame every tick, so a remembered chair leg keeps getting closer as the duck
@@ -476,7 +487,14 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    | hit under `STOP_M` (0.15 m) | spin away |
    | three hard stops within the heat window | a boxed-in break-out spin |
 
-**After a drop stops it, the duck turns away from the edge before it steps.** The ToF only sees
+**A drop stops it, and it goes back the way it came** (`going back the way it came`). It keeps the last
+3 m it walked, in odometry's frame. It turns once, to the point of that trail 0.55 m away, and walks
+there: the one floor it knows is there. Turning about at the edge instead, ending each wander at once
+because the goal lay past the edge, let the drift of each turn carry it over. Only what the ToF sees on
+the way stops it; an edge there empties the trail, and then, or with a trail too short, what follows is
+all there is.
+
+**With no way back, the duck turns away from the edge before it steps.** The ToF only sees
 ahead, and a turn in place drifts a few centimetres. So a duck that stops for a drop, turns, sees
 floor and steps, then stops again, can work its way over the edge sideways. Where a drop stopped
 the duck is remembered for 60 s, in odometry's frame. Within 45 cm of such a spot, and less than

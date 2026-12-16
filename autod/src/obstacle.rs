@@ -54,6 +54,14 @@ pub const MAX_HEIGHT_M: f64 = 0.35;
 pub const MAX_RANGE_M: f64 = 1.5;
 /// A hit needs a neighbour this close (in the same frame or the previous one) to be believed.
 pub const CONFIRM_M: f64 = 0.08;
+/// And it has to be there in this many of the last [`SEEN_OF`] frames. On a DVT, stray returns gave
+/// two neighbours in one frame often enough to end most walks on a clear floor.
+const SEEN_IN: usize = 3;
+const SEEN_OF: usize = 6;
+/// Lower than this it takes more of them: it is the floor read short, or an object small enough to
+/// walk up to and pick up.
+const LOW_M: f64 = 0.06;
+const SEEN_LOW: usize = 5;
 /// Beams within this azimuth of straight ahead, in the trunk frame, observe the walking path.
 const FORWARD_AZ_RAD: f64 = 0.3;
 /// The path observation is discarded once the duck has turned or moved this much since it was
@@ -189,8 +197,9 @@ struct Seen {
 pub struct Model {
     reprojector: Reprojector,
     hazards: Vec<Hazard>,
-    /// The previous frame's hits, `[x, y, height]` in the odometry frame, for confirmation.
-    previous: Vec<[f64; 3]>,
+    /// The last [`SEEN_OF`] frames' hits, `[x, y, height]` in the odometry frame, newest last, for
+    /// confirmation.
+    previous: VecDeque<Vec<[f64; 3]>>,
     /// Each zone's last floor from a judged beam, in the odometry frame, and where the duck was.
     floor_seen: [Option<([f64; 2], [f64; 3])>; ZONES],
     /// Which zones were drops last frame: a drop counts once it is seen twice.
@@ -203,7 +212,7 @@ impl Default for Model {
         Self {
             reprojector: Reprojector::alpha(),
             hazards: Vec::new(),
-            previous: Vec::new(),
+            previous: VecDeque::new(),
             floor_seen: [None; ZONES],
             previous_drop: [false; ZONES],
             seen: None,
@@ -377,8 +386,22 @@ impl Model {
         };
         let confirmed: Vec<bool> = (0..hits.len())
             .map(|i| {
-                (0..hits.len()).any(|j| j != i && close(&hits[i], &hits[j]))
-                    || self.previous.iter().any(|other| close(&hits[i], other))
+                let before = self
+                    .previous
+                    .iter()
+                    .filter(|frame| frame.iter().any(|other| close(&hits[i], other)))
+                    .count();
+                if drops[i] {
+                    (0..hits.len()).any(|j| j != i && close(&hits[i], &hits[j]))
+                        || self
+                            .previous
+                            .back()
+                            .is_some_and(|f| f.iter().any(|other| close(&hits[i], other)))
+                } else if hits[i][2] < LOW_M {
+                    before + 1 >= SEEN_LOW
+                } else {
+                    before + 1 >= SEEN_IN
+                }
             })
             .collect();
 
@@ -433,7 +456,10 @@ impl Model {
                 steer: true,
             });
         }
-        self.previous = hits;
+        if self.previous.len() + 1 >= SEEN_OF {
+            self.previous.pop_front();
+        }
+        self.previous.push_back(hits);
         self.hazards.retain(|h| t_s - h.t_s <= STALE_S);
     }
 
@@ -536,6 +562,29 @@ mod tests {
         next
     }
 
+    /// As many frames as it takes to believe something is there, from the same place.
+    fn looks(model: &mut Model, at: &Sample, frame: impl Fn(u64) -> proto::TofFrame) -> Sample {
+        let mut at = *at;
+        for k in 0..SEEN_IN as u64 {
+            at.t_ns += 66 * MS * k.min(1);
+            model.observe(&frame(at.t_ns), &at);
+        }
+        at
+    }
+
+    /// Two stray returns side by side in one frame ended most walks on a clear floor
+    /// (2026-12-16); and a thing to pick up is not in the way at a glance.
+    #[test]
+    fn one_frame_is_not_an_obstacle() {
+        let mut model = Model::default();
+        let at = upright(1000 * MS, [0.0; 3]);
+        model.observe(&wall_ahead(at.t_ns, 400), &at);
+        assert_eq!(model.summary(&at).unwrap().ahead_m, f64::INFINITY);
+        let at = upright(1066 * MS, [0.0; 3]);
+        let at = looks(&mut model, &at, |t| wall_ahead(t, 400));
+        assert!(model.summary(&at).unwrap().ahead_m < 0.4);
+    }
+
     #[test]
     fn nothing_seen_is_no_summary() {
         let model = Model::default();
@@ -568,7 +617,7 @@ mod tests {
     fn a_wall_ahead_is_measured_from_the_beak() {
         let mut model = Model::default();
         let at = upright(1000 * MS, [0.0; 3]);
-        model.observe(&wall_ahead(at.t_ns, 500), &at);
+        let at = looks(&mut model, &at, |t| wall_ahead(t, 500));
         let o = model.summary(&at).unwrap();
         assert!(
             (0.15..0.45).contains(&o.ahead_m),
@@ -756,7 +805,7 @@ mod tests {
         );
 
         // Something nearer than the drop does not hide it.
-        let at = twice(&mut model, &at, |t| {
+        let at = looks(&mut model, &at, |t| {
             let mut f = edge_ahead(t, at.pose, head, edge_x, 0.10);
             for i in (0..64).filter(|i| (3..5).contains(&(i % 8))) {
                 if f.status[i] == NO_TARGET {
@@ -1009,7 +1058,7 @@ mod tests {
     fn a_remembered_wall_gets_closer_and_survives_a_miss() {
         let mut model = Model::default();
         let at = upright(1000 * MS, [0.0; 3]);
-        model.observe(&wall_ahead(at.t_ns, 600), &at);
+        let at = looks(&mut model, &at, |t| wall_ahead(t, 600));
         let first = model.summary(&at).unwrap().ahead_m;
 
         let later = upright(1300 * MS, [0.2, 0.0, 0.0]);
@@ -1021,7 +1070,7 @@ mod tests {
         );
 
         // And forgotten once it has gone unseen for longer than STALE_S.
-        let much_later = upright(1000 * MS + 1600 * MS, [0.2, 0.0, 0.0]);
+        let much_later = upright(at.t_ns + 1600 * MS, [0.2, 0.0, 0.0]);
         model.observe(&frame(much_later.t_ns, 0, NO_TARGET), &much_later);
         assert_eq!(model.summary(&much_later).unwrap().ahead_m, f64::INFINITY);
     }
