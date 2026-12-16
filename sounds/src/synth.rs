@@ -196,6 +196,51 @@ pub fn click(n: usize, rng: &mut Rng, length: usize) -> Vec<f32> {
     out
 }
 
+/// A voice with the beak shut on something: `x` through two low-pass stages at `cutoff_hz`, which
+/// leaves the hum and takes the quack out, its level straining about `STRAIN_HZ` times a second.
+///
+/// `before` is what plays just before `x`, filtered first so that the filter is already moving
+/// when `x` starts: a loop follows itself, and wraps without a click. The strain is a whole number
+/// of beats that starts and ends at full level, for the same reason.
+pub fn muffle(x: &[f32], before: &[f32], cutoff_hz: f64) -> Vec<f32> {
+    const STRAIN_HZ: f64 = 13.0;
+    const STRAIN_DEPTH: f64 = 0.55;
+    // A two-pole low-pass each (RBJ cookbook), the second one ringing a little: the nose.
+    let stage = |q: f64| {
+        let w = std::f64::consts::TAU * cutoff_hz / f64::from(SR);
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let b1 = (1.0 - cos) / a0;
+        ([b1 / 2.0, b1], [-2.0 * cos / a0, (1.0 - alpha) / a0])
+    };
+    let stages = [stage(0.7), stage(1.6)];
+    let mut state = [[0.0f64; 2]; 2];
+    let mut filter = |v: f32| {
+        let mut v = f64::from(v);
+        for (([b0, b1], [a1, a2]), z) in stages.iter().zip(&mut state) {
+            let y = b0 * v + z[0];
+            z[0] = b1 * v - a1 * y + z[1];
+            z[1] = b0 * v - a2 * y;
+            v = y;
+        }
+        v
+    };
+    for &v in before {
+        filter(v);
+    }
+    let beats = (x.len() as f64 / f64::from(SR) * STRAIN_HZ)
+        .round()
+        .max(1.0);
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let s = (std::f64::consts::PI * beats * i as f64 / x.len() as f64).sin();
+            (filter(v) * (1.0 - STRAIN_DEPTH * s * s)) as f32
+        })
+        .collect()
+}
+
 /// Scale to a peak level in dBFS.
 pub fn normalise(x: &mut [f32], peak_dbfs: f64) {
     let peak = x.iter().fold(0.0f32, |m, &v| m.max(v.abs())) + 1e-9;
@@ -245,6 +290,23 @@ mod tests {
         normalise(&mut x, -3.0);
         let peak = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         assert!((f64::from(peak) - 10.0f64.powf(-3.0 / 20.0)).abs() < 1e-4);
+    }
+
+    /// The hum stays, the buzz above it goes, and a loop still wraps.
+    #[test]
+    fn muffling_keeps_the_hum_and_takes_the_quack() {
+        let tone = |hz: f64| -> Vec<f32> {
+            (0..SR)
+                .map(|i| (std::f64::consts::TAU * hz * f64::from(i) / f64::from(SR)).sin() as f32)
+                .collect()
+        };
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let left = |hz: f64| rms(&muffle(&tone(hz), &tone(hz), 600.0)) / rms(&tone(hz));
+        assert!(left(300.0) > 0.5, "{}", left(300.0));
+        assert!(left(2400.0) < 0.02, "{}", left(2400.0));
+        let wrapped = muffle(&tone(300.0), &tone(300.0), 600.0);
+        let step = (wrapped[0] - wrapped[wrapped.len() - 1]).abs();
+        assert!(step < 0.06, "{step}");
     }
 
     #[test]

@@ -1711,6 +1711,7 @@ impl WaitingVoice {
             .name("waiting-voice".into())
             .spawn(move || {
                 while !stopped.load(Ordering::Relaxed) {
+                    voice.set_muffled(intents.muffled());
                     for tag in intents.take_sounds() {
                         voice.play(tag.as_str(), false);
                     }
@@ -3827,6 +3828,7 @@ async fn control_loop<T: RobotIo>(
                 intents.wheee_hold()
             };
             voice.theremin_settle();
+            voice.set_muffled(intents.muffled());
             voice.wheee(hold);
             for tag in intents.take_sounds() {
                 voice.play(tag.as_str(), false);
@@ -9456,6 +9458,7 @@ mod tests {
             proto::Call::RobotSound(proto::SoundParams {
                 tag: proto::SoundTag::Chirp,
                 hold: None,
+                muffled: false,
             })
         };
 
@@ -11536,6 +11539,7 @@ mod tests {
         intents.request_sound(proto::SoundParams {
             tag: proto::SoundTag::Chirp,
             hold: None,
+            muffled: false,
         });
         std::thread::sleep(WAITING_VOICE_POLL * 10);
         assert!(
@@ -11548,6 +11552,7 @@ mod tests {
         intents.request_sound(proto::SoundParams {
             tag: proto::SoundTag::Chirp,
             hold: None,
+            muffled: false,
         });
         std::thread::sleep(WAITING_VOICE_POLL * 5);
         assert_eq!(intents.take_sounds(), vec![proto::SoundTag::Chirp]);

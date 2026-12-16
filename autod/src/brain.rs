@@ -169,6 +169,8 @@ pub struct Step {
     pub sit_toggle: bool,
     /// The wheee ride plays while this is held (zoomies).
     pub wheee: bool,
+    /// Something is in the beak: its voice comes out round it.
+    pub muffled: bool,
     /// Laser tracking should be switched on: a level, which `main.rs` holds `robotd` to.
     pub laser: bool,
     /// Autonomous soccer should be switched on: a level, likewise.
@@ -471,8 +473,8 @@ const FETCH_MIN_E: f64 = 0.35;
 /// An object is believed after this many looks, at this score.
 const FETCH_LOOKS: u32 = 6;
 const FETCH_SCORE: f32 = 0.6;
-/// What fits the beak across, and is not longer than a pen. The grasp mostly misses long thin
-/// things; it tries anyway (Antoine, 16 Dec 2026).
+/// What fits the beak across, and is not longer than a pen: the grasp got a big one 7 times in 10
+/// (16 Dec 2026).
 const FETCH_WIDTH_MAX_M: f64 = 0.06;
 const FETCH_LENGTH_M: (f64, f64) = (0.01, 0.20);
 /// Half out of the picture, or with no shape yet, it is looked at for this long before deciding;
@@ -1372,6 +1374,7 @@ impl Brain {
                 ground_pick: false,
                 sit_toggle: false,
                 wheee: false,
+                muffled: self.holding.is_some(),
                 // Held as they are: a skill running is no reason to switch the camera's work.
                 laser: self.wants_laser(),
                 soccer: self.state == State::BallPlay,
@@ -2422,6 +2425,7 @@ impl Brain {
             sit_toggle,
             wheee: self.state == State::Zoomies
                 || self.state == State::RunOff && self.run_since.is_some(),
+            muffled: self.holding.is_some(),
             laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
             // Asked for only once nothing else is driving: the laser on, a body pose or a twist
@@ -6073,9 +6077,11 @@ mod tests {
         let mut mouth = 0.0;
         let mut bench = given(2, &mut mouth);
         run_off_with(&mut bench);
+        assert!(bench.tick(|w| w.offer = held_out(None, 0.0, true)).muffled);
         offers(&mut bench, &mut mouth, 2.0, None, false);
         assert!(bench.brain.holding.is_none());
         assert_ne!(bench.brain.state(), State::RunOff);
+        assert!(!bench.tick(|_| {}).muffled, "its voice is back");
     }
 
     /// A hand that shows nothing gets its beak back; one already there at the start, or in front of

@@ -838,7 +838,12 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::MEDIA_DETECT`], for change rather than things — one [`MotionSeen`] per look, each
 /// region carrying the camera ray of its centre. Its client is `autod`'s attention. An older
 /// `mediad` refuses the method, and `autod` says once that the duck will not notice motion.
-pub const API_VERSION: u32 = 84;
+///
+/// # v85 — a voice with the beak full
+///
+/// [`SoundParams::muffled`]: the same sound, as it comes out round something held in the beak. An
+/// older `robotd` refuses it by name. Sent only when it is wanted, so nothing else changes.
+pub const API_VERSION: u32 = 85;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -2785,6 +2790,7 @@ pub mod test_support {
             Call::RobotSound(SoundParams {
                 tag: SoundTag::Chirp,
                 hold: None,
+                muffled: false,
             }),
             Call::RobotFlashlight(FlashlightParams {
                 on: true,
@@ -3363,6 +3369,9 @@ pub struct SoundParams {
     /// so a client that dies mid-ride does not leave the robot going "wheee" forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<bool>,
+    /// As it comes out with something in the beak.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muffled: bool,
 }
 
 /// What the flashlight shows: the seven colours its three on/off channels make.

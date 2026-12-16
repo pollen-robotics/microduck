@@ -847,6 +847,7 @@ mod tests {
         let quack = proto::Call::RobotSound(proto::SoundParams {
             tag: proto::SoundTag::Chirp,
             hold: None,
+            muffled: false,
         });
         assert_eq!(upstream_for(&quack), Some(Upstream::Robot));
     }

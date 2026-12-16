@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use sounds::{BANK_VERSION, Personality, chorale, hardware_seed, render, render_all, to_wav};
+use sounds::{
+    BANK_VERSION, Personality, chorale, hardware_seed, render, render_all, render_muffled, to_wav,
+};
 
 #[derive(Parser)]
 #[command(
@@ -53,6 +55,12 @@ enum Cmd {
         seed: Option<u32>,
         #[arg(long, default_value_t = 0)]
         variant: u32,
+        /// As it comes out with something in the beak.
+        #[arg(long)]
+        muffled: bool,
+        /// Write a wav here instead of playing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// ALSA device; the robot's codec by default.
         #[arg(long, default_value = "plughw:aic3104")]
         device: String,
@@ -303,10 +311,17 @@ fn main() -> Result<()> {
             tag,
             seed,
             variant,
+            muffled,
+            out,
             device,
         } => {
             let p = Personality::from_seed(resolve_seed(seed)?);
-            play_pcm(&render(&tag, &p, variant)?, &device)?;
+            let take = if muffled { render_muffled } else { render };
+            let buf = take(&tag, &p, variant)?;
+            match out {
+                Some(path) => to_wav(&buf, &path)?,
+                None => play_pcm(&buf, &device)?,
+            }
         }
         Cmd::Theremin {
             out,

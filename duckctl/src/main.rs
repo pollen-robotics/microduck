@@ -3235,6 +3235,7 @@ fn request_line(command: &Command) -> Result<(String, Duration), Box<dyn std::er
             serde_json::to_value(proto::SoundParams {
                 tag: proto::SoundTag::Chirp,
                 hold: None,
+                muffled: false,
             })?,
             REPLY_TIMEOUT,
         ),

@@ -998,6 +998,7 @@ comparison.
 
 ```
 robotctl quack
+robotctl quack --muffled   # with something in the beak
 ```
 
 The loudest way to tell ducks apart: every robot's voice bank is generated from its SoC

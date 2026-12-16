@@ -184,6 +184,8 @@ pub struct Sound {
     ride: Ride,
     /// Sounds that started playing, for the vet book's chatterbox count.
     played: u64,
+    /// Play the take with the beak shut on something.
+    muffled: bool,
     /// Bank missing is logged once, not per press.
     warned_missing: bool,
     /// The live parameters of whatever the writer thread is rendering — a theremin's pitch, or a
@@ -207,6 +209,7 @@ impl Sound {
             wheee_held: Arc::new(AtomicBool::new(false)),
             ride: Ride::Off,
             played: 0,
+            muffled: false,
             warned_missing: false,
             live: None,
             singing: None,
@@ -214,9 +217,24 @@ impl Sound {
         }
     }
 
+    /// From the next sound to start: with something in the beak, or not.
+    pub fn set_muffled(&mut self, muffled: bool) {
+        self.muffled = muffled;
+    }
+
+    /// Where the bank's `tag` is, muffled when it should be and the bank has it.
+    fn dir(&self, tag: &str) -> PathBuf {
+        let shut = self.bank.join(sounds::MUFFLED).join(tag);
+        if self.muffled && shut.is_dir() {
+            shut
+        } else {
+            self.bank.join(tag)
+        }
+    }
+
     /// The bank's `tag` wavs, sorted by name.
     fn files(&self, tag: &str) -> Vec<PathBuf> {
-        let mut files: Vec<_> = std::fs::read_dir(self.bank.join(tag))
+        let mut files: Vec<_> = std::fs::read_dir(self.dir(tag))
             .into_iter()
             .flatten()
             .filter_map(|e| Some(e.ok()?.path()))
@@ -760,7 +778,7 @@ impl Sound {
     /// Stream start → loop (while held) → end into one `aplay`, so the loop wraps gap-free.
     fn start_wheee(&mut self) {
         self.stop_child();
-        let dir = self.bank.join("wheee");
+        let dir = self.dir("wheee");
         let mut letters: Vec<String> = std::fs::read_dir(&dir)
             .map(|rd| {
                 rd.filter_map(|e| {
@@ -955,6 +973,21 @@ mod tests {
 
     /// `play_same` takes the first wav by name, whatever order the directory lists them in, and
     /// only wavs.
+    /// Muffled when asked, and in its ordinary voice on a bank that has no such take.
+    #[test]
+    fn a_full_beak_has_its_own_take() {
+        let dir = std::env::temp_dir().join(format!("sound-full-{}", std::process::id()));
+        for d in ["chirp", "coo", "muffled/chirp"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let mut sound = Sound::new(dir.clone(), "null".into());
+        assert_eq!(sound.dir("chirp"), dir.join("chirp"));
+        sound.set_muffled(true);
+        assert_eq!(sound.dir("chirp"), dir.join("muffled/chirp"));
+        assert_eq!(sound.dir("coo"), dir.join("coo"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn the_same_sound_is_the_first_wav_by_name() {
         let dir = std::env::temp_dir().join(format!("sound-same-{}", std::process::id()));

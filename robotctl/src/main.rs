@@ -195,7 +195,11 @@ enum Namespace {
     /// Play this robot's quack. The loudest way to tell ducks apart: every robot's voice
     /// is generated from its SoC serial, so the one that answers — in a voice that is only
     /// its own — is the one you're SSH'd into.
-    Quack,
+    Quack {
+        /// As it comes out with something in the beak.
+        #[arg(long)]
+        muffled: bool,
+    },
 
     /// Write a text onto an NFC tag: run this, then touch a tag to the duck's head.
     ///
@@ -1004,12 +1008,13 @@ enum RobotCommand {
 /// `robotctl quack` — the loudest way to tell ducks apart. SSH into one, quack it, and the
 /// robot that answers in its own voice is the one you're talking to: every voice bank is
 /// seeded from the SoC serial, so the voice itself is an identity.
-fn run_quack(socket: &Path) -> Result<(), Failure> {
+fn run_quack(socket: &Path, muffled: bool) -> Result<(), Failure> {
     let mut client = Client::connect_to("robotd", socket)?;
     client.hello()?;
     let result = result_of(client.call(&proto::Call::RobotSound(proto::SoundParams {
         tag: proto::SoundTag::Chirp,
         hold: None,
+        muffled,
     }))?)?;
     let outcome: proto::IntentResult = decode(&result)?;
     if !outcome.accepted {
@@ -7433,8 +7438,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::Endurance { command, args } => {
             return endurance::run(&cli.robot_socket, command, args);
         }
-        Namespace::Quack => {
-            return run_quack(&cli.robot_socket);
+        Namespace::Quack { muffled } => {
+            return run_quack(&cli.robot_socket, muffled);
         }
         Namespace::NfcFlash { text, timeout } => {
             return run_nfc_flash(&cli.nfc_socket, text, timeout);

@@ -1259,6 +1259,7 @@ fn drive(
                     let quiet = proto::Call::RobotSound(proto::SoundParams {
                         tag: proto::SoundTag::Wheee,
                         hold: Some(false),
+                        muffled: false,
                     });
                     commands.write_all(&line_of(&proto::Request::notify(&quiet))?)?;
                 }
@@ -1417,6 +1418,7 @@ fn drive(
                         let ask = proto::Call::RobotSound(proto::SoundParams {
                             tag: proto::SoundTag::Inquire,
                             hold: None,
+                            muffled: false,
                         });
                         commands.write_all(&line_of(&proto::Request::notify(&ask))?)?;
                         commands.flush()?;
@@ -1611,6 +1613,7 @@ fn drive(
                     brain::Sound::Inquire => proto::SoundTag::Inquire,
                 },
                 hold: None,
+                muffled: step.muffled,
             }))?;
         }
         if step.wheee || wheee_on {
@@ -1620,6 +1623,7 @@ fn drive(
             push(&proto::Call::RobotSound(proto::SoundParams {
                 tag: proto::SoundTag::Wheee,
                 hold: Some(step.wheee),
+                muffled: step.muffled,
             }))?;
             wheee_on = step.wheee;
         }

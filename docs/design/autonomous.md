@@ -325,7 +325,7 @@ got, and how `autod` keeps out of the way.
   does not search. It keeps it too whenever it stands about, for what lands in front of it (below),
   and when it may smell something.
 - **Small enough for the beak.** Seen in 6 looks at a score of 0.6, 1 to 20 cm long and at most 6 cm
-  across. The grasp mostly misses long thin things; the duck tries a pen anyway. Each object is logged
+  across. A pen is worth a try: the grasp got a big one 7 times in 10 on 2026-12-16. Each object is logged
   once as `an object on the floor`, with `not_taken` saying why it was left.
 - **A better look first.** Half out of the picture, or with no shape yet, it is not turned down: the duck
   stops, turns its head to it and its body if it is far to the side, for at most 3 s (`having a better
@@ -338,7 +338,9 @@ got, and how `autod` keeps out of the way.
   puts the object at their feet, then looks up and quacks again. With nobody around it carries the
   object about a metre and puts it down. It never carries anything for more than about a minute.
 - **The beak stays shut** from the start of the fetch until the object is put down. A quack is then
-  a sound only: opening would drop the object, or spoil the fetch's own check. A beak that closes
+  a sound only: opening would drop the object, or spoil the fetch's own check. It sounds like it, too:
+  while the duck holds something, its quacks and its wheee are the voice bank's muffled takes
+  (`robot.sound`'s `muffled`), a strained hum in its own voice. A beak that closes
   further than anything held would let it lost the object, and the duck moves on.
 - **Quiet first.** A fetch ends as soon as laser tracking is on, a twist arrives or a body pose is
   held. So the laser goes off and the twist to zero before the fetch is asked for, and stay so.

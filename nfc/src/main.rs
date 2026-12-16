@@ -1312,7 +1312,11 @@ impl Robot for Sockets {
     }
 
     fn sound(&mut self, tag: proto::SoundTag) -> Result<(), String> {
-        let sound = proto::Call::RobotSound(proto::SoundParams { tag, hold: None });
+        let sound = proto::Call::RobotSound(proto::SoundParams {
+            tag,
+            hold: None,
+            muffled: false,
+        });
         let outcome: proto::IntentResult = call(&self.robot, &sound, QUICK_ANSWER)?;
         if outcome.accepted {
             Ok(())
@@ -1399,6 +1403,7 @@ impl Roller {
                     let sound = proto::Call::RobotSound(proto::SoundParams {
                         tag: photo::ROLL_QUACK,
                         hold: None,
+                        muffled: false,
                     });
                     if let Err(why) = call::<proto::IntentResult>(&socket, &sound, QUICK_ANSWER) {
                         tracing::info!(%why, "robot.sound");

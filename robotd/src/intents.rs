@@ -142,6 +142,9 @@ const SKILL_BITS: usize = 2;
 /// holding — or stopped existing. The stale hold lands the ride instead of looping forever.
 pub const WHEEE_HOLD_FRESH: Duration = Duration::from_millis(300);
 
+/// How long a request with the beak full colours what plays.
+const MUFFLED_US: u64 = 1_000_000;
+
 /// What the wheee level says, as the loop consumes it. Three states rather than a bool
 /// because the two ways of *not* being held are different sounds: a client that spells out
 /// `hold: false` wants the ride cut where it stands (the prototype's release), while a hold
@@ -265,6 +268,7 @@ pub struct Intents {
     /// The wheee hold, as a stamped level: `padd` re-notifies while the trigger is down,
     /// and the loop reads value + age so a dead client's ride decays instead of looping.
     wheee: ArcSwap<Stamped<bool>>,
+    muffled: ArcSwap<Stamped<bool>>,
     /// `robot.rebootMotors`, pending: the ids to reboot (empty = all). A mutex rather than an
     /// atomic because it carries a list; the loop takes it with `try_lock`, so it can never wait.
     reboot_motors: Mutex<Option<Vec<u8>>>,
@@ -379,6 +383,10 @@ impl Intents {
             footstep_stop: AtomicBool::new(false),
             sounds: std::sync::atomic::AtomicU32::new(0),
             reboot_motors: Mutex::new(None),
+            muffled: ArcSwap::from_pointee(Stamped {
+                value: false,
+                at_us: 0,
+            }),
             wheee: ArcSwap::from_pointee(Stamped {
                 value: false,
                 at_us: 0,
@@ -514,6 +522,10 @@ impl Intents {
     /// ride).
     pub fn request_sound(&self, params: duck_ipc_proto::SoundParams) {
         use duck_ipc_proto::SoundTag;
+        self.muffled.store(Arc::new(Stamped {
+            value: params.muffled,
+            at_us: self.now_us(),
+        }));
         if params.tag == SoundTag::Wheee {
             self.wheee.store(Arc::new(Stamped {
                 value: params.hold.unwrap_or(true),
@@ -542,6 +554,13 @@ impl Intents {
         .into_iter()
         .filter(|tag| bits & (1u32 << (*tag as u32)) != 0)
         .collect()
+    }
+
+    /// The last sound asked for was one with the beak full, and just now: the robot's own sounds,
+    /// later on, are not.
+    pub fn muffled(&self) -> bool {
+        let last = self.muffled.load();
+        last.value && self.now_us().saturating_sub(last.at_us) < MUFFLED_US
     }
 
     /// The wheee hold as the loop consumes it — see [`WheeeHold`] for why "not held" is
@@ -934,6 +953,7 @@ mod tests {
         intents.request_sound(SoundParams {
             tag: SoundTag::Wheee,
             hold: Some(true),
+            muffled: false,
         });
         assert_eq!(intents.wheee_hold(), WheeeHold::Held);
 
@@ -947,6 +967,7 @@ mod tests {
         intents.request_sound(SoundParams {
             tag: SoundTag::Wheee,
             hold: Some(false),
+            muffled: false,
         });
         assert_eq!(intents.wheee_hold(), WheeeHold::Released);
     }
