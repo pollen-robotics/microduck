@@ -137,6 +137,8 @@ pub struct World {
     pub obstacle: Option<Obstacle>,
     /// Which ways round it are open.
     pub ways: Ways,
+    /// How fast the trunk turns, any way (rad/s).
+    pub gyro: f64,
     /// The floor around its feet ([`crate::obstacle::Footing`]).
     pub footing: Footing,
     /// Odometry `[x, y, yaw]`, for the novelty grid and wander headings.
@@ -183,6 +185,10 @@ pub struct Step {
     pub fetch: bool,
     /// The camera should look for small objects on the floor, the head left alone.
     pub look_for_objects: bool,
+    /// Play this emotion, which lasts that many seconds: `robotd` has the head and beak meanwhile.
+    pub emotion: Option<(&'static str, f64)>,
+    /// The flashlight on.
+    pub light: bool,
     /// `robotd` is driving — a dot, the ball or a fetch — so the legs and the head are not the brain's:
     /// `cmd` and `head` are zero, and `main.rs` sends them as zero, which `robotd` reads as nobody
     /// asking.
@@ -272,6 +278,15 @@ impl Bout {
             "wander bout over"
         );
     }
+}
+
+/// Where on somebody it looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    Face,
+    Feet,
+    /// Off to wherever an idle head goes, for a moment.
+    Away,
 }
 
 /// A straight step clear of an edge.
@@ -376,6 +391,145 @@ const LOOK_DOWN: f64 = -0.55;
 const LOOKED_DOWN_M: f64 = 0.12;
 const CALL_EVERY_S: f64 = 60.0;
 
+/// What can stir a feeling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// Met somebody, after a while alone.
+    Hello,
+    /// Whoever was with it has gone.
+    Left,
+    /// Somebody is there and does nothing with it.
+    Ignored,
+    /// Spoken to by somebody already close.
+    Spoken,
+    /// Turned down what a hand held out.
+    Refused,
+    Pushed,
+    /// Smelled an object.
+    Smelled,
+    /// Gave somebody what it carried.
+    Gave,
+    /// The hand that petted it has gone.
+    Petted,
+    /// Done with the ball, happily; or it got away.
+    BallDone,
+    BallGone,
+}
+
+/// The odds that a trigger stirs something, how long before it can again (s), and what it stirs,
+/// by weight: the duck's temper, all in one place.
+type Feeling = (Trigger, f64, f64, &'static [(&'static str, f64)]);
+const FEELINGS: [Feeling; 11] = [
+    (
+        Trigger::Hello,
+        0.7,
+        60.0,
+        &[("excited", 2.0), ("yes_fast", 1.0)],
+    ),
+    (Trigger::Left, 0.7, 300.0, &[("sad", 1.0)]),
+    (
+        Trigger::Ignored,
+        1.0,
+        180.0,
+        &[("impatient", 3.0), ("mock", 1.0)],
+    ),
+    (
+        Trigger::Spoken,
+        0.5,
+        20.0,
+        &[("yes", 2.0), ("mmh", 2.0), ("curious", 2.0), ("laugh", 1.0)],
+    ),
+    (Trigger::Refused, 1.0, 0.0, &[("no", 1.0)]),
+    (
+        Trigger::Pushed,
+        1.0,
+        3.0,
+        &[("angry", 2.0), ("defiant", 2.0), ("mock", 1.0)],
+    ),
+    (
+        Trigger::Smelled,
+        0.6,
+        30.0,
+        &[("curious", 3.0), ("mmh", 3.0), ("no", 1.0)],
+    ),
+    (
+        Trigger::Gave,
+        0.6,
+        30.0,
+        &[("excited", 1.0), ("laugh", 1.0), ("yes", 1.0)],
+    ),
+    (Trigger::Petted, 0.3, 60.0, &[("mmh", 2.0), ("laugh", 1.0)]),
+    (
+        Trigger::BallDone,
+        0.8,
+        30.0,
+        &[("excited", 2.0), ("laugh", 1.0)],
+    ),
+    (
+        Trigger::BallGone,
+        0.8,
+        30.0,
+        &[("impatient", 1.0), ("sad", 1.0), ("mmh", 1.0)],
+    ),
+];
+/// How long each lasts (s), as `robotd/emotions/` has them.
+const EMOTION_S: [(&str, f64); 12] = [
+    ("angry", 2.5),
+    ("curious", 2.9),
+    ("defiant", 2.1),
+    ("excited", 3.3),
+    ("impatient", 2.5),
+    ("laugh", 2.9),
+    ("mmh", 1.9),
+    ("mock", 2.5),
+    ("no", 1.7),
+    ("sad", 7.5),
+    ("yes", 1.4),
+    ("yes_fast", 1.4),
+];
+/// Feelings come this far apart at least, a push and a refusal aside: those answer somebody.
+const FEEL_GAP_S: f64 = 10.0;
+/// Company counts as a visit past this, gone after this long out of sight, and ignoring the duck
+/// after this long with nothing said or done.
+const VISIT_S: f64 = 20.0;
+const LEFT_S: f64 = 12.0;
+const IGNORED_S: f64 = 75.0;
+
+/// A push, while it stands still: the trunk turns at this rate (rad/s). Standing about it stays
+/// under 0.9, whatever the head does. Told from a lift by waiting a moment: a lift goes on.
+const PUSH_RAD_S: f64 = 1.5;
+const PUSH_STILL_S: f64 = 1.5;
+const PUSH_WAIT_S: f64 = 0.6;
+/// A second one this soon, and it goes somewhere else.
+const PUSH_AGAIN_S: f64 = 40.0;
+
+/// A hand's offer turned down now and then, and any offer left alone for a while after.
+const REFUSE_CHANCE: f64 = 0.15;
+const REFUSE_EVERY_S: f64 = 120.0;
+const REFUSED_S: f64 = 12.0;
+
+/// On the way to smell something it may stop this far off and shine its light on it.
+const INSPECT_CHANCE: f64 = 0.35;
+const INSPECT_M: f64 = 0.42;
+const INSPECT_S: f64 = 4.0;
+const INSPECT_LIGHT_S: f64 = 0.5;
+
+/// Called: a voice after this much quiet, by somebody not already there. It looks for them, turning
+/// part way round between looks, and goes over.
+const CALL_QUIET_BEFORE_S: f64 = 3.0;
+const CALLED_S: f64 = 25.0;
+const CALLED_AGAIN_S: f64 = 20.0;
+const CALLED_LOOKS: u32 = 3;
+const CALLED_SURVEY_S: f64 = 3.0;
+
+/// Breathing, standing about: in, out, and a rest, longer when tired. The neck rises and the head
+/// tips back as much, so the camera keeps its aim; the rest keeps it still for the motion detector.
+const BREATH_IN_S: f64 = 0.9;
+const BREATH_OUT_S: f64 = 1.2;
+const BREATH_REST_S: (f64, f64) = (1.0, 2.6);
+const BREATH_NECK_RAD: f64 = 0.08;
+const BREATH_Z_M: f64 = 0.006;
+
 /// The slowest forward command the gait actually walks at, m/s. Below it the walking policy
 /// stands still with its label still saying `walk` — measured on the twin: legs at rest under
 /// ~0.12 m/s, and a gait that would not *start* from a standstill at 0.14. Everything that scales
@@ -415,7 +569,7 @@ const EDGE_STOP_HOLD_S: f64 = 1.5;
 const BALL_MIN_E: f64 = 0.35;
 const BALL_TIRED_E: f64 = 0.2;
 /// How long to look for a ball before deciding there is none around.
-const BALL_SEARCH_S: f64 = 20.0;
+const BALL_SEARCH_S: f64 = 26.0;
 /// A ball not seen for this long, once found, has rolled away for good — or been picked up.
 const BALL_LOST_S: f64 = 15.0;
 /// After a search that found nothing, how long before looking again; doubled for every miss in
@@ -697,6 +851,10 @@ pub enum State {
     GroundPick,
     /// Walking up to an object to smell it; the ground pick does the smelling.
     Sniff,
+    /// Plays an emotion ([`FEELINGS`]), standing.
+    Emote,
+    /// Shines its flashlight on an object, now and then, on the way to smell it.
+    Inspect,
     /// Something is held out to the beak: stands still, beak open, and takes it.
     Offered,
     /// Running off with what it was given.
@@ -945,6 +1103,36 @@ pub struct Brain {
     step_tries: u32,
     /// When it last called for somebody to lift it off a spot with no way out.
     called_at: f64,
+    /// The emotion to ask for, what comes after it, and when each trigger last stirred one.
+    emote: Option<(&'static str, f64)>,
+    emote_next: Option<State>,
+    felt: Vec<(Trigger, f64)>,
+    felt_at: f64,
+    seated: bool,
+    /// Off in most tests: a feeling puts off what they wait for.
+    feels: bool,
+    /// Time with somebody, this visit; and when they last did something with it.
+    visit_s: f64,
+    contact_at: f64,
+    /// Standing still for this long; pushed, when, and when before that.
+    still_s: f64,
+    pushed: Option<f64>,
+    pushed_before: f64,
+    refused_at: f64,
+    /// It will look closer at what it goes to smell.
+    inspect: bool,
+    /// Somebody called: until when it looks for them, how many looks are left, and the last voice.
+    called_until: f64,
+    called_after: f64,
+    called_looks: u32,
+    voice_at: f64,
+    quiet_s: f64,
+    /// Where in a breath it is (s), and how long this one's rest is.
+    breath: f64,
+    /// Where on a person it looks, until when, and how far it cocks its head.
+    look_spot: Spot,
+    look_until: f64,
+    look_cock: f64,
     /// Going round something: how, how many are left this walk, and when it last was.
     round: Option<Round>,
     rounds_left: u32,
@@ -1106,6 +1294,28 @@ impl Brain {
             looked_down: None,
             step_tries: 0,
             called_at: f64::NEG_INFINITY,
+            emote: None,
+            emote_next: None,
+            felt: Vec::new(),
+            felt_at: f64::NEG_INFINITY,
+            seated: false,
+            feels: !cfg!(test),
+            visit_s: 0.0,
+            contact_at: 0.0,
+            still_s: 0.0,
+            pushed: None,
+            pushed_before: f64::NEG_INFINITY,
+            refused_at: f64::NEG_INFINITY,
+            inspect: false,
+            called_until: f64::NEG_INFINITY,
+            called_after: f64::NEG_INFINITY,
+            called_looks: 0,
+            voice_at: f64::NEG_INFINITY,
+            quiet_s: 0.0,
+            breath: 0.0,
+            look_spot: Spot::Face,
+            look_until: 0.0,
+            look_cock: 0.0,
             round: None,
             rounds_left: ROUNDS,
             round_at: f64::NEG_INFINITY,
@@ -1752,6 +1962,8 @@ impl Brain {
         self.back_to = None;
         self.looked_down = None;
         self.look_down = None;
+        self.pushed = None;
+        self.still_s = 0.0;
         self.back_tries = 0;
         self.no_way_until = f64::NEG_INFINITY;
         if matches!(
@@ -1783,6 +1995,8 @@ impl Brain {
             // from zero rather than from whatever the skill's last ticks left in it.
             self.back_prev = None;
             self.back_v = 0.0;
+            self.pushed = None;
+            self.still_s = 0.0;
             // Somebody else is driving — our own ground pick included. Freeze, neutral.
             if self.pick_pending {
                 self.pick_seen_busy = true;
@@ -1812,6 +2026,8 @@ impl Brain {
                 soccer: self.state == State::BallPlay,
                 fetch: self.state == State::Fetch && self.fetch_ran,
                 look_for_objects: false,
+                emotion: None,
+                light: false,
                 hands_off: self.state == State::Fetch,
             };
         }
@@ -1824,6 +2040,7 @@ impl Brain {
             self.nap_sit_sent = true;
         }
 
+        self.seated = world.sitting;
         self.t_state += dt;
         self.retarget_in -= dt;
         self.clock += dt;
@@ -1959,6 +2176,11 @@ impl Brain {
         // stirs a dozing duck — the runtime's noise startle went with the rest of Startle.
         self.reply_cool -= dt;
         let dozing = self.state == State::Nap && self.nap_doze;
+        if world.heard == Some(Heard::Voice) {
+            self.quiet_s = self.clock - self.voice_at;
+            self.voice_at = self.clock;
+            self.contact_at = self.clock;
+        }
         match world.heard {
             Some(Heard::Noise) if dozing => {
                 // Stirred, not woken: the head pops up for a beat, then the doze resumes.
@@ -1972,6 +2194,7 @@ impl Brain {
                 self.reply_in = self.rng.range(0.35, 0.8);
                 self.reply_cool = 4.0;
                 self.perk_until = self.clock + 1.4;
+                self.hear_a_call();
                 self.turn_to_voice();
             }
             _ => {}
@@ -1980,9 +2203,12 @@ impl Brain {
             self.reply_in -= dt;
             if self.reply_in <= 0.0 {
                 self.reply_in = -1.0;
-                tracing::info!("answering");
-                self.start_quack_burst();
-                sound = Some(Sound::Chirp);
+                let called = self.called();
+                if called || !self.idle() || !self.feel(Trigger::Spoken, None) {
+                    tracing::info!("answering");
+                    self.start_quack_burst();
+                    sound = Some(Sound::Chirp);
+                }
             }
         }
 
@@ -2065,6 +2291,9 @@ impl Brain {
         self.maybe_fetch(world);
         self.maybe_sniff(world);
         let offered = self.take_offer(dt, world, &mut sound);
+        self.mind_pushes(dt, world);
+        self.mind_company(dt, world);
+        self.shift_gaze();
         self.hold(dt, world);
 
         match self.state {
@@ -2209,6 +2438,15 @@ impl Brain {
                     self.cmd = [vx, 0.0, wz];
                 }
             }
+            State::Emote => {
+                self.cmd = [0.0; 3];
+                self.head = [0.0; 4];
+                if self.t_state >= self.state_dur - dt {
+                    let next = self.emote_next.take().unwrap_or(State::LookAround);
+                    self.enter(next);
+                }
+            }
+            State::Inspect => self.inspect(&mut head_alpha),
             State::Approach => self.approach(dt, world, &mut sound),
             State::Sniff => self.sniff(dt, world),
             State::Offered => {
@@ -2500,7 +2738,12 @@ impl Brain {
                 if linger > 1.2 {
                     // The hand is gone for good: exit befitting the mood.
                     let r = self.rng.unit();
-                    if self.pet_flavor == 2 && world.can_sit_stand && !world.sitting && r < 0.6 {
+                    if self.pet_flavor != 2 && self.feel(Trigger::Petted, None) {
+                    } else if self.pet_flavor == 2
+                        && world.can_sit_stand
+                        && !world.sitting
+                        && r < 0.6
+                    {
                         tracing::info!("petted to sleep");
                         self.enter(State::Nap);
                         self.nap_doze = true;
@@ -2680,9 +2923,17 @@ impl Brain {
                                 "done with the ball"
                             );
                             self.ball_next_try = self.clock + rest;
-                            self.start_quack_burst();
-                            sound = Some(Sound::Chirp);
-                            self.enter(State::Ruffle);
+                            let gone = why == "the ball got away";
+                            let what = if gone {
+                                Trigger::BallGone
+                            } else {
+                                Trigger::BallDone
+                            };
+                            if why == "too tired to play" || !self.feel(what, None) {
+                                self.start_quack_burst();
+                                sound = Some(Sound::Chirp);
+                                self.enter(State::Ruffle);
+                            }
                         }
                     }
                 }
@@ -2738,6 +2989,7 @@ impl Brain {
                     let sneeze = self.smelling && self.rng.chance(SNIFF_SNEEZE);
                     if sneeze {
                         self.enter(State::Sneeze);
+                    } else if self.smelling && self.feel(Trigger::Smelled, None) {
                     } else {
                         self.start_quack_burst();
                         sound = Some(Sound::Chirp);
@@ -2816,7 +3068,11 @@ impl Brain {
             let can_ball = self.clock >= self.ball_next_try
                 && self.energy > BALL_MIN_E
                 && self.edges_near().is_empty();
-            let next = if std::mem::take(&mut self.survey_next) {
+            let next = if self.called() && self.called_looks > 0 {
+                // Nobody in sight yet: the next look, or the turn to it.
+                self.look_for_caller();
+                self.state
+            } else if std::mem::take(&mut self.survey_next) {
                 State::Survey
             } else if self.lost_mode() {
                 // Lost: survey, turn a little, survey again — never walk off.
@@ -2835,13 +3091,26 @@ impl Brain {
                 State::Wander | State::TurnInPlace | State::Zoomies | State::Dance
             );
             if !on_foot || self.edges_near().is_empty() {
-                self.enter(next);
+                // `look_for_caller` is in it already, with its own length.
+                if self.t_state > 0.0 {
+                    self.enter(next);
+                }
             } else if !self.leave_edge() {
                 self.enter(State::LookAround);
             }
         }
 
         let looking_down = self.mind_the_turn(dt, world, &mut sound);
+
+        let breath = self.breathe(dt);
+        let at_rest = matches!(self.state, State::Chill | State::LookAround)
+            && self.cmd == [0.0; 3]
+            && !looking_down
+            && !world.sitting;
+        if at_rest {
+            body = [BREATH_Z_M * breath, 0.0, 0.0];
+            body_active = true;
+        }
 
         self.was_posing = body_active;
         // Standing about, it keeps an eye on the floor in case somebody throws it something.
@@ -2859,8 +3128,15 @@ impl Brain {
         } else {
             self.gaze(self.head, &mut head_alpha)
         };
-        self.head_sent = head;
         self.log_gaze(watching, head);
+        // The neck up and the head back as much: the camera stays on what it looks at.
+        let head = if at_rest && !self.offer.guards_beak() {
+            let up = BREATH_NECK_RAD * breath;
+            [head[0] + up, head[1] - up, head[2], head[3]]
+        } else {
+            head
+        };
+        self.head_sent = head;
         Step {
             cmd: self.cmd,
             head: self.head_out(head),
@@ -2890,6 +3166,9 @@ impl Brain {
                 && (self.fetch_ran
                     || (self.t_state >= FETCH_SETTLE_S && !world.laser.on && !world.ball.on)),
             look_for_objects,
+            emotion: self.emote.take(),
+            light: self.state == State::Inspect
+                && (INSPECT_LIGHT_S..self.state_dur - 0.2).contains(&self.t_state),
             hands_off: matches!(self.state, State::Laser | State::BallPlay | State::Fetch),
         }
     }
@@ -3083,6 +3362,7 @@ impl Brain {
         );
         self.appeared = None;
         self.sniff_at = Some(o.xy);
+        self.inspect = self.rng.chance(INSPECT_CHANCE);
         self.sniff_wait_s = 0.0;
         self.enter(State::Sniff);
     }
@@ -3129,6 +3409,13 @@ impl Brain {
             // A hand, a foot, a stray return: mostly gone in a second or two.
             self.sniff_wait_s += dt;
             self.cmd = [0.0; 3];
+            return;
+        }
+        if self.inspect && dist < INSPECT_M && bearing.abs() < 0.4 {
+            tracing::info!("a closer look, with the light");
+            self.inspect = false;
+            self.cmd = [0.0; 3];
+            self.enter(State::Inspect);
             return;
         }
         let pivoting = bearing.abs() > 0.4;
@@ -3234,6 +3521,7 @@ impl Brain {
             self.offer.set_closed(closed);
         }
         let accepting = self.jaw_closed.is_some()
+            && self.clock - self.refused_at > REFUSED_S
             && !world.sitting
             && !self.beak_shut()
             && matches!(
@@ -3247,6 +3535,17 @@ impl Brain {
         let now = self.epoch + Duration::from_secs_f64(self.clock);
         let step = self.offer.step(now, o.hand, jaw, accepting);
         match step.event {
+            Some(OfferEvent::Opened)
+                if self.clock - self.refused_at > REFUSE_EVERY_S
+                    && self.rng.chance(REFUSE_CHANCE)
+                    && self.feel(Trigger::Refused, Some(State::TurnInPlace)) =>
+            {
+                tracing::info!("not that one, thank you");
+                self.refused_at = self.clock;
+                self.offer =
+                    offer::Machine::new(offer::Config::default(), self.jaw_closed.unwrap_or(0.0));
+                return None;
+            }
             Some(OfferEvent::Opened) => {
                 tracing::info!(
                     range_m = o.hand.map(|h| h.range_m),
@@ -3532,7 +3831,9 @@ impl Brain {
         }
         if t >= shut + GIVE_PROUD_S {
             self.company = (self.company + 0.3).min(1.0);
-            self.enter(State::Chill);
+            if !self.feel(Trigger::Gave, None) {
+                self.enter(State::Chill);
+            }
         }
     }
 
@@ -3618,9 +3919,11 @@ impl Brain {
             );
             if f.label == "person" && free && std::mem::take(&mut self.hello_due) {
                 tracing::info!("hello");
-                self.quack_t = 0.0;
-                self.quacks_left = 0;
-                *sound = Some(Sound::Chirp);
+                if !self.feel(Trigger::Hello, None) {
+                    self.quack_t = 0.0;
+                    self.quacks_left = 0;
+                    *sound = Some(Sound::Chirp);
+                }
             }
         }
         if somebody(&f)
@@ -3648,7 +3951,9 @@ impl Brain {
             && self
                 .moved
                 .is_some_and(|(id, at)| id == f.id && self.clock - at < FOLLOW_MOVING_S);
+        let called = !duck && self.called();
         let wanted = follow
+            || called
             || self.clock >= self.approach_after
                 && if duck {
                     f.hits >= VISIT_HITS
@@ -3664,19 +3969,24 @@ impl Brain {
         let free = matches!(
             self.state,
             State::Chill | State::LookAround | State::Wander | State::TurnInPlace
-        );
-        let looked = self
-            .looked_at
-            .is_some_and(|(id, since)| id == f.id && self.clock - since >= APPROACH_LOOK_S);
+        ) || called && self.state == State::Survey;
+        let looked = called
+            || self
+                .looked_at
+                .is_some_and(|(id, since)| id == f.id && self.clock - since >= APPROACH_LOOK_S);
         if !wanted
             || !free
             || !looked
-            || self.energy < APPROACH_MIN_E
+            || self.energy < APPROACH_MIN_E && !called
             || self.clock - seen_at > APPROACH_FRESH_S
             || !(min_m..=APPROACH_MAX_M).contains(&f.dist_m)
             || self.toward_edge(f.bearing)
         {
             return;
+        }
+        if called {
+            self.called_until = f64::NEG_INFINITY;
+            self.called_after = self.clock + CALLED_AGAIN_S;
         }
         tracing::info!(
             dist_m = format_args!("{:.1}", f.dist_m),
@@ -3855,6 +4165,258 @@ impl Brain {
         self.cmd = [vx, 0.0, wz];
     }
 
+    /// A trigger: by its odds it stirs an emotion, played standing, with `next` after it. False when
+    /// nothing comes of it, and whatever the duck does without feelings goes on.
+    fn feel(&mut self, what: Trigger, next: Option<State>) -> bool {
+        let Some((_, odds, again_s, stirs)) = FEELINGS.iter().find(|f| f.0 == what) else {
+            return false;
+        };
+        let answers = matches!(what, Trigger::Pushed | Trigger::Refused);
+        let lately = self
+            .felt
+            .iter()
+            .any(|(t, at)| *t == what && self.clock - at < *again_s);
+        // An emotion has the beak: not with something in it.
+        if !self.feels
+            || self.seated
+            || self.holding.is_some()
+            || lately
+            || !answers && self.clock - self.felt_at < FEEL_GAP_S
+            || !self.rng.chance(*odds)
+        {
+            return false;
+        }
+        let total: f64 = stirs.iter().map(|(_, w)| w).sum();
+        let mut x = self.rng.unit() * total;
+        let mut name = stirs[0].0;
+        for (n, w) in *stirs {
+            name = n;
+            if x < *w {
+                break;
+            }
+            x -= w;
+        }
+        let secs = EMOTION_S
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(2.5, |(_, s)| *s);
+        tracing::info!(trigger = ?what, emotion = name, "feeling");
+        self.felt.retain(|(t, _)| *t != what);
+        self.felt.push((what, self.clock));
+        self.felt_at = self.clock;
+        self.enter(State::Emote);
+        self.state_dur = secs + 0.4;
+        self.emote = Some((name, secs));
+        self.emote_next = next;
+        // One sound at a time, and the emotion has its own.
+        self.next_quack_in = self.next_quack_in.max(secs + 2.0);
+        self.quacks_left = 0;
+        self.reply_in = -1.0;
+        true
+    }
+
+    /// Standing about with nothing of its own going on.
+    fn idle(&self) -> bool {
+        matches!(
+            self.state,
+            State::Chill | State::LookAround | State::Survey | State::TurnInPlace
+        )
+    }
+
+    /// Pushed while standing still: told from a lift a moment later, and answered.
+    fn mind_pushes(&mut self, dt: f64, world: &World) {
+        let still = matches!(self.state, State::Chill | State::LookAround | State::Survey)
+            && self.cmd == [0.0; 3]
+            && !world.petting
+            && !world.sitting;
+        self.still_s = if still { self.still_s + dt } else { 0.0 };
+        if world.petting {
+            self.pushed = None;
+        } else if self.pushed.is_none() && self.still_s > PUSH_STILL_S && world.gyro > PUSH_RAD_S {
+            tracing::info!(rad_s = format_args!("{:.1}", world.gyro), "pushed?");
+            self.pushed = Some(self.clock);
+        }
+        if let Some(at) = self.pushed
+            && self.clock - at >= PUSH_WAIT_S
+        {
+            self.pushed = None;
+            if self.state == State::Emote {
+                return;
+            }
+            let again = self.clock - self.pushed_before < PUSH_AGAIN_S;
+            self.pushed_before = self.clock;
+            self.contact_at = self.clock;
+            self.feel(Trigger::Pushed, again.then_some(State::Wander));
+        }
+    }
+
+    /// Whoever was here has gone, or is here and does nothing with it.
+    fn mind_company(&mut self, dt: f64, world: &World) {
+        if world.petting || world.offer.hand.is_some() || self.holding.is_some() {
+            self.contact_at = self.clock;
+        }
+        let unseen_s = self.clock - self.person_seen_at;
+        if self.clock - self.person_near_at < COMPANY_SEEN_S {
+            if self.visit_s == 0.0 {
+                self.contact_at = self.clock;
+            }
+            self.visit_s += dt;
+        }
+        if unseen_s > LEFT_S && self.visit_s > 0.0 {
+            let visit = self.visit_s > VISIT_S;
+            self.visit_s = 0.0;
+            if visit && unseen_s < 2.0 * LEFT_S && self.idle() {
+                self.feel(Trigger::Left, None);
+            }
+        } else if self.visit_s > IGNORED_S
+            && self.clock - self.contact_at > IGNORED_S
+            && self.idle()
+            && self.focus.as_ref().is_some_and(|f| f.label == "person")
+        {
+            self.contact_at = self.clock;
+            self.feel(Trigger::Ignored, None);
+        }
+    }
+
+    /// Spoken to after a quiet moment, by somebody who is not close already: it goes to them, and
+    /// looks for them first when it does not see them. True when it is a call.
+    fn hear_a_call(&mut self) -> bool {
+        let quiet = self.quiet_s >= CALL_QUIET_BEFORE_S;
+        let there = self.clock - self.person_near_at < COMPANY_SEEN_S
+            && self
+                .focus
+                .as_ref()
+                .is_some_and(|f| f.label == "person" && f.dist_m < APPROACH_MIN_M);
+        let free = matches!(
+            self.state,
+            State::Chill
+                | State::LookAround
+                | State::Wander
+                | State::TurnInPlace
+                | State::Survey
+                | State::Stretch
+                | State::Ruffle
+                | State::Dance
+        );
+        if !quiet || there || !free || self.seated || self.holding.is_some() {
+            return false;
+        }
+        if self.clock < self.called_after {
+            return false;
+        }
+        self.called_until = self.clock + CALLED_S;
+        self.called_looks = CALLED_LOOKS;
+        let seen = self.clock - self.person_seen_at < APPROACH_FRESH_S;
+        tracing::info!(seen, "called — going to whoever it is");
+        if seen {
+            self.enter(State::LookAround);
+        } else if self
+            .last_person
+            .is_none_or(|(_, at)| self.clock - at > PERSON_MEMORY_S)
+        {
+            self.look_for_caller();
+        } else {
+            // Where they last were; `turn_to_voice` turns it there.
+            self.enter(State::LookAround);
+            self.state_dur = CALLED_SURVEY_S;
+        }
+        true
+    }
+
+    /// Called, and not there yet.
+    fn called(&self) -> bool {
+        self.clock < self.called_until
+    }
+
+    /// The next look for whoever called: a sweep of the head, then a turn to the rest of the room.
+    fn look_for_caller(&mut self) {
+        if self.state == State::Survey {
+            self.enter(State::TurnInPlace);
+            self.turn_rate = self.max_turn * 0.9 * self.turn_rate.signum();
+            self.state_dur = 2.0 / self.turn_rate.abs().max(0.3);
+        } else {
+            self.called_looks -= 1;
+            self.enter(State::Survey);
+            self.state_dur = CALLED_SURVEY_S;
+        }
+    }
+
+    /// Where on somebody it looks next: their face, mostly; their feet; off, for a moment. And its
+    /// head cocked, now and then.
+    fn shift_gaze(&mut self) {
+        let standing = matches!(self.state, State::Chill | State::LookAround);
+        let person = self
+            .focus
+            .as_ref()
+            .is_some_and(|f| f.label == "person" && !f.moving && f.unseen_s < WATCH_LOST_S);
+        if !standing || !person || self.called() {
+            self.look_spot = Spot::Face;
+            self.look_cock = 0.0;
+            self.look_until = self.clock + 1.5;
+            return;
+        }
+        if self.clock < self.look_until {
+            return;
+        }
+        let x = self.rng.unit();
+        let (spot, secs) = if self.look_spot != Spot::Face || x < 0.35 {
+            (Spot::Face, self.rng.range(2.0, 4.5))
+        } else if x < 0.70 {
+            (Spot::Feet, self.rng.range(0.8, 1.6))
+        } else {
+            (Spot::Away, self.rng.range(0.6, 1.4))
+        };
+        self.look_spot = spot;
+        self.look_until = self.clock + secs;
+        self.look_cock = if spot == Spot::Face && self.rng.chance(0.4) {
+            self.rng.range(0.15, 0.35) * if self.rng.chance(0.5) { 1.0 } else { -1.0 }
+        } else {
+            0.0
+        };
+    }
+
+    /// One tick of shining its light on what it came to smell, the head going round it a little.
+    fn inspect(&mut self, head_alpha: &mut f64) {
+        self.cmd = [0.0; 3];
+        let Some(at) = self.sniff_at else {
+            self.enter(State::LookAround);
+            return;
+        };
+        let t = self.t_state;
+        let g = self
+            .fk
+            .look_at(attention::in_trunk(at, -self.trunk_m, self.last_pose), 0.0)
+            .joints;
+        let round = std::f64::consts::TAU * 0.4 * t;
+        let cock = if t > 0.5 * self.state_dur { 0.3 } else { -0.2 };
+        self.head = [
+            0.0,
+            -g[1] + 0.05 * round.cos(),
+            g[2] + 0.10 * round.sin(),
+            cock,
+        ];
+        *head_alpha = 0.12;
+        if t >= self.state_dur - 0.05 {
+            self.sniff_wait_s = 0.0;
+            self.enter(State::Sniff);
+        }
+    }
+
+    /// How far into a breath: 0 at rest, 1 full. The body does the rest.
+    fn breathe(&mut self, dt: f64) -> f64 {
+        let rest = BREATH_REST_S.1 + (BREATH_REST_S.0 - BREATH_REST_S.1) * self.energy;
+        self.breath += dt;
+        if self.breath > BREATH_IN_S + BREATH_OUT_S + rest {
+            self.breath = 0.0;
+        }
+        let ease = |x: f64| 0.5 - 0.5 * (std::f64::consts::PI * x.clamp(0.0, 1.0)).cos();
+        if self.breath < BREATH_IN_S {
+            ease(self.breath / BREATH_IN_S)
+        } else {
+            1.0 - ease((self.breath - BREATH_IN_S) / BREATH_OUT_S)
+        }
+    }
+
     /// A voice: turn toward the person last seen, if one was seen lately and is not already in
     /// front. A walk stops for it — being talked to beats wandering.
     fn turn_to_voice(&mut self) {
@@ -3888,6 +4450,9 @@ impl Brain {
         if f.label != "person" || self.state == State::Wander || f.unseen_s > WATCH_LOST_S {
             return f.z;
         }
+        if self.look_spot == Spot::Feet {
+            return 0.04 - self.trunk_m;
+        }
         self.face_z
             .min(DUCK_FACE_Z_M + WATCH_UP_TAN * f.dist_m)
             .max(f.z)
@@ -3913,6 +4478,7 @@ impl Brain {
             return head;
         };
         let w = match self.state {
+            State::Chill | State::LookAround if self.look_spot == Spot::Away => 0.35,
             State::Chill | State::LookAround => 1.0,
             State::Wander if f.bearing.abs() < 0.8 => 0.6,
             State::TurnInPlace => 0.5,
@@ -3931,7 +4497,7 @@ impl Brain {
                 neck,
             )
             .joints;
-        let look = [neck, -g[1], g[2], 0.0];
+        let look = [neck, -g[1], g[2], self.look_cock];
         // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn,
         // settling in about a fifth of a second — the place it turns to is updated a few times a
         // second, and a faster head shows every update as a twitch.
@@ -4276,6 +4842,8 @@ impl Brain {
                 dur
             }
             State::BackOff => BACK_OFF_MAX_S,
+            State::Emote => 3.0,
+            State::Inspect => INSPECT_S,
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
             State::Sniff => SNIFF_WALK_S,
@@ -4496,6 +5064,173 @@ mod tests {
                 b.step(0.02, &w)
             })
             .collect()
+    }
+
+    /// A duck standing about, with its feelings on.
+    fn feeling(seed: u64) -> Bench {
+        let mut bench = quiet_bench(seed, 0.9);
+        bench.brain.feels = true;
+        bench.brain.enter(State::Chill);
+        bench.brain.state_dur = 1e9;
+        bench
+    }
+
+    /// Pushed while it stands still, it says so a moment later; pushed again, it goes elsewhere.
+    /// Lifted, petted or walking, a jolt is not a push.
+    #[test]
+    fn a_push_is_answered() {
+        let mut bench = feeling(1);
+        for _ in 0..150 {
+            bench.tick(|_| {});
+        }
+        let push = |bench: &mut Bench| {
+            bench.tick(|w| w.gyro = 2.5);
+            (0..60).filter_map(|_| bench.tick(|_| {}).emotion).next()
+        };
+        let (name, secs) = push(&mut bench).expect("it minds");
+        assert!(["angry", "defiant", "mock"].contains(&name), "{name}");
+        for _ in 0..((secs + 5.0) * 50.0) as usize {
+            assert_eq!(bench.tick(|_| {}).cmd[0], 0.0);
+        }
+        bench.brain.enter(State::Chill);
+        bench.brain.state_dur = 1e9;
+        for _ in 0..150 {
+            bench.tick(|_| {});
+        }
+        assert!(push(&mut bench).is_some());
+        assert_eq!(bench.brain.emote_next, Some(State::Wander));
+
+        for lifted in [true, false] {
+            let mut bench = feeling(2);
+            for _ in 0..150 {
+                bench.tick(|_| {});
+            }
+            bench.tick(|w| w.gyro = 2.5);
+            if lifted {
+                bench.brain.picked_up();
+            }
+            let felt = (0..100).any(|_| bench.tick(|w| w.petting = !lifted).emotion.is_some());
+            assert!(!felt, "lifted: {lifted}");
+        }
+    }
+
+    /// Called by somebody in view, it goes to them whatever its company. With nobody in view it
+    /// looks about, a few times, and then leaves it.
+    #[test]
+    fn called_it_comes() {
+        for seen in [true, false] {
+            let mut bench = feeling(3);
+            bench.brain.company = 1.0;
+            let (mut came, mut surveys, mut was) = (false, 0, State::Chill);
+            for k in 0..(40 * 50) {
+                if seen && k % 12 == 0 {
+                    bench.brain.see(&person_at(2.0, 0.3));
+                }
+                bench.tick(|w| w.heard = (k == 200).then_some(Heard::Voice));
+                let now = bench.brain.state();
+                assert!(k >= 200 || now != State::Approach, "not before the call");
+                came |= now == State::Approach;
+                surveys += u32::from(now == State::Survey && was != now && k < 1400);
+                was = now;
+                if came {
+                    break;
+                }
+            }
+            assert_eq!(came, seen);
+            assert_eq!(surveys, if seen { 0 } else { CALLED_LOOKS });
+        }
+    }
+
+    /// Somebody there who does nothing with it for a while hears about it; and when they go, it is
+    /// sad, once.
+    #[test]
+    fn it_minds_being_ignored_and_left() {
+        let mut bench = feeling(4);
+        let mut said = Vec::new();
+        for k in 0..(150 * 50) {
+            if k < 110 * 50 && k % 12 == 0 {
+                bench.brain.see(&person_at(1.0, 0.0));
+            }
+            if bench.brain.state() != State::Emote {
+                bench.brain.state = State::LookAround;
+                bench.brain.state_dur = 1e9;
+            }
+            said.extend(bench.tick(|_| {}).emotion.map(|(n, _)| (k / 50, n)));
+        }
+        let ignored = |n: &str| n == "impatient" || n == "mock";
+        assert!(
+            said.iter()
+                .any(|(t, n)| ignored(n) && (70..110).contains(t)),
+            "{said:?}"
+        );
+        // After its hello. Seven times in ten it is sad; which one this is, is the seed's.
+        let sad: Vec<_> = said.iter().filter(|(_, n)| *n == "sad").collect();
+        assert!(sad.len() == 1 && sad[0].0 > 110, "{said:?}");
+    }
+
+    /// Now and then a closer look on the way to smell it: standing, the light on, the head on it,
+    /// and the light off again before it walks up.
+    #[test]
+    fn it_shines_its_light_on_what_it_smells() {
+        let mut bench = feeling(5);
+        let at = [0.9, 0.0];
+        bench.brain.sniff_at = Some(at);
+        bench.brain.inspect = true;
+        bench.brain.enter(State::Sniff);
+        let (mut lit, mut down) = (0, 0.0f64);
+        while bench.brain.state() != State::GroundPick && bench.brain.clock < 40.0 {
+            let out = bench.tick(|w| w.can_ground_pick = true);
+            if out.light {
+                assert_eq!(out.cmd, [0.0; 3]);
+                lit += 1;
+                down = down.min(out.head[1]);
+            }
+        }
+        assert_eq!(bench.brain.state(), State::GroundPick);
+        assert!((2 * 50..5 * 50).contains(&lit), "{lit} ticks");
+        assert!(down < -0.3, "{down:.2}");
+    }
+
+    /// It breathes: the neck comes and goes, the camera's aim does not, and between breaths it is
+    /// still for seconds at a time.
+    #[test]
+    fn it_breathes_without_losing_its_aim() {
+        let mut bench = feeling(6);
+        let (mut up, mut still) = (0.0f64, 0);
+        for _ in 0..(20 * 50) {
+            bench.brain.retarget_in = 1e9;
+            bench.brain.head = [0.0; 4];
+            let out = bench.tick(|_| {});
+            assert!((out.head[0] + out.head[1]).abs() < 0.36, "{:?}", out.head);
+            up = up.max(out.head[0]);
+            still += usize::from(out.head[0].abs() < 1e-9);
+        }
+        assert!((up - BREATH_NECK_RAD).abs() < 0.01, "{up}");
+        assert!(still > 4 * 50, "{still}");
+    }
+
+    /// What a hand holds out is turned down now and then: no, then it turns away, the beak never
+    /// opening, and the hand still there is left alone.
+    #[test]
+    fn some_offers_are_refused() {
+        let mut refused = 0;
+        for seed in 0..60 {
+            let mut mouth = 0.0;
+            let mut bench = feeling(seed);
+            offers(&mut bench, &mut mouth, 2.5, None, false);
+            let (mut no, mut turned) = (false, false);
+            for _ in 0..(5 * 50) {
+                let out = bench.tick(|w| w.offer = held_out(Some(0.12), mouth, false));
+                mouth = out.mouth;
+                no |= out.emotion.is_some_and(|(n, _)| n == "no");
+                turned |= no && bench.brain.state() == State::TurnInPlace;
+                assert!(!no || bench.brain.state() != State::Offered, "seed {seed}");
+                assert!(!no || mouth < 0.9, "seed {seed}: {mouth}");
+            }
+            refused += u32::from(no);
+            assert_eq!(no, turned, "seed {seed}");
+        }
+        assert!((3..20).contains(&refused), "{refused} of 60");
     }
 
     /// The head turns to somebody: left for left, right for right, and back to its own drifting
@@ -4811,6 +5546,7 @@ mod tests {
             sitting: false,
             obstacle: clear_ahead(),
             ways: Ways::default(),
+            gyro: 0.0,
             footing: Footing {
                 seen: true,
                 ..Footing::default()

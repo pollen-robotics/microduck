@@ -20,9 +20,9 @@ have, and it is safe to kill: the deadman stops the robot within `[safety] deadm
   tofd ── tof.frame (15 Hz) ──┐            │
                               ▼  ◀─────────┘
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
-     ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
+     ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle, emotions) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
-     │                        │        robot.object · robot.fetch
+     │                        │        robot.object · robot.fetch · robot.flashlight
      └────────────────────────┘
 ```
 
@@ -160,6 +160,8 @@ states come over:
 | Carry | something in the beak: stands and looks for somebody to bring it to |
 | Offered | something is held out to the beak: stands still, beak open, takes it (below) |
 | RunOff | runs off with what it was given, now and then |
+| Emote | plays an emotion, standing (below) |
+| Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
 
@@ -174,7 +176,7 @@ Across all states:
 - **Quack bursts.** One to four `chirp`s, with the mouth and a head toss.
 - **Head bob while walking.**
 - **Sounds.** A voice gets an attentive perk and a quacked answer after a beat, and turns the duck
-  toward whoever it last saw, if that was within a minute (below). A sharp noise
+  toward whoever it last saw, if that was within a minute (below), or brings it over ("Called", below). A sharp noise
   stirs a dozing duck without waking it. The duck's own sounds never count: anything heard within
   1.5 s of the brain asking for a sound, or while the wheee plays, is dropped.
 
@@ -305,7 +307,9 @@ on switches the laser off.
 - **The ball is something the duck goes looking for**, picked from the standing pool like any other
   state when its energy is above 0.35 and no cooldown is running, with a weight that falls with
   energy and with boredom. It switches autonomous soccer on and stands aside.
-  - **No ball in 20 s** is no ball around: it gives up, and does not look again for 3 minutes,
+  - **Looking for it** is `robotd`'s: it stands and glances about, turns part of the way round, and
+    looks again.
+  - **No ball in 26 s** is no ball around: it gives up, and does not look again for 3 minutes,
     doubling with every miss in a row up to 30. A room with no ball stops costing a spin.
   - **A game** ends on a kick goal of 3 to 8, after a play time of 1 to 3 minutes that shrinks with
     boredom, when the ball has not been seen for 15 s, or below 0.2 energy. Then a ruffle, and no
@@ -363,6 +367,55 @@ got, and how `autod` keeps out of the way.
 On a robot (2026-12-16) it fetched on its own and held on to what it got. Not yet measured: how
 often the detector sees things that are not there, what it costs beside the other detectors, whether
 an object stays in the beak over a few metres, and whether it blocks the ToF's view.
+
+**Feelings.** Things that happen stir an emotion: one of those in `robotd/emotions/`, asked for with
+`robot.do`. Each trigger has its odds, a time before it can stir again, and a few emotions by weight,
+all in one table, `FEELINGS` in `brain.rs`. That table is the duck's temper, and the place to change it.
+
+| what happened | odds | what it may play |
+|---|---|---|
+| somebody turns up after two minutes alone | 70 % | excited, yes_fast |
+| whoever was with it for 20 s has been gone 12 s | 70 % | sad |
+| somebody there for 75 s and nothing said or done | always | impatient, mock |
+| spoken to by somebody close | 50 % | yes, mmh, curious, laugh |
+| turns down an offer | always | no |
+| pushed | always | angry, defiant, mock |
+| smelled an object | 60 % | curious, mmh, no |
+| gave somebody what it carried | 60 % | excited, laugh, yes |
+| the petting hand has gone | 30 % | mmh, laugh |
+| a ball game ended, or the ball got away | 80 % | excited, laugh; or impatient, sad, mmh |
+
+- **`robotd` has the head, the body and the beak** while one plays, and says nothing of it in
+  `robot.state`. So the brain stands in `Emote` for as long as the emotion lasts; the lengths are in
+  `EMOTION_S` and must follow the files.
+- **Never seated, nor with something in the beak**, which an emotion may open. At least 10 s apart,
+  except after a push or a refusal, which answer somebody.
+- **Its own voice is not heard**: what the microphone counts is dropped until 1.5 s after the end.
+
+**Pushed.** Standing still for 1.5 s with no twist sent, a trunk turning faster than 1.5 rad/s was
+pushed. On the robot, standing about stays under 0.9. The brain waits 0.6 s before it answers: a duck
+being picked up reads `held` by then, and a petting hand has shown. Pushed twice in 40 s, it walks off
+after saying so.
+
+**Turning an offer down.** About one offer in seven, at most once in two minutes, gets a no. It then turns
+away and takes nothing for 12 s. This is mood, not taste: nothing tells it what the hand holds.
+
+**Called.** A voice after 3 s of quiet is a call, unless somebody is already within 0.8 m and being
+looked at. The duck walks over to whoever it sees, whatever its company or the approach cooldown say. Seeing
+nobody, it turns to where it last saw a person, then looks round up to three times with a turn between
+them, and gives up after 25 s. The microphone gives no direction. A voice from a television is a
+call too.
+
+**Breathing, and eyes that move.** Standing about, the duck breathes: the neck rises by 0.08 rad, the head
+tips back as much, so that the camera keeps its aim, and the body by 6 mm. It rests 1 to 2.6 s between
+breaths, longer when tired; the motion detector needs that stillness. Looking at a person who is not moving, it
+looks at their face most of the time, at their feet for a second, or away for a moment, and cocks its head now
+and then.
+
+**A closer look.** About one time in three, on its way to smell an object, it stops 40 cm off, lights the
+flashlight for 3 s and moves its head round the object. Then it walks up and smells it. The light goes off as soon
+as the brain stops asking for it, also when the pad takes over. A board without a flashlight refuses,
+and the duck looks without it.
 
 **Taking a gift.** A small object held out in front of the beak is taken. The decisions are
 `kinematics::offer`'s, the ones `robotctl object-offer` runs (the [cheat sheet](../robot/cheatsheet.md)

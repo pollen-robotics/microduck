@@ -184,6 +184,8 @@ struct Shared {
 #[derive(Debug, Clone)]
 struct Latest {
     sample: obstacle::Sample,
+    /// How fast the trunk turns, rad/s.
+    gyro: f64,
     policy: String,
     fallen: bool,
     source: Option<String>,
@@ -397,6 +399,10 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
             let mouth = proto::JOINT_NAMES.iter().position(|n| *n == "mouth");
             let latest = Latest {
                 sample: obstacle::Sample::of(&state),
+                gyro: state
+                    .imu
+                    .as_ref()
+                    .map_or(0.0, |i| i.gyro.iter().map(|v| v * v).sum::<f64>().sqrt()),
                 policy: state.policy,
                 fallen: state.safety.fallen,
                 source: state.movement.source,
@@ -1128,6 +1134,17 @@ fn soccer_switch(on: bool) -> proto::Call {
     })
 }
 
+/// How long after the brain last wanted its light the light goes off.
+const LIGHT_LINGER: Duration = Duration::from_millis(60);
+
+fn flashlight(on: bool) -> proto::Call {
+    proto::Call::RobotFlashlight(proto::FlashlightParams {
+        on,
+        brightness: Some(0.6),
+        ..proto::FlashlightParams::default()
+    })
+}
+
 /// The tick loop.
 fn drive(
     args: &Args,
@@ -1189,9 +1206,16 @@ fn drive(
         brain.restore_visits(restored);
     }
     let mut visits_saved = Instant::now();
+    // The flashlight, when the brain lit it, and when it last wanted it.
+    let mut lit: Option<Instant> = None;
 
     loop {
         let tick = Instant::now();
+        // Whatever took the robot from the brain, its light does not stay on behind it.
+        if lit.is_some_and(|at| tick.duration_since(at) > LIGHT_LINGER) {
+            lit = None;
+            switch(commands, next_id, flashlight(false))?;
+        }
         let dt = tick.duration_since(last_tick).as_secs_f64().min(0.1);
         last_tick = tick;
 
@@ -1517,6 +1541,7 @@ fn drive(
             obstacle,
             ways,
             footing,
+            gyro: state.gyro,
             pose: state.sample.pose,
             laser: state.laser,
             ball: state.ball,
@@ -1542,6 +1567,13 @@ fn drive(
         if let Some(on) = fetch.ask(step.fetch, state.fetch.running, tick) {
             tracing::info!(on, "fetch");
             switch(commands, next_id, fetch_switch(on))?;
+        }
+
+        if step.light {
+            if lit.is_none() {
+                switch(commands, next_id, flashlight(true))?;
+            }
+            lit = Some(tick);
         }
 
         if busy {
@@ -1657,6 +1689,10 @@ fn drive(
             switch(commands, next_id, look)?;
         }
 
+        if let Some((emotion, secs)) = step.emotion {
+            quiet_until = tick + Duration::from_secs_f64(secs) + SELF_AUDIO;
+            skill(commands, next_id, emotion)?;
+        }
         if step.ground_pick {
             skill(commands, next_id, "ground_pick")?;
         }
