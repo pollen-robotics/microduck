@@ -744,7 +744,8 @@ feet and letting go, and then the policy takes it back. Start twice also ends th
 Roller mode gets up with the walking gait. The roller network was never trained to stand up, and
 handing it a robot on the floor is a risk to the robot; velstand gets a robot on wheels up as it
 gets one on feet. So with `[policy] roller_getup` (on by default) the roller's standing slot holds
-`velstand.onnx`, reserved: command magnitude never selects it and body pose never reaches it. The
+`roller_stand_up.onnx` — a frozen copy of `velstand.onnx`, so a walking retrain does not change
+how a roller gets up — reserved: command magnitude never selects it and body pose never reaches it. The
 hand-back after the landing — or an enable on a robot lying down — runs it at a zero command, the
 client's twist, head and body withheld, at the walking mode's action scale and full gain, under the
 same stand-up watch, retries and park as walking. "Up" is held for a second rather than

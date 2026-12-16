@@ -7947,7 +7947,7 @@ mod tests {
         let roller = PolicyNames::of(&rolling.policy.resolved());
         assert_eq!(
             roller.stand.as_deref(),
-            Some("velstand.onnx"),
+            Some("roller_stand_up.onnx"),
             "roller mode's standing slot is the get-up"
         );
         rolling.policy.roller_getup = false;

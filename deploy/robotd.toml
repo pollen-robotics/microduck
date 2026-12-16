@@ -185,8 +185,9 @@ enabled = true
 # is the prototype launcher's, rebased on the alpha defaults as its installer now is:
 # roller.onnx as the locomotion policy, the crouch on the ground-pick trigger (3.0 s, 0.8),
 # action_scale 0.8 — and everything else as walking has it: sit/stand, kicks, roulade, the
-# trained low-pass. The standing slot holds velstand.onnx, the walking gait, run only to get
-# up after a fall (roller_getup below) — never selected by speed, never by body pose.
+# trained low-pass. The standing slot holds roller_stand_up.onnx — the walking gait, a frozen
+# copy of velstand.onnx — run only to get up after a fall (roller_getup below), never selected
+# by speed, never by body pose.
 mode = "walk"
 
 # Roller mode gets up after a fall with the walking gait, as walking mode does: the roller

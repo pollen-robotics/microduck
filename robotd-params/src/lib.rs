@@ -2273,7 +2273,9 @@ pub struct PolicyParams {
     pub stand: Option<PathBuf>,
     /// Roller mode gets up after a fall with the walking gait. The roller network was never
     /// trained to stand up, and the velstand gait stands a robot on wheels up as it does one on
-    /// feet, so in roller mode `stand` defaults to `velstand.onnx` and is run only to get up —
+    /// feet, so in roller mode `stand` defaults to `roller_stand_up.onnx` — a frozen copy of
+    /// `velstand.onnx` from set v11, so a velstand retrain does not change how a roller gets
+    /// up — and is run only to get up —
     /// never selected by command magnitude, never by body pose. Off, a fallen roller parks at
     /// the home pose until somebody stands it on its feet.
     pub roller_getup: bool,
@@ -3310,10 +3312,11 @@ impl PolicyParams {
             // it never runs — not loading it is the same robot without the dead session.
             //
             // With `roller_getup`, the standing slot holds the walking gait, for the one thing
-            // it does in roller mode: get the robot up after a fall.
+            // it does in roller mode: get the robot up after a fall. Its own file, a frozen copy
+            // of velstand, so a walking retrain does not move the roller's get-up with it.
             Mode::Roller => (
                 "roller.onnx",
-                self.roller_getup.then_some("velstand.onnx"),
+                self.roller_getup.then_some("roller_stand_up.onnx"),
                 Some("alpha_sitstand.onnx"),
                 Some("roller_crouch.onnx"),
             ),
@@ -6494,8 +6497,8 @@ mod tests {
         assert_eq!(p.walk, PathBuf::from(POLICY_DIR).join("roller.onnx"));
         assert_eq!(
             p.stand,
-            Some(PathBuf::from(POLICY_DIR).join("velstand.onnx")),
-            "the roller gets up with the walking gait"
+            Some(PathBuf::from(POLICY_DIR).join("roller_stand_up.onnx")),
+            "the roller gets up with the walking gait, its own frozen copy"
         );
         assert_eq!(p.getup_action_scale, 0.9);
         assert!(
