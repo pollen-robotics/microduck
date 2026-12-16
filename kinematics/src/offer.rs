@@ -13,16 +13,12 @@
 //!    stays here.
 //! 2. *Noticed → Open.* Something comes within `offer_m` and stays [`Config::dwell`]: the beak
 //!    opens.
-//! 3. *Open → Closing.* The sensor cannot see the last few centimetres (cover-glass crosstalk
-//!    below ~10 cm, see [`crate::hand::Config::near_m`]), so "the object is at the beak" is
-//!    either the hand held still within [`Config::insert_m`] (range moving less than
+//! 3. *Open → Closing.* "The object is in the beak" is either the hand held still within [`Config::insert_m`] (range moving less than
 //!    [`Config::still_m`]) for [`Config::still_for`], or the hand having come within `insert_m`
 //!    and then gone from there for [`Config::gone_after`]. Gone is *nothing near*, not *nothing
-//!    at all*: the fingers drop into the blind spot while the forearm stays in view behind them,
-//!    and waiting for an empty view waited for the person to take their hand away, which drops
-//!    the object. Failing both, the beak closes [`Config::near_for`] after the hand came near: a
-//!    miss only reopens it. A hand that recedes past [`Config::leave_m`] without ever coming near was not
-//!    giving anything: the beak closes and the machine re-arms. Optionally, a load on the
+//!    at all*: the room stays in view behind it. Failing both, the beak closes [`Config::near_for`] after the hand came near: a
+//!    miss only reopens it. A hand that recedes past [`Config::leave_m`], or stays out of `offer_m` for
+//!    [`Config::lost_after`], without ever coming near was not giving anything: the beak closes and the machine re-arms. Optionally, a load on the
 //!    open jaw closes it at once — [`Config::push_ma`].
 //! 4. *Closing → Holding or missed.* After [`Config::settle`], the jaw stopped short of the
 //!    angle it closes to on nothing (see [`Machine::set_closed`]) by
@@ -62,8 +58,12 @@ pub struct Config {
     pub still_for: Duration,
     /// How much the range may move and still count as still, metres.
     pub still_m: f64,
-    /// How long a hand that vanished from farther than `insert_m` is waited for.
+    /// How long the open beak waits with nothing within `offer_m` of it, when the hand never came
+    /// as near as `insert_m`.
     pub lost_after: Duration,
+    /// The beak stays open at least this long: time for it to open and for an object waiting right
+    /// in front of it to go in. What the hand does meanwhile counts.
+    pub open_for: Duration,
     /// The beak gives up and closes after being open this long.
     pub open_timeout: Duration,
     /// After the close command, how long before the jaw angle is believed.
@@ -83,18 +83,23 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // 30 cm fired on people walking past; an offer is close to the head.
-            offer_m: 0.20,
-            insert_m: 0.16,
+            // 30 cm fired on people walking past, and 20 on a hand reaching by; offers wait at
+            // 4 to 12 cm.
+            offer_m: 0.15,
+            // In the beak, objects read 2 to 8 cm; waiting for it to open, a hand is at 10 to 12.
+            insert_m: 0.09,
             leave_m: 0.40,
-            clear_for: Duration::from_millis(500),
+            // On top of the tracker's own quarter second. Longer missed an object offered again
+            // right after it was taken back.
+            clear_for: Duration::from_millis(250),
             dwell: Duration::from_millis(500),
             gone_after: Duration::from_millis(300),
             near_for: Duration::from_millis(1500),
             gone_m: 0.03,
-            still_for: Duration::from_millis(800),
+            still_for: Duration::from_millis(300),
             still_m: 0.02,
-            lost_after: Duration::from_millis(1000),
+            lost_after: Duration::from_millis(1500),
+            open_for: Duration::from_millis(800),
             open_timeout: Duration::from_secs(8),
             settle: Duration::from_millis(600),
             hold_margin_rad: 4f64.to_radians(),
@@ -326,6 +331,12 @@ impl Machine {
         jaw: Option<Jaw>,
         accepting: bool,
     ) -> Step {
+        // Nothing closes further than the beak on nothing, so the furthest it has closed is the
+        // reference. The measurement at start can be caught by a yawn: seen on a robot 9° high,
+        // it called every held pen a miss, and reopening dropped them.
+        if let Some(jaw) = jaw {
+            self.closed_rad = self.closed_rad.min(jaw.angle_rad);
+        }
         let c = &self.config;
         let near = |d: f64| hand.is_some_and(|h| h.range_m <= d);
         let mut event = None;
@@ -384,10 +395,13 @@ impl Machine {
                         (Some(base), Some(now_ma)) => now_ma > base + c.push_ma,
                         _ => false,
                     };
-                let lost_since = match hand {
-                    Some(_) => None,
-                    None => Some(lost_since.unwrap_or(now)),
+                // Whatever is in the background is not the hand.
+                let lost_since = if near(c.offer_m) {
+                    None
+                } else {
+                    Some(lost_since.unwrap_or(now))
                 };
+                let may_close = open_for >= c.open_for;
                 let lost_for = lost_since.map(|t| now.duration_since(t));
                 let nearest = match hand.map(|h| h.range_m).filter(|&r| r <= c.insert_m) {
                     Some(r) => Some(nearest.map_or((r, now), |(n, t)| (n.min(r), t))),
@@ -413,9 +427,10 @@ impl Machine {
                     && still.is_some_and(|(_, t)| now.duration_since(t) >= c.still_for);
 
                 if pushed
-                    || held_still
-                    || gone_since.is_some_and(|t| now.duration_since(t) >= c.gone_after)
-                    || nearest.is_some_and(|(_, t)| now.duration_since(t) >= c.near_for)
+                    || (may_close
+                        && (held_still
+                            || gone_since.is_some_and(|t| now.duration_since(t) >= c.gone_after)
+                            || nearest.is_some_and(|(_, t)| now.duration_since(t) >= c.near_for)))
                 {
                     event = Some(Event::Closing);
                     Phase::Closing {
@@ -512,9 +527,10 @@ impl Machine {
                 } else {
                     Some(gone_since.unwrap_or(now))
                 };
-                if gone_since.is_some_and(|t| now.duration_since(t) >= c.clear_for)
-                    || now.duration_since(since) >= c.open_timeout
-                {
+                if gone_since.is_some_and(|t| now.duration_since(t) >= c.clear_for) {
+                    // Already clear: the next arrival is an offer.
+                    Phase::Ready
+                } else if now.duration_since(since) >= c.open_timeout {
                     Phase::Arming { clear_since: None }
                 } else {
                     Phase::Releasing { since, gone_since }
@@ -531,11 +547,17 @@ impl Machine {
 }
 
 /// The hand tracker this mode uses: the theremin's, with a shorter band (an offer is close),
-/// three zones rather than two so a single flier is not a hand, and the nearest group of them
+/// three zones rather than two so a single flier is not a hand, returns down to 2 cm, and the
+/// nearest group of them
 /// rather than a percentile: the giver's arm and body are in view behind the object, and with a
 /// percentile they outvoted it.
+///
+/// The theremin's 10 cm floor is wrong here. Recorded on a robot, an object at the beak fills the
+/// view with agreeing, valid 3 to 8 cm returns, and an empty view gives none; ignored, an object
+/// held right at the beak was not an offer, and pulling it back past 10 cm was.
 pub fn tracker_config(far_m: f64) -> hand::Config {
     hand::Config {
+        near_m: 0.02,
         far_m,
         min_zones: 3,
         pick: hand::Pick::Nearest { within_m: 0.04 },
@@ -598,15 +620,16 @@ mod tests {
         /// Clear, then a hand arriving and staying: the beak is open.
         fn opened(mut self) -> Self {
             self.run(600, None, jaw(0.0));
-            self.run(600, hand_at(0.18), jaw(30.0));
+            self.run(600, hand_at(0.12), jaw(30.0));
             assert_eq!(self.events, vec![Event::Opened]);
             assert_eq!(self.mouth, 1.0);
             self
         }
 
-        /// From open: the hand comes close and disappears into the sensor's blind spot.
+        /// From open: the object goes in the beak and the hand leaves.
         fn inserted(mut self) -> Self {
-            self.run(300, hand_at(0.12), jaw(30.0));
+            self.run(700, hand_at(0.12), jaw(30.0));
+            self.run(200, hand_at(0.05), jaw(30.0));
             self.run(400, None, jaw(30.0));
             self
         }
@@ -622,7 +645,7 @@ mod tests {
     #[test]
     fn something_that_was_always_there_never_opens_it() {
         let mut rig = Rig::new();
-        rig.run(5_000, hand_at(0.20), jaw(0.0));
+        rig.run(5_000, hand_at(0.14), jaw(0.0));
         assert!(rig.events.is_empty());
         assert_eq!(rig.mouth, 0.0);
     }
@@ -631,7 +654,7 @@ mod tests {
     fn a_hand_passing_by_does_not_open_it() {
         let mut rig = Rig::new();
         rig.run(600, None, jaw(0.0));
-        rig.run(200, hand_at(0.18), jaw(0.0));
+        rig.run(200, hand_at(0.12), jaw(0.0));
         rig.run(600, None, jaw(0.0));
         assert!(rig.events.is_empty());
     }
@@ -652,9 +675,10 @@ mod tests {
     #[test]
     fn a_hand_held_still_at_the_beak_closes_it() {
         let mut rig = Rig::new().opened();
-        rig.run(700, hand_at(0.12), jaw(30.0));
+        rig.run(600, hand_at(0.12), jaw(30.0));
+        rig.run(240, hand_at(0.05), jaw(30.0));
         assert_eq!(rig.events, vec![Event::Opened], "not yet");
-        rig.run(200, hand_at(0.125), jaw(30.0));
+        rig.run(100, hand_at(0.055), jaw(30.0));
         assert_eq!(rig.events.last(), Some(&Event::Closing));
     }
 
@@ -663,21 +687,22 @@ mod tests {
     #[test]
     fn a_hand_fidgeting_at_the_beak_closes_it_in_the_end() {
         let mut rig = Rig::new().opened();
+        rig.run(600, hand_at(0.12), jaw(30.0));
         for i in 0..7 {
-            let range = if i % 2 == 0 { 0.10 } else { 0.14 };
+            let range = if i % 2 == 0 { 0.04 } else { 0.08 };
             rig.run(200, hand_at(range), jaw(30.0));
         }
         assert_eq!(rig.events, vec![Event::Opened], "not yet");
-        rig.run(200, hand_at(0.14), jaw(30.0));
+        rig.run(200, hand_at(0.04), jaw(30.0));
         assert_eq!(rig.events.last(), Some(&Event::Closing));
     }
 
-    /// The old default fired on people walking past at 25 cm.
+    /// Older defaults fired on people walking past at 25 cm, then on a hand reaching by at 18.
     #[test]
-    fn something_at_25_cm_is_not_an_offer() {
+    fn something_at_18_cm_is_not_an_offer() {
         let mut rig = Rig::new();
         rig.run(600, None, jaw(0.0));
-        rig.run(2_000, hand_at(0.25), jaw(0.0));
+        rig.run(2_000, hand_at(0.18), jaw(0.0));
         assert!(rig.events.is_empty());
     }
 
@@ -687,8 +712,7 @@ mod tests {
         rig.run(800, None, jaw(0.5));
         assert_eq!(rig.events.last(), Some(&Event::Missed));
         assert_eq!(rig.mouth, 1.0);
-        rig.run(300, hand_at(0.12), jaw(30.0));
-        rig.run(400, None, jaw(30.0));
+        let mut rig = rig.inserted();
         rig.run(800, None, jaw(0.5));
         assert_eq!(rig.events.last(), Some(&Event::GaveUp));
         assert_eq!(rig.mouth, 0.0);
@@ -706,14 +730,14 @@ mod tests {
     #[test]
     fn a_hand_vanishing_from_afar_is_not_a_give() {
         let mut rig = Rig::new().opened();
-        rig.run(1_200, None, jaw(30.0));
+        rig.run(1_600, None, jaw(30.0));
         assert_eq!(rig.events.last(), Some(&Event::Withdrawn));
     }
 
     #[test]
     fn the_wait_times_out() {
         let mut rig = Rig::new().opened();
-        rig.run(9_000, hand_at(0.25), jaw(30.0));
+        rig.run(9_000, hand_at(0.12), jaw(30.0));
         assert_eq!(rig.events.last(), Some(&Event::Withdrawn));
         assert_eq!(rig.mouth, 0.0);
     }
@@ -723,12 +747,12 @@ mod tests {
         let mut rig = Rig::new();
         rig.m.config.push_ma = 80.0;
         let mut rig = rig.opened();
-        rig.run(800, hand_at(0.20), jaw(30.0));
+        rig.run(800, hand_at(0.12), jaw(30.0));
         let pushed = Some(Jaw {
             angle_rad: CLOSED + 30f64.to_radians(),
             current_ma: Some(150.0),
         });
-        rig.run(40, hand_at(0.20), pushed);
+        rig.run(40, hand_at(0.12), pushed);
         assert_eq!(rig.events.last(), Some(&Event::Closing));
     }
 
@@ -745,16 +769,16 @@ mod tests {
     #[test]
     fn a_hand_must_leave_and_return_to_get_it_back() {
         let mut rig = Rig::new().opened().inserted();
-        rig.run(800, hand_at(0.20), jaw(12.0));
-        rig.run(2_000, hand_at(0.20), jaw(12.0));
+        rig.run(800, hand_at(0.06), jaw(12.0));
+        rig.run(2_000, hand_at(0.06), jaw(12.0));
         assert_eq!(rig.events.last(), Some(&Event::Grabbed), "still holding");
         rig.run(200, None, jaw(12.0));
-        rig.run(1_100, hand_at(0.20), jaw(12.0));
+        rig.run(1_100, hand_at(0.06), jaw(12.0));
         assert_eq!(rig.events.last(), Some(&Event::Released));
         assert_eq!(rig.mouth, 1.0);
         rig.run(700, None, jaw(30.0));
         assert_eq!(rig.mouth, 0.0);
-        assert!(matches!(rig.m.phase(), Phase::Arming { .. }));
+        assert!(matches!(rig.m.phase(), Phase::Ready));
     }
 
     /// Waiting for an offer, the mode leaves the head and beak to whoever else has them. The head
@@ -764,9 +788,9 @@ mod tests {
         let mut rig = Rig::new();
         rig.run(600, None, jaw(0.0));
         assert!(!rig.m.engaged() && !rig.m.guards_beak(), "ready");
-        rig.run(100, hand_at(0.18), jaw(0.0));
+        rig.run(100, hand_at(0.12), jaw(0.0));
         assert!(!rig.m.engaged() && rig.m.guards_beak(), "noticed");
-        rig.run(600, hand_at(0.18), jaw(30.0));
+        rig.run(600, hand_at(0.12), jaw(30.0));
         assert!(rig.m.engaged() && rig.m.guards_beak(), "open");
         rig = rig.inserted();
         rig.run(800, None, jaw(12.0));
@@ -780,16 +804,16 @@ mod tests {
         let mut rig = Rig::new();
         rig.accepting = false;
         rig.run(600, None, jaw(0.0));
-        rig.run(2_000, hand_at(0.15), jaw(0.0));
+        rig.run(2_000, hand_at(0.12), jaw(0.0));
         assert!(rig.events.is_empty());
         rig.accepting = true;
-        rig.run(2_000, hand_at(0.15), jaw(0.0));
+        rig.run(2_000, hand_at(0.12), jaw(0.0));
         assert!(
             rig.events.is_empty(),
             "was there before it accepted: not an arrival"
         );
         rig.run(600, None, jaw(0.0));
-        rig.run(600, hand_at(0.15), jaw(0.0));
+        rig.run(600, hand_at(0.12), jaw(0.0));
         assert_eq!(rig.events, vec![Event::Opened]);
     }
 
@@ -812,7 +836,7 @@ mod tests {
     fn cancel_closes_an_open_beak_but_keeps_a_held_object() {
         let mut rig = Rig::new().opened();
         rig.m.cancel();
-        rig.run(20, hand_at(0.18), jaw(30.0));
+        rig.run(20, hand_at(0.12), jaw(30.0));
         assert_eq!(rig.mouth, 0.0);
         let mut rig = Rig::new().opened().inserted();
         rig.run(800, None, jaw(12.0));
@@ -840,31 +864,84 @@ mod tests {
         let mut rig = Rig::new();
         let mut tracker = hand::Tracker::new(tracker_config(0.5));
         look(&mut rig, &mut tracker, 600, &[(30, 0.45)]);
-        look(&mut rig, &mut tracker, 600, &[(4, 0.15), (30, 0.45)]);
+        look(&mut rig, &mut tracker, 600, &[(4, 0.12), (30, 0.45)]);
         assert_eq!(rig.events, vec![Event::Opened]);
     }
 
-    /// Seen on a robot: with the object in the beak the fingers are in the blind spot and the
-    /// forearm is what is left to see. The beak has to close then, not once the arm has gone.
+    /// The hand stays, with the forearm behind it: the beak closes on what is in it.
     #[test]
     fn it_closes_while_the_arm_is_still_there() {
-        for behind in [0.20, 0.30, 0.45] {
+        for behind in [0.14, 0.30, 0.45] {
             let mut rig = Rig::new();
             let mut tracker = hand::Tracker::new(tracker_config(0.5));
             look(&mut rig, &mut tracker, 600, &[]);
-            look(&mut rig, &mut tracker, 700, &[(8, 0.18), (8, behind + 0.1)]);
-            look(&mut rig, &mut tracker, 200, &[(8, 0.12), (8, behind)]);
+            look(
+                &mut rig,
+                &mut tracker,
+                1_100,
+                &[(8, 0.12), (8, behind + 0.1)],
+            );
             assert_eq!(rig.events, vec![Event::Opened]);
-            look(&mut rig, &mut tracker, 400, &[(20, 0.07), (8, behind)]);
+            look(&mut rig, &mut tracker, 400, &[(20, 0.05), (8, behind)]);
             assert_eq!(rig.events.last(), Some(&Event::Closing), "{behind} m");
         }
+    }
+
+    /// Recorded on a robot: the object was held 4 cm from the beak for seconds and ignored, then
+    /// the beak opened as it was pulled back.
+    #[test]
+    fn an_object_held_right_at_the_beak_is_an_offer_and_pulling_it_back_is_not() {
+        let mut rig = Rig::new();
+        let mut tracker = hand::Tracker::new(tracker_config(0.5));
+        look(&mut rig, &mut tracker, 600, &[(8, 0.34)]);
+        look(&mut rig, &mut tracker, 600, &[(50, 0.04), (5, 0.39)]);
+        assert_eq!(rig.events, vec![Event::Opened]);
+
+        let mut rig = Rig::new();
+        rig.accepting = false;
+        let mut tracker = hand::Tracker::new(tracker_config(0.5));
+        look(&mut rig, &mut tracker, 600, &[(50, 0.04), (5, 0.39)]);
+        rig.accepting = true;
+        look(&mut rig, &mut tracker, 600, &[(50, 0.12), (5, 0.39)]);
+        assert!(rig.events.is_empty(), "{:?}", rig.events);
+    }
+
+    /// Recorded on a robot: measured during a yawn, the closed angle was 9 degrees high, and a pen
+    /// holding the jaw 12 degrees open was dropped as a miss.
+    #[test]
+    fn a_closed_angle_measured_too_high_corrects_itself() {
+        let mut rig = Rig::new();
+        rig.m.set_closed(CLOSED + 9f64.to_radians());
+        let mut rig = rig.opened().inserted();
+        rig.run(800, None, jaw(12.0));
+        assert_eq!(rig.events.last(), Some(&Event::Grabbed));
+    }
+
+    /// Recorded on a robot: the pen was in and let go of within 0.6 s of the beak opening.
+    #[test]
+    fn something_put_in_while_the_beak_is_still_opening_counts() {
+        let mut rig = Rig::new();
+        rig.run(600, None, jaw(0.0));
+        rig.run(1_000, hand_at(0.08), jaw(30.0));
+        assert_eq!(rig.events, vec![Event::Opened]);
+        rig.run(500, hand_at(0.34), jaw(30.0));
+        assert_eq!(rig.events.last(), Some(&Event::Closing));
+    }
+
+    /// After a miss with nobody there, the room behind is not a reason to keep gaping.
+    #[test]
+    fn an_open_beak_does_not_wait_on_the_background() {
+        let mut rig = Rig::new().opened();
+        rig.run(1_600, hand_at(0.34), jaw(30.0));
+        assert_eq!(rig.events.last(), Some(&Event::Withdrawn));
     }
 
     #[test]
     fn a_hand_hovering_at_the_edge_of_near_is_not_gone() {
         let mut rig = Rig::new().opened();
-        rig.run(100, hand_at(0.158), jaw(30.0));
-        rig.run(1_300, hand_at(0.17), jaw(30.0));
+        rig.run(600, hand_at(0.12), jaw(30.0));
+        rig.run(100, hand_at(0.088), jaw(30.0));
+        rig.run(1_300, hand_at(0.10), jaw(30.0));
         assert_eq!(rig.events, vec![Event::Opened], "only `near_for` may");
     }
 

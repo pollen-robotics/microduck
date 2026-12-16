@@ -246,8 +246,8 @@ mod tests {
     fn a_replay_decides_like_the_robot_would() {
         let lines = recording(&[
             (800, &[]),
-            (800, &[(10, 180)]),
-            (300, &[(10, 120)]),
+            (800, &[(10, 120)]),
+            (500, &[(10, 50)]),
             (1_000, &[]),
         ]);
         let said = decide(&lines, Config::default());
@@ -257,9 +257,9 @@ mod tests {
 
     #[test]
     fn a_replay_takes_the_thresholds_it_is_given() {
-        let lines = recording(&[(800, &[]), (1_500, &[(10, 180)])]);
+        let lines = recording(&[(800, &[]), (1_100, &[(10, 120)])]);
         let config = Config {
-            offer_m: 0.15,
+            offer_m: 0.10,
             ..Config::default()
         };
         assert!(decide(&lines, config).is_empty());

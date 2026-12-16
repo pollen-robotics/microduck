@@ -117,7 +117,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
     println!("closing the beak to measure it…");
     let mut latest_state: Option<Box<proto::RobotState>> = None;
     let mut latest_frame: Option<(Box<proto::TofFrame>, Instant)> = None;
-    let calibrate_until = Instant::now() + Duration::from_millis(800);
+    let calibrate_until = Instant::now() + Duration::from_millis(1500);
     out.mouth(0.0, false)?;
     while Instant::now() < calibrate_until {
         drain(
@@ -127,6 +127,8 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
             &mut latest_frame,
             None,
         );
+        // Keeps the idle yawn away: a closed mouth intent does not, and a yawn is not closed.
+        out.head(latest_state.as_ref().map(|s| s.head))?;
         if interrupted() {
             return Ok(());
         }
@@ -134,7 +136,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
     let Some(state) = latest_state.as_ref() else {
         return Err(Failure::new(
             exit::UNREACHABLE,
-            "no robot.state from robotd in 0.8 s".to_owned(),
+            "no robot.state from robotd in 1.5 s".to_owned(),
         ));
     };
     let Some(&closed_rad) = state.joints.get(MOUTH) else {
@@ -181,7 +183,6 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
         let fresh = latest_frame
             .as_ref()
             .filter(|(_, at)| now.duration_since(*at) < FRAME_STALE);
-        let short = fresh.map_or(0, |(frame, _)| short_returns(frame));
         let hand =
             fresh.and_then(|(frame, _)| tracker.track(&frame.distance_mm, &frame.status, now));
         if fresh.is_none() && !no_frames_said {
@@ -239,7 +240,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
             };
             let policy = latest_state.as_ref().map_or("?", |s| s.policy.as_str());
             print!(
-                "\r  {:<9} {seen} <10cm {short:2}  {beak}  policy {policy:<6}   ",
+                "\r  {:<9} {seen}  {beak}  policy {policy:<6}   ",
                 machine.phase().name()
             );
             let _ = std::io::stdout().flush();
@@ -262,18 +263,6 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
     }
     // Last, so a full disk never keeps the beak from letting go.
     recorder.map_or(Ok(()), Recorder::finish)
-}
-
-/// Zones reporting a valid range under 10 cm — below the hand tracker's floor, so not part of any
-/// decision. Shown because whether the sensor sees an object sitting in the beak (rather than
-/// cover-glass crosstalk) is the open question for a better close trigger.
-fn short_returns(frame: &proto::TofFrame) -> usize {
-    frame
-        .distance_mm
-        .iter()
-        .zip(&frame.status)
-        .filter(|&(&mm, &code)| mm > 0 && mm < 100 && matches!(code, 5 | 9))
-        .count()
 }
 
 fn interrupted() -> bool {

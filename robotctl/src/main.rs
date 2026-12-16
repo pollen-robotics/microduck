@@ -310,10 +310,10 @@ enum Namespace {
     /// only moves the mouth then.
     ObjectOffer {
         /// An offer is something this close to the beak, cm.
-        #[arg(long, default_value_t = 20.0)]
+        #[arg(long, default_value_t = 15.0)]
         offer_cm: f64,
-        /// A hand that came this close and then vanished put something in the beak, cm.
-        #[arg(long, default_value_t = 16.0)]
+        /// Something this close to the sensor is in the beak, cm.
+        #[arg(long, default_value_t = 9.0)]
         insert_cm: f64,
         /// A hand past this while the beak is open is leaving, cm.
         #[arg(long, default_value_t = 40.0)]
@@ -329,7 +329,7 @@ enum Namespace {
         #[arg(long, default_value_t = 1500)]
         near_ms: u64,
         /// A hand held still within `--insert-cm` this long closes the beak, ms. 0 is off.
-        #[arg(long, default_value_t = 800)]
+        #[arg(long, default_value_t = 300)]
         still_ms: u64,
         /// How much the hand's range may move and still count as still, cm.
         #[arg(long, default_value_t = 2.0)]
