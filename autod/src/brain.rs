@@ -340,6 +340,8 @@ const CELL_M: f64 = 0.5;
 /// `robotd` takes it up on the next tick, and the state stream says so a tick later, so a pick
 /// that was going to run is visibly busy well inside this.
 const PICK_ACK_S: f64 = 1.5;
+/// Standing still this long before it bends: straight out of a walk, a robot tipped over.
+const PICK_STILL_S: f64 = 1.0;
 
 /// Below this energy the duck stops chasing the dot (laser tracking off) and rests; above
 /// `LASER_RESTED_E` it plays again. The gap is what keeps it from flicking on and off.
@@ -2312,7 +2314,9 @@ impl Brain {
                 self.cmd = [0.0; 3];
                 self.head = [0.0; 4];
                 if !self.pick_pending {
-                    if world.can_ground_pick {
+                    if self.t_state < PICK_STILL_S {
+                        // The walk's last step comes to rest first.
+                    } else if world.can_ground_pick {
                         self.pick_pending = true;
                         self.pick_seen_busy = false;
                         ground_pick = true;
@@ -2330,7 +2334,7 @@ impl Brain {
                         sound = Some(Sound::Chirp);
                         self.enter(State::Chill);
                     }
-                } else if self.t_state > PICK_ACK_S {
+                } else if self.t_state > PICK_STILL_S + PICK_ACK_S {
                     // Never went busy: the robot refused it. Move on quietly.
                     self.pick_pending = false;
                     self.enter(State::Chill);
@@ -4603,9 +4607,13 @@ mod tests {
         let mut brain = Brain::new(MAX_SPEED, MAX_TURN, 11);
         brain.enter(State::GroundPick);
         let w = world([0.0; 3]);
-        assert!(brain.step(0.02, &w).ground_pick, "asks once");
-        let out = brain.step(0.02, &w);
-        assert!(!out.ground_pick);
+        for _ in 0..45 {
+            let out = brain.step(0.02, &w);
+            assert!(!out.ground_pick, "standing still first");
+            assert_eq!(out.cmd, [0.0; 3]);
+        }
+        let asked = (0..10).filter(|_| brain.step(0.02, &w).ground_pick).count();
+        assert_eq!(asked, 1, "asks once");
         assert_eq!(
             brain.state(),
             State::GroundPick,

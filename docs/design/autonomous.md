@@ -383,7 +383,8 @@ has the gesture and its thresholds); here is what the duck does around them.
   margin, not at the fetch's wider `held_mouth_deg`.
 
 **Smelling an object.** One it does not fetch, too big or too soon after the last, is walked up to
-and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. At most one every 20 s,
+and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. It stands still for a second
+before it bends: straight out of a walk, a robot tipped over. At most one every 20 s,
 the same spot not again for 3 minutes, and nothing the duck put down itself. It needs six looks, as a
 fetch does, energy above 0.2, and no known edge next to it. Something in the way stops it on the spot
 for up to 2.5 s before it gives up: a hand or a stray return is gone by then.
