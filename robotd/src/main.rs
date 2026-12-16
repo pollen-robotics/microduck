@@ -2430,6 +2430,7 @@ fn try_controller(
                 let mut controller = Controller::new(policy, tuning, skills);
                 if roller {
                     controller.reserve_stand_for_getup();
+                    controller.forbid_sitting();
                 }
                 Ok(Some(controller))
             }
@@ -6287,6 +6288,14 @@ fn seat_of(state: &RobotState) -> control::Seat {
 /// has ticked in between — which is 20 ms rather than two seconds. Emotions and `sit_toggle` are
 /// not moves this rule is about: the loop already sits for the emotions that sit.
 fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
+    // A roller does not sit: refused here, where the caller hears it — the photo tag goes on
+    // standing — rather than queued and refused in the loop. Standing up from a seat still goes.
+    if skill == "sit_toggle"
+        && mode_of(state.mode.load(Ordering::Relaxed)) == Mode::Roller
+        && seat_of(state) == control::Seat::Up
+    {
+        return Some(control::ROLLER_NO_SIT);
+    }
     let policies = state.policies.load();
     let entry = if policies.seated.iter().any(|s| s == skill) {
         params::EntryPose::Seated
@@ -8716,6 +8725,51 @@ mod tests {
         .unwrap();
         assert!(down.accepted, "fallen must not refuse a skill");
         assert!(intents.take_skills().sit_toggle);
+    }
+
+    /// **A roller does not sit**: `robot.do sit_toggle` on a standing roller is refused, in words,
+    /// and nothing is queued — the photo tag hears it and goes on standing. A seated one (a mode
+    /// switch under a seat) may still stand up, and walking mode sits as ever.
+    #[test]
+    fn a_roller_refuses_to_sit() {
+        use control::Seat;
+        let mut params = Params::default();
+        params.policy.mode = Mode::Roller;
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let ask = || -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: "sit_toggle".into(),
+                    command: None,
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+
+        let refused = ask();
+        assert!(!refused.accepted);
+        assert_eq!(refused.reason.as_deref(), Some(control::ROLLER_NO_SIT));
+        assert!(!intents.take_skills().sit_toggle, "nothing queued");
+
+        s.seat.store(Seat::Seated.as_u8(), Ordering::Relaxed);
+        assert!(ask().accepted, "a seated roller may stand up");
+        assert!(intents.take_skills().sit_toggle);
+
+        s.seat.store(Seat::Up.as_u8(), Ordering::Relaxed);
+        s.mode.store(mode_code(Mode::Walk), Ordering::Relaxed);
+        assert!(ask().accepted, "walking mode sits");
     }
 
     /// **A move in the wrong pose is refused at the door**, with the loop's reason, rather than

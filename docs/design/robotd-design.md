@@ -592,6 +592,12 @@ down and the rise were exactly where a bool used to say "queued" for a request t
 dropped. What is left is one queue hop: a `sit_toggle` and a move sent back to back, before the
 loop has ticked in between — 20 ms, not two seconds.
 
+**A roller does not sit when asked.** The seat is the sitstand network's, trained on feet, and on
+wheels the robot cannot take it. `robot.do sit_toggle` on a standing roller is refused at the door
+in those words, and the controller refuses it too, for what does not come through `robot.do` — an
+emotion that sits. A roller that is somehow seated may still stand up. The shutdown and rest sits
+are not asked through `sit_toggle` and are unchanged.
+
 The seat survives a deliberate stop and nothing else. Disabling the policy ends the move in
 flight and, on a seated robot, holds the seat where it is rather than sending the standing home
 pose, which a sitting robot can only reach by going over backwards; `robot.init` on a seated

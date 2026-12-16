@@ -99,6 +99,10 @@ pub fn pose_blocks(seat: Seat, entry: EntryPose) -> Option<&'static str> {
 pub const SITTING: &str = "the robot is sitting — stand it up first";
 pub const STANDING: &str = "this skill starts from the seat — sit the robot down first";
 
+/// Why a roller does not sit: the seat is the sitstand network's, trained on feet, and on wheels
+/// the robot cannot take it. `robot.do sit_toggle` answers this, and the loop refuses it too.
+pub const ROLLER_NO_SIT: &str = "roller mode does not sit — the wheels cannot take the seat";
+
 /// A skill's scale and gain: its own overrides, falling back to the tuning of the pose it runs in.
 ///
 /// Standing, that is the gait's — at standing tuning while the twist is inside the standing
@@ -404,6 +408,9 @@ pub struct Controller {
     stand_for_getup: bool,
     /// Getting up: the standing network drives at zero command, whatever the client sends.
     getup: bool,
+    /// Roller mode: asked to sit, a standing robot refuses ([`ROLLER_NO_SIT`]). The shutdown
+    /// and rest sits are not asked through here and are unchanged.
+    no_sit: bool,
 }
 
 impl Controller {
@@ -422,7 +429,13 @@ impl Controller {
             last_net: None,
             stand_for_getup: false,
             getup: false,
+            no_sit: false,
         }
+    }
+
+    /// Roller mode: refuse to sit when asked ([`ROLLER_NO_SIT`]). A seated robot may still stand.
+    pub fn forbid_sitting(&mut self) {
+        self.no_sit = true;
     }
 
     /// Keep the standing network for getting up and nothing else — roller mode, where it is
@@ -690,6 +703,9 @@ impl Controller {
         }
         match self.sit {
             Sit::Up => {
+                if self.no_sit {
+                    return Err(ROLLER_NO_SIT);
+                }
                 if !self.policy.has_sitstand() {
                     return Err("no sitstand policy loaded");
                 }
@@ -1286,6 +1302,17 @@ mod tests {
             Net::Walk,
             "nor does a zero twist"
         );
+    }
+
+    /// A roller asked to sit refuses, in the words `robot.do` uses — the loop's own guard, for
+    /// what does not go through `robot.do` (an emotion that sits).
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_roller_controller_refuses_to_sit() {
+        let mut c = roller_controller(true);
+        c.forbid_sitting();
+        assert_eq!(c.sit_toggle(), Err(ROLLER_NO_SIT));
+        assert!(!c.is_sitting());
     }
 
     /// Without a network to get up with, asking to get up changes nothing.
