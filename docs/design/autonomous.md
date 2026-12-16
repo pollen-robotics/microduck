@@ -415,9 +415,19 @@ metre of its start on a robot.
   straight path crosses the least-visited ground of the novelty grid, preferring far over near,
   with a small cost for turning.
 - **Avoiding dead ends.** It avoids paths within 0.4 m of where an obstacle stopped the duck in the
-  last five minutes, so the next goal is not behind the same wall.
+  last five minutes, or where the ToF just saw less than 45 cm open, so the next goal is not behind
+  the same wall.
 - **Walking it.** The duck pivots first when the goal is more than 0.7 rad off its heading, or
   when it faces an edge (§5), steers as it walks, and slows inside 0.4 m.
+- **Going round what is in the way.** Something within the stopping distance used to end the bout,
+  and in a furnished office on a robot most bouts ended within 40 cm. Now the duck stands for 2.4 s
+  and looks left and right. It takes the open way nearest to its goal's: 36 cm wide (it can turn on it), 45 cm deep past
+  the beak, not toward an edge, and seen by the ToF during that look. It walks up to 70 cm along it,
+  then heads for its goal again, four times a bout at most. With no such way, the next stop turns it
+  away (§5) and ends the bout. Approach does the same. Edges are never gone round: they keep the rules
+  of §5. With its goal more than 0.7 rad off its nose the duck only turns: what is ahead is not in its
+  way, and does not bend the turn. (In the twin the gait often stands still at a pure turn, which
+  ends bouts at 0 m after 8 s. Two recordings of a robot turning on the spot do not show it.)
 - **Ending a bout.** A bout ends on arrival (0.25 m), after 8 s without getting 10 cm closer, or
   when the way to the goal sets off toward an edge (§5).
   A timer computed from distance and speed was wrong, because the gait does not walk as fast as it

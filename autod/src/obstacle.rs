@@ -22,7 +22,7 @@
 //! Pure: frames and states in, a summary out, no sockets — the tests drive it with synthetic
 //! frames.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use duck_ipc_proto as proto;
 use kinematics::tof::{COLS, Posture, ROWS, Reprojector, Zone};
@@ -74,6 +74,18 @@ const ALONG_RAD: f64 = 0.1;
 /// And only if the duck has walked less than this since it was seen.
 const FLOOR_KEPT_M: f64 = 0.5;
 const ZONES: usize = ROWS * COLS;
+/// [`Ways`] are from what was seen in this long: one look left and right, standing.
+pub const LOOK_S: f64 = 2.4;
+/// The headings of [`Ways`]: this many, this far apart, the middle one straight ahead.
+const WAYS: usize = 27;
+const WAY_STEP_RAD: f64 = 0.1;
+/// A way is open this far to each side of its middle: the beak's reach, so the duck can turn anywhere
+/// on it. Narrower, it went close by chair legs in the twin, turned into them and fell.
+const WAY_HALF_WIDTH_M: f64 = BEAK_M;
+/// Hits in one cell this size are one, for [`Ways`].
+const CELL_M: f64 = 0.04;
+/// Directions round the duck, for what has been looked at.
+const SECTORS: usize = 64;
 
 /// ST status bytes whose distance is believed: the theremin's set (`[theremin] statuses`).
 /// ST documents only 5 and 9 as valid, and past ~30 cm a dark or moving target comes back 4 or 13
@@ -99,6 +111,30 @@ pub struct Obstacle {
     pub away: f64,
     /// Seconds since the walking path was last observed.
     pub age_s: f64,
+}
+
+/// How far each way round the front of the duck is open, beak to hit, from what the sensor saw in the
+/// last [`LOOK_S`]: infinity where it saw floor and nothing on it, `None` where it did not look.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Ways(pub [Option<f64>; WAYS]);
+
+impl Ways {
+    /// Each heading off the nose, +left, with how far it is open.
+    pub fn iter(&self) -> impl Iterator<Item = (f64, Option<f64>)> + '_ {
+        let mid = (WAYS / 2) as f64;
+        self.0
+            .iter()
+            .enumerate()
+            .map(move |(i, gap)| ((i as f64 - mid) * WAY_STEP_RAD, *gap))
+    }
+
+    /// How far it is open `bearing` off the nose; `None` if it has not looked there.
+    pub fn at(&self, bearing: f64) -> Option<f64> {
+        let i = (bearing / WAY_STEP_RAD).round() + (WAYS / 2) as f64;
+        (0.0..WAYS as f64)
+            .contains(&i)
+            .then(|| self.0[i as usize])?
+    }
 }
 
 /// What a frame is paired with: the robot at (nearly) the frame's instant.
@@ -205,6 +241,10 @@ pub struct Model {
     /// Which zones were drops last frame: a drop counts once it is seen twice.
     previous_drop: [bool; ZONES],
     seen: Option<Seen>,
+    /// For [`Ways`]: confirmed hits and drops by cell of the odometry frame, and the directions
+    /// looked in, each with when last.
+    around: HashMap<[i32; 2], f64>,
+    looked: [f64; SECTORS],
 }
 
 impl Default for Model {
@@ -216,8 +256,15 @@ impl Default for Model {
             floor_seen: [None; ZONES],
             previous_drop: [false; ZONES],
             seen: None,
+            around: HashMap::new(),
+            looked: [f64::NEG_INFINITY; SECTORS],
         }
     }
+}
+
+fn sector(azimuth: f64) -> usize {
+    let turn = azimuth.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+    (turn * SECTORS as f64) as usize % SECTORS
 }
 
 fn secs(t_ns: u64) -> f64 {
@@ -282,6 +329,7 @@ impl Model {
             _ => None,
         });
         let (mut forward, mut forward_low) = (0usize, 0usize);
+        let mut steep = [0u8; SECTORS];
         let mut hits: Vec<[f64; 3]> = Vec::new();
         let mut drops: Vec<bool> = Vec::new();
         for (i, zone) in zones.iter().enumerate() {
@@ -292,6 +340,9 @@ impl Model {
             // A steep beam's "nothing" where the floor was close is an edge, not clear.
             let observed = !matches!(zone, Zone::Empty)
                 || (frame.status[i] == NO_TARGET && edge_at[i].is_none());
+            if observed && judged[i] {
+                steep[sector(at.pose[2] + dir[1].atan2(dir[0]))] += 1;
+            }
             if ahead && observed {
                 forward += 1;
                 forward_low += usize::from(judged[i]);
@@ -307,6 +358,11 @@ impl Model {
                     drops.push(false);
                 }
                 _ => {}
+            }
+        }
+        for (looked, n) in self.looked.iter_mut().zip(steep) {
+            if n >= 2 {
+                *looked = t_s;
             }
         }
         // Two beams, so one stray zone sweeping past the axis during a glance does not refresh a
@@ -439,6 +495,8 @@ impl Model {
                 continue;
             }
             let xy = [hit[0], hit[1]];
+            self.around
+                .insert(xy.map(|v| (v / CELL_M).round() as i32), t_s);
             // A drop seen again where one is kept refreshes it rather than piling up.
             if drops[i]
                 && let Some(h) = self
@@ -461,6 +519,34 @@ impl Model {
         }
         self.previous.push_back(hits);
         self.hazards.retain(|h| t_s - h.t_s <= STALE_S);
+        self.around.retain(|_, at| t_s - *at <= LOOK_S);
+    }
+
+    /// The ways round the front of the duck from `at`, now.
+    pub fn ways(&self, at: &Sample) -> Ways {
+        let now = secs(at.t_ns);
+        let near: Vec<[f64; 2]> = self
+            .around
+            .iter()
+            .filter(|(_, t)| now - **t <= LOOK_S)
+            .map(|(c, _)| to_body(at.pose, c.map(|v| f64::from(v) * CELL_M)))
+            .collect();
+        let mut ways = Ways::default();
+        let headings: Vec<f64> = ways.iter().map(|(a, _)| a).collect();
+        for (way, a) in ways.0.iter_mut().zip(headings) {
+            let looked = [-0.1, 0.0, 0.1]
+                .iter()
+                .any(|d| now - self.looked[sector(at.pose[2] + a + d)] <= LOOK_S);
+            let (s, c) = a.sin_cos();
+            let gap = near
+                .iter()
+                .filter(|p| (c * p[1] - s * p[0]).abs() < WAY_HALF_WIDTH_M)
+                .map(|p| c * p[0] + s * p[1])
+                .filter(|along| *along > 0.05)
+                .fold(f64::INFINITY, f64::min);
+            *way = looked.then(|| (gap - BEAK_M).max(0.0));
+        }
+        ways
     }
 
     /// The path ahead from `at`, now. `None` until the path has been observed at all.
@@ -1093,6 +1179,30 @@ mod tests {
         at.head[2] = 1.0;
         model.observe(&frame(at.t_ns, 0, NO_TARGET), &at);
         assert_eq!(model.summary(&at), None);
+    }
+
+    /// Something ahead, seen with the head straight, then floor to the left with the head there: the
+    /// left is open, ahead is as open as it is far, the right was not looked at, and it all fades.
+    #[test]
+    fn the_ways_round_it_are_what_the_head_looked_at() {
+        let mut model = Model::default();
+        let down = |yaw: f64, t_ns: u64| Sample {
+            head: [0.0, 0.2, yaw, 0.0],
+            ..upright(t_ns, [0.0; 3])
+        };
+        let at = looks(&mut model, &down(0.0, 0), |t| frame(t, 250, 5));
+        let ahead = model.ways(&at).at(0.0).expect("looked at");
+        assert!(ahead < 0.3, "{ahead}");
+        let at = looks(&mut model, &down(1.0, at.t_ns + 100 * MS), |t| {
+            flat_floor(t, down(1.0, t).head)
+        });
+        let ways = model.ways(&at);
+        assert_eq!(ways.at(1.3), Some(f64::INFINITY), "clear of it by a beak");
+        assert!(ways.at(0.0).is_some_and(|g| g < 0.3), "{ways:?}");
+        assert_eq!(ways.at(-1.0), None);
+        let mut later = at;
+        later.t_ns += 3000 * MS;
+        assert_eq!(model.ways(&later), Ways::default());
     }
 
     /// Something to the right means turn left.

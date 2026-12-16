@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
-use crate::obstacle::{FRESH_S, Obstacle, REACT_M, STALE_S, STOP_M};
+use crate::obstacle::{FRESH_S, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
 use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
 use kinematics::offer::{self, Event as OfferEvent, Jaw};
@@ -135,6 +135,8 @@ pub struct World {
     /// What the head ToF says is ahead. `None` when there is no ToF at all, and the duck then
     /// never walks: freshness can never be met.
     pub obstacle: Option<Obstacle>,
+    /// Which ways round it are open.
+    pub ways: Ways,
     /// Odometry `[x, y, yaw]`, for the novelty grid and wander headings.
     pub pose: [f64; 3],
     pub laser: Laser,
@@ -270,6 +272,15 @@ impl Bout {
     }
 }
 
+/// Going round something in the way of a walk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Round {
+    /// Standing, looking left and right, since then.
+    Look(f64),
+    /// Walking to a point beside it, odometry frame, since then.
+    Leg([f64; 2], f64),
+}
+
 /// Default (calm) head smoothing. Soft, so stepwise glance targets round off into animal motion.
 const CALM_HEAD_ALPHA: f64 = 0.15;
 
@@ -313,6 +324,17 @@ const EDGE_FACING_RAD: f64 = 1.3;
 const BACK_OFF_M: f64 = 0.55;
 const BACK_OFF_ARRIVE_M: f64 = 0.12;
 const BACK_OFF_MAX_S: f64 = 12.0;
+/// Something in the way of a walk is walked round, this many times a walk: it stops, looks left and
+/// right ([`LOOK_S`]), and takes the open way nearest to where it was going.
+const ROUNDS: u32 = 4;
+/// How far a way has to be open to be taken, how far along it goes at most before it heads for its
+/// goal again, and how far short of what ends it.
+const ROUND_OPEN_M: f64 = 0.45;
+const ROUND_LEG_M: f64 = 0.7;
+const ROUND_SHORT_M: f64 = 0.15;
+const ROUND_LEG_S: f64 = 8.0;
+/// The head's sweep.
+const ROUND_YAW: f64 = 0.95;
 /// Ways out tried in a row before it stands where it is, and for how long.
 const BACK_OFF_TRIES: u32 = 4;
 const NO_WAY_OUT_S: f64 = 15.0;
@@ -518,8 +540,9 @@ const FETCH_SETTLE_S: f64 = 0.4;
 const FETCH_ACK_S: f64 = 4.0;
 /// Looking for somebody to bring it to, once it is held.
 const CARRY_LOOK_S: f64 = 5.0;
-/// Seen this recently, a person is walked to; three goes at most.
-const CARRY_SEEN_S: f64 = 2.5;
+/// Seen this recently, a person is walked to; three goes at most. Looking for a way round ([`LOOK_S`])
+/// and turning away are both looking away from them.
+const CARRY_SEEN_S: f64 = 5.0;
 const CARRY_GOES: u32 = 3;
 /// With nobody around it is carried this far, or this long, then put down.
 const CARRY_M: (f64, f64) = (0.8, 1.8);
@@ -883,6 +906,11 @@ pub struct Brain {
     /// Where it walked, odometry, oldest first; and the point of it BackOff goes to.
     trail: VecDeque<[f64; 2]>,
     back_to: Option<[f64; 2]>,
+    /// Going round something: how, how many are left this walk, and when it last was.
+    round: Option<Round>,
+    rounds_left: u32,
+    round_at: f64,
+    ways: Ways,
     /// Ways out tried without getting there, and until when it stands still after the last.
     back_tries: u32,
     no_way_until: f64,
@@ -1034,6 +1062,10 @@ impl Brain {
             give_smell: false,
             trail: VecDeque::new(),
             back_to: None,
+            round: None,
+            rounds_left: ROUNDS,
+            round_at: f64::NEG_INFINITY,
+            ways: Ways::default(),
             back_tries: 0,
             no_way_until: f64::NEG_INFINITY,
             peer: None,
@@ -1189,6 +1221,96 @@ impl Brain {
             tracing::info!("going out between the edges");
         }
         self.enter(State::BackOff);
+        true
+    }
+
+    /// One tick of going round something in the way (an edge is the gate's), for a walk whose goal is `bearing` off the nose.
+    /// True while it has the legs; false, and the walk goes on as ever: nothing in the way, or no way
+    /// round it, and then the gate turns the duck away.
+    fn go_round(&mut self, dt: f64, world: &World, bearing: f64) -> bool {
+        let blocked = world
+            .obstacle
+            .is_some_and(|o| o.age_s <= STALE_S && o.ahead_m < STOP_M && o.drop_m >= STOP_M);
+        let [x, y, yaw] = self.last_pose;
+        match self.round {
+            None => {
+                if blocked && bearing.abs() > 0.7 {
+                    // Its goal is not that way: it only has to turn.
+                    self.head = [0.0, -0.05, 0.5 * bearing.signum(), 0.0];
+                    self.cmd = [0.0, 0.0, 0.9 * self.max_turn * bearing.signum()];
+                    return true;
+                }
+                if !blocked || self.rounds_left == 0 {
+                    return false;
+                }
+                self.rounds_left -= 1;
+                self.round = Some(Round::Look(self.clock));
+                self.cmd = [0.0; 3];
+            }
+            Some(Round::Look(since)) => {
+                self.cmd = [0.0; 3];
+                let t = self.clock - since;
+                // To the side its goal is on, then across.
+                let side = if bearing < 0.0 { -1.0 } else { 1.0 };
+                let yaw_to = if t < 0.35 * LOOK_S { side } else { -side };
+                self.head = [0.0, -0.1, ROUND_YAW * yaw_to, 0.0];
+                if t < LOOK_S {
+                    self.round_at = self.clock;
+                    return true;
+                }
+                let way = world
+                    .ways
+                    .iter()
+                    .filter_map(|(a, gap)| Some((a, gap?)))
+                    .filter(|(a, gap)| *gap >= ROUND_OPEN_M && !self.toward_edge(*a))
+                    .min_by(|(a, _), (b, _)| {
+                        let off = |a: &f64| wrap_angle(a - bearing).abs() + 0.3 * a.abs();
+                        off(a).total_cmp(&off(b))
+                    });
+                let Some((a, gap)) = way else {
+                    tracing::info!("no way round it");
+                    self.round = None;
+                    self.rounds_left = 0;
+                    return false;
+                };
+                tracing::info!(
+                    way = format_args!("{a:.1}"),
+                    open_m = format_args!("{gap:.2}"),
+                    goal = format_args!("{bearing:.1}"),
+                    "going round it"
+                );
+                let d = crate::obstacle::BEAK_M + (gap - ROUND_SHORT_M).min(ROUND_LEG_M);
+                let to = [x + d * (yaw + a).cos(), y + d * (yaw + a).sin()];
+                self.round = Some(Round::Leg(to, self.clock));
+            }
+            Some(Round::Leg(to, since)) => {
+                let (dx, dy) = (to[0] - x, to[1] - y);
+                let off = wrap_angle(dy.atan2(dx) - yaw);
+                if dx.hypot(dy) < BACK_OFF_ARRIVE_M + 0.05 || self.clock - since > ROUND_LEG_S {
+                    self.round = None;
+                    return false;
+                }
+                self.head = [0.0, -0.05, (0.8 * off).clamp(-0.5, 0.5), 0.0];
+                // What stopped it is still ahead until it has turned all the way.
+                if off.abs() > 0.4 || blocked && off.abs() > 0.12 {
+                    self.cmd = [0.0, 0.0, 0.9 * self.max_turn * off.signum()];
+                } else if blocked {
+                    self.round = None;
+                    return self.go_round(dt, world, bearing);
+                } else {
+                    let was = self.state;
+                    let wz = (1.5 * off).clamp(-0.6, 0.6);
+                    let (vx, wz, _) =
+                        self.apply_obstacle_gate(0.8 * self.max_speed, wz, &world.obstacle);
+                    if self.state == was {
+                        self.cmd = [self.walkable(vx, dt), 0.0, wz];
+                    } else {
+                        self.cmd = [0.0, 0.0, wz];
+                    }
+                }
+            }
+        }
+        self.round_at = self.clock;
         true
     }
 
@@ -1479,6 +1601,7 @@ impl Brain {
         self.last_pose = world.pose;
         self.lay_trail();
         self.take_fix(world.map);
+        self.ways = world.ways;
         if !self.edges_near().is_empty() {
             self.laser_near_edge = true;
         } else if self.edges_within(LASER_EDGE_CLEAR_M).is_empty() {
@@ -1742,63 +1865,69 @@ impl Brain {
                     self.t_state = self.state_dur;
                 }
                 let heading_delta = wrap_angle(dy.atan2(dx) - here[2]);
-                if self.toward_edge(heading_delta) {
-                    tracing::info!(
-                        left_m = distance,
-                        "the goal is by an edge — giving up on it"
-                    );
-                    self.t_state = self.state_dur;
-                }
-                let pivoting = heading_delta.abs() > 0.7 || self.toward_edge(0.0);
-                self.wander_wz = if pivoting {
-                    // Far off the goal's bearing, or facing an edge: pivot first, walk after.
-                    // Crawling the turn at the walking yaw clamp wasted seconds at the start of
-                    // every bout.
-                    0.9 * self.max_turn * heading_delta.signum()
-                } else {
-                    (1.2 * heading_delta).clamp(-0.6, 0.6)
-                };
-                // Rubbernecking, but brief: short side glances that snap back to looking into
-                // the turn, so the head-mounted ToF keeps re-observing the walking corridor.
-                self.glance_in -= dt;
-                if self.glance_in <= 0.0 {
-                    self.glancing = !self.glancing;
-                    if self.glancing {
-                        self.glance_in = self.rng.range(0.4, 0.8);
-                        self.head = [
-                            0.0,
-                            self.rng.range(-0.25, 0.10),
-                            self.rng.sym(0.9),
-                            if self.rng.chance(0.3) {
-                                self.rng.sym(0.30)
-                            } else {
-                                0.0
-                            },
-                        ];
-                    } else {
-                        self.glance_in = self.rng.range(1.5, 3.5);
-                        self.head = [
-                            0.0,
-                            self.rng.range(-0.15, 0.05),
-                            (0.9 * self.wander_wz).clamp(-0.5, 0.5),
-                            0.0,
-                        ];
+                if !self.bout.reached && self.go_round(dt, world, heading_delta) {
+                    if self.round.is_some() {
+                        self.bout.progress_at = self.t_state;
                     }
-                }
-                // Slow into the goal rather than overshoot it and circle back.
-                let approach = (distance / GOAL_SLOW_M).clamp(0.3, 1.0);
-                let base_vx = if pivoting {
-                    self.creep(&world.obstacle, dt)
                 } else {
-                    self.wander_vx * approach
-                };
-                let (vx, wz, gate) =
-                    self.apply_obstacle_gate(base_vx, self.wander_wz, &world.obstacle);
-                if base_vx > 0.0 {
-                    self.bout.count(gate, dt);
+                    if self.toward_edge(heading_delta) {
+                        tracing::info!(
+                            left_m = distance,
+                            "the goal is by an edge — giving up on it"
+                        );
+                        self.t_state = self.state_dur;
+                    }
+                    let pivoting = heading_delta.abs() > 0.7 || self.toward_edge(0.0);
+                    self.wander_wz = if pivoting {
+                        // Far off the goal's bearing, or facing an edge: pivot first, walk after.
+                        // Crawling the turn at the walking yaw clamp wasted seconds at the start of
+                        // every bout.
+                        0.9 * self.max_turn * heading_delta.signum()
+                    } else {
+                        (1.2 * heading_delta).clamp(-0.6, 0.6)
+                    };
+                    // Rubbernecking, but brief: short side glances that snap back to looking into
+                    // the turn, so the head-mounted ToF keeps re-observing the walking corridor.
+                    self.glance_in -= dt;
+                    if self.glance_in <= 0.0 {
+                        self.glancing = !self.glancing;
+                        if self.glancing {
+                            self.glance_in = self.rng.range(0.4, 0.8);
+                            self.head = [
+                                0.0,
+                                self.rng.range(-0.25, 0.10),
+                                self.rng.sym(0.9),
+                                if self.rng.chance(0.3) {
+                                    self.rng.sym(0.30)
+                                } else {
+                                    0.0
+                                },
+                            ];
+                        } else {
+                            self.glance_in = self.rng.range(1.5, 3.5);
+                            self.head = [
+                                0.0,
+                                self.rng.range(-0.15, 0.05),
+                                (0.9 * self.wander_wz).clamp(-0.5, 0.5),
+                                0.0,
+                            ];
+                        }
+                    }
+                    // Slow into the goal rather than overshoot it and circle back.
+                    let approach = (distance / GOAL_SLOW_M).clamp(0.3, 1.0);
+                    let base_vx = if pivoting {
+                        self.creep(&world.obstacle, dt)
+                    } else {
+                        self.wander_vx * approach
+                    };
+                    let (vx, wz, gate) =
+                        self.apply_obstacle_gate(base_vx, self.wander_wz, &world.obstacle);
+                    if base_vx > 0.0 {
+                        self.bout.count(gate, dt);
+                    }
+                    let vx = self.walkable(vx, dt);
+                    self.cmd = [vx, 0.0, wz];
                 }
-                let vx = self.walkable(vx, dt);
-                self.cmd = [vx, 0.0, wz];
             }
             State::Approach => self.approach(dt, world, &mut sound),
             State::Sniff => self.sniff(dt, world),
@@ -3356,7 +3485,8 @@ impl Brain {
         } else {
             self.person_seen_at
         };
-        let lost = self.clock - seen_at > APPROACH_LOST_S;
+        // Looking for a way round is looking away from them.
+        let lost = self.clock - seen_at.max(self.round_at) > APPROACH_LOST_S;
         // The last time a person was in a look: attention remembers a track well past that, and
         // walking to a memory for eight seconds is chasing nobody.
         let gave_up = if lost {
@@ -3399,6 +3529,12 @@ impl Brain {
                 *sound = Some(Sound::Coo);
             }
             self.enter(State::Chill);
+            return;
+        }
+        if gave_up.is_none_or(|why| why == "no closer") && self.go_round(dt, world, bearing) {
+            if self.round.is_some() {
+                self.approach_best.1 = self.t_state;
+            }
             return;
         }
         if let Some(why) = gave_up {
@@ -3484,6 +3620,10 @@ impl Brain {
                 .joints;
             *alpha = alpha.max(0.1);
             return [0.0, -g[1], g[2], 0.0];
+        }
+        if matches!(self.round, Some(Round::Look(_))) {
+            *alpha = alpha.max(0.12);
+            return head;
         }
         let Some(f) = &self.focus else {
             return head;
@@ -3581,7 +3721,9 @@ impl Brain {
         for k in 0..GOAL_DIRECTIONS {
             let heading = offset + std::f64::consts::TAU * k as f64 / GOAL_DIRECTIONS as f64;
             let (s, c) = heading.sin_cos();
-            let edge = self.toward_edge(heading - yaw);
+            // Next to an edge, or something just seen there.
+            let off = wrap_angle(heading - yaw);
+            let edge = self.toward_edge(off) || self.ways.at(off).is_some_and(|g| g < ROUND_OPEN_M);
             for d in GOAL_DISTANCES {
                 // Dwell along the path, sampled every quarter metre: the duck walks the whole of
                 // it, so the whole of it is what is new or not.
@@ -3719,7 +3861,13 @@ impl Brain {
                     let closeness = ((REACT_M - o.ahead_m) / (REACT_M - STOP_M)).clamp(0.0, 1.0);
                     (
                         vx * (1.0 - 0.8 * closeness),
-                        wz + away * 0.6 * closeness,
+                        // Turning on the spot hits nothing, and steering away could cancel it, down to
+                        // a turn too small for the gait, which then stands there.
+                        if vx > 0.0 {
+                            wz + away * 0.6 * closeness
+                        } else {
+                            wz
+                        },
                         Gate::Reacting,
                     )
                 } else if aging {
@@ -3766,6 +3914,8 @@ impl Brain {
             self.fetch_missed();
         }
         self.state = next;
+        self.round = None;
+        self.rounds_left = ROUNDS;
         self.t_state = 0.0;
         self.retarget_in = 0.0;
         if next != State::GroundPick {
@@ -4375,6 +4525,7 @@ mod tests {
             can_sit_stand: true,
             sitting: false,
             obstacle: clear_ahead(),
+            ways: Ways::default(),
             pose,
             laser: Laser::default(),
             ball: Ball::default(),
@@ -4593,10 +4744,77 @@ mod tests {
             away: -1.0,
             age_s: 0.0,
         });
-        let out = brain.step(0.02, &w);
-        assert_eq!(out.cmd[0], 0.0);
+        let out = look_then_turn(&mut brain, &w);
         assert!(out.cmd[2] < 0.0, "should turn right, got {}", out.cmd[2]);
-        assert_eq!(brain.state(), State::TurnInPlace);
+    }
+
+    /// Steps a stopped walk that has no way round, through its look left and right, to the turn away.
+    fn look_then_turn(brain: &mut Brain, w: &World) -> Step {
+        for _ in 0..200 {
+            let out = brain.step(0.02, w);
+            assert_eq!(out.cmd[0], 0.0, "never forward");
+            if brain.state() != State::Wander {
+                assert_eq!(brain.state(), State::TurnInPlace);
+                return out;
+            }
+        }
+        panic!("never turned away");
+    }
+
+    /// Its goal to one side or behind, and something ahead, right at the beak or a little off: the duck
+    /// turns to its goal at full rate, whichever side is clearer, and the walk is not over.
+    #[test]
+    fn it_turns_to_its_goal_whatever_is_ahead() {
+        for ahead_m in [0.05, 0.16, 0.3] {
+            for goal in [1.2, -1.2, 2.8] {
+                let (mut brain, mut w) = wandering_by(&[], [0.0; 3], goal);
+                w.obstacle = stopped_by(ahead_m, f64::INFINITY, -goal.signum());
+                for _ in 0..50 {
+                    let out = brain.step(0.02, &w);
+                    assert_eq!(out.cmd, [0.0, 0.0, 0.9 * MAX_TURN * goal.signum()]);
+                }
+                assert_eq!(brain.state(), State::Wander);
+            }
+        }
+    }
+
+    /// Something in the way, and an open way to its left: the duck looks both ways standing, walks
+    /// out to the left of it, and the walk to its goal goes on.
+    #[test]
+    fn it_walks_round_what_is_in_the_way() {
+        let (mut brain, mut w) = wandering_by(&[], [0.0; 3], 0.0);
+        w.obstacle = stopped_by(0.1, f64::INFINITY, 1.0);
+        let mut yaws = (0.0f64, 0.0f64);
+        let mut ways = Ways::default();
+        for (i, way) in ways.0.iter_mut().enumerate() {
+            let a = (i as f64 - 13.0) * 0.1;
+            *way = Some(if a > 0.65 { f64::INFINITY } else { 0.1 });
+        }
+        w.ways = ways;
+        for _ in 0..((LOOK_S / 0.02) as usize - 2) {
+            let out = brain.step(0.02, &w);
+            assert_eq!(out.cmd, [0.0; 3], "stands while it looks");
+            yaws = (yaws.0.min(out.head[2]), yaws.1.max(out.head[2]));
+        }
+        assert!(yaws.0 < -0.5 && yaws.1 > 0.5, "both ways: {yaws:?}");
+        let mut left = 0.0f64;
+        for _ in 0..(12 * 50) {
+            let out = brain.step(0.02, &w);
+            if brain.state() != State::Wander {
+                let left_m = (2.0 - w.pose[0]).hypot(w.pose[1]);
+                assert!(left_m < GOAL_REACHED_M + 0.05, "ended {left_m} m short");
+                break;
+            }
+            w.pose[2] += out.cmd[2] * 0.02;
+            w.pose[0] += out.cmd[0] * w.pose[2].cos() * 0.02;
+            w.pose[1] += out.cmd[0] * w.pose[2].sin() * 0.02;
+            // It is 0.1 m past the beak of a duck at the start, and 0.2 m wide.
+            let facing_it = w.pose[0] < 0.3 && w.pose[1] < 0.25 && w.pose[2].abs() < 0.5;
+            w.obstacle = if facing_it { w.obstacle } else { clear_ahead() };
+            left = left.max(w.pose[1]);
+        }
+        assert!(left > 0.25, "out to the left: {left}");
+        assert!(w.pose[0] > 0.8, "and on: {:?}", w.pose);
     }
 
     /// The robot answers the next tick; the state stream says so the tick after. A pick that has
@@ -5209,8 +5427,7 @@ mod tests {
         let (mut brain, mut w) = wandering_by(&[], [1.0, 2.0, 0.5], 0.0);
         w.map = MapFix::Known([5.0, -3.0, 1.0]);
         w.obstacle = stopped_by(0.05, f64::INFINITY, 1.0);
-        brain.step(0.02, &w);
-        assert_eq!(brain.state(), State::TurnInPlace);
+        look_then_turn(&mut brain, &w);
         assert!(brain.edges.is_empty(), "a wall: {:?}", brain.edges);
 
         // A drop 10 cm past the beak, behind something nearer.
@@ -5329,9 +5546,7 @@ mod tests {
                 .collect();
             let (mut brain, mut w) = wandering_by(&at, [0.0; 3], 0.0);
             w.obstacle = stopped_by(0.0, f64::INFINITY, away);
-            let out = brain.step(0.02, &w);
-            assert_eq!(brain.state(), State::TurnInPlace);
-            out.cmd[2].signum()
+            look_then_turn(&mut brain, &w).cmd[2].signum()
         };
         assert_eq!(turn(&[1.5], 1.0), -1.0, "edge on the left: right");
         assert_eq!(turn(&[-1.5], -1.0), 1.0, "edge on the right: left");
