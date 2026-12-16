@@ -3570,6 +3570,11 @@ impl Brain {
         }
     }
 
+    /// Something is in its beak.
+    pub fn carries(&self) -> bool {
+        self.holding.is_some()
+    }
+
     /// A fetch somebody else started is over. One that ended with something in the beak is
     /// carried on with: a quack would drop it.
     pub fn fetched_elsewhere(&mut self, held: bool) {

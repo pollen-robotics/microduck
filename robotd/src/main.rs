@@ -3803,7 +3803,9 @@ async fn control_loop<T: RobotIo>(
                 tracing::debug!(emotion = name, "emotion refused: not driving, or busy");
             }
         }
-        if playing.is_some() && !can_emote {
+        // Taken whether or not one plays, or it would cut short the next.
+        let interrupted = intents.take_interrupt();
+        if playing.is_some() && (!can_emote || interrupted) {
             playing = None;
             if let Some(voice) = voice.as_mut() {
                 voice.stop();
@@ -5420,6 +5422,7 @@ async fn control_loop<T: RobotIo>(
                     }),
                 object: object_state.clone(),
                 autonomous: intents.autonomous(),
+                reserved: intents.reserved(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
                 imu: Some(proto::ImuState {
@@ -7366,6 +7369,25 @@ fn dispatch(
                 }
             };
             proto::Response::ok(Some(id), &result)
+        }
+
+        // Somebody's for a while. What the robot plays at by itself ends once, at the start; a
+        // skill under way finishes, and soccer by hand is a pad's. `autod` reads the rest in
+        // `robot.state`.
+        proto::Call::RobotReserve(p) => {
+            let hold = std::time::Duration::from_millis(p.hold_ms.min(60_000));
+            if intents.reserve(&p.by, hold) {
+                tracing::warn!(by = %p.by, "the robot is reserved");
+                intents.request_laser(false);
+                if intents.soccer().autonomous {
+                    intents.set_soccer(false, false);
+                }
+                intents.request_fetch(intents::FetchRequest::Stop);
+                intents.stop();
+            } else if hold.is_zero() {
+                tracing::warn!(by = %p.by, "the robot is given back");
+            }
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
         // Fetch the object, or stop fetching. A stop is always taken. A start is refused for
@@ -9319,6 +9341,46 @@ mod tests {
             &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
         );
         assert_eq!(mode(&intents), None, "the laser switches soccer off");
+    }
+
+    /// `robot.reserve`: what the robot plays at by itself ends once, not on each renewal; soccer by
+    /// hand stays; the lease runs out by itself or is given back.
+    #[test]
+    fn a_reserved_robot_ends_its_games_once() {
+        let s = state();
+        let intents = Intents::new();
+        let reserve = |hold_ms| {
+            let call = proto::Call::RobotReserve(proto::ReserveParams {
+                by: "photo".into(),
+                hold_ms,
+            });
+            let answer: proto::IntentResult = dispatch(&s, &intents, proto::Id::Number(1), &call)
+                .result_as()
+                .unwrap();
+            assert!(answer.accepted);
+        };
+        intents.set_soccer(true, true);
+        reserve(3000);
+        assert_eq!(intents.reserved().as_deref(), Some("photo"));
+        assert!(!intents.soccer().active);
+        assert_eq!(intents.take_laser_request(), Some(false));
+        assert!(matches!(
+            intents.take_fetch(),
+            Some(intents::FetchRequest::Stop)
+        ));
+        assert!(intents.take_interrupt() && !intents.take_interrupt());
+
+        intents.set_soccer(true, false);
+        reserve(3000);
+        assert_eq!(intents.take_laser_request(), None);
+        assert!(intents.take_fetch().is_none() && !intents.take_interrupt());
+        assert!(intents.soccer().active);
+
+        reserve(0);
+        assert_eq!(intents.reserved(), None);
+        reserve(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(intents.reserved(), None, "it runs out");
     }
 
     /// The duck on its own is a level `robot.autonomous` sets and `robot.mode` reads back — the

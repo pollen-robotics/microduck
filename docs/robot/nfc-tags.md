@@ -173,6 +173,8 @@ again. Over Bluetooth only; an `nfcd` or `btd` older than API v75 refuses it by 
 
 ## The photos
 
+A duck on its own drops what it was doing for the whole sequence, then stands back up and carries on.
+
 The photo sequence (a `take_photo` tag, or an e-ink display touched to the head) keeps each picture
 as a JPEG in `/var/lib/robot/photos`, named for the robot's local time: `2026-11-11_14-03-27.jpg`.
 Nothing leaves the robot on its own. The phone app's gallery reads them over Bluetooth, after the

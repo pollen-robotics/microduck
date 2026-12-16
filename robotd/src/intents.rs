@@ -207,6 +207,10 @@ pub struct Intents {
     /// The duck on its own (`robot.autonomous`): a level `autod` obeys. Set at boot from
     /// `[autonomous] enabled`, so the file is only where it starts.
     autonomous: AtomicBool,
+    /// Who has the robot to themselves (`robot.reserve`), and until when.
+    reserved: Mutex<Option<(String, std::time::Instant)>>,
+    /// A reservation just began: the loop ends the emotion playing.
+    interrupt: AtomicBool,
     /// The same, for the chorale.
     chorale: AtomicU8,
     /// The piece pinned by the pending chorale request, 0 for none. Written before the
@@ -368,6 +372,8 @@ impl Intents {
             fetch: Mutex::new(None),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
+            reserved: Mutex::new(None),
+            interrupt: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
             chorale_piece: AtomicU8::new(0),
             chorale_heard: std::sync::Mutex::new(Vec::new()),
@@ -832,6 +838,38 @@ impl Intents {
             active: bits & SOCCER_ACTIVE != 0,
             autonomous: bits & SOCCER_AUTONOMOUS != 0,
         }
+    }
+
+    /// Give the robot to `by` for `hold` from now, or take it back when that is zero. True when the
+    /// reservation is a new one rather than a renewal.
+    pub fn reserve(&self, by: &str, hold: std::time::Duration) -> bool {
+        let before = self.reserved();
+        let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        if hold.is_zero() {
+            *reserved = None;
+            return false;
+        }
+        *reserved = Some((by.to_owned(), std::time::Instant::now() + hold));
+        let new = before.as_deref() != Some(by);
+        if new {
+            self.interrupt.store(true, Ordering::Relaxed);
+        }
+        new
+    }
+
+    /// Who has the robot to themselves, until their lease runs out.
+    pub fn reserved(&self) -> Option<String> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(_, until)| std::time::Instant::now() < *until)
+            .map(|(by, _)| by.clone())
+    }
+
+    /// Whether a reservation began since the last read.
+    pub fn take_interrupt(&self) -> bool {
+        self.interrupt.swap(false, Ordering::Relaxed)
     }
 
     /// Switch the duck on its own on or off — `docs/design/autonomous.md`.
