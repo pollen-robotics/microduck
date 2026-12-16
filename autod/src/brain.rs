@@ -33,6 +33,8 @@ pub enum Heard {
 pub enum Sound {
     Chirp,
     Coo,
+    /// The little retch of letting go of what the beak held.
+    Bwep,
 }
 
 /// Laser tracking, as `robot.state` reports it.
@@ -53,6 +55,31 @@ pub struct Ball {
     pub seen: bool,
     /// Kicks started since autonomous soccer was switched on.
     pub kicks: u32,
+}
+
+/// `robot.fetch`, as `robot.state` reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fetch {
+    /// A fetch is under way.
+    pub running: bool,
+    /// It is turning or walking now, so an edge ahead matters.
+    pub moving: bool,
+    /// It ended with the object in the beak, as the robot measured it.
+    pub held: bool,
+}
+
+/// A small object on the floor, from `robot.state.object`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thing {
+    /// Where it is, odometry frame.
+    pub xy: [f64; 2],
+    pub seen: bool,
+    pub clipped: bool,
+    /// Looks that went into it since the estimator locked on, and the last one's score.
+    pub looks: u32,
+    pub score: f32,
+    /// How long it is for its width, and its length in metres, once a look gave it a shape.
+    pub shape: Option<(f64, f64)>,
 }
 
 /// What `mapd` says about where the robot is.
@@ -95,6 +122,12 @@ pub struct World {
     pub laser: Laser,
     pub ball: Ball,
     pub map: MapFix,
+    /// This robot can be asked to fetch (API 80).
+    pub can_fetch: bool,
+    pub fetch: Fetch,
+    pub object: Option<Thing>,
+    /// The beak is measured shut further than anything held would let it.
+    pub jaw_empty: bool,
 }
 
 /// One tick's output. Targets are smoothed by `robotd` (and by `head_alpha`); events are edges.
@@ -121,7 +154,11 @@ pub struct Step {
     pub laser: bool,
     /// Autonomous soccer should be switched on: a level, likewise.
     pub soccer: bool,
-    /// `robotd` is driving — a dot or the ball — so the legs and the head are not the brain's:
+    /// A fetch of the brain's own should be running: a level. False again ends it.
+    pub fetch: bool,
+    /// The camera should look for small objects on the floor, the head left alone.
+    pub look_for_objects: bool,
+    /// `robotd` is driving — a dot, the ball or a fetch — so the legs and the head are not the brain's:
     /// `cmd` and `head` are zero, and `main.rs` sends them as zero, which `robotd` reads as nobody
     /// asking.
     pub hands_off: bool,
@@ -390,6 +427,64 @@ const VISIT_COOL_S: f64 = 120.0;
 /// A walk stops to watch somebody new or moving, and not again for this long.
 const WATCH_COOL_S: f64 = 20.0;
 
+/// Fetching. Never sooner than this after the last one ended (Antoine, 16 Dec 2026), doubled for
+/// each failure in a row up to `FETCH_RETRY_MAX_S`; and not in the first minute.
+const FETCH_EVERY_S: f64 = 300.0;
+const FETCH_RETRY_MAX_S: f64 = 2400.0;
+const FETCH_FIRST_S: f64 = 60.0;
+const FETCH_MIN_E: f64 = 0.35;
+/// An object is believed after this many looks, at this score.
+const FETCH_LOOKS: u32 = 6;
+const FETCH_SCORE: f32 = 0.6;
+/// Small compact things only: what the grasp picks up most of the time. Long, thin and flat ones
+/// mostly fail (`docs/robot/fetch.md`).
+const FETCH_LONG_MAX: f64 = 1.7;
+const FETCH_LENGTH_M: (f64, f64) = (0.01, 0.06);
+/// Where a fetch failed, or where the duck put something down, is left alone this long.
+const FETCH_AVOID_S: f64 = 1800.0;
+const FETCH_AVOID_M: f64 = 0.3;
+/// The laser and the twist are given this long to go quiet before the fetch is asked for; a
+/// fetch not running this long after the state was entered was refused.
+const FETCH_SETTLE_S: f64 = 0.4;
+const FETCH_ACK_S: f64 = 4.0;
+/// Looking for somebody to bring it to, once it is held.
+const CARRY_LOOK_S: f64 = 5.0;
+/// Seen this recently, a person is walked to; three goes at most.
+const CARRY_SEEN_S: f64 = 2.5;
+const CARRY_GOES: u32 = 3;
+/// With nobody around it is carried this far, or this long, then put down.
+const CARRY_M: (f64, f64) = (0.8, 1.8);
+const CARRY_S: f64 = 25.0;
+/// Whatever happens, it is put down after this.
+const CARRY_MAX_S: f64 = 60.0;
+/// A commanded-shut beak that reads empty for this long lost what it held.
+const JAW_EMPTY_S: f64 = 1.0;
+/// Giving it: looking up at their face with it, then the head down, the beak open, and up again.
+const GIVE_SHOW_S: f64 = 1.8;
+const DROP_LOWER_S: f64 = 0.8;
+const DROP_OPEN_S: f64 = 1.2;
+const DROP_BWEP_S: f64 = 0.3;
+const GIVE_PROUD_S: f64 = 2.8;
+const DROP_LOOK_S: f64 = 1.2;
+/// The head for letting go (pitch positive up).
+const DROP_HEAD: [f64; 4] = [0.0, -0.7, 0.0, 0.0];
+/// A person's face above the trunk, metres, until one was seen whole, and what is believed.
+const FACE_Z_M: f64 = 1.4;
+const FACE_Z_RANGE_M: (f64, f64) = (0.4, 1.7);
+
+/// What the beak carries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Holding {
+    since: f64,
+    from: [f64; 2],
+    /// How far it is carried with nobody around.
+    carry_m: f64,
+    /// Times it set off toward somebody.
+    goes: u32,
+    /// How long the beak has been shut on nothing.
+    empty_s: f64,
+}
+
 /// Wrap an angle to (-π, π].
 pub fn wrap_angle(a: f64) -> f64 {
     (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
@@ -468,6 +563,13 @@ pub enum State {
     Brace,
     /// Walking over to a person, to stop at their feet and look up at them.
     Approach,
+    /// Picking a small object up off the floor: `robot.fetch`, `robotd` driving.
+    Fetch,
+    /// Something in the beak: standing, looking for somebody to bring it to.
+    Carry,
+    /// Putting it down — at somebody's feet with a look up at their face and a quack, or
+    /// wherever it got to with nobody around.
+    PutDown,
 }
 
 pub struct Brain {
@@ -626,6 +728,26 @@ pub struct Brain {
     approach_to: Option<([f64; 2], f64)>,
     approach_best: (f64, f64),
     approach_after: f64,
+    /// Fetch: whether it has been seen running, what it went for, no new one before `fetch_next`,
+    /// and failures in a row.
+    fetch_ran: bool,
+    fetch_for: Option<[f64; 2]>,
+    fetch_next: f64,
+    fetch_misses: u32,
+    /// Places objects are left alone, `(point, clock)`, odometry frame.
+    fetch_avoid: Vec<([f64; 2], f64)>,
+    /// The object last logged, so each is said once.
+    thing_logged: Option<[f64; 2]>,
+    holding: Option<Holding>,
+    /// PutDown: whose feet, and which of its moments have passed.
+    give_to: Option<[f64; 2]>,
+    give_said: bool,
+    give_bwep: bool,
+    give_quacked: bool,
+    /// How high above the trunk the last person's face is.
+    face_z: f64,
+    /// The trunk's height above the floor, standing.
+    trunk_m: f64,
 }
 
 /// A person or another duck: who the duck engages with, as opposed to what merely moved.
@@ -726,6 +848,19 @@ impl Brain {
             approach_to: None,
             approach_best: (f64::MAX, 0.0),
             approach_after: 0.0,
+            fetch_ran: false,
+            fetch_for: None,
+            fetch_next: FETCH_FIRST_S,
+            fetch_misses: 0,
+            fetch_avoid: Vec::new(),
+            thing_logged: None,
+            holding: None,
+            give_to: None,
+            give_said: false,
+            give_bwep: false,
+            give_quacked: false,
+            face_z: FACE_Z_M,
+            trunk_m: kinematics::Model::alpha().trunk_height_m(),
         }
     }
 
@@ -790,7 +925,7 @@ impl Brain {
         if let Some(o) = obstacle.filter(|o| o.drop_m < STOP_M) {
             tracing::info!(state = ?was, "an edge ahead — taking the legs back");
             self.apply_obstacle_gate(0.0, 0.0, &Some(Obstacle { age_s: 0.0, ..o }));
-        } else if matches!(was, State::Laser | State::BallPlay) && !near.is_empty() {
+        } else if matches!(was, State::Laser | State::BallPlay | State::Fetch) && !near.is_empty() {
             let side: f64 = near.iter().map(|b| b.sin()).sum();
             tracing::info!(state = ?was, "back near an edge — taking the legs back");
             self.enter(State::TurnInPlace);
@@ -801,7 +936,7 @@ impl Brain {
         self.edge_stopped_at = self.clock;
         if was == State::BallPlay {
             self.ball_next_try = self.clock + BALL_RETRY_S;
-        } else {
+        } else if was != State::Fetch {
             self.laser_edge_until = self.clock + LASER_EDGE_S;
         }
     }
@@ -944,6 +1079,8 @@ impl Brain {
     /// novelty grid and the energy survive: those are memories, not session state.
     pub fn reset(&mut self) {
         self.enter(State::Chill);
+        // Whoever had the robot, or the fall, had the beak too.
+        self.holding = None;
         self.pick_pending = false;
         self.pick_seen_busy = false;
         self.nap_sit_sent = false;
@@ -984,6 +1121,14 @@ impl Brain {
             if self.pick_pending {
                 self.pick_seen_busy = true;
             }
+            // Most of a fetch is busy — footsteps, the grasp — and the edges are still ours.
+            if self.state == State::Fetch {
+                self.last_pose = world.pose;
+                self.fetch_ran |= world.fetch.running;
+                if world.fetch.moving {
+                    self.stop_at_edge(&world.obstacle);
+                }
+            }
             return Step {
                 cmd: [0.0; 3],
                 head: [0.0; 4],
@@ -998,7 +1143,9 @@ impl Brain {
                 // Held as they are: a skill running is no reason to switch the camera's work.
                 laser: self.wants_laser(),
                 soccer: self.state == State::BallPlay,
-                hands_off: false,
+                fetch: self.state == State::Fetch && self.fetch_ran,
+                look_for_objects: false,
+                hands_off: self.state == State::Fetch,
             };
         }
 
@@ -1027,7 +1174,7 @@ impl Brain {
             State::Chill => dt / 120.0,
             // Chasing is running: twice the cost of a walk, so a long laser session ends in a nap.
             State::Laser => -dt / 50.0,
-            State::BallPlay => -dt / 70.0,
+            State::BallPlay | State::Fetch => -dt / 70.0,
             _ => dt / 240.0,
         };
         self.energy = (self.energy + de).clamp(0.05, 1.0);
@@ -1163,7 +1310,14 @@ impl Brain {
 
         // Petting, the best interrupt there is. A nap handles its own (a hand must not end a
         // seated nap).
-        if world.petting && !matches!(self.state, State::Petted | State::Nap) {
+        // Nor does one end a fetch or a delivery.
+        if world.petting
+            && self.holding.is_none()
+            && !matches!(
+                self.state,
+                State::Petted | State::Nap | State::Fetch | State::PutDown
+            )
+        {
             // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle.
             self.pet_flavor = if self.energy < 0.4 {
                 2
@@ -1217,6 +1371,7 @@ impl Brain {
         // (`EDGE_STOP_HOLD_S`), outside a game the brain itself is playing.
         let in_game = matches!(self.state, State::Laser | State::BallPlay);
         if in_game
+            || (self.state == State::Fetch && world.fetch.moving)
             || (world.laser.on
                 && world.laser.dot
                 && !world.sitting
@@ -1227,6 +1382,8 @@ impl Brain {
 
         self.attend(dt, &mut sound);
         self.keep_company(dt, world, &mut sound);
+        self.maybe_fetch(world);
+        self.hold(dt, world);
 
         match self.state {
             State::Chill => {
@@ -1823,6 +1980,38 @@ impl Brain {
                     }
                 }
             }
+            State::Fetch => {
+                self.cmd = [0.0; 3];
+                self.head = [0.0; 4];
+                self.fetch_ran |= world.fetch.running;
+                if world.fetch.running {
+                } else if self.fetch_ran && world.fetch.held {
+                    self.start_carrying();
+                } else if self.fetch_ran {
+                    // Shakes it off.
+                    self.enter(State::Ruffle);
+                } else if self.t_state > FETCH_ACK_S {
+                    tracing::info!("the fetch did not start");
+                    self.enter(State::LookAround);
+                }
+            }
+            State::Carry => {
+                self.cmd = [0.0; 3];
+                // Up, where faces are, sweeping; and the body round to whoever was there last.
+                self.head = [0.0, 0.15, 0.9 * (two_pi * self.t_state / 4.0).sin(), 0.0];
+                let [x, y, yaw] = self.last_pose;
+                let off = self
+                    .last_person
+                    .filter(|(_, at)| self.clock - at < PERSON_MEMORY_S)
+                    .map(|(p, _)| wrap_angle((p[1] - y).atan2(p[0] - x) - yaw));
+                if self.person_in_view().is_some() && self.t_state > 0.5 {
+                    self.carry_on();
+                } else if let Some(off) = off.filter(|o| o.abs() > FACE_DONE_RAD) {
+                    self.cmd = [0.0, 0.0, off.signum() * FACE_RATE.min(self.max_turn)];
+                    self.head = [0.0, 0.15, (0.6 * off).clamp(-0.6, 0.6), 0.0];
+                }
+            }
+            State::PutDown => self.put_down(&mut head_alpha, &mut sound),
             State::GroundPick => {
                 self.cmd = [0.0; 3];
                 self.head = [0.0; 4];
@@ -1872,7 +2061,11 @@ impl Brain {
         let engaged = self.focus.as_ref().is_some_and(somebody)
             && matches!(self.state, State::Chill | State::LookAround);
         self.engaged_s = if engaged { self.engaged_s + dt } else { 0.0 };
-        if engaged && self.engaged_s < ENGAGED_MAX_S && self.t_state >= self.state_dur - dt {
+        if engaged
+            && self.holding.is_none()
+            && self.engaged_s < ENGAGED_MAX_S
+            && self.t_state >= self.state_dur - dt
+        {
             self.state_dur = self.t_state + 1.0;
         }
 
@@ -1880,7 +2073,25 @@ impl Brain {
         if self.t_state >= self.state_dur
             && !matches!(
                 self.state,
-                State::GroundPick | State::Nap | State::Laser | State::BallPlay
+                State::GroundPick
+                    | State::Nap
+                    | State::Laser
+                    | State::BallPlay
+                    | State::Fetch
+                    | State::PutDown
+            )
+            && self.holding.is_some()
+        {
+            self.carry_on();
+        } else if self.t_state >= self.state_dur
+            && !matches!(
+                self.state,
+                State::GroundPick
+                    | State::Nap
+                    | State::Laser
+                    | State::BallPlay
+                    | State::Fetch
+                    | State::PutDown
             )
         {
             let can_zoom = !self.toward_edge(0.0)
@@ -1914,14 +2125,292 @@ impl Brain {
             head_alpha,
             body,
             body_active,
-            mouth: mouth_extra.max(self.mouth_now()).clamp(0.0, 1.0),
+            mouth: if self.letting_go() {
+                1.0
+            } else if self.beak_shut() {
+                0.0
+            } else {
+                mouth_extra.max(self.mouth_now()).clamp(0.0, 1.0)
+            },
             sound,
             ground_pick,
             sit_toggle,
             wheee: self.state == State::Zoomies,
             laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
-            hands_off: matches!(self.state, State::Laser | State::BallPlay),
+            // Asked for only once nothing else is driving: the laser on, a body pose or a twist
+            // still landing would abort it at once.
+            fetch: self.state == State::Fetch
+                && (self.fetch_ran
+                    || (self.t_state >= FETCH_SETTLE_S && !world.laser.on && !world.ball.on)),
+            look_for_objects: self.could_fetch(world),
+            hands_off: matches!(self.state, State::Laser | State::BallPlay | State::Fetch),
+        }
+    }
+
+    /// In the mood for an object, should one be there: what the camera looks for them on.
+    fn could_fetch(&self, world: &World) -> bool {
+        world.can_fetch
+            && !world.sitting
+            && self.holding.is_none()
+            && self.clock >= self.fetch_next
+            && self.energy > FETCH_MIN_E
+            && !self.lost_mode()
+            && matches!(
+                self.state,
+                State::Chill | State::LookAround | State::Wander | State::TurnInPlace
+            )
+    }
+
+    /// A small compact object in sight, in a good place: go and get it.
+    fn maybe_fetch(&mut self, world: &World) {
+        let Some(o) = world.object.filter(|o| o.seen && o.looks >= FETCH_LOOKS) else {
+            return;
+        };
+        if !self.could_fetch(world) {
+            return;
+        }
+        let now = self.clock;
+        let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        self.fetch_avoid.retain(|(_, at)| now - at <= FETCH_AVOID_S);
+        let [x, y, yaw] = self.last_pose;
+        let bearing = wrap_angle((o.xy[1] - y).atan2(o.xy[0] - x) - yaw);
+        let no = if o.clipped {
+            Some("half out of the picture")
+        } else if o.score < FETCH_SCORE {
+            Some("not sure it is one")
+        } else if self
+            .fetch_avoid
+            .iter()
+            .any(|(p, _)| far(*p, o.xy) < FETCH_AVOID_M)
+        {
+            Some("left alone here")
+        } else if !self.edges_near().is_empty()
+            || self.edges.iter().any(|(p, _)| far(*p, o.xy) < EDGE_NEAR_M)
+        {
+            Some("next to an edge")
+        } else {
+            match o.shape {
+                None => Some("no shape yet"),
+                Some((long, _)) if long > FETCH_LONG_MAX => Some("too long"),
+                Some((_, m)) if !(FETCH_LENGTH_M.0..=FETCH_LENGTH_M.1).contains(&m) => {
+                    Some("not the right size")
+                }
+                Some(_) => None,
+            }
+        };
+        // Each object said once, taken or not: how often the detector sees things is worth
+        // knowing from a journal.
+        if no.is_none() || self.thing_logged.is_none_or(|p| far(p, o.xy) > 0.15) {
+            self.thing_logged = Some(o.xy);
+            tracing::info!(
+                dist_m = format_args!("{:.2}", far([x, y], o.xy)),
+                bearing = format_args!("{bearing:.2}"),
+                score = format_args!("{:.2}", o.score),
+                shape = ?o.shape,
+                not_taken = no,
+                "an object on the floor"
+            );
+        }
+        if no.is_none() {
+            self.fetch_for = Some(o.xy);
+            self.enter(State::Fetch);
+        }
+    }
+
+    /// A fetch somebody else started is over. One that ended with something in the beak is
+    /// carried on with: a quack would drop it.
+    pub fn fetched_elsewhere(&mut self, held: bool) {
+        self.fetch_next = self.fetch_next.max(self.clock + FETCH_EVERY_S);
+        if held {
+            self.start_carrying();
+        }
+    }
+
+    fn start_carrying(&mut self) {
+        self.fetch_misses = 0;
+        self.fetch_next = self.clock + FETCH_EVERY_S;
+        self.holding = Some(Holding {
+            since: self.clock,
+            from: [self.last_pose[0], self.last_pose[1]],
+            carry_m: self.rng.range(CARRY_M.0, CARRY_M.1),
+            goes: 0,
+            empty_s: 0.0,
+        });
+        tracing::info!("got it — who wants it?");
+        self.enter(State::Carry);
+    }
+
+    /// The fetch ended with nothing: later, and not there.
+    fn fetch_missed(&mut self) {
+        self.fetch_misses += 1;
+        let wait =
+            (FETCH_EVERY_S * f64::from(1u32 << self.fetch_misses.min(5))).min(FETCH_RETRY_MAX_S);
+        self.fetch_next = self.clock + wait;
+        if let Some(at) = self.fetch_for.take() {
+            self.fetch_avoid.push((at, self.clock));
+        }
+        tracing::info!(misses = self.fetch_misses, retry_s = wait, "did not get it");
+    }
+
+    /// What the beak carries, one tick: lost on the way, or far enough with nobody around.
+    fn hold(&mut self, dt: f64, world: &World) {
+        let Some(h) = self.holding.as_mut() else {
+            return;
+        };
+        let letting_go = self.state == State::PutDown;
+        h.empty_s = if world.jaw_empty && !letting_go {
+            h.empty_s + dt
+        } else {
+            0.0
+        };
+        let h = *h;
+        let carried_s = self.clock - h.since;
+        let [x, y, _] = self.last_pose;
+        let carried_m = (x - h.from[0]).hypot(y - h.from[1]);
+        if h.empty_s >= JAW_EMPTY_S {
+            tracing::info!(
+                carried_m = format_args!("{carried_m:.2}"),
+                carried_s = format_args!("{carried_s:.0}"),
+                "lost it on the way"
+            );
+            self.holding = None;
+            if matches!(self.state, State::Carry | State::Approach | State::Wander) {
+                self.enter(State::LookAround);
+            }
+        } else if self.state == State::Wander && (carried_m >= h.carry_m || carried_s >= CARRY_S) {
+            self.enter_put_down(None);
+        }
+    }
+
+    /// Where a person is, seen in a look this very moment or near enough.
+    fn person_in_view(&self) -> Option<[f64; 2]> {
+        self.last_person
+            .filter(|(_, at)| {
+                self.clock - at < CARRY_SEEN_S && self.clock - self.person_seen_at < CARRY_SEEN_S
+            })
+            .map(|(p, _)| p)
+    }
+
+    /// What to do next with something in the beak: to somebody in view, else off with it.
+    fn carry_on(&mut self) {
+        let Some(h) = self.holding else {
+            return;
+        };
+        let carried_s = self.clock - h.since;
+        let [x, y, yaw] = self.last_pose;
+        let person = self.person_in_view();
+        if carried_s >= CARRY_MAX_S {
+            self.enter_put_down(None);
+            return;
+        }
+        if let Some(p) = person {
+            let (dx, dy) = (p[0] - x, p[1] - y);
+            if dx.hypot(dy) <= APPROACH_ARRIVE_M {
+                self.enter_put_down(Some(p));
+                return;
+            }
+            if h.goes < CARRY_GOES && !self.toward_edge(wrap_angle(dy.atan2(dx) - yaw)) {
+                self.holding = Some(Holding {
+                    goes: h.goes + 1,
+                    ..h
+                });
+                tracing::info!(
+                    dist_m = format_args!("{:.1}", dx.hypot(dy)),
+                    "bringing it over"
+                );
+                self.enter(State::Approach);
+                self.approach_what = "person";
+                self.approach_to = Some((p, self.clock));
+                return;
+            }
+        }
+        if carried_s >= CARRY_S {
+            self.enter_put_down(None);
+        } else {
+            self.enter(State::Wander);
+        }
+    }
+
+    fn enter_put_down(&mut self, to: Option<[f64; 2]>) {
+        tracing::info!(to_somebody = to.is_some(), "putting it down");
+        self.give_to = to;
+        self.enter(State::PutDown);
+    }
+
+    /// When the beak opens, on PutDown's clock.
+    fn drop_at(&self) -> f64 {
+        DROP_LOWER_S
+            + if self.give_to.is_some() {
+                GIVE_SHOW_S
+            } else {
+                0.0
+            }
+    }
+
+    fn letting_go(&self) -> bool {
+        let t = self.t_state - self.drop_at();
+        self.state == State::PutDown && (0.0..DROP_OPEN_S).contains(&t)
+    }
+
+    /// The beak is not for talking: a quack, a yawn or a breath would drop what is in it, or
+    /// spoil the fetch's check that something is.
+    fn beak_shut(&self) -> bool {
+        self.holding.is_some() || self.state == State::Fetch
+    }
+
+    /// The head joints that look up at the face of whoever is at `xy`, cocked to one side.
+    fn look_up_at(&self, xy: [f64; 2], cock: f64) -> [f64; 4] {
+        let at = attention::in_trunk(xy, self.face_z, self.last_pose);
+        let g = self.fk.look_at(at, 0.0).joints;
+        [0.0, -g[1], g[2], cock]
+    }
+
+    /// One tick of putting it down. For somebody: up at their face and a quack with the beak shut
+    /// on it — look what I have — then down at their feet, and up again, quacking.
+    fn put_down(&mut self, head_alpha: &mut f64, sound: &mut Option<Sound>) {
+        self.cmd = [0.0; 3];
+        *head_alpha = 0.2;
+        let t = self.t_state;
+        let (open, to) = (self.drop_at(), self.give_to);
+        let shut = open + DROP_OPEN_S;
+        if t < open - DROP_LOWER_S {
+            if let Some(xy) = to {
+                self.head = self.look_up_at(xy, 0.2);
+            }
+            if t >= 0.7 && !std::mem::replace(&mut self.give_said, true) {
+                *sound = Some(Sound::Chirp);
+            }
+            return;
+        }
+        if t < shut {
+            self.head = DROP_HEAD;
+            if t >= open && self.holding.take().is_some() {
+                let [x, y, _] = self.last_pose;
+                self.fetch_avoid.push(([x, y], self.clock));
+            }
+            if t >= open + DROP_BWEP_S && !std::mem::replace(&mut self.give_bwep, true) {
+                *sound = Some(Sound::Bwep);
+            }
+            return;
+        }
+        let Some(xy) = to else {
+            // A look at it, then on with life.
+            self.head = [0.0, -0.4, 0.0, 0.25];
+            if t >= shut + DROP_LOOK_S {
+                self.enter(State::Chill);
+            }
+            return;
+        };
+        self.head = self.look_up_at(xy, -0.25);
+        if t >= shut + 0.8 && !std::mem::replace(&mut self.give_quacked, true) {
+            self.start_quack_burst();
+            self.quacks_left = 1;
+            *sound = Some(Sound::Chirp);
+        }
+        if t >= shut + GIVE_PROUD_S {
+            self.company = (self.company + 0.3).min(1.0);
+            self.enter(State::Chill);
         }
     }
 
@@ -1937,8 +2426,15 @@ impl Brain {
         self.wants_laser_standing()
             && !matches!(
                 self.state,
-                State::Petted | State::BallPlay | State::GroundPick | State::Brace
+                State::Petted
+                    | State::BallPlay
+                    | State::GroundPick
+                    | State::Brace
+                    | State::Fetch
+                    | State::PutDown
             )
+            // A chase with something in the beak would be a walk nobody asked for.
+            && self.holding.is_none()
     }
 
     /// Whether a duck now standing up would chase: `wants_laser` without the state it is leaving.
@@ -1959,6 +2455,12 @@ impl Brain {
         };
         if f.label == "person" {
             self.last_person = Some((f.xy, self.clock));
+            // The box's top: twice its centre's height, from the floor. A person close by is cut
+            // by the picture and reads short, so far looks count and near ones do not.
+            if f.dist_m > 1.0 {
+                let floor = self.trunk_m;
+                self.face_z = (2.0 * f.z + floor - 0.1).clamp(FACE_Z_RANGE_M.0, FACE_Z_RANGE_M.1);
+            }
         }
         if !somebody(&f) {
             self.looked_at = None;
@@ -2007,6 +2509,10 @@ impl Brain {
     /// another duck out of curiosity.
     fn maybe_approach(&mut self, f: &Focus) {
         let duck = f.label == "duck";
+        // With something in the beak, `carry_on` says where to.
+        if self.holding.is_some() {
+            return;
+        }
         let wanted = if duck {
             f.hits >= VISIT_HITS
         } else {
@@ -2147,6 +2653,10 @@ impl Brain {
                 }
             );
             self.cmd = [0.0; 3];
+            if self.holding.is_some() {
+                self.enter_put_down(Some(xy));
+                return;
+            }
             if duck {
                 self.company = (self.company + 0.1).min(1.0);
                 self.start_quack_burst();
@@ -2474,7 +2984,7 @@ impl Brain {
 
     /// The quack's mouth: a half-sine over `QUACK_ANIM_S`.
     fn mouth_now(&self) -> f64 {
-        if self.quack_t < QUACK_ANIM_S {
+        if !self.beak_shut() && self.quack_t < QUACK_ANIM_S {
             (std::f64::consts::PI * self.quack_t / QUACK_ANIM_S).sin()
         } else {
             0.0
@@ -2484,6 +2994,9 @@ impl Brain {
     fn enter(&mut self, next: State) {
         if self.state == State::Wander {
             self.bout.log(self.here());
+        }
+        if self.state == State::Fetch && next != State::Carry {
+            self.fetch_missed();
         }
         self.state = next;
         self.t_state = 0.0;
@@ -2572,6 +3085,21 @@ impl Brain {
                 self.approach_best = (f64::MAX, 0.0);
                 self.glancing = false;
                 APPROACH_MAX_S
+            }
+            State::Fetch => {
+                self.fetch_ran = false;
+                // `robotd` ends it; the brain's clock barely runs meanwhile.
+                600.0
+            }
+            State::Carry => CARRY_LOOK_S,
+            State::PutDown => {
+                self.give_said = false;
+                self.give_bwep = false;
+                self.give_quacked = false;
+                // Its own quacks only.
+                self.next_quack_in = self.next_quack_in.max(10.0);
+                self.quacks_left = 0;
+                600.0
             }
             State::BallPlay => {
                 self.ball_seen_at = None;
@@ -3055,6 +3583,10 @@ mod tests {
             laser: Laser::default(),
             ball: Ball::default(),
             map: MapFix::Off,
+            can_fetch: true,
+            fetch: Fetch::default(),
+            object: None,
+            jaw_empty: false,
         }
     }
 
@@ -4306,5 +4838,241 @@ mod tests {
         };
         assert!(games(false) > 0, "the bench plays at all");
         assert_eq!(games(true), 0);
+    }
+
+    /// A small compact object at `xy`, seen enough to be believed.
+    fn lego(xy: [f64; 2]) -> Thing {
+        Thing {
+            xy,
+            seen: true,
+            clipped: false,
+            looks: 20,
+            score: 0.8,
+            shape: Some((1.2, 0.03)),
+        }
+    }
+
+    /// A duck in the mood for an object, quiet otherwise.
+    fn keen(seed: u64) -> Bench {
+        let mut bench = quiet_bench(seed, 0.9);
+        bench.brain.fetch_next = 0.0;
+        bench
+    }
+
+    /// Ticks until the brain asks for the fetch of an object ahead; the ticks it took.
+    fn asks(bench: &mut Bench, thing: Thing, secs: f64) -> Option<usize> {
+        (0..(secs / 0.02) as usize).find(|_| bench.tick(|w| w.object = Some(thing)).fetch)
+    }
+
+    /// Asks, runs a fetch of `secs` with the robot busy, and ends it.
+    fn fetches(bench: &mut Bench, held: bool) {
+        asks(bench, lego([bench.pose[0] + 0.5, bench.pose[1]]), 20.0).expect("a fetch");
+        for _ in 0..200 {
+            let out = bench.tick(|w| {
+                w.busy = true;
+                w.fetch.running = true;
+            });
+            assert!(out.fetch && out.hands_off && !out.laser);
+            assert_eq!(out.mouth, 0.0);
+        }
+        bench.tick(|w| w.fetch.held = held);
+    }
+
+    /// Nothing that would abort a fetch is still going when it is asked for, and nothing the
+    /// brain sends during one would.
+    #[test]
+    fn a_fetch_waits_for_the_laser_and_then_sends_nothing() {
+        let mut bench = keen(3);
+        for _ in 0..100 {
+            let out = bench.tick(|w| {
+                w.object = Some(lego([0.5, 0.0]));
+                w.laser.on = true;
+            });
+            assert!(!out.fetch, "the laser is still on");
+        }
+        assert_eq!(bench.brain.state(), State::Fetch);
+        let out = bench.tick(|_| {});
+        assert!(out.fetch && !out.laser && !out.soccer && !out.body_active);
+        assert_eq!((out.cmd, out.head, out.mouth), ([0.0; 3], [0.0; 4], 0.0));
+    }
+
+    #[test]
+    fn only_small_compact_believed_objects_are_fetched() {
+        let good = lego([0.5, 0.0]);
+        assert!(asks(&mut keen(4), good, 20.0).is_some());
+        for (why, bad) in [
+            (
+                "long",
+                Thing {
+                    shape: Some((4.0, 0.05)),
+                    ..good
+                },
+            ),
+            (
+                "big",
+                Thing {
+                    shape: Some((1.2, 0.12)),
+                    ..good
+                },
+            ),
+            (
+                "no shape",
+                Thing {
+                    shape: None,
+                    ..good
+                },
+            ),
+            ("a look or two", Thing { looks: 2, ..good }),
+            ("unsure", Thing { score: 0.4, ..good }),
+            (
+                "cut off",
+                Thing {
+                    clipped: true,
+                    ..good
+                },
+            ),
+            (
+                "remembered",
+                Thing {
+                    seen: false,
+                    ..good
+                },
+            ),
+        ] {
+            assert!(asks(&mut keen(4), bad, 20.0).is_none(), "{why}");
+        }
+    }
+
+    /// Held, with a person in view: walked over, looked up at with the beak shut on it and a
+    /// quack, put down, then looked up at again with a quack.
+    #[test]
+    fn it_brings_the_object_to_a_person_looks_up_and_quacks() {
+        let mut bench = keen(5);
+        fetches(&mut bench, true);
+        assert_eq!(bench.brain.state(), State::Carry);
+        let who = [bench.pose[0] + 1.5, bench.pose[1] + 0.2];
+        let (mut showed, mut dropped, mut proud) = (false, false, false);
+        for k in 0..(60 * 50) {
+            if k % 12 == 0 {
+                bench.brain.see(&person_at(who[0], who[1]));
+            }
+            let before = bench.brain.holding.is_some();
+            let out = bench.tick(|_| {});
+            let state = bench.brain.state();
+            if before && bench.brain.holding.is_some() {
+                assert_eq!(out.mouth, 0.0, "the beak opened in {state:?}");
+                assert!(!out.laser);
+            }
+            if state == State::PutDown {
+                assert_eq!(out.cmd, [0.0; 3]);
+                let quack = out.sound == Some(Sound::Chirp);
+                showed |= quack && !dropped && out.head[1] > 0.3;
+                proud |= quack && dropped && out.head[1] > 0.3;
+                dropped |= out.mouth == 1.0;
+            } else if dropped {
+                break;
+            }
+        }
+        assert!(showed, "looked up and quacked with it");
+        assert!(dropped, "put it down");
+        assert!(proud, "and quacked up at them again");
+        let left = (who[0] - bench.pose[0]).hypot(who[1] - bench.pose[1]);
+        assert!(left < 0.7, "at their feet: {left:.2} m");
+        assert!(bench.brain.holding.is_none());
+        // What it just put down is not gone for again, and nothing else is for five minutes.
+        let at = [bench.pose[0] + 0.15, bench.pose[1]];
+        assert!(asks(&mut bench, lego(at), 200.0).is_none());
+    }
+
+    /// With nobody around it walks off with it and puts it down, with nothing dropped on the way.
+    #[test]
+    fn with_nobody_around_it_is_carried_a_little_and_put_down() {
+        for seed in 0..10 {
+            let mut bench = keen(seed);
+            fetches(&mut bench, true);
+            let from = bench.pose;
+            let mut ticks = 0;
+            while bench.brain.holding.is_some() {
+                let out = bench.tick(|_| {});
+                assert!(out.mouth == 0.0 || bench.brain.letting_go());
+                ticks += 1;
+                assert!(ticks < 70 * 50, "still carrying it");
+            }
+            let far = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
+            assert!(far < 2.5, "a little way: {far:.2} m");
+        }
+    }
+
+    #[test]
+    fn a_beak_that_closes_lost_it() {
+        let mut bench = keen(7);
+        fetches(&mut bench, true);
+        for _ in 0..100 {
+            bench.tick(|_| {});
+        }
+        assert!(bench.brain.holding.is_some());
+        for _ in 0..60 {
+            bench.tick(|w| w.jaw_empty = true);
+        }
+        assert!(bench.brain.holding.is_none());
+        assert_ne!(bench.brain.state(), State::PutDown);
+    }
+
+    /// Five minutes at least between two, and longer after each failure.
+    #[test]
+    fn failures_make_it_wait_longer() {
+        let mut bench = keen(8);
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            fetches(&mut bench, false);
+            waits.push(bench.brain.fetch_next - bench.brain.clock);
+            bench.brain.fetch_next = bench.brain.clock;
+            bench.brain.fetch_avoid.clear();
+            bench.brain.energy = 0.9;
+        }
+        assert!(waits[0] >= FETCH_EVERY_S - 1.0);
+        assert!(
+            waits[1] > waits[0] + 60.0 && waits[2] > waits[1] + 60.0,
+            "{waits:?}"
+        );
+        fetches(&mut bench, true);
+        assert!((bench.brain.fetch_next - bench.brain.clock - FETCH_EVERY_S).abs() < 1.0);
+    }
+
+    /// Busy on footsteps with an edge ahead: the fetch is let go of at once, and not while the
+    /// grasp has the beak at the floor.
+    #[test]
+    fn an_edge_ends_a_fetch_even_while_busy() {
+        let run = |moving: bool| {
+            let mut bench = keen(9);
+            asks(&mut bench, lego([0.5, 0.0]), 20.0).expect("a fetch");
+            let mut out = bench.tick(|_| {});
+            for _ in 0..5 {
+                out = bench.tick(|w| {
+                    w.busy = true;
+                    w.fetch = Fetch {
+                        running: true,
+                        moving,
+                        held: false,
+                    };
+                    w.obstacle = stopped_by(0.1, 0.1, 1.0);
+                });
+            }
+            (out.fetch, bench.brain.edges.len())
+        };
+        assert_eq!(run(true), (false, 1));
+        assert_eq!(run(false), (true, 0));
+    }
+
+    /// A robot that will not fetch (no grasp installed) is asked once, then left a while.
+    #[test]
+    fn a_refused_fetch_is_not_asked_again_at_once() {
+        let mut bench = keen(10);
+        let thing = lego([0.5, 0.0]);
+        asks(&mut bench, thing, 20.0).expect("a fetch");
+        while bench.brain.state() == State::Fetch {
+            bench.tick(|w| w.object = Some(thing));
+        }
+        assert!(asks(&mut bench, thing, 60.0).is_none());
     }
 }

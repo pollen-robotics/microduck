@@ -98,6 +98,16 @@ const SWITCH_RETRY: Duration = Duration::from_secs(3);
 /// Switching the laser off is asked again much sooner: it is how the legs come back at an edge.
 const SWITCH_OFF_RETRY: Duration = Duration::from_millis(500);
 
+/// `robot.object` is a lease: asked again this often while the brain is in the mood for an object,
+/// and left to run out when it is not.
+const OBJECT_ASK: Duration = Duration::from_secs(1);
+const OBJECT_HOLD_MS: u64 = 3000;
+
+/// The fetch calls a beak open by `[fetch] held_mouth_deg` holding; this much under it, whatever
+/// it held is gone. A beak with nothing in it shuts to about -3 degrees, and the gap is for what
+/// a small object reads while the duck walks.
+const JAW_EMPTY_BELOW_DEG: f64 = 3.0;
+
 /// `map.stream` says something four times a second; silence this long is no map.
 const MAP_STALE: Duration = Duration::from_secs(2);
 /// A map pose is paired with the odometry sample nearest its `t_ns`, if one is this close.
@@ -181,6 +191,12 @@ struct Latest {
     ball: brain::Ball,
     /// Soccer mode is on at all — by hand or playing by itself.
     soccer_mode: bool,
+    fetch: brain::Fetch,
+    object: Option<brain::Thing>,
+    /// Somebody is steering the head by the object estimate: their ask, not to be replaced.
+    object_theirs: bool,
+    /// The beak's measured opening, degrees.
+    jaw_deg: Option<f64>,
     /// When this `robotd` started, whole seconds of `CLOCK_MONOTONIC`: which `robotd` it is. A new
     /// one comes up with the robot limp, which nobody chose.
     robotd_started_s: i64,
@@ -193,6 +209,8 @@ struct Abilities {
     sit_stand: bool,
     /// The robot speaks v60: `robot.head` takes `alpha`.
     head_alpha: bool,
+    /// v80: `robot.fetch`. Whether its grasp is installed is said when a fetch is asked for.
+    fetch: bool,
 }
 
 fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
@@ -225,7 +243,7 @@ fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
         at_start = false;
 
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let abilities = subscribe(&args.socket, &shared, api >= 60)?;
+        let abilities = subscribe(&args.socket, &shared, api)?;
         tracing::warn!(?abilities, "autonomous — the duck is on its own");
         spawn_depth(args.tof_socket.clone(), Arc::clone(&shared));
         spawn_map(args.map_socket.clone(), Arc::clone(&shared));
@@ -311,11 +329,8 @@ fn next_line(
 const READ_WAKE: Duration = Duration::from_secs(1);
 
 /// Open the state stream, and read it on a thread of its own from then on.
-fn subscribe(
-    socket: &Path,
-    shared: &Arc<Mutex<Shared>>,
-    head_alpha: bool,
-) -> std::io::Result<Abilities> {
+fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::Result<Abilities> {
+    let (head_alpha, fetch) = (api >= 60, api >= 80);
     let mut stream = UnixStream::connect(socket)?;
     let call = proto::Request::call(
         proto::Id::Number(1),
@@ -342,11 +357,13 @@ fn subscribe(
             ground_pick: ack.ground_pick.is_some(),
             sit_stand: ack.sitstand.is_some(),
             head_alpha,
+            fetch,
         },
         None => Abilities {
             ground_pick: false,
             sit_stand: false,
             head_alpha,
+            fetch,
         },
     };
 
@@ -389,6 +406,17 @@ fn subscribe(
                     },
                 ),
                 soccer_mode: state.soccer.is_some(),
+                fetch: state
+                    .fetch
+                    .as_ref()
+                    .map_or_else(brain::Fetch::default, fetch_of),
+                object: state.object.as_ref().and_then(thing_of),
+                object_theirs: state.object.as_ref().is_some_and(|o| o.head != "off"),
+                jaw_deg: proto::JOINT_NAMES
+                    .iter()
+                    .position(|n| *n == "mouth")
+                    .and_then(|i| state.joints.get(i))
+                    .map(|rad| rad.to_degrees()),
                 robotd_started_s: (state.t_ns as f64 / 1e9 - state.t).round() as i64,
             };
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -398,6 +426,25 @@ fn subscribe(
         shared.lock().unwrap_or_else(|p| p.into_inner()).lost = true;
     });
     Ok(abilities)
+}
+
+fn fetch_of(f: &proto::FetchState) -> brain::Fetch {
+    brain::Fetch {
+        running: f.running,
+        moving: f.running && matches!(f.phase.as_str(), "finding" | "approaching" | "placing"),
+        held: !f.running && f.phase == "held",
+    }
+}
+
+fn thing_of(o: &proto::ObjectState) -> Option<brain::Thing> {
+    Some(brain::Thing {
+        xy: o.odom_m?,
+        seen: o.seen,
+        clipped: o.clipped,
+        looks: o.looks,
+        score: o.score.unwrap_or(0.0),
+        shape: o.elongation.zip(o.extent_m.map(|e| e[0])),
+    })
 }
 
 /// Read depth frames into the obstacle model, forever. `tofd` being down is not fatal — the duck
@@ -1009,6 +1056,62 @@ fn ask_laser(asked: Option<(bool, Instant)>, want: bool, now: Instant) -> bool {
     asked.is_none_or(|(was, at)| was != want || now.duration_since(at) > again)
 }
 
+fn fetch_switch(on: bool) -> proto::Call {
+    proto::Call::RobotFetch(proto::FetchParams { stop: !on })
+}
+
+/// Whose fetch is running. The brain's own is asked for once and stopped for as long as it takes;
+/// one anybody else started is theirs, as a ball game is.
+#[derive(Debug, Default)]
+struct FetchHold {
+    /// The brain asked for one, and has not let go of it since.
+    asked: bool,
+    /// The brain let go of its own: until `robot.state` says it ended, it is still not somebody
+    /// else's.
+    released: Option<Instant>,
+    stopped: Option<Instant>,
+}
+
+impl FetchHold {
+    /// The fetch `robot.state` says is running was started by somebody else.
+    fn theirs(&mut self, running: bool, now: Instant) -> bool {
+        if !running
+            && self
+                .released
+                .is_some_and(|at| now.duration_since(at) >= SWITCH_OFF_RETRY)
+        {
+            self.released = None;
+        }
+        running
+            && !self.asked
+            && !self
+                .released
+                .is_some_and(|at| now.duration_since(at) < SWITCH_RETRY)
+    }
+
+    /// What to tell `robotd` this tick: start, stop, or nothing.
+    fn ask(&mut self, want: bool, running: bool, now: Instant) -> Option<bool> {
+        if want {
+            let first = !std::mem::replace(&mut self.asked, true);
+            return (first && !running).then_some(true);
+        }
+        if std::mem::take(&mut self.asked) {
+            self.released = Some(now);
+            self.stopped = None;
+        }
+        // A fetch asked for a tick ago may not show yet, so the first stop goes out regardless.
+        let due = match self.stopped {
+            None => true,
+            Some(at) => running && now.duration_since(at) > SWITCH_OFF_RETRY,
+        };
+        if self.released.is_some() && due {
+            self.stopped = Some(now);
+            return Some(false);
+        }
+        None
+    }
+}
+
 fn soccer_switch(on: bool) -> proto::Call {
     proto::Call::RobotSoccer(proto::SoccerParams {
         active: on,
@@ -1057,6 +1160,9 @@ fn drive(
     // When the brain last switched its own game off: `robot.state` can still say on for a frame
     // or two, and that is not somebody else's game.
     let mut soccer_released: Option<Instant> = None;
+    let mut fetch = FetchHold::default();
+    let mut external_fetch = false;
+    let mut object_asked: Option<Instant> = None;
     // After a fall: watching the get-up, or resetting it. See [`Recovery`].
     let mut recovery = Recovery::Idle;
     // The map: the last grid handed to the brain, and the novelty grid kept across reboots.
@@ -1149,6 +1255,9 @@ fn drive(
                 if let Some(visits) = brain.visits_in_map() {
                     save_visits(&visits_path, visits);
                 }
+                if fetch.ask(false, state.fetch.running, tick).is_some() {
+                    switch(commands, next_id, fetch_switch(false))?;
+                }
                 // The laser and the brain's ball game: `robotd` switches them off with the switch.
                 // The session ends; the streams close.
                 return Ok(());
@@ -1177,6 +1286,10 @@ fn drive(
                 if soccer_mine {
                     switch(commands, next_id, soccer_switch(false))?;
                     soccer_mine = false;
+                }
+                // Nor would a fetch wait for the stick to move: the person has the robot.
+                if fetch.ask(false, state.fetch.running, tick).is_some() {
+                    switch(commands, next_id, fetch_switch(false))?;
                 }
             }
             sleep_rest(period, tick);
@@ -1210,13 +1323,41 @@ fn drive(
             brain.reset();
         }
 
+        // A fetch somebody else started (`robotctl robot fetch`, the console) is theirs too. Not a
+        // word meanwhile: the laser, a twist or the beak would each spoil it.
+        if fetch.theirs(state.fetch.running, tick) {
+            if !external_fetch {
+                tracing::warn!("fetching by somebody else's say — standing aside");
+                external_fetch = true;
+                wheee_on = false;
+                posing = false;
+                if state.laser.on {
+                    switch(commands, next_id, laser_switch(false))?;
+                }
+            }
+            sleep_rest(period, tick);
+            continue;
+        }
+        if external_fetch {
+            tracing::warn!(
+                held = state.fetch.held,
+                "the fetch is over — the duck takes back over"
+            );
+            external_fetch = false;
+            brain.reset();
+            brain.fetched_elsewhere(state.fetch.held);
+        }
+
         // Down after a fall, with the policy trying to get it up. Given `getup.rs`'s timeout,
         // then the policy cut so the robot settles into its init pose, then given back for a
         // second try; after that, torque off and a call for help. Before the `off` check below:
         // during the cut, the policy is off because `autod` turned it off.
         let secs = |since: Instant| tick.duration_since(since).as_secs_f64();
         recovery = match recovery {
-            Recovery::Idle if state.fallen && standing(&state.policy) => {
+            // Not while a fetch runs: a missed grasp tips the duck onto its beak, and `robotd` gets
+            // it up and tries again on footsteps, which read as down here — the watch would cut the
+            // legs under the second try. A fall it cannot get out of ends the fetch.
+            Recovery::Idle if state.fallen && standing(&state.policy) && !state.fetch.running => {
                 tracing::warn!("down — the policy is getting the duck up");
                 Recovery::Watching {
                     g: getup::Getup::new(getup::Timing::default()),
@@ -1345,9 +1486,22 @@ fn drive(
             laser: state.laser,
             ball: state.ball,
             map: fix,
+            can_fetch: abilities.fetch,
+            fetch: state.fetch,
+            object: state.object,
+            jaw_empty: state
+                .jaw_deg
+                .is_some_and(|deg| deg < params.fetch.held_mouth_deg - JAW_EMPTY_BELOW_DEG),
         };
         let step = brain.step(dt, &world);
         shared.lock().unwrap_or_else(|p| p.into_inner()).looking = !step.hands_off;
+
+        // Before the `busy` below: most of a fetch is busy, and stopping it at an edge cannot wait
+        // for it to finish.
+        if let Some(on) = fetch.ask(step.fetch, state.fetch.running, tick) {
+            tracing::info!(on, "fetch");
+            switch(commands, next_id, fetch_switch(on))?;
+        }
 
         if busy {
             // Something else owns the robot. A head target now would yank it mid-skill.
@@ -1427,6 +1581,7 @@ fn drive(
                 tag: match sound {
                     brain::Sound::Chirp => proto::SoundTag::Chirp,
                     brain::Sound::Coo => proto::SoundTag::Coo,
+                    brain::Sound::Bwep => proto::SoundTag::Bwep,
                 },
                 hold: None,
             }))?;
@@ -1443,6 +1598,20 @@ fn drive(
         }
         commands.write_all(&frame)?;
         commands.flush()?;
+
+        if step.look_for_objects
+            && !state.object_theirs
+            && object_asked.is_none_or(|at| tick.duration_since(at) >= OBJECT_ASK)
+        {
+            object_asked = Some(tick);
+            let look = proto::Call::RobotObject(proto::ObjectAskParams {
+                hold_ms: Some(OBJECT_HOLD_MS),
+                head: Some("off".to_owned()),
+                truth_m: None,
+            });
+            commands.write_all(&line_of(&proto::Request::notify(&look))?)?;
+            commands.flush()?;
+        }
 
         if step.ground_pick {
             skill(commands, next_id, "ground_pick")?;
@@ -1645,5 +1814,29 @@ mod tests {
         // Seated is neither busy nor off: the nap runs there, and it must be able to stand back up.
         // The twin caught this one — reading `sit` as busy left a napping duck seated for good.
         assert!(seated("sit") && !seated("rise") && !seated("walk"));
+    }
+
+    /// The brain's fetch is asked for once, stopped until it has stopped, and never mistaken for
+    /// somebody else's while `robot.state` catches up.
+    #[test]
+    fn whose_fetch_it_is() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut f = FetchHold::default();
+        assert_eq!(f.ask(false, false, t0), None, "nothing to stop");
+        assert!(f.theirs(true, t0), "one nobody here asked for");
+        assert!(!f.theirs(false, t0));
+
+        assert_eq!(f.ask(true, false, at(20)), Some(true));
+        assert_eq!(f.ask(true, false, at(40)), None, "once");
+        assert!(!f.theirs(true, at(60)));
+        // Let go of before `robot.state` showed it: the stop goes out all the same.
+        assert_eq!(f.ask(false, false, at(80)), Some(false));
+        assert!(!f.theirs(true, at(100)), "it shows up late, still ours");
+        assert_eq!(f.ask(false, true, at(120)), None);
+        assert_eq!(f.ask(false, true, at(700)), Some(false), "not taken: again");
+        assert!(!f.theirs(false, at(800)));
+        assert_eq!(f.ask(false, false, at(820)), None);
+        assert!(f.theirs(true, at(900)), "the next one is somebody's");
     }
 }
