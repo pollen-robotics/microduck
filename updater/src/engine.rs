@@ -190,7 +190,7 @@ pub struct Engine {
     /// Behind an `Arc` so verification can be handed to `spawn_blocking` without
     /// borrowing `self` across an await.
     keys: std::sync::Arc<KeyRing>,
-    robot: Box<dyn RobotClient>,
+    robot: std::sync::Arc<dyn RobotClient>,
     journal: Journal,
     boot_counter: BootCounter,
     pins: Pins,
@@ -367,7 +367,7 @@ impl Engine {
         Ok(Self {
             config,
             keys: std::sync::Arc::new(keys),
-            robot,
+            robot: std::sync::Arc::from(robot),
             journal,
             boot_counter,
             pins,
@@ -597,7 +597,7 @@ impl Engine {
     /// interesting cases depend on).
     #[doc(hidden)]
     pub fn replace_robot_for_test(&mut self, robot: Box<dyn RobotClient>) {
-        self.robot = robot;
+        self.robot = std::sync::Arc::from(robot);
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<LogEntry>, Error> {
@@ -1483,6 +1483,7 @@ impl Engine {
         &self,
         kind: &robotd_params::DetectorKind,
         version: Option<&str>,
+        watcher: Option<&crate::policy::SetProgressSink>,
     ) -> Result<crate::proto::PolicyInstallResult, Error> {
         let files = kind.files();
         let installed = crate::policy::install_set(
@@ -1491,12 +1492,23 @@ impl Engine {
             crate::policy::Contents::Fixed {
                 files: &files,
                 repo: kind.repo,
+                superseded: kind.superseded,
             },
+            watcher,
         )
         .await?;
         let reloaded = if installed.changed() {
+            if let Some(watcher) = watcher {
+                let _ = watcher.send(crate::policy::SetProgress::Restarting { unit: MEDIAD_UNIT });
+            }
+            // Said before and after: `systemctl restart` waits for the old process to stop, which
+            // is up to twice [`APPLY_ACTION_TIMEOUT`] of a journal that otherwise shows nothing.
+            tracing::info!(detector = kind.name, version = %installed.version, "detector installed; restarting mediad onto it");
             match restart_one(SYSTEMCTL, MEDIAD_UNIT).await {
-                Ok(()) => true,
+                Ok(()) => {
+                    tracing::info!(detector = kind.name, "mediad restarted");
+                    true
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "mediad did not restart onto the new detector");
                     false
@@ -1518,7 +1530,7 @@ impl Engine {
     /// Run by `updaterd` at every start — after each install of a release and each boot — so a
     /// retrain reaches robots without anybody running `robotctl detector update`, and a detector
     /// that was never installed (every one but the duck's, which the release and the image seed)
-    /// arrives on its own. Which sets may move is [`crate::policy::refresh_of`]: a fork or a
+    /// arrives on its own — unless its row is `on_demand`, which waits to be asked for. Which sets may move is [`crate::policy::refresh_of`]: a fork or a
     /// hand-loaded model is left where its owner put it.
     ///
     /// The downloads happen here; restarting `mediad` onto them is [`Self::restart_mediad_when_idle`],
@@ -1530,7 +1542,8 @@ impl Engine {
         let mut failed = None;
         for kind in robotd_params::DETECTORS {
             let root = kind.root();
-            if let crate::policy::Refresh::Leave(why) = crate::policy::refresh_of(&root, kind.repo)
+            if let crate::policy::Refresh::Leave(why) =
+                crate::policy::refresh_of(&root, kind.repo, kind.superseded, kind.on_demand)
             {
                 tracing::info!(detector = kind.name, why, "detector left where it is");
                 continue;
@@ -1539,8 +1552,9 @@ impl Engine {
             let contents = crate::policy::Contents::Fixed {
                 files: &files,
                 repo: kind.repo,
+                superseded: kind.superseded,
             };
-            match crate::policy::install_set(&root, None, contents).await {
+            match crate::policy::install_set(&root, None, contents, None).await {
                 Ok(installed) if installed.changed() => {
                     tracing::warn!(
                         detector = kind.name,
@@ -1565,6 +1579,76 @@ impl Engine {
         }
     }
 
+    /// Bring every model this build keeps in the library (`robotd_params::FOLLOWED_MODELS`: the
+    /// footstep pair, the object grasp) to its repo's newest commit, and have `robotd` reload
+    /// onto whatever moved.
+    ///
+    /// Run beside [`Self::refresh_detectors`], at every start of `updaterd`, so a fresh install
+    /// of this build is ready for `robotctl robot fetch` with nothing typed, and a model pushed to
+    /// its repo reaches the robot at its next update or boot. Quiet when nothing moved: one small
+    /// request per model, nothing written, no reload. A model that could not be fetched is said
+    /// and the rest go on. Returns whether anything moved, and an error when a model could not be
+    /// fetched, so the caller retries — the two together, since one can move while another fails.
+    ///
+    /// The reload is not asked for here: it waits for the robot to be idle, which can take as
+    /// long as somebody keeps it busy, and this runs under the engine's lock. The caller runs
+    /// [`reload_when_idle`] without it, then [`Self::tidy_library_models`].
+    pub async fn refresh_library_models(&self) -> (bool, Result<(), Error>) {
+        let library = &self.config.policy_library;
+        // A robot that did not answer is not a reason to refuse a model: the API check is left
+        // to the load, as `policy fetch` leaves it, and the shapes are still checked here.
+        // (`Expectations::here(None)` would assume API 1 and refuse every mouth-family model.)
+        let model_api = self.robot.model_api(ROBOT_QUERY_TIMEOUT).await;
+        let expected = crate::policy::Expectations::here(Some(model_api.unwrap_or(u32::MAX)));
+        let mut changed = false;
+        let mut failed = None;
+        for model in robotd_params::FOLLOWED_MODELS {
+            match crate::policy::follow(library, model, expected).await {
+                Ok(followed) if followed.changed() => {
+                    tracing::warn!(
+                        model = model.name,
+                        repo = model.repo,
+                        commit = %followed.commit,
+                        previous = followed.previous.as_deref().unwrap_or("nothing"),
+                        "model moved to the newest on the Hub"
+                    );
+                    changed = true;
+                }
+                Ok(followed) => {
+                    tracing::info!(model = model.name, commit = %followed.commit, "model is the newest");
+                }
+                Err(e) => {
+                    tracing::warn!(model = model.name, repo = model.repo, error = %e, "model not refreshed");
+                    failed = Some(e);
+                }
+            }
+        }
+        (
+            changed,
+            match failed {
+                Some(e) => Err(e),
+                None => Ok(()),
+            },
+        )
+    }
+
+    /// The robot client, for [`reload_when_idle`] to use without this engine's lock held.
+    pub fn robot(&self) -> std::sync::Arc<dyn RobotClient> {
+        std::sync::Arc::clone(&self.robot)
+    }
+
+    /// Remove the library copies of repos the followed models replaced, once `robotd` says it
+    /// no longer runs them (`policy::remove_superseded`). After [`reload_when_idle`].
+    pub async fn tidy_library_models(&self) {
+        let library = &self.config.policy_library;
+        let in_use = self.robot.policy_paths(ROBOT_QUERY_TIMEOUT).await;
+        for model in robotd_params::FOLLOWED_MODELS {
+            for dir in crate::policy::remove_superseded(library, model, in_use.as_deref()) {
+                tracing::warn!(model = model.name, dir = %dir.display(), "removed the copy this model replaced");
+            }
+        }
+    }
+
     /// Restart `mediad` onto the detectors [`Self::refresh_detectors`] installed, once nobody is
     /// watching the camera.
     ///
@@ -1573,9 +1657,19 @@ impl Engine {
     /// impose. So it waits for the last viewer to leave, however long that is; the files are in
     /// place meanwhile and any other restart picks them up first.
     pub async fn restart_mediad_when_idle() {
+        let mut said = false;
         loop {
             match crate::proto::read_webrtc_peers() {
                 Some(peers) if peers > 0 => {
+                    // Once: this can wait for as long as a console stays open, and a wait nobody
+                    // can see is a detector that "did not update" for no reason in the journal.
+                    if !said {
+                        tracing::info!(
+                            peers,
+                            "detectors refreshed; mediad restarts onto them once nobody is watching the camera"
+                        );
+                        said = true;
+                    }
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
                 _ => break,
@@ -2764,6 +2858,48 @@ impl Reverted {
 ///
 /// Equality is not "behind": that a candidate has been promoted to exactly what is installed is
 /// what `AlreadyCurrent` reports, above this and more usefully.
+/// Ask `robotd` to reload onto models that changed on disk, once it is not in the middle of
+/// anything — a fetch, a walk to a place, a skill, a scripted move or a walk on the stick
+/// (`robot.safeToRestart`). Standing or sitting still is idle.
+///
+/// **A background refresh must never send a robot home mid-task**, and a reload does: it goes
+/// home first when it replaces what is driving. The files are already in place while this waits,
+/// so any start of `robotd` meanwhile loads them anyway. Asks every `poll`, for as long as it
+/// takes; said once in the journal when it has to wait. A `robotd` that does not answer is not
+/// waited for: it loads the files when it starts. Returns whether the reload was taken.
+pub async fn reload_when_idle(robot: &dyn RobotClient, poll: Duration) -> bool {
+    use crate::robot::SafeToRestart;
+    let mut said = false;
+    loop {
+        match robot.safe_to_restart(ROBOT_QUERY_TIMEOUT).await {
+            // An answer this build cannot read is a robotd of another shape that is running; a
+            // reload is what `policy update` would ask of it too.
+            SafeToRestart::Yes | SafeToRestart::Incompatible(_) => break,
+            SafeToRestart::Unreachable => {
+                tracing::info!(
+                    "robotd did not answer; it loads the refreshed models when it starts"
+                );
+                return false;
+            }
+            SafeToRestart::No(why) => {
+                if !said {
+                    tracing::info!(%why, "models refreshed; robotd reloads onto them once it is idle");
+                    said = true;
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+    }
+    let taken = robot.reload_policies(ROBOT_QUERY_TIMEOUT).await;
+    match taken {
+        true => tracing::info!("robotd reloads onto the refreshed models"),
+        false => tracing::warn!(
+            "robotd did not take the reload; it runs the refreshed models from its next start"
+        ),
+    }
+    taken
+}
+
 fn staging_has_nothing_newer<'a>(
     target: &crate::proto::Target,
     installed: Option<&'a semver::Version>,
@@ -4303,5 +4439,80 @@ mod download_progress {
         assert!(!gate.admit(None, start + Duration::from_millis(400)));
         assert!(gate.admit(None, start + Duration::from_millis(600)));
         assert_eq!(gate.flush(), None);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use crate::robot::{Health, SafeToRestart};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Answers `safe_to_restart` from a script, then "yes" for ever; counts reloads and when
+    /// they came.
+    struct Scripted {
+        answers: Mutex<Vec<SafeToRestart>>,
+        asked: AtomicUsize,
+        reloads: AtomicUsize,
+        reload_after: Mutex<Option<usize>>,
+    }
+
+    impl Scripted {
+        fn new(mut answers: Vec<SafeToRestart>) -> Self {
+            answers.reverse();
+            Self {
+                answers: Mutex::new(answers),
+                asked: AtomicUsize::new(0),
+                reloads: AtomicUsize::new(0),
+                reload_after: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RobotClient for Scripted {
+        async fn safe_to_restart(&self, _: Duration) -> SafeToRestart {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.answers
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or(SafeToRestart::Yes)
+        }
+        async fn health(&self, _: Duration) -> Health {
+            Health::Healthy
+        }
+        async fn model_api(&self, _: Duration) -> Option<u32> {
+            Some(3)
+        }
+        async fn reload_policies(&self, _: Duration) -> bool {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+            *self.reload_after.lock().unwrap() = Some(self.asked.load(Ordering::SeqCst));
+            true
+        }
+    }
+
+    /// **A refreshed model is reloaded onto only once the robot is idle.** Busy with a fetch, then
+    /// a skill: no reload; the first "safe" gets exactly one. A robot that does not answer is not
+    /// waited for and not asked.
+    #[tokio::test]
+    async fn the_reload_waits_until_the_robot_is_idle() {
+        let robot = Scripted::new(vec![
+            SafeToRestart::No("a fetch is running".into()),
+            SafeToRestart::No("a skill is running".into()),
+            SafeToRestart::Yes,
+        ]);
+        assert!(reload_when_idle(&robot, Duration::from_millis(1)).await);
+        assert_eq!(robot.reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *robot.reload_after.lock().unwrap(),
+            Some(3),
+            "asked three times, reloaded after the third"
+        );
+
+        let gone = Scripted::new(vec![SafeToRestart::Unreachable]);
+        assert!(!reload_when_idle(&gone, Duration::from_millis(1)).await);
+        assert_eq!(gone.reloads.load(Ordering::SeqCst), 0);
     }
 }

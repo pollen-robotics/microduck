@@ -47,6 +47,10 @@ const MAX_LINE: usize = 1024 * 1024;
 /// as a thundering herd.
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(60);
 
+/// How often a model refresh asks whether `robotd` is idle enough to reload
+/// (`engine::reload_when_idle`).
+const ROBOT_IDLE_POLL: Duration = Duration::from_secs(10);
+
 /// How long [`Server::spawn_detector_refresh`] waits before each attempt, after the first delay.
 const DETECTOR_RETRIES: &[Duration] = &[
     Duration::ZERO,
@@ -124,6 +128,67 @@ impl PeerPolicy {
     }
 }
 
+/// What the engine's lock is held for, since when, and how far it has got.
+///
+/// **So that `BUSY` can say what is busy.** "An update is in progress; retry shortly" was the
+/// whole answer while a detector install nobody could see held the lock: the command that
+/// started it had been interrupted, the install carried on (it must — half a set is worse than
+/// none), and nothing said what was running, for how long, or that waiting was the right thing.
+///
+/// A `std` mutex, held for a string copy: it is read on the refusal path, which must not wait.
+#[derive(Clone, Default)]
+struct Activity(Arc<std::sync::Mutex<Option<Running>>>);
+
+struct Running {
+    what: String,
+    since: std::time::Instant,
+    /// The newest step, e.g. "downloading object_detect.onnx (2 of 2), 3.1 of 10.0 MB".
+    step: Option<String>,
+}
+
+impl Activity {
+    /// Record `what` as running until the returned guard is dropped. Take it with the lock.
+    fn begin(&self, what: impl Into<String>) -> Doing {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running {
+            what: what.into(),
+            since: std::time::Instant::now(),
+            step: None,
+        });
+        Doing(self.clone())
+    }
+
+    fn step(&self, step: String) {
+        if let Some(running) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            running.step = Some(step);
+        }
+    }
+
+    /// "installing the object detector, started 95 s ago (downloading …)", or `None` when
+    /// whatever holds the lock did not say — a release update, which has its own progress.
+    fn describe(&self) -> Option<String> {
+        let running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let running = running.as_ref()?;
+        let step = match &running.step {
+            Some(step) => format!(" ({step})"),
+            None => String::new(),
+        };
+        Some(format!(
+            "{}, started {} s ago{step}",
+            running.what,
+            running.since.elapsed().as_secs()
+        ))
+    }
+}
+
+/// Clears the [`Activity`] it came from when dropped, however the operation ended.
+struct Doing(Activity);
+
+impl Drop for Doing {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 pub struct Server {
     /// Held by whichever task is running a mutating operation. Read-only requests
     /// use `try_lock` so they stay answerable while that happens.
@@ -138,6 +203,9 @@ pub struct Server {
     latest: Arc<Mutex<Vec<Progress>>>,
 
     progress_tx: broadcast::Sender<Progress>,
+
+    /// What is holding the engine's lock, when it is something that says so — see [`Doing`].
+    activity: Activity,
 
     /// Set once the socket exists, since the owning uid is read from it.
     policy: Arc<Mutex<Option<PeerPolicy>>>,
@@ -203,6 +271,7 @@ impl Server {
             cached_status: Arc::new(Mutex::new(Vec::new())),
             latest: Arc::new(Mutex::new(Vec::new())),
             progress_tx,
+            activity: Activity::default(),
             policy: Arc::new(Mutex::new(None)),
             allow_uids,
             allow_gids,
@@ -381,8 +450,11 @@ impl Server {
     ///
     /// A start of `updaterd` is every boot and every install of a release, which is when a robot
     /// should pick up a retrained detector — and a person detector it has never had. See
-    /// [`Engine::refresh_detectors`] for which sets move. Unconditional, like the account
-    /// maintenance: it is not an update of the release and `auto_apply` does not govern it.
+    /// [`Engine::refresh_detectors`] for which sets move. The models this build keeps in the
+    /// policy library — the footstep pair and the object grasp — are brought up in the same pass
+    /// ([`Engine::refresh_library_models`]), so installing a release is all a fetch needs.
+    /// Unconditional, like the account maintenance: it is not an update of the release and
+    /// `auto_apply` does not govern it.
     ///
     /// **Not on a read-only root.** The shipping image seeds its detectors with the OS and
     /// updates them through RAUC, by decision (microduck_yocto, `docs/agents/rauc.md`), so a board
@@ -390,27 +462,73 @@ impl Server {
     pub fn spawn_detector_refresh(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let server = Arc::clone(self);
         tokio::spawn(async move {
-            if read_only(std::path::Path::new(robotd_params::DETECTOR_ROOT)) {
+            let detectors = !read_only(std::path::Path::new(robotd_params::DETECTOR_ROOT));
+            if !detectors {
                 tracing::info!("detectors are read-only here; they come with the OS");
+            }
+            let library = {
+                let engine = server.engine.lock().await;
+                !read_only(&engine.config().policy_library)
+            };
+            if !detectors && !library {
                 return;
             }
             tokio::time::sleep(INITIAL_CHECK_DELAY).await;
             // A boot whose network is not up yet, or a Hub that is briefly down, is retried a few
-            // times; past that, the next start tries again.
+            // times; past that, the next start tries again. Each attempt redoes both halves, and
+            // a half already current costs one request per model.
+            let mut restart_mediad = false;
+            let mut reload_robot = false;
             for wait in DETECTOR_RETRIES {
                 tokio::time::sleep(*wait).await;
-                let result = server.engine.lock().await.refresh_detectors().await;
-                match result {
-                    Ok(true) => {
-                        Engine::restart_mediad_when_idle().await;
-                        return;
-                    }
-                    Ok(false) => return,
-                    Err(_) => continue,
+                let (detected, followed) = {
+                    let engine = server.engine.lock().await;
+                    let _doing = server.activity.begin(
+                        "bringing the detectors and the fetch models to their newest versions",
+                    );
+                    let detected = match detectors {
+                        true => engine.refresh_detectors().await,
+                        false => Ok(false),
+                    };
+                    let followed = match library {
+                        true => engine.refresh_library_models().await,
+                        false => (false, Ok(())),
+                    };
+                    (detected, followed)
+                };
+                restart_mediad |= matches!(detected, Ok(true));
+                // A model that moved before another failed still moved: the reload is owed.
+                reload_robot |= followed.0;
+                if detected.is_ok() && followed.1.is_ok() {
+                    break;
+                }
+                if wait == DETECTOR_RETRIES.last().unwrap() {
+                    tracing::warn!(
+                        "models not all refreshed; the next start of updaterd tries again"
+                    );
                 }
             }
-            tracing::warn!("detectors not refreshed; the next start of updaterd tries again");
+            if restart_mediad {
+                Engine::restart_mediad_when_idle().await;
+            }
+            if reload_robot {
+                let robot = server.engine.lock().await.robot();
+                crate::engine::reload_when_idle(&*robot, ROBOT_IDLE_POLL).await;
+                server.engine.lock().await.tidy_library_models().await;
+            }
         })
+    }
+
+    /// What a request refused for the engine's lock is told: what holds it, when that is known.
+    fn busy(&self) -> proto::Error {
+        let message = match self.activity.describe() {
+            Some(running) => format!(
+                "busy: {running}. It carries on if the command that asked was interrupted; \
+                 retry when it is done"
+            ),
+            None => "an update is in progress; retry shortly".to_owned(),
+        };
+        proto::Error::new(proto::code::BUSY, message)
     }
 
     /// One pass of the scheduler. Exposed so tests can drive it without waiting for
@@ -702,7 +820,7 @@ impl Server {
                 },
                 Err(_) => Response::err(
                     Some(id),
-                    proto::Error::new(proto::code::BUSY, "an update is in progress; retry shortly"),
+                    self.busy(),
                 ),
             },
 
@@ -757,10 +875,7 @@ impl Server {
                     Err(_) => {
                         return Response::err(
                             Some(id),
-                            proto::Error::new(
-                                proto::code::BUSY,
-                                "an update is in progress; retry shortly",
-                            ),
+                            self.busy(),
                         );
                     }
                 };
@@ -787,16 +902,66 @@ impl Server {
                     Err(_) => {
                         return Response::err(
                             Some(id),
-                            proto::Error::new(
-                                proto::code::BUSY,
-                                "an update is in progress; retry shortly",
-                            ),
+                            self.busy(),
                         );
                     }
                 };
-                match engine.install_detector(kind, params.version.as_deref()).await {
-                    Ok(result) => Response::ok(Some(id), &result),
-                    Err(e) => Response::err(Some(id), e.to_rpc_error()),
+                let _doing = self
+                    .activity
+                    .begin(format!("installing the {} detector", kind.name));
+                // Megabytes over a robot's wifi: say how far it has got, on this connection, the
+                // way a release update does — `robotctl` prints any progress note it is sent. A
+                // command that printed nothing for a minute is one somebody interrupts.
+                let started = std::time::Instant::now();
+                let component = proto::ComponentId::new(format!("detector-{}", kind.name));
+                let (watcher, mut steps) = mpsc::unbounded_channel();
+                let install = engine.install_detector(kind, params.version.as_deref(), Some(&watcher));
+                tokio::pin!(install);
+                // Once the client has gone we stop writing but keep awaiting: half a set is
+                // worse than none, and the next caller is told what is running (`busy`).
+                let mut client_gone = false;
+                let mut sent = None;
+                let outcome = loop {
+                    tokio::select! {
+                        biased;
+                        Some(step) = steps.recv() => {
+                            self.activity.step(step.describe());
+                            let note = Progress {
+                                component: component.clone(),
+                                phase: match step {
+                                    crate::policy::SetProgress::Downloading { .. } => proto::Phase::Downloading,
+                                    crate::policy::SetProgress::Restarting { .. } => proto::Phase::Applying,
+                                },
+                                percent: step.percent(),
+                                detail: Some(step.describe()),
+                            };
+                            // One note per percent, not one per network chunk.
+                            let key = (note.phase, note.percent);
+                            if !client_gone && sent != Some(key) {
+                                sent = Some(key);
+                                client_gone = write_line(out, &Request::notify_progress(&note)).await.is_err();
+                            }
+                        }
+                        outcome = &mut install => break outcome,
+                    }
+                };
+                let seconds = format!("{:.1}", started.elapsed().as_secs_f64());
+                match outcome {
+                    Ok(result) => {
+                        tracing::info!(
+                            detector = kind.name,
+                            version = %result.installed,
+                            reloaded = result.reloaded,
+                            seconds,
+                            client_gone,
+                            "detector.install done"
+                        );
+                        Response::ok(Some(id), &result)
+                    }
+                    Err(e) => {
+                        tracing::warn!(detector = kind.name, error = %e, seconds, client_gone, "detector.install failed");
+                        Response::err(Some(id), e.to_rpc_error())
+                    }
                 }
             }
             // ── chorale.* ───────────────────────────────────────────────────────
@@ -883,10 +1048,7 @@ impl Server {
                     Err(_) => {
                         return Response::err(
                             Some(id),
-                            proto::Error::new(
-                                proto::code::BUSY,
-                                "an update is in progress; retry shortly",
-                            ),
+                            self.busy(),
                         );
                     }
                 };
@@ -915,10 +1077,7 @@ impl Server {
                     Err(_) => {
                         return Response::err(
                             Some(id),
-                            proto::Error::new(
-                                proto::code::BUSY,
-                                "an update is in progress; retry shortly",
-                            ),
+                            self.busy(),
                         );
                     }
                 };
@@ -999,8 +1158,13 @@ impl Server {
             | Call::RobotFlashlight(_)
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
+            | Call::RobotFootstepGoal(_)
+            | Call::RobotFootsteps(_)
+            | Call::RobotFootstepStop
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
+            | Call::RobotObject(_)
+            | Call::RobotFetch(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -1136,10 +1300,7 @@ impl Server {
     {
         match self.engine.try_lock() {
             Ok(engine) => f(&engine).map_err(|e| Response::err(Some(id), e.to_rpc_error())),
-            Err(_) => Err(Response::err(
-                Some(id),
-                proto::Error::new(proto::code::BUSY, "an update is in progress; retry shortly"),
-            )),
+            Err(_) => Err(Response::err(Some(id), self.busy())),
         }
     }
 
@@ -1397,4 +1558,33 @@ fn unknown_detector(name: Option<&str>) -> proto::Error {
             known.join(", ")
         ),
     )
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    /// What a refused caller is told while something that says so holds the lock, and that it
+    /// stops being told the moment that thing ends — however it ends.
+    #[test]
+    fn busy_names_what_is_running_until_it_is_over() {
+        let activity = Activity::default();
+        assert_eq!(activity.describe(), None);
+        {
+            let _doing = activity.begin("installing the object detector");
+            assert_eq!(
+                activity.describe().as_deref(),
+                Some("installing the object detector, started 0 s ago")
+            );
+            activity.step("downloading object_detect.onnx (2 of 2), 3.1 of 10.0 MB".into());
+            assert_eq!(
+                activity.describe().as_deref(),
+                Some(
+                    "installing the object detector, started 0 s ago \
+                     (downloading object_detect.onnx (2 of 2), 3.1 of 10.0 MB)"
+                )
+            );
+        }
+        assert_eq!(activity.describe(), None);
+    }
 }

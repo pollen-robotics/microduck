@@ -358,7 +358,11 @@ impl Out {
         let _ = self
             .control
             .send(&proto::Request::notify(&proto::Call::RobotSound(
-                proto::SoundParams { tag, hold: None },
+                proto::SoundParams {
+                    tag,
+                    hold: None,
+                    muffled: false,
+                },
             )));
     }
 }

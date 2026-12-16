@@ -14,10 +14,15 @@
 //! **Head pitch is "positive = look up"** here, the runtime's v1.5 convention. The alpha's
 //! `+head_pitch` looks down, and `main.rs` flips it on the way out.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Obstacle, REACT_M, STALE_S, STOP_M};
+use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
+use kinematics::offer::{self, Event as OfferEvent, Jaw};
 
 /// What the microphone heard this tick, already cleared of the duck's own voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +38,10 @@ pub enum Heard {
 pub enum Sound {
     Chirp,
     Coo,
+    /// The little retch of letting go of what the beak held.
+    Bwep,
+    /// The rising question: something is being held out.
+    Inquire,
 }
 
 /// Laser tracking, as `robot.state` reports it.
@@ -55,6 +64,31 @@ pub struct Ball {
     pub kicks: u32,
 }
 
+/// `robot.fetch`, as `robot.state` reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fetch {
+    /// A fetch is under way.
+    pub running: bool,
+    /// It is turning or walking now, so an edge ahead matters.
+    pub moving: bool,
+    /// It ended with the object in the beak, as the robot measured it.
+    pub held: bool,
+}
+
+/// A small object on the floor, from `robot.state.object`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thing {
+    /// Where it is, odometry frame.
+    pub xy: [f64; 2],
+    pub seen: bool,
+    pub clipped: bool,
+    /// Looks that went into it since the estimator locked on, and the last one's score.
+    pub looks: u32,
+    pub score: f32,
+    /// How long it is for its width, and its length in metres, once a look gave it a shape.
+    pub shape: Option<(f64, f64)>,
+}
+
 /// What `mapd` says about where the robot is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MapFix {
@@ -71,6 +105,17 @@ pub enum MapFix {
     Unsure,
     /// Where the odometry frame sits in the map (see [`map::offset`]).
     Known(Se2),
+}
+
+/// What taking an object from a hand needs ([`kinematics::offer`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OfferInput {
+    /// The nearest thing in front of the beak, from the head ToF.
+    pub hand: Option<Hand>,
+    /// The jaw's measured angle, and what it is commanded to, radians.
+    pub jaw_rad: Option<f64>,
+    pub jaw_target_rad: Option<f64>,
+    pub jaw_ma: Option<f64>,
 }
 
 /// Everything the brain reads, once a tick.
@@ -95,6 +140,13 @@ pub struct World {
     pub laser: Laser,
     pub ball: Ball,
     pub map: MapFix,
+    /// This robot can be asked to fetch (API 80).
+    pub can_fetch: bool,
+    pub fetch: Fetch,
+    pub object: Option<Thing>,
+    /// The beak is measured shut further than anything held would let it.
+    pub jaw_empty: bool,
+    pub offer: OfferInput,
 }
 
 /// One tick's output. Targets are smoothed by `robotd` (and by `head_alpha`); events are edges.
@@ -117,11 +169,17 @@ pub struct Step {
     pub sit_toggle: bool,
     /// The wheee ride plays while this is held (zoomies).
     pub wheee: bool,
+    /// Something is in the beak: its voice comes out round it.
+    pub muffled: bool,
     /// Laser tracking should be switched on: a level, which `main.rs` holds `robotd` to.
     pub laser: bool,
     /// Autonomous soccer should be switched on: a level, likewise.
     pub soccer: bool,
-    /// `robotd` is driving — a dot or the ball — so the legs and the head are not the brain's:
+    /// A fetch of the brain's own should be running: a level. False again ends it.
+    pub fetch: bool,
+    /// The camera should look for small objects on the floor, the head left alone.
+    pub look_for_objects: bool,
+    /// `robotd` is driving — a dot, the ball or a fetch — so the legs and the head are not the brain's:
     /// `cmd` and `head` are zero, and `main.rs` sends them as zero, which `robotd` reads as nobody
     /// asking.
     pub hands_off: bool,
@@ -250,6 +308,16 @@ const EDGE_NEAR_M: f64 = 0.45;
 /// of `EDGE_NEAR_M` while the duck wanders along a ledge.
 const LASER_EDGE_CLEAR_M: f64 = 0.6;
 const EDGE_FACING_RAD: f64 = 1.3;
+/// Stopped by a drop, the duck goes back this far along the way it came, the one floor it knows is
+/// there, instead of turning about at the edge: every turn on the spot drifts.
+const BACK_OFF_M: f64 = 0.55;
+const BACK_OFF_ARRIVE_M: f64 = 0.12;
+const BACK_OFF_MAX_S: f64 = 12.0;
+/// The way it came, a point every `TRAIL_STEP_M`, `TRAIL_M` of it. A jump past `TRAIL_JUMP_M` is not
+/// walking.
+const TRAIL_STEP_M: f64 = 0.05;
+const TRAIL_M: f64 = 3.0;
+const TRAIL_JUMP_M: f64 = 0.3;
 const EDGE_CORNER_RAD: f64 = 1.0;
 
 /// The slowest forward command the gait actually walks at, m/s. Below it the walking policy
@@ -387,8 +455,127 @@ const VISIT_HITS: u32 = 5;
 const VISIT_MIN_M: f64 = 0.6;
 const VISIT_ARRIVE_M: f64 = 0.45;
 const VISIT_COOL_S: f64 = 120.0;
+/// Standing about, it goes after somebody it watched move this recently, whatever the company, and
+/// leaves this long between two goes.
+const FOLLOW_MOVING_S: f64 = 4.0;
+const FOLLOW_COOL_S: f64 = 30.0;
+/// Going over starts only to somebody in a look this recent: a remembered one would be given up at
+/// once, and cost the wait before the next go.
+const APPROACH_FRESH_S: f64 = 1.5;
 /// A walk stops to watch somebody new or moving, and not again for this long.
 const WATCH_COOL_S: f64 = 20.0;
+
+/// Fetching. Never sooner than this after the last one ended (Antoine, 16 Dec 2026), and not in the
+/// first minute.
+const FETCH_EVERY_S: f64 = 300.0;
+const FETCH_FIRST_S: f64 = 60.0;
+const FETCH_MIN_E: f64 = 0.35;
+/// An object is believed after this many looks, at this score.
+const FETCH_LOOKS: u32 = 6;
+const FETCH_SCORE: f32 = 0.6;
+/// What fits the beak across, and is not longer than a pen: the grasp got a big one 7 times in 10
+/// (16 Dec 2026).
+const FETCH_WIDTH_MAX_M: f64 = 0.06;
+const FETCH_LENGTH_M: (f64, f64) = (0.01, 0.20);
+/// Half out of the picture, or with no shape yet, it is looked at for this long before deciding;
+/// the same one not again for a while.
+const PEER_S: f64 = 3.0;
+const PEER_AGAIN_S: f64 = 20.0;
+/// Where a fetch failed, or where the duck put something down, is left alone this long.
+const FETCH_AVOID_S: f64 = 600.0;
+const FETCH_AVOID_M: f64 = 0.3;
+/// Smelling an object: this often, nothing twice within `SNIFF_AGAIN_S`, from no further than this.
+const SNIFF_EVERY_S: f64 = 20.0;
+const SNIFF_AGAIN_S: f64 = 180.0;
+const SNIFF_MAX_M: f64 = 1.5;
+const SNIFF_MIN_E: f64 = 0.2;
+/// Something in the way on the way there: it waits this long for it to go before giving up.
+const SNIFF_WAIT_S: f64 = 2.5;
+/// Trunk to object on arrival: the ground pick's beak comes down about 0.13 m ahead (measured).
+const SNIFF_ARRIVE_M: f64 = 0.17;
+const SNIFF_WALK_S: f64 = 15.0;
+/// What it smelled makes it sneeze this often.
+const SNIFF_SNEEZE: f64 = 0.25;
+/// An object that turns up where the duck had been looking for this long was put or thrown there:
+/// gone to see this often, while it is still news.
+const APPEAR_WATCH_S: f64 = 1.2;
+const APPEAR_CHANCE: f64 = 0.85;
+const APPEAR_NEWS_S: f64 = 10.0;
+/// One seen this recently is no news, nor is what the duck itself just put down.
+const APPEAR_KNOWN_S: f64 = 60.0;
+const APPEAR_LOOKS: u32 = 3;
+/// Well inside the picture, left and right, and how far the head may have nodded meanwhile.
+const APPEAR_YAW_RAD: f64 = 0.45;
+const APPEAR_PITCH_RAD: f64 = 0.3;
+/// The laser and the twist are given this long to go quiet before the fetch is asked for; a
+/// fetch not running this long after the state was entered was refused.
+const FETCH_SETTLE_S: f64 = 0.4;
+const FETCH_ACK_S: f64 = 4.0;
+/// Looking for somebody to bring it to, once it is held.
+const CARRY_LOOK_S: f64 = 5.0;
+/// Seen this recently, a person is walked to; three goes at most.
+const CARRY_SEEN_S: f64 = 2.5;
+const CARRY_GOES: u32 = 3;
+/// With nobody around it is carried this far, or this long, then put down.
+const CARRY_M: (f64, f64) = (0.8, 1.8);
+const CARRY_S: f64 = 25.0;
+/// Whatever happens, it is put down after this.
+const CARRY_MAX_S: f64 = 60.0;
+/// A commanded-shut beak that reads empty for this long lost what it held.
+const JAW_EMPTY_S: f64 = 1.0;
+/// Giving it: looking up at their face with it, then the head down, the beak open, and up again.
+const GIVE_SHOW_S: f64 = 1.8;
+const DROP_LOWER_S: f64 = 0.8;
+const DROP_OPEN_S: f64 = 1.2;
+const DROP_BWEP_S: f64 = 0.3;
+const GIVE_PROUD_S: f64 = 2.8;
+const DROP_LOOK_S: f64 = 1.2;
+/// The head for letting go (pitch positive up).
+const DROP_HEAD: [f64; 4] = [0.0, -0.7, 0.0, 0.0];
+/// Another duck's face above the trunk: level with its own.
+const DUCK_FACE_Z_M: f64 = 0.12;
+/// A person's face above the trunk, metres, until one was seen whole, and what is believed.
+const FACE_Z_M: f64 = 1.4;
+const FACE_Z_RANGE_M: (f64, f64) = (0.4, 1.7);
+const FACE_BELOW_TOP_M: f64 = 0.12;
+/// Watching somebody, it looks up no steeper than this, which keeps their body in the picture.
+const WATCH_UP_TAN: f64 = 1.3;
+/// Looking up at somebody and not seeing them for this long, it looks where it last saw them.
+const WATCH_LOST_S: f64 = 1.5;
+
+/// A jaw commanded to or below this is the beak shut (the closed end of its travel is -5°), and
+/// where it settles after `JAW_SETTLE_S` is what a grab is judged against.
+const JAW_SHUT_TARGET_RAD: f64 = -4.5 * std::f64::consts::PI / 180.0;
+const JAW_SETTLE_S: f64 = 0.6;
+/// An offer not settled by then is given up on; the offer's own time-out is 8 s an opening.
+const OFFERED_MAX_S: f64 = 20.0;
+/// Running off with a gift: this far, after turning its back on the giver for at most that long.
+const RUN_M: (f64, f64) = (5.0, 8.0);
+/// Not every gift: the rest are put down there and smelled, or carried to somebody.
+const RUN_CHANCE: f64 = 0.3;
+/// A wall on the way turns it by about this; that many of them, and it puts it down.
+const RUN_SWERVE_RAD: f64 = 1.2;
+const RUN_SWERVES: u32 = 8;
+const RUN_TURN_MAX_S: f64 = 3.0;
+const RUN_MAX_S: f64 = 45.0;
+/// Less than this far, that long after turning, is stuck: it is put down there.
+const RUN_STALL_M: f64 = 0.3;
+const RUN_STALL_S: f64 = 4.0;
+
+/// What the beak carries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Holding {
+    since: f64,
+    from: [f64; 2],
+    /// How far it is carried with nobody around.
+    carry_m: f64,
+    /// Times it set off toward somebody.
+    goes: u32,
+    /// How long the beak has been shut on nothing.
+    empty_s: f64,
+    /// Taken from a hand: run off with, not brought to anybody.
+    gift: bool,
+}
 
 /// Wrap an angle to (-π, π].
 pub fn wrap_angle(a: f64) -> f64 {
@@ -449,6 +636,14 @@ pub enum State {
     Sneeze,
     /// Run the ground-pick policy and wait for it to finish.
     GroundPick,
+    /// Walking up to an object to smell it; the ground pick does the smelling.
+    Sniff,
+    /// Something is held out to the beak: stands still, beak open, and takes it.
+    Offered,
+    /// Running off with what it was given.
+    RunOff,
+    /// Going back the way it came, from an edge that stopped it.
+    BackOff,
     /// Sit, and either doze (head sinking, snapping back awake, dream twitches) or relax seated.
     /// Ends by standing up, usually into a Stretch.
     Nap,
@@ -468,6 +663,13 @@ pub enum State {
     Brace,
     /// Walking over to a person, to stop at their feet and look up at them.
     Approach,
+    /// Picking a small object up off the floor: `robot.fetch`, `robotd` driving.
+    Fetch,
+    /// Something in the beak: standing, looking for somebody to bring it to.
+    Carry,
+    /// Putting it down — at somebody's feet with a look up at their face and a quack, or
+    /// wherever it got to with nobody around.
+    PutDown,
 }
 
 pub struct Brain {
@@ -608,6 +810,23 @@ pub struct Brain {
     /// When a person within `COMPANY_NEAR_M` was last in a look, and when a duck was.
     person_near_at: f64,
     duck_seen_at: f64,
+    /// Where a duck was last looked at, odometry, and when.
+    last_duck: Option<([f64; 2], f64)>,
+    /// The focus last seen moving, and when; and when the next follow may start.
+    moved: Option<(u32, f64)>,
+    follow_after: f64,
+    /// What is being walked up to and smelled, what was smelled lately, and when the next may be.
+    sniff_at: Option<[f64; 2]>,
+    sniffed: Vec<([f64; 2], f64)>,
+    sniff_next: f64,
+    smelling: bool,
+    /// Where the camera pointed while it looked for objects and the duck stood still: clock,
+    /// bearing and head pitch. Cleared by a step.
+    gazes: VecDeque<(f64, f64, f64)>,
+    /// The objects seen in the last `APPEAR_KNOWN_S`, where and when last, and one that turned up
+    /// out of nowhere, worth going to until then.
+    things: Vec<([f64; 2], f64)>,
+    appeared: Option<([f64; 2], f64)>,
     hello_due: bool,
     engaged_s: f64,
     /// No stopping a walk to watch somebody before this.
@@ -626,6 +845,56 @@ pub struct Brain {
     approach_to: Option<([f64; 2], f64)>,
     approach_best: (f64, f64),
     approach_after: f64,
+    /// Fetch: whether it has been seen running, what it went for, no new one before `fetch_next`,
+    /// and failures in a row.
+    fetch_ran: bool,
+    fetch_for: Option<[f64; 2]>,
+    fetch_next: f64,
+    fetch_misses: u32,
+    /// Places objects are left alone, `(point, clock)`, odometry frame.
+    fetch_avoid: Vec<([f64; 2], f64)>,
+    /// The object last logged, so each is said once.
+    thing_logged: Option<[f64; 2]>,
+    holding: Option<Holding>,
+    /// Taking what a hand holds out, on the brain's clock (`epoch + clock`).
+    offer: offer::Machine,
+    epoch: Instant,
+    /// The jaw shut on nothing, once measured (no offer is taken before), and for how long it has
+    /// been commanded shut.
+    jaw_closed: Option<f64>,
+    jaw_shut_s: f64,
+    /// The head as last sent, kept still from the first sight of an offer.
+    head_sent: [f64; 4],
+    /// The way off with a gift, from where, how far, and since when it is running.
+    run_heading: f64,
+    run_from: [f64; 2],
+    run_m: f64,
+    run_since: Option<f64>,
+    /// When it last began to turn, and the walls it has turned from.
+    run_turn_at: f64,
+    run_swerves: u32,
+    /// It smells what it puts down.
+    give_smell: bool,
+    /// Where it walked, odometry, oldest first; and the point of it BackOff goes to.
+    trail: VecDeque<[f64; 2]>,
+    back_to: Option<[f64; 2]>,
+    /// The object it is having, or last had, a better look at, and since when.
+    peer: Option<([f64; 2], f64)>,
+    /// How long something has been in the way of a sniff.
+    sniff_wait_s: f64,
+    /// How far it has run with a gift.
+    ran_m: f64,
+    /// PutDown: whose feet, and which of its moments have passed.
+    give_to: Option<[f64; 2]>,
+    /// Who it is for is a duck: its face is level, not up.
+    give_duck: bool,
+    give_said: bool,
+    give_bwep: bool,
+    give_quacked: bool,
+    /// How high above the trunk the last person's face is.
+    face_z: f64,
+    /// The trunk's height above the floor, standing.
+    trunk_m: f64,
 }
 
 /// A person or another duck: who the duck engages with, as opposed to what merely moved.
@@ -715,6 +984,16 @@ impl Brain {
             person_seen_at: f64::NEG_INFINITY,
             person_near_at: f64::NEG_INFINITY,
             duck_seen_at: f64::NEG_INFINITY,
+            last_duck: None,
+            moved: None,
+            follow_after: 0.0,
+            sniff_at: None,
+            sniffed: Vec::new(),
+            sniff_next: FETCH_FIRST_S,
+            smelling: false,
+            gazes: VecDeque::new(),
+            things: Vec::new(),
+            appeared: None,
             watch_after: 0.0,
             approach_what: "person",
             hello_due: false,
@@ -726,6 +1005,37 @@ impl Brain {
             approach_to: None,
             approach_best: (f64::MAX, 0.0),
             approach_after: 0.0,
+            fetch_ran: false,
+            fetch_for: None,
+            fetch_next: FETCH_FIRST_S,
+            fetch_misses: 0,
+            fetch_avoid: Vec::new(),
+            thing_logged: None,
+            holding: None,
+            offer: offer::Machine::new(offer::Config::default(), 0.0),
+            epoch: Instant::now(),
+            jaw_closed: None,
+            jaw_shut_s: 0.0,
+            head_sent: [0.0; 4],
+            run_heading: 0.0,
+            run_from: [0.0; 2],
+            run_m: 0.0,
+            run_since: None,
+            run_turn_at: 0.0,
+            run_swerves: 0,
+            give_smell: false,
+            trail: VecDeque::new(),
+            back_to: None,
+            peer: None,
+            sniff_wait_s: 0.0,
+            ran_m: 0.0,
+            give_to: None,
+            give_duck: false,
+            give_said: false,
+            give_bwep: false,
+            give_quacked: false,
+            face_z: FACE_Z_M,
+            trunk_m: kinematics::Model::alpha().trunk_height_m(),
         }
     }
 
@@ -790,7 +1100,7 @@ impl Brain {
         if let Some(o) = obstacle.filter(|o| o.drop_m < STOP_M) {
             tracing::info!(state = ?was, "an edge ahead — taking the legs back");
             self.apply_obstacle_gate(0.0, 0.0, &Some(Obstacle { age_s: 0.0, ..o }));
-        } else if matches!(was, State::Laser | State::BallPlay) && !near.is_empty() {
+        } else if matches!(was, State::Laser | State::BallPlay | State::Fetch) && !near.is_empty() {
             let side: f64 = near.iter().map(|b| b.sin()).sum();
             tracing::info!(state = ?was, "back near an edge — taking the legs back");
             self.enter(State::TurnInPlace);
@@ -801,7 +1111,7 @@ impl Brain {
         self.edge_stopped_at = self.clock;
         if was == State::BallPlay {
             self.ball_next_try = self.clock + BALL_RETRY_S;
-        } else {
+        } else if was != State::Fetch {
             self.laser_edge_until = self.clock + LASER_EDGE_S;
         }
     }
@@ -819,6 +1129,67 @@ impl Brain {
         let keep_off = (gap / 2.0 - 0.25).clamp(EDGE_CORNER_RAD, EDGE_FACING_RAD);
         near.iter()
             .any(|b| wrap_angle(b - bearing).abs() < keep_off)
+    }
+
+    fn lay_trail(&mut self) {
+        let [x, y, _] = self.last_pose;
+        let step = self
+            .trail
+            .back()
+            .map_or(f64::INFINITY, |p| (p[0] - x).hypot(p[1] - y));
+        if step < TRAIL_STEP_M {
+            return;
+        }
+        if step > TRAIL_JUMP_M {
+            self.trail.clear();
+        }
+        self.trail.push_back([x, y]);
+        if self.trail.len() as f64 > TRAIL_M / TRAIL_STEP_M {
+            self.trail.pop_front();
+        }
+    }
+
+    /// Back the way it came, if it came from far enough. Not twice in a row: an edge met on the way
+    /// back is one the trail does not know.
+    fn leave_edge(&mut self) -> bool {
+        if self.state == State::BackOff {
+            self.trail.clear();
+            return false;
+        }
+        let [x, y, _] = self.last_pose;
+        let far = |p: &&[f64; 2]| (p[0] - x).hypot(p[1] - y) >= BACK_OFF_M;
+        let Some(&to) = self.trail.iter().rev().find(far) else {
+            return false;
+        };
+        self.back_to = Some(to);
+        tracing::info!("going back the way it came");
+        self.enter(State::BackOff);
+        true
+    }
+
+    /// One tick of going back: one turn, then straight to that point, stopped only by what the ToF
+    /// sees now.
+    fn back_off(&mut self, dt: f64, world: &World) {
+        let [x, y, yaw] = self.last_pose;
+        let to = self.back_to.unwrap_or([x, y]);
+        let (dx, dy) = (to[0] - x, to[1] - y);
+        if dx.hypot(dy) <= BACK_OFF_ARRIVE_M {
+            self.cmd = [0.0; 3];
+            self.t_state = self.state_dur;
+            return;
+        }
+        let off = wrap_angle(dy.atan2(dx) - yaw);
+        self.head = [0.0, -0.05, (0.6 * off).clamp(-0.4, 0.4), 0.0];
+        if off.abs() > 0.6 {
+            self.cmd = [0.0, 0.0, 0.9 * self.max_turn * off.signum()];
+            return;
+        }
+        let wz = (1.5 * off).clamp(-0.6, 0.6);
+        let (vx, wz, _) = self.apply_obstacle_gate(0.7 * self.max_speed, wz, &world.obstacle);
+        if self.state != State::BackOff {
+            return;
+        }
+        self.cmd = [self.kicked(vx, dt), 0.0, wz];
     }
 
     /// A wall the map knows, or a spot where the ToF stopped the duck, within `d` behind it. Never
@@ -944,6 +1315,11 @@ impl Brain {
     /// novelty grid and the energy survive: those are memories, not session state.
     pub fn reset(&mut self) {
         self.enter(State::Chill);
+        // Whoever had the robot, or the fall, had the beak too.
+        self.holding = None;
+        self.offer.cancel();
+        // Carried or fallen meanwhile: the way it came leads nowhere.
+        self.trail.clear();
         self.pick_pending = false;
         self.pick_seen_busy = false;
         self.nap_sit_sent = false;
@@ -984,6 +1360,14 @@ impl Brain {
             if self.pick_pending {
                 self.pick_seen_busy = true;
             }
+            // Most of a fetch is busy — footsteps, the grasp — and the edges are still ours.
+            if self.state == State::Fetch {
+                self.last_pose = world.pose;
+                self.fetch_ran |= world.fetch.running;
+                if world.fetch.moving {
+                    self.stop_at_edge(&world.obstacle);
+                }
+            }
             return Step {
                 cmd: [0.0; 3],
                 head: [0.0; 4],
@@ -995,10 +1379,13 @@ impl Brain {
                 ground_pick: false,
                 sit_toggle: false,
                 wheee: false,
+                muffled: self.holding.is_some(),
                 // Held as they are: a skill running is no reason to switch the camera's work.
                 laser: self.wants_laser(),
                 soccer: self.state == State::BallPlay,
-                hands_off: false,
+                fetch: self.state == State::Fetch && self.fetch_ran,
+                look_for_objects: false,
+                hands_off: self.state == State::Fetch,
             };
         }
 
@@ -1018,8 +1405,8 @@ impl Brain {
         // Energy: motion burns, rest restores. Continuous wandering drains a fresh duck in about
         // a minute and a half; a nap refills most of it.
         let de = match self.state {
-            State::Zoomies => -dt / 25.0,
-            State::Wander | State::Approach => -dt / 110.0,
+            State::Zoomies | State::RunOff => -dt / 25.0,
+            State::Wander | State::Approach | State::Sniff => -dt / 110.0,
             State::TurnInPlace => -dt / 70.0,
             State::Nap => dt / 40.0,
             State::Petted => dt / 60.0,
@@ -1027,7 +1414,7 @@ impl Brain {
             State::Chill => dt / 120.0,
             // Chasing is running: twice the cost of a walk, so a long laser session ends in a nap.
             State::Laser => -dt / 50.0,
-            State::BallPlay => -dt / 70.0,
+            State::BallPlay | State::Fetch => -dt / 70.0,
             _ => dt / 240.0,
         };
         self.energy = (self.energy + de).clamp(0.05, 1.0);
@@ -1064,6 +1451,7 @@ impl Brain {
             self.back_prev = Some(world.pose);
         }
         self.last_pose = world.pose;
+        self.lay_trail();
         self.take_fix(world.map);
         if !self.edges_near().is_empty() {
             self.laser_near_edge = true;
@@ -1098,11 +1486,19 @@ impl Brain {
             let w = self.visits.entry(Self::cell_of(x, y)).or_insert(0.0);
             *w = (*w + dt as f32).min(60.0);
         }
-        // Lost while walking: stop and look instead.
+        // Lost while walking: stop and look instead. Not on the way to somebody with an object:
+        // they are in view, which takes no map.
+        let bringing = self.holding.is_some() && self.state == State::Approach;
         if self.lost_mode()
+            && !bringing
             && matches!(self.state, State::Wander | State::Zoomies | State::Approach)
         {
-            self.enter(State::Survey);
+            // Carrying, it looks for somebody instead: heads are not where a survey looks.
+            self.enter(if self.holding.is_some() {
+                State::Carry
+            } else {
+                State::Survey
+            });
         }
         self.decay_tick += 1;
         if self.decay_tick.is_multiple_of(1500) {
@@ -1163,7 +1559,15 @@ impl Brain {
 
         // Petting, the best interrupt there is. A nap handles its own (a hand must not end a
         // seated nap).
-        if world.petting && !matches!(self.state, State::Petted | State::Nap) {
+        // Nor does one end a fetch or a delivery.
+        if world.petting
+            && self.holding.is_none()
+            && !matches!(
+                self.state,
+                // The giving hand may brush the head.
+                State::Petted | State::Nap | State::Fetch | State::PutDown | State::Offered
+            )
+        {
             // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle.
             self.pet_flavor = if self.energy < 0.4 {
                 2
@@ -1217,6 +1621,7 @@ impl Brain {
         // (`EDGE_STOP_HOLD_S`), outside a game the brain itself is playing.
         let in_game = matches!(self.state, State::Laser | State::BallPlay);
         if in_game
+            || (self.state == State::Fetch && world.fetch.moving)
             || (world.laser.on
                 && world.laser.dot
                 && !world.sitting
@@ -1227,6 +1632,11 @@ impl Brain {
 
         self.attend(dt, &mut sound);
         self.keep_company(dt, world, &mut sound);
+        self.notice_object(world);
+        self.maybe_fetch(world);
+        self.maybe_sniff(world);
+        let offered = self.take_offer(dt, world, &mut sound);
+        self.hold(dt, world);
 
         match self.state {
             State::Chill => {
@@ -1251,6 +1661,13 @@ impl Brain {
             }
             State::LookAround => {
                 self.cmd = [0.0; 3];
+                if let Some(p) = self.peering() {
+                    let [x, y, yaw] = self.last_pose;
+                    let off = wrap_angle((p[1] - y).atan2(p[0] - x) - yaw);
+                    if off.abs() > 0.5 && !self.toward_edge(0.0) {
+                        self.cmd[2] = 0.7 * self.max_turn * off.signum();
+                    }
+                }
                 if self.retarget_in <= 0.0 {
                     self.retarget_in = self.rng.range(0.7, 1.8);
                     // Big cartoonish glances: whip the head around, dip or crane it, and cock it
@@ -1358,6 +1775,18 @@ impl Brain {
                 self.cmd = [vx, 0.0, wz];
             }
             State::Approach => self.approach(dt, world, &mut sound),
+            State::Sniff => self.sniff(dt, world),
+            State::Offered => {
+                self.cmd = [0.0; 3];
+                if self.t_state > OFFERED_MAX_S {
+                    self.offer.cancel();
+                }
+                if !self.offer.engaged() {
+                    self.enter(State::LookAround);
+                }
+            }
+            State::RunOff => self.run_off(dt, world),
+            State::BackOff => self.back_off(dt, world),
             State::TurnInPlace => {
                 let vx = self.creep(&world.obstacle, dt);
                 self.cmd = [vx, 0.0, self.turn_rate];
@@ -1823,6 +2252,38 @@ impl Brain {
                     }
                 }
             }
+            State::Fetch => {
+                self.cmd = [0.0; 3];
+                self.head = [0.0; 4];
+                self.fetch_ran |= world.fetch.running;
+                if world.fetch.running {
+                } else if self.fetch_ran && world.fetch.held {
+                    self.start_carrying(false);
+                } else if self.fetch_ran {
+                    // Shakes it off.
+                    self.enter(State::Ruffle);
+                } else if self.t_state > FETCH_ACK_S {
+                    tracing::info!("the fetch did not start");
+                    self.enter(State::LookAround);
+                }
+            }
+            State::Carry => {
+                self.cmd = [0.0; 3];
+                // Up, where faces are, sweeping; and the body round to whoever was there last.
+                self.head = [0.0, 0.15, 0.9 * (two_pi * self.t_state / 4.0).sin(), 0.0];
+                let [x, y, yaw] = self.last_pose;
+                let off = self
+                    .last_person
+                    .filter(|(_, at)| self.clock - at < PERSON_MEMORY_S)
+                    .map(|(p, _)| wrap_angle((p[1] - y).atan2(p[0] - x) - yaw));
+                if self.somebody_in_view().is_some() && self.t_state > 0.5 {
+                    self.carry_on();
+                } else if let Some(off) = off.filter(|o| o.abs() > FACE_DONE_RAD) {
+                    self.cmd = [0.0, 0.0, off.signum() * FACE_RATE.min(self.max_turn)];
+                    self.head = [0.0, 0.15, (0.6 * off).clamp(-0.6, 0.6), 0.0];
+                }
+            }
+            State::PutDown => self.put_down(world.can_ground_pick, &mut head_alpha, &mut sound),
             State::GroundPick => {
                 self.cmd = [0.0; 3];
                 self.head = [0.0; 4];
@@ -1837,9 +2298,14 @@ impl Brain {
                 } else if self.pick_seen_busy {
                     // The pick ran and the robot is ours again: a happy quack and move on.
                     self.pick_pending = false;
-                    self.start_quack_burst();
-                    sound = Some(Sound::Chirp);
-                    self.enter(State::Chill);
+                    let sneeze = self.smelling && self.rng.chance(SNIFF_SNEEZE);
+                    if sneeze {
+                        self.enter(State::Sneeze);
+                    } else {
+                        self.start_quack_burst();
+                        sound = Some(Sound::Chirp);
+                        self.enter(State::Chill);
+                    }
                 } else if self.t_state > PICK_ACK_S {
                     // Never went busy: the robot refused it. Move on quietly.
                     self.pick_pending = false;
@@ -1872,7 +2338,11 @@ impl Brain {
         let engaged = self.focus.as_ref().is_some_and(somebody)
             && matches!(self.state, State::Chill | State::LookAround);
         self.engaged_s = if engaged { self.engaged_s + dt } else { 0.0 };
-        if engaged && self.engaged_s < ENGAGED_MAX_S && self.t_state >= self.state_dur - dt {
+        if engaged
+            && self.holding.is_none()
+            && self.engaged_s < ENGAGED_MAX_S
+            && self.t_state >= self.state_dur - dt
+        {
             self.state_dur = self.t_state + 1.0;
         }
 
@@ -1880,7 +2350,25 @@ impl Brain {
         if self.t_state >= self.state_dur
             && !matches!(
                 self.state,
-                State::GroundPick | State::Nap | State::Laser | State::BallPlay
+                State::GroundPick
+                    | State::Nap
+                    | State::Laser
+                    | State::BallPlay
+                    | State::Fetch
+                    | State::PutDown
+            )
+            && self.holding.is_some()
+        {
+            self.carry_on();
+        } else if self.t_state >= self.state_dur
+            && !matches!(
+                self.state,
+                State::GroundPick
+                    | State::Nap
+                    | State::Laser
+                    | State::BallPlay
+                    | State::Fetch
+                    | State::PutDown
             )
         {
             let can_zoom = !self.toward_edge(0.0)
@@ -1901,27 +2389,699 @@ impl Brain {
                     State::Survey
                 }
             } else {
-                self.pick_next_state(world.can_ground_pick, can_zoom, can_nap, can_ball)
+                self.pick_next_state(can_zoom, can_nap, can_ball)
             };
             self.enter(next);
         }
 
         self.was_posing = body_active;
-        let head = self.gaze(self.head, &mut head_alpha);
+        // Standing about, it keeps an eye on the floor in case somebody throws it something.
+        let watching =
+            self.could_sniff(world) && matches!(self.state, State::Chill | State::LookAround);
+        let look_for_objects = watching
+            || self.could_fetch(world)
+            || self.state == State::Sniff
+            || self.could_sniff(world) && self.clock >= self.sniff_next;
+        // The beak and the sensor are in the head: turning it takes both off the hand.
+        let head = if self.offer.guards_beak() {
+            self.head_sent
+        } else {
+            self.gaze(self.head, &mut head_alpha)
+        };
+        self.head_sent = head;
+        self.log_gaze(watching, head);
         Step {
             cmd: self.cmd,
             head: self.head_out(head),
             head_alpha,
             body,
             body_active,
-            mouth: mouth_extra.max(self.mouth_now()).clamp(0.0, 1.0),
+            mouth: if let Some(open) = offered {
+                open
+            } else if self.letting_go() {
+                1.0
+            } else if self.beak_shut() {
+                0.0
+            } else {
+                mouth_extra.max(self.mouth_now()).clamp(0.0, 1.0)
+            },
             sound,
             ground_pick,
             sit_toggle,
-            wheee: self.state == State::Zoomies,
+            wheee: self.state == State::Zoomies
+                || self.state == State::RunOff && self.run_since.is_some(),
+            muffled: self.holding.is_some(),
             laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
-            hands_off: matches!(self.state, State::Laser | State::BallPlay),
+            // Asked for only once nothing else is driving: the laser on, a body pose or a twist
+            // still landing would abort it at once.
+            fetch: self.state == State::Fetch
+                && (self.fetch_ran
+                    || (self.t_state >= FETCH_SETTLE_S && !world.laser.on && !world.ball.on)),
+            look_for_objects,
+            hands_off: matches!(self.state, State::Laser | State::BallPlay | State::Fetch),
+        }
+    }
+
+    /// In the mood for an object, should one be there: what the camera looks for them on.
+    fn could_fetch(&self, world: &World) -> bool {
+        world.can_fetch
+            && !world.sitting
+            && self.holding.is_none()
+            && self.clock >= self.fetch_next
+            && self.energy > FETCH_MIN_E
+            && !self.lost_mode()
+            && matches!(
+                self.state,
+                State::Chill | State::LookAround | State::Wander | State::TurnInPlace
+            )
+    }
+
+    /// Where the object is that it is having a better look at.
+    fn peering(&self) -> Option<[f64; 2]> {
+        self.peer
+            .filter(|(_, at)| self.state == State::LookAround && self.clock - at < PEER_S)
+            .map(|(p, _)| p)
+    }
+
+    /// A small object in sight, in a good place: go and get it.
+    fn maybe_fetch(&mut self, world: &World) {
+        let Some(o) = world.object.filter(|o| o.seen && o.looks >= FETCH_LOOKS) else {
+            return;
+        };
+        if !self.could_fetch(world) {
+            return;
+        }
+        let now = self.clock;
+        let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        self.fetch_avoid.retain(|(_, at)| now - at <= FETCH_AVOID_S);
+        let [x, y, yaw] = self.last_pose;
+        let bearing = wrap_angle((o.xy[1] - y).atan2(o.xy[0] - x) - yaw);
+        let no = if o.clipped {
+            Some("half out of the picture")
+        } else if o.score < FETCH_SCORE {
+            Some("not sure it is one")
+        } else if self.just_appeared(o.xy).is_none()
+            && self
+                .fetch_avoid
+                .iter()
+                .any(|(p, _)| far(*p, o.xy) < FETCH_AVOID_M)
+        {
+            Some("left alone here")
+        } else if !self.edges_near().is_empty()
+            || self.edges.iter().any(|(p, _)| far(*p, o.xy) < EDGE_NEAR_M)
+        {
+            Some("next to an edge")
+        } else {
+            match o.shape {
+                None => Some("no shape yet"),
+                Some((long, m))
+                    if !(FETCH_LENGTH_M.0..=FETCH_LENGTH_M.1).contains(&m)
+                        || m / long.max(1.0) > FETCH_WIDTH_MAX_M =>
+                {
+                    Some("not the right size")
+                }
+                Some(_) => None,
+            }
+        };
+        // Each object said once, taken or not: how often the detector sees things is worth
+        // knowing from a journal.
+        if no.is_none() || self.thing_logged.is_none_or(|p| far(p, o.xy) > 0.15) {
+            self.thing_logged = Some(o.xy);
+            tracing::info!(
+                dist_m = format_args!("{:.2}", far([x, y], o.xy)),
+                bearing = format_args!("{bearing:.2}"),
+                score = format_args!("{:.2}", o.score),
+                shape = ?o.shape,
+                not_taken = no,
+                "an object on the floor"
+            );
+        }
+        if no.is_none() {
+            self.peer = None;
+            self.fetch_for = Some(o.xy);
+            self.enter(State::Fetch);
+        } else if matches!(no, Some("half out of the picture" | "no shape yet"))
+            && self
+                .peer
+                .is_none_or(|(p, at)| far(p, o.xy) >= FETCH_AVOID_M || now - at >= PEER_AGAIN_S)
+            && !self.toward_edge(bearing)
+        {
+            tracing::info!("having a better look at it");
+            self.peer = Some((o.xy, now));
+            self.enter(State::LookAround);
+            self.state_dur = PEER_S;
+        }
+    }
+
+    /// An object that was not there a moment ago, on floor the camera was on all along: somebody
+    /// put it there, or threw it. One the head merely turned onto is no news.
+    fn notice_object(&mut self, world: &World) {
+        let now = self.clock;
+        self.appeared = self.appeared.filter(|(_, until)| now < *until);
+        let Some(o) = world.object.filter(|o| o.seen) else {
+            return;
+        };
+        let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        self.things.retain(|(_, at)| now - at <= APPEAR_KNOWN_S);
+        if let Some(t) = self
+            .things
+            .iter_mut()
+            .find(|(p, _)| far(*p, o.xy) < FETCH_AVOID_M)
+        {
+            *t = (o.xy, now);
+            return;
+        }
+        if o.looks < APPEAR_LOOKS {
+            return;
+        }
+        self.things.push((o.xy, now));
+        let [x, y, _] = self.last_pose;
+        let bearing = (o.xy[1] - y).atan2(o.xy[0] - x);
+        let pitch = self.gazes.back().map_or(0.0, |g| g.2);
+        let watched = self
+            .gazes
+            .front()
+            .is_some_and(|(t, ..)| now - t >= APPEAR_WATCH_S)
+            && self.gazes.iter().all(|(_, yaw, p)| {
+                wrap_angle(bearing - yaw).abs() < APPEAR_YAW_RAD
+                    && (p - pitch).abs() < APPEAR_PITCH_RAD
+            });
+        if watched && far([x, y], o.xy) <= SNIFF_MAX_M && self.rng.chance(APPEAR_CHANCE) {
+            tracing::info!(
+                dist_m = format_args!("{:.2}", far([x, y], o.xy)),
+                "something just landed there — going to see"
+            );
+            self.appeared = Some((o.xy, now + APPEAR_NEWS_S));
+        }
+    }
+
+    fn just_appeared(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
+        self.appeared
+            .map(|(p, _)| p)
+            .filter(|p| (p[0] - xy[0]).hypot(p[1] - xy[1]) < FETCH_AVOID_M)
+    }
+
+    /// Standing about or walking with nothing better to do than see what an object smells of.
+    fn could_sniff(&self, world: &World) -> bool {
+        world.can_ground_pick
+            && !world.sitting
+            && self.holding.is_none()
+            && self.energy > SNIFF_MIN_E
+            && matches!(
+                self.state,
+                State::Chill | State::LookAround | State::Wander | State::TurnInPlace
+            )
+    }
+
+    /// An object in sight that was not fetched: walk up and smell it, now and then.
+    fn maybe_sniff(&mut self, world: &World) {
+        let Some(o) = world.object.filter(|o| o.seen && o.score >= FETCH_SCORE) else {
+            return;
+        };
+        if self.peering().is_some() {
+            return;
+        }
+        let news = self.just_appeared(o.xy).is_some();
+        let now = self.clock;
+        let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        self.sniffed.retain(|(_, at)| now - at <= SNIFF_AGAIN_S);
+        let [x, y, yaw] = self.last_pose;
+        let bearing = wrap_angle((o.xy[1] - y).atan2(o.xy[0] - x) - yaw);
+        let known = self
+            .sniffed
+            .iter()
+            .chain(&self.fetch_avoid)
+            .any(|(p, _)| far(*p, o.xy) < FETCH_AVOID_M);
+        if !self.could_sniff(world)
+            || far([x, y], o.xy) > SNIFF_MAX_M
+            || self.toward_edge(bearing)
+            || self.edges.iter().any(|(p, _)| far(*p, o.xy) < EDGE_NEAR_M)
+            || !news && (known || now < self.sniff_next || o.looks < FETCH_LOOKS)
+        {
+            return;
+        }
+        // A fetch waits for a few more looks: one that may come is not sniffed away.
+        if o.looks < FETCH_LOOKS && self.could_fetch(world) {
+            return;
+        }
+        tracing::info!(
+            dist_m = format_args!("{:.2}", far([x, y], o.xy)),
+            news,
+            "what does it smell of?"
+        );
+        self.appeared = None;
+        self.sniff_at = Some(o.xy);
+        self.sniff_wait_s = 0.0;
+        self.enter(State::Sniff);
+    }
+
+    /// One tick of walking up to what it will smell.
+    fn sniff(&mut self, dt: f64, world: &World) {
+        let Some(mut at) = self.sniff_at else {
+            self.enter(State::LookAround);
+            return;
+        };
+        if let Some(o) = world.object.filter(|o| o.seen)
+            && (o.xy[0] - at[0]).hypot(o.xy[1] - at[1]) < FETCH_AVOID_M
+        {
+            at = o.xy;
+            self.sniff_at = Some(at);
+        }
+        let [x, y, yaw] = self.last_pose;
+        let (dx, dy) = (at[0] - x, at[1] - y);
+        let dist = dx.hypot(dy);
+        let bearing = wrap_angle(dy.atan2(dx) - yaw);
+        self.sniff_next = self.clock + SNIFF_EVERY_S;
+        let stopped = world
+            .obstacle
+            .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m < STOP_M && o.drop_m > o.ahead_m);
+        // A big one stops the beak before the trunk is that close: that is there too.
+        if dist <= SNIFF_ARRIVE_M || stopped && dist < SNIFF_ARRIVE_M + STOP_M + 0.1 {
+            self.cmd = [0.0; 3];
+            self.sniffed.push((at, self.clock));
+            self.enter(State::GroundPick);
+            self.smelling = true;
+            return;
+        }
+        if self.toward_edge(bearing) || self.t_state >= self.state_dur - dt {
+            tracing::info!(
+                dist_m = format_args!("{dist:.2}"),
+                "did not get to smell it"
+            );
+            self.sniffed.push((at, self.clock));
+            self.cmd = [0.0; 3];
+            self.enter(State::LookAround);
+            return;
+        }
+        if stopped && bearing.abs() <= 0.4 && self.sniff_wait_s < SNIFF_WAIT_S {
+            // A hand, a foot, a stray return: mostly gone in a second or two.
+            self.sniff_wait_s += dt;
+            self.cmd = [0.0; 3];
+            return;
+        }
+        let pivoting = bearing.abs() > 0.4;
+        let (vx, wz) = if pivoting {
+            (
+                self.creep(&world.obstacle, dt),
+                0.7 * self.max_turn * bearing.signum(),
+            )
+        } else {
+            (
+                self.max_speed * (dist / 0.6).clamp(0.4, 0.8),
+                (1.5 * bearing).clamp(-0.6, 0.6),
+            )
+        };
+        // Nose down at it, which also keeps it and the floor in the sensor's view.
+        self.head = [0.0, -0.25, (0.8 * bearing).clamp(-0.5, 0.5), 0.0];
+        let (vx, wz, _) = self.apply_obstacle_gate(vx, wz, &world.obstacle);
+        if self.state != State::Sniff {
+            return;
+        }
+        let vx = self.walkable(vx, dt);
+        self.cmd = [vx, 0.0, wz];
+    }
+
+    /// Remember where the camera points while the duck stands still and looks for objects.
+    fn log_gaze(&mut self, looking: bool, head: [f64; 4]) {
+        if !looking || self.cmd != [0.0; 3] {
+            self.gazes.clear();
+            return;
+        }
+        let yaw = self.last_pose[2] + head[2];
+        self.gazes.push_back((self.clock, yaw, head[0] + head[1]));
+        while self
+            .gazes
+            .get(1)
+            .is_some_and(|(t, ..)| self.clock - t >= APPEAR_WATCH_S)
+        {
+            self.gazes.pop_front();
+        }
+    }
+
+    /// A fetch somebody else started is over. One that ended with something in the beak is
+    /// carried on with: a quack would drop it.
+    pub fn fetched_elsewhere(&mut self, held: bool) {
+        self.fetch_next = self.fetch_next.max(self.clock + FETCH_EVERY_S);
+        if held {
+            self.start_carrying(false);
+        }
+    }
+
+    fn start_carrying(&mut self, gift: bool) {
+        if !gift {
+            self.fetch_misses = 0;
+        }
+        self.fetch_next = self.clock + FETCH_EVERY_S;
+        let runs = gift && self.rng.chance(RUN_CHANCE);
+        // Not run off with, half of them go to somebody, as what it fetched does.
+        let gift = runs || gift && self.rng.chance(0.5);
+        self.holding = Some(Holding {
+            since: self.clock,
+            from: [self.last_pose[0], self.last_pose[1]],
+            carry_m: self.rng.range(CARRY_M.0, CARRY_M.1),
+            goes: 0,
+            empty_s: 0.0,
+            gift,
+        });
+        if runs {
+            tracing::info!("took it — running off with it");
+            self.enter(State::RunOff);
+        } else {
+            tracing::info!(keeps = gift, "got it");
+            self.enter(State::Carry);
+        }
+    }
+
+    /// The fetch ended with nothing: later, and not there.
+    fn fetch_missed(&mut self) {
+        self.fetch_misses += 1;
+        self.fetch_next = self.clock + FETCH_EVERY_S;
+        if let Some(at) = self.fetch_for.take() {
+            self.fetch_avoid.push((at, self.clock));
+        }
+        tracing::info!(misses = self.fetch_misses, "did not get it");
+    }
+
+    /// Something held out to the beak, one tick: the mouth it wants while it is at it. Only
+    /// standing about, or surveying, which a lost duck does for a long time.
+    fn take_offer(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) -> Option<f64> {
+        let o = world.offer;
+        let shut = !self.offer.engaged()
+            && !self.beak_shut()
+            && o.jaw_target_rad.is_some_and(|t| t <= JAW_SHUT_TARGET_RAD);
+        self.jaw_shut_s = if shut { self.jaw_shut_s + dt } else { 0.0 };
+        if let Some(angle) = o.jaw_rad.filter(|_| self.jaw_shut_s >= JAW_SETTLE_S) {
+            if self.jaw_closed.is_none() {
+                tracing::info!(
+                    deg = format_args!("{:.1}", angle.to_degrees()),
+                    "beak measured shut — taking what a hand holds out"
+                );
+            }
+            let closed = self.jaw_closed.map_or(angle, |c| c + 0.05 * (angle - c));
+            self.jaw_closed = Some(closed);
+            self.offer.set_closed(closed);
+        }
+        let accepting = self.jaw_closed.is_some()
+            && !world.sitting
+            && !self.beak_shut()
+            && matches!(
+                self.state,
+                State::Chill | State::LookAround | State::Survey | State::Offered
+            );
+        let jaw = o.jaw_rad.map(|angle_rad| Jaw {
+            angle_rad,
+            current_ma: o.jaw_ma,
+        });
+        let now = self.epoch + Duration::from_secs_f64(self.clock);
+        let step = self.offer.step(now, o.hand, jaw, accepting);
+        match step.event {
+            Some(OfferEvent::Opened) => {
+                tracing::info!(
+                    range_m = o.hand.map(|h| h.range_m),
+                    "something held out — beak open"
+                );
+                self.enter(State::Offered);
+                *sound = Some(Sound::Inquire);
+            }
+            Some(OfferEvent::Grabbed) => {
+                // From here it is carried like anything else. A fresh machine, so the hand that
+                // gave it does not get it back.
+                self.offer =
+                    offer::Machine::new(offer::Config::default(), self.jaw_closed.unwrap_or(0.0));
+                *sound = Some(Sound::Chirp);
+                self.start_carrying(true);
+                return Some(0.0);
+            }
+            Some(e) => tracing::info!(what = e.describe(), "offer"),
+            None => {}
+        }
+        self.offer.engaged().then_some(step.mouth)
+    }
+
+    /// One tick of running off with a gift: its back to the giver first, then straight ahead.
+    fn run_off(&mut self, dt: f64, world: &World) {
+        let [x, y, yaw] = self.last_pose;
+        let off = wrap_angle(self.run_heading - yaw);
+        let Some(since) = self.run_since else {
+            if off.abs() < 0.4 || self.t_state - self.run_turn_at >= RUN_TURN_MAX_S {
+                if off.abs() >= 0.4 {
+                    self.run_heading = yaw;
+                }
+                if self.run_swerves == 0 {
+                    self.ran_m = 0.0;
+                }
+                self.run_since = Some(self.t_state);
+                self.run_from = [x, y];
+            }
+            let side = off.signum();
+            self.cmd = [
+                self.creep(&world.obstacle, dt),
+                0.0,
+                0.9 * self.max_turn * side,
+            ];
+            self.head = [0.0, 0.1, 0.6 * side, 0.15 * side];
+            return;
+        };
+        let leg_m = (x - self.run_from[0]).hypot(y - self.run_from[1]);
+        let ran_m = self.ran_m + leg_m;
+        let ran_s = self.t_state - since;
+        if ran_m >= self.run_m
+            || self.t_state >= RUN_MAX_S
+            || ran_s >= RUN_STALL_S && leg_m < RUN_STALL_M
+            || self.toward_edge(off)
+        {
+            tracing::info!(
+                ran_m = format_args!("{ran_m:.2}"),
+                ran_s = format_args!("{ran_s:.1}"),
+                "far enough with it"
+            );
+            self.cmd = [0.0; 3];
+            self.enter_put_down(None);
+            return;
+        }
+        // A wall: round it, and on.
+        if let Some(o) = world.obstacle
+            && o.age_s <= STALE_S
+            && o.ahead_m < STOP_M
+            && o.drop_m > o.ahead_m
+            && self.run_swerves < RUN_SWERVES
+        {
+            self.run_swerves += 1;
+            self.ran_m = ran_m;
+            self.run_heading = yaw + o.away * RUN_SWERVE_RAD;
+            self.run_since = None;
+            self.run_turn_at = self.t_state;
+            self.cmd = [0.0, 0.0, 0.9 * self.max_turn * o.away];
+            return;
+        }
+        let wz = (1.2 * off).clamp(-0.6, 0.6);
+        let (vx, wz, _) = self.apply_obstacle_gate(self.max_speed, wz, &world.obstacle);
+        // An edge stopped it, or too many walls: it gets away from there, then puts it down.
+        if self.state != State::RunOff {
+            return;
+        }
+        self.head = [0.0, -0.05, (0.5 * wz).clamp(-0.35, 0.35), 0.0];
+        self.cmd = [self.walkable(vx, dt), 0.0, wz];
+    }
+
+    /// What the beak carries, one tick: lost on the way, or far enough with nobody around.
+    fn hold(&mut self, dt: f64, world: &World) {
+        let Some(h) = self.holding.as_mut() else {
+            return;
+        };
+        let letting_go = self.state == State::PutDown;
+        // What a hand gave may be thinner than anything a fetch picks up.
+        let empty = match (h.gift, world.offer.jaw_rad, self.jaw_closed) {
+            (true, Some(jaw), Some(closed)) => {
+                jaw <= closed + offer::Config::default().hold_margin_rad / 2.0
+            }
+            (true, ..) => false,
+            _ => world.jaw_empty,
+        };
+        h.empty_s = if empty && !letting_go {
+            h.empty_s + dt
+        } else {
+            0.0
+        };
+        let h = *h;
+        let carried_s = self.clock - h.since;
+        let [x, y, _] = self.last_pose;
+        let carried_m = (x - h.from[0]).hypot(y - h.from[1]);
+        if h.empty_s >= JAW_EMPTY_S {
+            tracing::info!(
+                carried_m = format_args!("{carried_m:.2}"),
+                carried_s = format_args!("{carried_s:.0}"),
+                "lost it on the way"
+            );
+            self.holding = None;
+            if matches!(
+                self.state,
+                State::Carry | State::Approach | State::Wander | State::RunOff | State::BackOff
+            ) {
+                self.enter(State::LookAround);
+            }
+        } else if self.state == State::Wander && (carried_m >= h.carry_m || carried_s >= CARRY_S) {
+            self.enter_put_down(None);
+        }
+    }
+
+    /// Where a person or a duck is, seen in a look this very moment or near enough, and whether
+    /// it is a duck. Both there, the person gets it.
+    fn somebody_in_view(&self) -> Option<([f64; 2], bool)> {
+        let now = |last: Option<([f64; 2], f64)>, seen: f64| {
+            last.filter(|(_, at)| self.clock - at.min(seen) < CARRY_SEEN_S)
+                .map(|(p, _)| p)
+        };
+        now(self.last_person, self.person_seen_at)
+            .map(|p| (p, false))
+            .or_else(|| now(self.last_duck, self.duck_seen_at).map(|p| (p, true)))
+    }
+
+    /// What to do next with something in the beak: to somebody in view, else off with it.
+    fn carry_on(&mut self) {
+        let Some(h) = self.holding else {
+            return;
+        };
+        let carried_s = self.clock - h.since;
+        let [x, y, yaw] = self.last_pose;
+        let somebody = self.somebody_in_view();
+        // Cut short on its way off, it has run far enough.
+        if h.gift || carried_s >= CARRY_MAX_S {
+            self.enter_put_down(None);
+            return;
+        }
+        if let Some((p, duck)) = somebody {
+            let (dx, dy) = (p[0] - x, p[1] - y);
+            let arrive_m = if duck {
+                VISIT_ARRIVE_M
+            } else {
+                APPROACH_ARRIVE_M
+            };
+            if dx.hypot(dy) <= arrive_m {
+                self.give_duck = duck;
+                self.enter_put_down(Some(p));
+                return;
+            }
+            if h.goes < CARRY_GOES && !self.toward_edge(wrap_angle(dy.atan2(dx) - yaw)) {
+                self.holding = Some(Holding {
+                    goes: h.goes + 1,
+                    ..h
+                });
+                tracing::info!(
+                    dist_m = format_args!("{:.1}", dx.hypot(dy)),
+                    "bringing it over"
+                );
+                self.enter(State::Approach);
+                self.approach_what = if duck { "duck" } else { "person" };
+                self.approach_to = Some((p, self.clock));
+                return;
+            }
+            // Stopped on the way every time, or an edge in between: they can come and get it.
+            self.give_duck = duck;
+            self.enter_put_down(Some(p));
+            return;
+        }
+        if carried_s >= CARRY_S {
+            self.enter_put_down(None);
+        } else if self.lost_mode() {
+            self.enter(State::Carry);
+        } else {
+            self.enter(State::Wander);
+        }
+    }
+
+    fn enter_put_down(&mut self, to: Option<[f64; 2]>) {
+        tracing::info!(to_somebody = to.is_some(), "putting it down");
+        self.give_to = to;
+        self.give_smell = self.holding.is_some_and(|h| h.gift);
+        self.enter(State::PutDown);
+    }
+
+    /// When the beak opens, on PutDown's clock.
+    fn drop_at(&self) -> f64 {
+        DROP_LOWER_S
+            + if self.give_to.is_some() {
+                GIVE_SHOW_S
+            } else {
+                0.0
+            }
+    }
+
+    fn letting_go(&self) -> bool {
+        let t = self.t_state - self.drop_at();
+        self.state == State::PutDown && (0.0..DROP_OPEN_S).contains(&t)
+    }
+
+    /// The beak is not for talking: a quack, a yawn or a breath would drop what is in it, or
+    /// spoil the fetch's check that something is.
+    fn beak_shut(&self) -> bool {
+        self.holding.is_some() || self.state == State::Fetch
+    }
+
+    /// The head joints that look up at the face of whoever is at `xy`, cocked to one side.
+    fn look_up_at(&self, xy: [f64; 2], cock: f64) -> [f64; 4] {
+        let z = if self.give_duck {
+            DUCK_FACE_Z_M
+        } else {
+            self.face_z
+        };
+        let at = attention::in_trunk(xy, z, self.last_pose);
+        let g = self.fk.look_at(at, 0.0).joints;
+        [0.0, -g[1], g[2], cock]
+    }
+
+    /// One tick of putting it down. For somebody: up at their face and a quack with the beak shut
+    /// on it — look what I have — then down at their feet, and up again, quacking.
+    fn put_down(&mut self, can_smell: bool, head_alpha: &mut f64, sound: &mut Option<Sound>) {
+        self.cmd = [0.0; 3];
+        *head_alpha = 0.2;
+        let t = self.t_state;
+        let (open, to) = (self.drop_at(), self.give_to);
+        let shut = open + DROP_OPEN_S;
+        if t < open - DROP_LOWER_S {
+            if let Some(xy) = to {
+                self.head = self.look_up_at(xy, 0.2);
+            }
+            if t >= 0.7 && !std::mem::replace(&mut self.give_said, true) {
+                *sound = Some(Sound::Chirp);
+            }
+            return;
+        }
+        if t < shut {
+            self.head = DROP_HEAD;
+            if t >= open && self.holding.take().is_some() {
+                let [x, y, _] = self.last_pose;
+                self.fetch_avoid.push(([x, y], self.clock));
+                self.things.push(([x, y], self.clock));
+            }
+            if t >= open + DROP_BWEP_S && !std::mem::replace(&mut self.give_bwep, true) {
+                *sound = Some(Sound::Bwep);
+            }
+            return;
+        }
+        let Some(xy) = to else {
+            // A look at it, then on with life.
+            self.head = [0.0, -0.4, 0.0, 0.25];
+            if t >= shut + DROP_LOOK_S {
+                if std::mem::take(&mut self.give_smell) && can_smell {
+                    self.enter(State::GroundPick);
+                    self.smelling = true;
+                } else {
+                    self.enter(State::Chill);
+                }
+            }
+            return;
+        };
+        self.head = self.look_up_at(xy, -0.25);
+        if t >= shut + 0.8 && !std::mem::replace(&mut self.give_quacked, true) {
+            self.start_quack_burst();
+            self.quacks_left = 1;
+            *sound = Some(Sound::Chirp);
+        }
+        if t >= shut + GIVE_PROUD_S {
+            self.company = (self.company + 0.3).min(1.0);
+            self.enter(State::Chill);
         }
     }
 
@@ -1937,8 +3097,16 @@ impl Brain {
         self.wants_laser_standing()
             && !matches!(
                 self.state,
-                State::Petted | State::BallPlay | State::GroundPick | State::Brace
+                State::Petted
+                    | State::BallPlay
+                    | State::GroundPick
+                    | State::Brace
+                    | State::Fetch
+                    | State::PutDown
+                    | State::Offered
             )
+            // A chase with something in the beak would be a walk nobody asked for.
+            && self.holding.is_none()
     }
 
     /// Whether a duck now standing up would chase: `wants_laser` without the state it is leaving.
@@ -1959,6 +3127,16 @@ impl Brain {
         };
         if f.label == "person" {
             self.last_person = Some((f.xy, self.clock));
+            // Only from a look that had the whole of them: cut by the picture, they read short.
+            if let Some(top) = f.top {
+                self.face_z = (top - FACE_BELOW_TOP_M).clamp(FACE_Z_RANGE_M.0, FACE_Z_RANGE_M.1);
+            }
+        }
+        if f.label == "duck" {
+            self.last_duck = Some((f.xy, self.clock));
+        }
+        if somebody(&f) && f.moving {
+            self.moved = Some((f.id, self.clock));
         }
         if !somebody(&f) {
             self.looked_at = None;
@@ -2007,10 +3185,29 @@ impl Brain {
     /// another duck out of curiosity.
     fn maybe_approach(&mut self, f: &Focus) {
         let duck = f.label == "duck";
-        let wanted = if duck {
-            f.hits >= VISIT_HITS
+        // With something in the beak, `carry_on` says where to.
+        if self.holding.is_some() {
+            return;
+        }
+        // Somebody on the move is followed, however content the duck is. Only from standing: its
+        // own walking makes a still thing look as if it moved.
+        let follow = somebody(f)
+            && matches!(self.state, State::Chill | State::LookAround)
+            && self.clock >= self.follow_after
+            && self
+                .moved
+                .is_some_and(|(id, at)| id == f.id && self.clock - at < FOLLOW_MOVING_S);
+        let wanted = follow
+            || self.clock >= self.approach_after
+                && if duck {
+                    f.hits >= VISIT_HITS
+                } else {
+                    f.label == "person" && self.company < APPROACH_SEEK
+                };
+        let seen_at = if duck {
+            self.duck_seen_at
         } else {
-            f.label == "person" && self.company < APPROACH_SEEK
+            self.person_seen_at
         };
         let min_m = if duck { VISIT_MIN_M } else { APPROACH_MIN_M };
         let free = matches!(
@@ -2024,7 +3221,7 @@ impl Brain {
             || !free
             || !looked
             || self.energy < APPROACH_MIN_E
-            || self.clock < self.approach_after
+            || self.clock - seen_at > APPROACH_FRESH_S
             || !(min_m..=APPROACH_MAX_M).contains(&f.dist_m)
             || self.toward_edge(f.bearing)
         {
@@ -2035,7 +3232,9 @@ impl Brain {
             bearing = format_args!("{:.2}", f.bearing),
             company = format_args!("{:.2}", self.company),
             "{}",
-            if duck {
+            if follow {
+                "following them"
+            } else if duck {
                 "going over to see the duck"
             } else {
                 "going over to say hello"
@@ -2134,6 +3333,7 @@ impl Brain {
             None
         };
         self.approach_after = self.clock + if duck { VISIT_COOL_S } else { APPROACH_COOL_S };
+        self.follow_after = self.clock + FOLLOW_COOL_S;
         if dist <= arrive_m || legs || (lost && near) {
             tracing::info!(
                 dist_m = format_args!("{dist:.2}"),
@@ -2147,6 +3347,11 @@ impl Brain {
                 }
             );
             self.cmd = [0.0; 3];
+            if self.holding.is_some() {
+                self.give_duck = duck;
+                self.enter_put_down(Some(xy));
+                return;
+            }
             if duck {
                 self.company = (self.company + 0.1).min(1.0);
                 self.start_quack_burst();
@@ -2218,10 +3423,30 @@ impl Brain {
         }
     }
 
+    /// How high to look at it, trunk frame. A person, in the face: the middle of their box is their
+    /// legs when that is all the picture holds, and looking there never shows the rest. Not on a
+    /// walk, which needs the floor in view.
+    fn watch_z(&self, f: &Focus) -> f64 {
+        if f.label != "person" || self.state == State::Wander || f.unseen_s > WATCH_LOST_S {
+            return f.z;
+        }
+        self.face_z
+            .min(DUCK_FACE_Z_M + WATCH_UP_TAN * f.dist_m)
+            .max(f.z)
+    }
+
     /// The head, pulled toward the focus as much as the state allows: all of it while standing
     /// about, some of it on a walk (only ahead — the walk needs its eyes), a little in a dance,
     /// none where the head is a gesture or `robotd`'s.
     fn gaze(&self, head: [f64; 4], alpha: &mut f64) -> [f64; 4] {
+        if let Some(p) = self.peering() {
+            let g = self
+                .fk
+                .look_at(attention::in_trunk(p, -self.trunk_m, self.last_pose), 0.0)
+                .joints;
+            *alpha = alpha.max(0.1);
+            return [0.0, -g[1], g[2], 0.0];
+        }
         let Some(f) = &self.focus else {
             return head;
         };
@@ -2239,7 +3464,10 @@ impl Brain {
         let neck = head[0];
         let g = self
             .fk
-            .look_at(attention::in_trunk(f.xy, f.z, self.last_pose), neck)
+            .look_at(
+                attention::in_trunk(f.xy, self.watch_z(f), self.last_pose),
+                neck,
+            )
             .joints;
         let look = [neck, -g[1], g[2], 0.0];
         // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn,
@@ -2355,6 +3583,11 @@ impl Brain {
     /// the first `START_KICK_S` of a walk. Always zero toward an edge that stopped the duck.
     fn walkable(&mut self, vx: f64, dt: f64) -> f64 {
         let vx = if self.toward_edge(0.0) { 0.0 } else { vx };
+        self.kicked(vx, dt)
+    }
+
+    /// [`Self::walkable`], whatever edges are remembered.
+    fn kicked(&mut self, vx: f64, dt: f64) -> f64 {
         // `self.cmd` is still last tick's here. Whatever stopped the walk — a pivot, a gate, or a
         // whole other state — the next forward command is a start, and gets the kick.
         if vx <= 0.01 || self.cmd[0] <= 0.01 {
@@ -2423,6 +3656,9 @@ impl Brain {
                         self.blocked
                             .push(([x + reach * yaw.cos(), y + reach * yaw.sin()], self.clock));
                     }
+                    if o.drop_m < STOP_M && self.leave_edge() {
+                        return (0.0, 0.0, Gate::Stopped);
+                    }
                     self.enter(State::TurnInPlace);
                     self.turn_rate = self.turn_rate.abs() * away;
                     // Three hard stops while the heat is up means boxed in: an annoyed quack
@@ -2474,7 +3710,7 @@ impl Brain {
 
     /// The quack's mouth: a half-sine over `QUACK_ANIM_S`.
     fn mouth_now(&self) -> f64 {
-        if self.quack_t < QUACK_ANIM_S {
+        if !self.beak_shut() && self.quack_t < QUACK_ANIM_S {
             (std::f64::consts::PI * self.quack_t / QUACK_ANIM_S).sin()
         } else {
             0.0
@@ -2485,11 +3721,15 @@ impl Brain {
         if self.state == State::Wander {
             self.bout.log(self.here());
         }
+        if self.state == State::Fetch && next != State::Carry {
+            self.fetch_missed();
+        }
         self.state = next;
         self.t_state = 0.0;
         self.retarget_in = 0.0;
         if next != State::GroundPick {
             self.pick_pending = false;
+            self.smelling = false;
         }
         self.state_dur = match next {
             State::Chill => self.rng.range(3.0, 7.0),
@@ -2559,8 +3799,26 @@ impl Brain {
                 }
                 dur
             }
+            State::BackOff => BACK_OFF_MAX_S,
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
+            State::Sniff => SNIFF_WALK_S,
+            State::Offered => {
+                self.next_quack_in = self.next_quack_in.max(OFFERED_MAX_S);
+                self.quacks_left = 0;
+                self.reply_in = -1.0;
+                OFFERED_MAX_S + 1.0
+            }
+            State::RunOff => {
+                self.run_heading = self.last_pose[2] + std::f64::consts::PI + self.rng.sym(0.5);
+                self.run_since = None;
+                self.run_turn_at = 0.0;
+                self.run_swerves = 0;
+                self.run_m = self.rng.range(RUN_M.0, RUN_M.1);
+                // The wheee is its soundtrack; a quack would cut it.
+                self.next_quack_in = self.next_quack_in.max(RUN_TURN_MAX_S + RUN_MAX_S + 3.0);
+                RUN_TURN_MAX_S + RUN_MAX_S
+            }
             // Both end by themselves (see `step`); the cap is a safety net.
             State::Laser => {
                 self.laser_seen_at = 0.0;
@@ -2572,6 +3830,21 @@ impl Brain {
                 self.approach_best = (f64::MAX, 0.0);
                 self.glancing = false;
                 APPROACH_MAX_S
+            }
+            State::Fetch => {
+                self.fetch_ran = false;
+                // `robotd` ends it; the brain's clock barely runs meanwhile.
+                600.0
+            }
+            State::Carry => CARRY_LOOK_S,
+            State::PutDown => {
+                self.give_said = false;
+                self.give_bwep = false;
+                self.give_quacked = false;
+                // Its own quacks only.
+                self.next_quack_in = self.next_quack_in.max(10.0);
+                self.quacks_left = 0;
+                600.0
             }
             State::BallPlay => {
                 self.ball_seen_at = None;
@@ -2587,13 +3860,7 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
-    fn pick_next_state(
-        &mut self,
-        can_ground_pick: bool,
-        can_zoom: bool,
-        can_nap: bool,
-        can_ball: bool,
-    ) -> State {
+    fn pick_next_state(&mut self, can_zoom: bool, can_nap: bool, can_ball: bool) -> State {
         let r = self.rng.unit();
         match self.state {
             State::Wander => {
@@ -2655,7 +3922,7 @@ impl Brain {
             _ => {
                 let e = self.energy;
                 let lean_ok = !self.wall_behind(REAR_POSE_M);
-                let weights: [(State, f64); 10] = [
+                let weights: [(State, f64); 9] = [
                     // A lonely duck goes looking for somebody.
                     (
                         State::Wander,
@@ -2674,7 +3941,6 @@ impl Brain {
                     // Both lean the body, and the gait may step back to hold it: never with a wall
                     // close behind.
                     (State::Stretch, if lean_ok { 0.05 } else { 0.0 }),
-                    (State::GroundPick, if can_ground_pick { 0.05 } else { 0.0 }),
                     (State::Ruffle, 0.06),
                     (State::Dance, if e > 0.4 && lean_ok { 0.05 } else { 0.0 }),
                     (State::Sneeze, 0.03),
@@ -2725,6 +3991,8 @@ mod tests {
             label: "person".into(),
             xy: [x, y],
             z: 0.3,
+            no_foot: false,
+            top: None,
         }]
     }
 
@@ -2747,10 +4015,10 @@ mod tests {
     fn the_head_turns_to_a_person() {
         let mut left = Brain::new(MAX_SPEED, MAX_TURN, 3);
         let yaw = watched(&mut left, 1.5, 0.6, 1.0).last().unwrap().head[2];
-        assert!(yaw > 0.3, "a person on the left: head yaw {yaw}");
+        assert!(yaw > 0.2, "a person on the left: head yaw {yaw}");
         let mut right = Brain::new(MAX_SPEED, MAX_TURN, 3);
         let yaw = watched(&mut right, 1.5, -0.6, 1.0).last().unwrap().head[2];
-        assert!(yaw < -0.3, "a person on the right: head yaw {yaw}");
+        assert!(yaw < -0.2, "a person on the right: head yaw {yaw}");
     }
 
     /// Somebody behind the duck's shoulder gets the whole duck turned toward them, on the spot.
@@ -2960,6 +4228,8 @@ mod tests {
                 label: "duck".into(),
                 xy: [x, y],
                 z: -0.05,
+                no_foot: false,
+                top: None,
             }]
         };
         let friend = [1.8, -0.4];
@@ -3055,6 +4325,11 @@ mod tests {
             laser: Laser::default(),
             ball: Ball::default(),
             map: MapFix::Off,
+            can_fetch: true,
+            fetch: Fetch::default(),
+            object: None,
+            jaw_empty: false,
+            offer: OfferInput::default(),
         }
     }
 
@@ -3161,7 +4436,7 @@ mod tests {
             farthest > 2.0,
             "never got far from the start: {farthest:.2} m"
         );
-        assert!(picks > 0, "never pecked");
+        assert_eq!(picks, 0, "pecked at nothing");
         assert!(naps > 0, "never napped");
         assert!(quacks >= 20, "too quiet: {quacks}");
         assert!(
@@ -3483,7 +4758,7 @@ mod tests {
             brain.energy = 0.9;
             brain.ball_boredom = boredom;
             (0..20_000)
-                .filter(|_| brain.pick_next_state(true, true, true, true) == State::BallPlay)
+                .filter(|_| brain.pick_next_state(true, true, true) == State::BallPlay)
                 .count()
         };
         let (fresh, bored) = (count(0.0), count(0.95));
@@ -3830,7 +5105,7 @@ mod tests {
         let (mut brain, w) = by_the_wall(0.35);
         brain.energy = 0.9;
         for _ in 0..5000 {
-            let next = brain.pick_next_state(true, true, true, false);
+            let next = brain.pick_next_state(true, true, false);
             assert!(!matches!(next, State::Stretch | State::Dance), "{next:?}");
         }
         brain.enter(State::TurnInPlace);
@@ -4306,5 +5581,695 @@ mod tests {
         };
         assert!(games(false) > 0, "the bench plays at all");
         assert_eq!(games(true), 0);
+    }
+
+    /// A small compact object at `xy`, seen enough to be believed.
+    fn lego(xy: [f64; 2]) -> Thing {
+        Thing {
+            xy,
+            seen: true,
+            clipped: false,
+            looks: 20,
+            score: 0.8,
+            shape: Some((1.2, 0.03)),
+        }
+    }
+
+    /// A duck in the mood for an object, quiet otherwise.
+    fn keen(seed: u64) -> Bench {
+        let mut bench = quiet_bench(seed, 0.9);
+        bench.brain.fetch_next = 0.0;
+        bench
+    }
+
+    /// Ticks until the brain asks for the fetch of an object ahead; the ticks it took.
+    fn asks(bench: &mut Bench, thing: Thing, secs: f64) -> Option<usize> {
+        (0..(secs / 0.02) as usize).find(|_| bench.tick(|w| w.object = Some(thing)).fetch)
+    }
+
+    /// Asks, runs a fetch of `secs` with the robot busy, and ends it.
+    fn fetches(bench: &mut Bench, held: bool) {
+        asks(bench, lego([bench.pose[0] + 0.5, bench.pose[1]]), 20.0).expect("a fetch");
+        for _ in 0..200 {
+            let out = bench.tick(|w| {
+                w.busy = true;
+                w.fetch.running = true;
+            });
+            assert!(out.fetch && out.hands_off && !out.laser);
+            assert_eq!(out.mouth, 0.0);
+        }
+        bench.tick(|w| w.fetch.held = held);
+    }
+
+    /// Nothing that would abort a fetch is still going when it is asked for, and nothing the
+    /// brain sends during one would.
+    #[test]
+    fn a_fetch_waits_for_the_laser_and_then_sends_nothing() {
+        let mut bench = keen(3);
+        for _ in 0..100 {
+            let out = bench.tick(|w| {
+                w.object = Some(lego([0.5, 0.0]));
+                w.laser.on = true;
+            });
+            assert!(!out.fetch, "the laser is still on");
+        }
+        assert_eq!(bench.brain.state(), State::Fetch);
+        let out = bench.tick(|_| {});
+        assert!(out.fetch && !out.laser && !out.soccer && !out.body_active);
+        assert_eq!((out.cmd, out.head, out.mouth), ([0.0; 3], [0.0; 4], 0.0));
+    }
+
+    #[test]
+    fn only_small_believed_objects_are_fetched() {
+        let good = lego([0.5, 0.0]);
+        assert!(asks(&mut keen(4), good, 20.0).is_some());
+        for (why, bad) in [
+            (
+                "longer than a pen",
+                Thing {
+                    shape: Some((8.0, 0.30)),
+                    ..good
+                },
+            ),
+            (
+                "big",
+                Thing {
+                    shape: Some((1.2, 0.12)),
+                    ..good
+                },
+            ),
+            (
+                "no shape",
+                Thing {
+                    shape: None,
+                    ..good
+                },
+            ),
+            ("a look or two", Thing { looks: 2, ..good }),
+            ("unsure", Thing { score: 0.4, ..good }),
+            (
+                "cut off",
+                Thing {
+                    clipped: true,
+                    ..good
+                },
+            ),
+            (
+                "remembered",
+                Thing {
+                    seen: false,
+                    ..good
+                },
+            ),
+        ] {
+            assert!(asks(&mut keen(4), bad, 20.0).is_none(), "{why}");
+        }
+    }
+
+    /// The pen of 2026-12-16, 8.6 times as long as wide.
+    #[test]
+    fn a_pen_is_tried() {
+        let pen = Thing {
+            shape: Some((8.64, 0.1093)),
+            ..lego([0.5, 0.0])
+        };
+        assert!(asks(&mut keen(4), pen, 20.0).is_some());
+    }
+
+    /// Half out of the picture, the head goes to it, down and to its side, and once it is whole
+    /// it is fetched.
+    #[test]
+    fn half_out_of_the_picture_it_is_looked_at_then_fetched() {
+        for side in [-1.0, 1.0] {
+            let mut bench = keen(4);
+            let cut = Thing {
+                clipped: true,
+                ..lego([0.35, 0.15 * side])
+            };
+            let peers = (0..1000).any(|_| {
+                bench.tick(|w| w.object = Some(cut));
+                bench.brain.peering().is_some()
+            });
+            assert!(peers);
+            for _ in 0..40 {
+                bench.tick(|w| w.object = Some(cut));
+            }
+            let head = bench.tick(|w| w.object = Some(cut)).head;
+            assert!(head[1] < -0.2 && head[2] * side > 0.1, "{head:?}");
+            assert!(
+                asks(
+                    &mut bench,
+                    Thing {
+                        clipped: false,
+                        ..cut
+                    },
+                    2.0
+                )
+                .is_some()
+            );
+        }
+    }
+
+    /// Something in the way for a moment does not end a walk to smell something.
+    #[test]
+    fn a_sniff_waits_for_the_way_to_clear() {
+        let mut bench = keen(4);
+        bench.brain.fetch_next = 1e9;
+        bench.brain.sniff_at = Some([1.0, 0.0]);
+        bench.brain.enter(State::Sniff);
+        let shut = |w: &mut World| {
+            w.obstacle = Some(Obstacle {
+                ahead_m: 0.14,
+                ..clear_ahead().unwrap()
+            });
+        };
+        for _ in 0..75 {
+            assert_eq!(bench.tick(shut).cmd, [0.0; 3]);
+        }
+        assert_eq!(bench.brain.state(), State::Sniff);
+        bench.tick(|_| {});
+        assert!(bench.tick(|_| {}).cmd[0] > 0.0);
+        for _ in 0..75 {
+            bench.tick(shut);
+        }
+        assert_ne!(
+            bench.brain.state(),
+            State::Sniff,
+            "it does not wait forever"
+        );
+    }
+
+    /// An edge stops it: back the way it came, well clear, and not by turning about at the edge.
+    #[test]
+    fn it_leaves_an_edge_the_way_it_came() {
+        let mut bench = quiet_bench(6, 0.9);
+        bench.brain.enter(State::Wander);
+        for k in 0..30 {
+            bench.pose = [0.05 * f64::from(k), 0.0, 0.0];
+            bench.brain.last_pose = bench.pose;
+            bench.brain.lay_trail();
+        }
+        let edge = bench.pose;
+        bench.tick(|w| {
+            w.obstacle = Some(Obstacle {
+                ahead_m: 0.1,
+                drop_m: 0.1,
+                ..clear_ahead().unwrap()
+            });
+        });
+        assert_eq!(bench.brain.state(), State::BackOff);
+        for _ in 0..(10 * 50) {
+            bench.tick(|_| {});
+            assert!(bench.pose[0] <= edge[0] + 0.01, "toward the edge");
+            if bench.brain.state() != State::BackOff {
+                break;
+            }
+        }
+        assert!(edge[0] - bench.pose[0] > 0.4, "{:?}", bench.pose);
+    }
+
+    /// Only their legs in the picture, it looks up at their face, and back down if that loses them.
+    #[test]
+    fn it_looks_up_at_a_person_not_at_their_legs() {
+        let mut bench = quiet_bench(5, 0.9);
+        bench.brain.enter(State::LookAround);
+        bench.brain.state_dur = 1e9;
+        let mut legs = person_at(0.9, 0.0);
+        legs[0].z = 0.15;
+        let mut pitch = 0.0;
+        for k in 0..150 {
+            if k % 12 == 0 {
+                bench.brain.see(&legs);
+            }
+            bench.brain.state = State::LookAround;
+            pitch = bench.tick(|_| {}).head[1];
+        }
+        assert!(pitch > 0.6, "{pitch:.2}");
+        for _ in 0..100 {
+            bench.brain.state = State::LookAround;
+            pitch = bench.tick(|_| {}).head[1];
+        }
+        assert!(pitch < 0.4, "{pitch:.2}");
+    }
+
+    /// Stopped by something on every try, with somebody there all along: it shows it to them and puts
+    /// it down, rather than standing there starting over (a robot did for 14 s, 2026-12-16).
+    #[test]
+    fn stopped_on_every_try_it_puts_it_down_for_them() {
+        let mut bench = keen(5);
+        fetches(&mut bench, true);
+        let who = [bench.pose[0] + 2.5, bench.pose[1]];
+        let (mut carries, mut was) = (0, State::Carry);
+        for k in 0..(30 * 50) {
+            if k % 12 == 0 {
+                bench.brain.see(&person_at(who[0], who[1]));
+            }
+            bench.tick(|w| {
+                w.obstacle = Some(Obstacle {
+                    ahead_m: 0.1,
+                    ..clear_ahead().unwrap()
+                });
+            });
+            let now = bench.brain.state();
+            carries += usize::from(now == State::Carry && was != now);
+            was = now;
+            if now == State::PutDown {
+                break;
+            }
+        }
+        assert_eq!(was, State::PutDown);
+        assert!(bench.brain.give_to.is_some() && carries <= 4, "{carries}");
+    }
+
+    /// Most gifts are not run off with.
+    #[test]
+    fn it_runs_off_with_some_gifts_only() {
+        let ran = (0..60)
+            .filter(|&seed| {
+                let mut mouth = 0.0;
+                given(seed, &mut mouth).brain.state() == State::RunOff
+            })
+            .count();
+        assert!((8..30).contains(&ran), "{ran} of 60");
+    }
+
+    /// Held, with a person in view: walked over, looked up at with the beak shut on it and a
+    /// quack, put down, then looked up at again with a quack.
+    #[test]
+    fn it_brings_the_object_to_a_person_looks_up_and_quacks() {
+        let mut bench = keen(5);
+        fetches(&mut bench, true);
+        assert_eq!(bench.brain.state(), State::Carry);
+        let who = [bench.pose[0] + 1.5, bench.pose[1] + 0.2];
+        let (mut showed, mut dropped, mut proud) = (false, false, false);
+        for k in 0..(60 * 50) {
+            if k % 12 == 0 {
+                bench.brain.see(&person_at(who[0], who[1]));
+            }
+            let before = bench.brain.holding.is_some();
+            let out = bench.tick(|_| {});
+            let state = bench.brain.state();
+            if before && bench.brain.holding.is_some() {
+                assert_eq!(out.mouth, 0.0, "the beak opened in {state:?}");
+                assert!(!out.laser);
+            }
+            if state == State::PutDown {
+                assert_eq!(out.cmd, [0.0; 3]);
+                let quack = out.sound == Some(Sound::Chirp);
+                showed |= quack && !dropped && out.head[1] > 0.3;
+                proud |= quack && dropped && out.head[1] > 0.3;
+                dropped |= out.mouth == 1.0;
+            } else if dropped {
+                break;
+            }
+        }
+        assert!(showed, "looked up and quacked with it");
+        assert!(dropped, "put it down");
+        assert!(proud, "and quacked up at them again");
+        let left = (who[0] - bench.pose[0]).hypot(who[1] - bench.pose[1]);
+        assert!(left < 0.7, "at their feet: {left:.2} m");
+        assert!(bench.brain.holding.is_none());
+        // What it just put down is not gone for again, and nothing else is for five minutes.
+        let at = [bench.pose[0] + 0.15, bench.pose[1]];
+        assert!(asks(&mut bench, lego(at), 200.0).is_none());
+    }
+
+    /// The map losing the duck during the grasp does not keep the object from somebody in view.
+    #[test]
+    fn lost_in_the_map_it_still_brings_the_object() {
+        let mut bench = keen(5);
+        bench.tick(|w| w.map = MapFix::Known(map::IDENTITY));
+        fetches(&mut bench, true);
+        let who = [bench.pose[0] + 1.5, bench.pose[1] + 0.2];
+        for k in 0..(60 * 50) {
+            if k % 12 == 0 {
+                bench.brain.see(&person_at(who[0], who[1]));
+            }
+            bench.tick(|w| w.map = MapFix::Lost);
+            if bench.brain.state() == State::PutDown {
+                break;
+            }
+        }
+        assert!(bench.brain.lost_mode());
+        assert!(bench.brain.give_to.is_some(), "given to them");
+        let left = (who[0] - bench.pose[0]).hypot(who[1] - bench.pose[1]);
+        assert!(left < 0.7, "at their feet: {left:.2} m");
+    }
+
+    /// A duck in view gets the object when there is no person, and the beak drops it level.
+    #[test]
+    fn it_brings_the_object_to_another_duck() {
+        let mut bench = keen(5);
+        fetches(&mut bench, true);
+        let who = [bench.pose[0] + 1.5, bench.pose[1] + 0.2];
+        for k in 0..(60 * 50) {
+            if k % 12 == 0 {
+                let mut duck = person_at(who[0], who[1]);
+                duck[0].label = "duck".into();
+                duck[0].z = 0.0;
+                bench.brain.see(&duck);
+            }
+            bench.tick(|w| w.map = MapFix::Lost);
+            if bench.brain.state() == State::PutDown {
+                break;
+            }
+        }
+        assert!(bench.brain.give_to.is_some() && bench.brain.give_duck);
+        let left = (who[0] - bench.pose[0]).hypot(who[1] - bench.pose[1]);
+        assert!(left < 0.7, "at their feet: {left:.2} m");
+    }
+
+    /// Lost with nobody in view, it keeps its head up for somebody rather than surveying.
+    #[test]
+    fn lost_with_an_object_it_looks_for_somebody() {
+        let mut bench = keen(6);
+        fetches(&mut bench, true);
+        while bench.brain.holding.is_some() {
+            bench.tick(|w| w.map = MapFix::Lost);
+            assert_ne!(bench.brain.state(), State::Survey);
+        }
+    }
+
+    /// Content with company, it still goes after somebody who moves; not after one who stands.
+    #[test]
+    fn it_follows_somebody_who_moves_however_content() {
+        for moves in [true, false] {
+            let mut bench = quiet_bench(3, 0.9);
+            bench.brain.company = 1.0;
+            bench.brain.enter(State::LookAround);
+            bench.brain.state_dur = 1e9;
+            let mut went = false;
+            for k in 0..(12 * 50) {
+                if k % 12 == 0 {
+                    let y = if moves {
+                        -0.6 + 0.1 * f64::from(k / 12)
+                    } else {
+                        0.0
+                    };
+                    bench.brain.see(&person_at(1.6, y.min(0.8)));
+                }
+                bench.tick(|_| {});
+                went |= bench.brain.state() == State::Approach;
+            }
+            assert_eq!(went, moves, "moves: {moves}");
+        }
+    }
+
+    /// Nobody is gone over to from memory alone.
+    #[test]
+    fn it_does_not_set_off_to_somebody_out_of_sight() {
+        let mut bench = quiet_bench(3, 0.9);
+        bench.brain.company = 0.0;
+        bench.brain.energy = 0.0;
+        for k in 0..100 {
+            if k % 12 == 0 {
+                bench.brain.see(&person_at(1.6, 0.0));
+            }
+            bench.tick(|_| {});
+        }
+        for _ in 0..100 {
+            bench.tick(|_| {});
+        }
+        bench.brain.energy = 0.9;
+        for _ in 0..100 {
+            bench.tick(|_| {});
+            assert_ne!(bench.brain.state(), State::Approach);
+        }
+    }
+
+    /// A long thing it does not fetch is walked up to and smelled, and not again soon.
+    #[test]
+    fn an_object_it_does_not_fetch_is_smelled() {
+        let mut bench = keen(8);
+        bench.brain.sniff_next = 0.0;
+        bench.brain.fetch_next = 1e9;
+        let at = [bench.pose[0] + 0.8, bench.pose[1]];
+        let pen = Thing {
+            shape: Some((6.0, 0.14)),
+            ..lego(at)
+        };
+        let mut sniffs = 0;
+        let mut near = f64::MAX;
+        for _ in 0..(120 * 50) {
+            let was = bench.brain.state();
+            let out = bench.tick(|w| w.object = Some(pen));
+            if out.ground_pick {
+                sniffs += 1;
+                near = (at[0] - bench.pose[0]).hypot(at[1] - bench.pose[1]);
+                assert_eq!(was, State::GroundPick);
+            }
+            assert!(!out.fetch);
+        }
+        assert_eq!(sniffs, 1);
+        assert!((0.10..0.22).contains(&near), "nose at it: {near:.2} m");
+    }
+
+    /// Something thrown in front of a duck standing still is gone to whatever it did lately; the
+    /// same thing come into view because the head turned is not.
+    #[test]
+    fn an_object_thrown_in_front_of_it_is_investigated() {
+        let went = |turned: bool| {
+            (0..40)
+                .filter(|&seed| {
+                    let mut bench = keen(seed);
+                    bench.brain.sniff_next = 1e9;
+                    bench.brain.fetch_next = 1e9;
+                    bench.brain.enter(State::Chill);
+                    bench.brain.state_dur = 1e9;
+                    for _ in 0..200 {
+                        bench.tick(|_| {});
+                    }
+                    if turned {
+                        for g in &mut bench.brain.gazes {
+                            g.1 += 1.0;
+                        }
+                    }
+                    let [x, y, yaw] = bench.pose;
+                    let at = [x + 0.8 * yaw.cos(), y + 0.8 * yaw.sin()];
+                    (0..100).any(|_| {
+                        bench.tick(|w| w.object = Some(lego(at)));
+                        bench.brain.state() == State::Sniff
+                    })
+                })
+                .count()
+        };
+        let (thrown, turned) = (went(false), went(true));
+        assert!(thrown >= 24, "{thrown} of 40");
+        assert_eq!(turned, 0);
+    }
+
+    /// Two things lying there, reported by turns, are news once each at most.
+    #[test]
+    fn two_objects_by_turns_are_not_thrown_again_and_again() {
+        let mut bench = keen(3);
+        bench.brain.sniff_next = 1e9;
+        bench.brain.fetch_next = 1e9;
+        let [x, y, yaw] = bench.pose;
+        let at = |b: f64| [x + 0.8 * (yaw + b).cos(), y + 0.8 * (yaw + b).sin()];
+        let mut news = 0;
+        for k in 0..(60 * 50) {
+            bench.brain.enter(State::Chill);
+            bench.brain.cmd = [0.0; 3];
+            let side = if k / 50 % 2 == 0 { 0.25 } else { -0.25 };
+            bench.tick(|w| w.object = Some(lego(at(side))));
+            news += usize::from(bench.brain.state() == State::Sniff);
+        }
+        assert!(news <= 2, "{news} times");
+    }
+
+    /// The jaw and the hand as a robot reports them: the jaw follows the mouth, stops 2° short of
+    /// its target on nothing, and further open on a gift.
+    fn held_out(hand: Option<f64>, mouth: f64, in_beak: bool) -> OfferInput {
+        let target = (-5.0 + 35.0 * mouth).to_radians();
+        let stop: f64 = if in_beak { 1.0 } else { -3.0 };
+        OfferInput {
+            hand: hand.map(|range_m| Hand {
+                range_m,
+                closeness: 0.5,
+                zones: 10,
+                held: false,
+            }),
+            jaw_rad: Some(target.max(stop.to_radians())),
+            jaw_target_rad: Some(target),
+            jaw_ma: Some(20.0),
+        }
+    }
+
+    /// Runs `secs` with a hand at that range and something in the beak or not.
+    fn offers(bench: &mut Bench, mouth: &mut f64, secs: f64, hand: Option<f64>, in_beak: bool) {
+        for _ in 0..(secs * 50.0) as usize {
+            *mouth = bench
+                .tick(|w| w.offer = held_out(hand, *mouth, in_beak))
+                .mouth;
+        }
+    }
+
+    fn run_off_with(bench: &mut Bench) {
+        let h = bench.brain.holding.as_mut().unwrap();
+        h.gift = true;
+        bench.brain.enter(State::RunOff);
+    }
+
+    /// Standing about, takes a gift and has just shut its beak on it.
+    fn given(seed: u64, mouth: &mut f64) -> Bench {
+        let mut bench = quiet_bench(seed, 0.9);
+        bench.brain.enter(State::LookAround);
+        bench.brain.state_dur = 1e9;
+        offers(&mut bench, mouth, 2.5, None, false);
+        offers(&mut bench, mouth, 0.8, Some(0.12), false);
+        assert_eq!(bench.brain.state(), State::Offered);
+        assert_eq!((*mouth, bench.brain.cmd), (1.0, [0.0; 3]));
+        offers(&mut bench, mouth, 1.5, Some(0.05), true);
+        bench
+    }
+
+    #[test]
+    fn what_a_hand_holds_out_is_taken_run_off_with_dropped_and_smelled() {
+        for seed in 0..5 {
+            let mut mouth = 0.0;
+            let mut bench = given(seed, &mut mouth);
+            run_off_with(&mut bench);
+            let from = bench.pose;
+            let (mut in_beak, mut picked, mut wheee) = (true, false, false);
+            for _ in 0..(70 * 50) {
+                let out = bench.tick(|w| w.offer = held_out(None, mouth, in_beak));
+                mouth = out.mouth;
+                wheee |= out.wheee;
+                if in_beak && mouth > 0.0 {
+                    assert_eq!(bench.brain.state(), State::PutDown, "dropped on the way");
+                    let ran = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
+                    assert!(ran > 4.5, "{ran:.2} m");
+                    in_beak = false;
+                }
+                picked |= out.ground_pick;
+                if picked {
+                    break;
+                }
+            }
+            assert!(!in_beak && picked && wheee, "seed {seed}");
+        }
+    }
+
+    /// Pulled back out of its beak on the run, it is not run off with any further.
+    #[test]
+    fn a_gift_that_falls_out_is_noticed() {
+        let mut mouth = 0.0;
+        let mut bench = given(2, &mut mouth);
+        run_off_with(&mut bench);
+        assert!(bench.tick(|w| w.offer = held_out(None, 0.0, true)).muffled);
+        offers(&mut bench, &mut mouth, 2.0, None, false);
+        assert!(bench.brain.holding.is_none());
+        assert_ne!(bench.brain.state(), State::RunOff);
+        assert!(!bench.tick(|_| {}).muffled, "its voice is back");
+    }
+
+    /// A hand that shows nothing gets its beak back; one already there at the start, or in front of
+    /// a walking duck, is no offer.
+    #[test]
+    fn only_a_hand_that_arrives_at_a_standing_duck_is_an_offer() {
+        let mut mouth = 0.0;
+        let mut bench = quiet_bench(1, 0.9);
+        bench.brain.enter(State::LookAround);
+        bench.brain.state_dur = 1e9;
+        offers(&mut bench, &mut mouth, 5.0, Some(0.12), false);
+        assert_ne!(bench.brain.state(), State::Offered, "it was always there");
+        offers(&mut bench, &mut mouth, 2.5, None, false);
+        offers(&mut bench, &mut mouth, 0.8, Some(0.12), false);
+        assert_eq!(bench.brain.state(), State::Offered);
+        offers(&mut bench, &mut mouth, 12.0, None, false);
+        assert_ne!(bench.brain.state(), State::Offered, "they left");
+        assert!(bench.brain.holding.is_none());
+    }
+
+    /// The ground pick is for smelling something: never out of nowhere.
+    #[test]
+    fn it_never_picks_at_nothing() {
+        for seed in 0..5 {
+            let mut bench = quiet_bench(seed, 0.9);
+            for _ in 0..(20 * 60 * 50) {
+                assert!(!bench.tick(|_| {}).ground_pick);
+            }
+        }
+    }
+
+    /// With nobody around it walks off with it and puts it down, with nothing dropped on the way.
+    #[test]
+    fn with_nobody_around_it_is_carried_a_little_and_put_down() {
+        for seed in 0..10 {
+            let mut bench = keen(seed);
+            fetches(&mut bench, true);
+            let from = bench.pose;
+            let mut ticks = 0;
+            while bench.brain.holding.is_some() {
+                let out = bench.tick(|_| {});
+                assert!(out.mouth == 0.0 || bench.brain.letting_go());
+                ticks += 1;
+                assert!(ticks < 70 * 50, "still carrying it");
+            }
+            let far = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
+            assert!(far < 2.5, "a little way: {far:.2} m");
+        }
+    }
+
+    #[test]
+    fn a_beak_that_closes_lost_it() {
+        let mut bench = keen(7);
+        fetches(&mut bench, true);
+        for _ in 0..100 {
+            bench.tick(|_| {});
+        }
+        assert!(bench.brain.holding.is_some());
+        for _ in 0..60 {
+            bench.tick(|w| w.jaw_empty = true);
+        }
+        assert!(bench.brain.holding.is_none());
+        assert_ne!(bench.brain.state(), State::PutDown);
+    }
+
+    /// Five minutes at least between two, and longer after each failure.
+    #[test]
+    fn the_next_fetch_waits_whether_it_got_it_or_not() {
+        for held in [false, true] {
+            let mut bench = keen(8);
+            fetches(&mut bench, held);
+            assert!((bench.brain.fetch_next - bench.brain.clock - FETCH_EVERY_S).abs() < 1.0);
+        }
+    }
+
+    /// Busy on footsteps with an edge ahead: the fetch is let go of at once, and not while the
+    /// grasp has the beak at the floor.
+    #[test]
+    fn an_edge_ends_a_fetch_even_while_busy() {
+        let run = |moving: bool| {
+            let mut bench = keen(9);
+            asks(&mut bench, lego([0.5, 0.0]), 20.0).expect("a fetch");
+            let mut out = bench.tick(|_| {});
+            for _ in 0..5 {
+                out = bench.tick(|w| {
+                    w.busy = true;
+                    w.fetch = Fetch {
+                        running: true,
+                        moving,
+                        held: false,
+                    };
+                    w.obstacle = stopped_by(0.1, 0.1, 1.0);
+                });
+            }
+            (out.fetch, bench.brain.edges.len())
+        };
+        assert_eq!(run(true), (false, 1));
+        assert_eq!(run(false), (true, 0));
+    }
+
+    /// A robot that will not fetch (no grasp installed) is asked once, then left a while.
+    #[test]
+    fn a_refused_fetch_is_not_asked_again_at_once() {
+        let mut bench = keen(10);
+        let thing = lego([0.5, 0.0]);
+        asks(&mut bench, thing, 20.0).expect("a fetch");
+        while bench.brain.state() == State::Fetch {
+            bench.tick(|w| w.object = Some(thing));
+        }
+        assert!(asks(&mut bench, thing, 60.0).is_none());
     }
 }

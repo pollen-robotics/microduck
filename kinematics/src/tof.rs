@@ -105,6 +105,8 @@ pub struct Reprojector {
     /// Unit beam directions in the sensor frame (+x forward, +y left, +z up),
     /// row-major like the wire frame.
     beams: [[f64; 3]; N_ZONES],
+    /// What a zone's reading is multiplied by to be the distance along its beam.
+    slant: [f64; N_ZONES],
     trunk_height_m: f64,
 }
 
@@ -149,8 +151,19 @@ impl Reprojector {
         Self {
             fk: HeadFk::new(model),
             beams,
+            slant: [1.0; N_ZONES],
             trunk_height_m: model.trunk_height_m(),
         }
+    }
+
+    /// The real sensor: it reports the distance along its own axis, not along each beam. Measured
+    /// for the map against a scanned room (`mapping-design.md` §7), and again on a DVT's floor on
+    /// 2026-12-16: read along the beams, the floor is nearly 3 cm too high and gets taken for an
+    /// obstacle.
+    pub fn measured() -> Self {
+        let mut rp = Self::alpha();
+        rp.slant = std::array::from_fn(|i| 1.0 / rp.beams[i][0]);
+        rp
     }
 
     pub fn alpha() -> Self {
@@ -240,7 +253,9 @@ impl Reprojector {
 
         let mut zones = [Zone::Empty; N_ZONES];
         for (i, range) in ranges_m.iter().enumerate() {
-            let Some(r) = *range else { continue };
+            let Some(r) = range.map(|r| r * self.slant[i]) else {
+                continue;
+            };
             let dir = sensor.quat.rotate(self.beams[i]);
             let dir_level = level.rotate(dir);
             // Positive when the beam looks below the *world* horizon.

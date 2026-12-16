@@ -22,6 +22,7 @@ have, and it is safe to kill: the deadman stops the robot within `[safety] deadm
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
      ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
+     │                        │        robot.object · robot.fetch
      └────────────────────────┘
 ```
 
@@ -148,12 +149,19 @@ states come over:
 | Ruffle | fast feather shiver |
 | Dance | body-pose groove, the head grooving along |
 | Sneeze | inhale, hitch, CHOO, dazed look |
-| GroundPick | `robot.do ground_pick`, then a happy quack |
+| Sniff | walks up to an object on the floor, nose down, to smell it (below) |
+| GroundPick | the smelling: `robot.do ground_pick`, then a happy quack, or one time in four a sneeze. Never at nothing |
 | Nap | `sit_toggle`: either a doze (head droops, snaps up, dream twitches) or a seated relax |
 | Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap |
 | Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
 | Approach | walks over to a person and stops at their feet, looking up — or to another duck, to say hello (company, below) |
+| Fetch | picking up a small object it saw on the floor: `robot.fetch`, `robotd` drives (below) |
+| Carry | something in the beak: stands and looks for somebody to bring it to |
+| Offered | something is held out to the beak: stands still, beak open, takes it (below) |
+| RunOff | runs off with what it was given, now and then |
+| BackOff | goes back the way it came, from an edge that stopped it (§5) |
+| PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
 
 Across all states:
 
@@ -194,6 +202,13 @@ looks. `attention.rs` keeps one track per thing seen and picks one focus each ti
 - **Two looks make a thing.** A track is not looked at until a second look has found it: one look's
   mistake never takes the gaze.
 
+- **A person is looked at in the face.** Up close the picture holds only their legs, and the middle of
+  that box is their legs: looking there never shows the rest. So while it stands, the duck looks up to
+  where their face should be, up to about 52°. The height is their own once a look had the whole of them,
+  1.4 m above the trunk until then. On a walk it looks at the middle of the box: the walk needs the floor
+  in view. Looking up loses their feet, and with them the distance: a look without the foot (`clipped`, or
+  a foot ray that misses the floor) never moves anybody further away. Not seen for 1.5 s, they are looked
+  for where the last look had them.
 - **What it is.** A person is worth more than a duck. Anything new (under 3 s old) is worth half
   again as much, and so is anything that just moved.
 - **Habituation.** Interest drains while the duck looks (5 s time constant) and comes back while
@@ -263,6 +278,12 @@ ducks that are not there, a look or two at a time), 0.6–3.5 m off. It is the s
 0.45 m from the duck with a burst of chirps (`here — saying hello to the duck`), a tenth of
 company, and two minutes before the next approach of either kind.
 
+**Following.** A person or a duck that moved in the last 4 s, watched for 1.5 s from standing, is
+gone after however content the duck is (`following them`), at most every 30 s. It is the same
+Approach again. Company alone kept a duck with somebody near it from ever going to them. No
+approach starts to somebody who is not in a look of the last 1.5 s: it would be given up at once,
+and the wait before the next one spent.
+
 **The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
 playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
 head only while no client asks for them. So the brain's part is the switches (`robot.laserTrack`,
@@ -301,6 +322,77 @@ and it stays off for 30 s after a dot walked the duck to one. One edge is one st
 says the laser is on for a few frames after the brain switches it off, and those frames do not stop
 the duck again for 1.5 s. Walls are left alone. A game started from the pad is not the brain's and
 has no edge stop: somebody is watching it.
+
+**Fetching an object.** `robotd`'s fetch does the walking and the grasping, and
+[`fetch.md`](../robot/fetch.md) owns how. Here is when the duck wants to, what it does with what it
+got, and how `autod` keeps out of the way.
+
+- **Only what it happens to see.** While the duck stands about or wanders, rested and with no fetch
+  due later, it keeps a `robot.object` lease with the head left alone: the camera looks, the duck
+  does not search. It keeps it too whenever it stands about, for what lands in front of it (below),
+  and when it may smell something.
+- **Small enough for the beak.** Seen in 6 looks at a score of 0.6, 1 to 20 cm long and at most 6 cm
+  across. A pen is worth a try: the grasp got a big one 7 times in 10 on 2026-12-16. Each object is logged
+  once as `an object on the floor`, with `not_taken` saying why it was left.
+- **A better look first.** Half out of the picture, or with no shape yet, it is not turned down: the duck
+  stops, turns its head to it and its body if it is far to the side, for at most 3 s (`having a better
+  look at it`), and goes as soon as the object is whole. The same one is looked at so every 20 s at most.
+- **Five minutes apart at least**, whether it got it or not. The spot where one failed, and the spot where
+  something was put down, are left alone for 10 minutes.
+- **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
+  person in view is walked to, or a duck when there is no person, map or no map. There the duck looks
+  at their face (up, or level for a duck) and quacks with the beak shut,
+  puts the object at their feet, then looks up and quacks again. Stopped on three tries to get there,
+  it shows it to them from where it is and puts it down. With nobody around it carries the
+  object about a metre and puts it down. It never carries anything for more than about a minute.
+- **The beak stays shut** from the start of the fetch until the object is put down. A quack is then
+  a sound only: opening would drop the object, or spoil the fetch's own check. It sounds like it, too:
+  while the duck holds something, its quacks and its wheee are the voice bank's muffled takes
+  (`robot.sound`'s `muffled`), a strained hum in its own voice. A beak that closes
+  further than anything held would let it lost the object, and the duck moves on.
+- **Quiet first.** A fetch ends as soon as laser tracking is on, a twist arrives or a body pose is
+  held. So the laser goes off and the twist to zero before the fetch is asked for, and stay so.
+- **Edges.** The fetch does not look for them. While it turns or walks, a drop ahead ends it, also
+  on footsteps, when the brain is otherwise frozen. No object next to a known edge is gone for.
+  Walls are not checked.
+- **The get-up watch (§2) waits** while a fetch runs. A missed grasp often tips the duck onto its
+  beak; `robotd` gets it up and tries again on footsteps, and the watch would cut that second try.
+- **A fetch somebody else started is theirs**, as a ball game is (§3). If it ends with something in
+  the beak, the duck carries on from there as if the fetch had been its own.
+
+On a robot (2026-12-16) it fetched on its own and held on to what it got. Not yet measured: how
+often the detector sees things that are not there, what it costs beside the other detectors, whether
+an object stays in the beak over a few metres, and whether it blocks the ToF's view.
+
+**Taking a gift.** A small object held out in front of the beak is taken. The decisions are
+`kinematics::offer`'s, the ones `robotctl object-offer` runs (the [cheat sheet](../robot/cheatsheet.md)
+has the gesture and its thresholds); here is what the duck does around them.
+
+- **Only standing about, or surveying.** Not seated, not walking: a hand in front of a walking duck is
+  an obstacle. The space in front of the beak must have been clear first. Nothing is taken before the
+  beak has been measured shut on nothing for 0.6 s, which is what a grab is judged against.
+- **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
+  Petting and quacks wait.
+- **Three times in ten, it runs off with it.** It turns its back on the giver, for at most 3 s, then runs
+  5 to 8 m with the wheee. A wall turns it about 70° toward the clearer side and it runs on, up to 8
+  times. It puts the object down at the end, or where an edge, no progress in 4 s or 45 s of running
+  stopped it, and smells it. It does not bring it to anybody: the giver is the nearest person.
+- **Otherwise** it looks around with it for 5 s, then half the time puts it down there and smells it, half
+  the time carries it to somebody, as it does what it fetched.
+- **A thin object counts.** A gift is called lost when the beak reads shut to within half the offer's own
+  margin, not at the fetch's wider `held_mouth_deg`.
+
+**Smelling an object.** One it does not fetch, too big or too soon after the last, is walked up to
+and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. At most one every 20 s,
+the same spot not again for 3 minutes, and nothing the duck put down itself. It needs six looks, as a
+fetch does, energy above 0.2, and no known edge next to it. Something in the way stops it on the spot
+for up to 2.5 s before it gives up: a hand or a stray return is gone by then.
+
+**Something lands in front of it.** An object that turns up on floor the camera had been on for 1.2 s,
+the duck standing still, was put or thrown there (`something just landed there`). 85 times in 100 the
+duck goes to it: a fetch if one is due and the object is fit for it, else it smells it, whatever it
+smelled or left alone there before. An object the head merely turned onto does
+not count, nor one seen in the last minute, nor what the duck itself just put down.
 
 **Left behind on purpose:**
 
@@ -361,7 +453,10 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    keeps the extra noise out.
 3. **Classify with `kinematics::tof::Reprojector`.** It is levelled by the IMU's gravity, at the
    odometry's trunk height. The runtime's floor rule used a fixed 0.12 m trunk height and no IMU,
-   so a pitched trunk read the floor as a wall. Hits higher than `MAX_HEIGHT_M` above the floor
+   so a pitched trunk read the floor as a wall. The sensor reports the distance along its own axis,
+   not along each beam (`Reprojector::measured`). Read along the beams, the floor is nearly 3 cm too
+   high. On a DVT's open floor on 2026-12-16 that stopped the duck 11 % of the time and no walk got
+   past 30 cm; corrected, 5 %. Hits higher than `MAX_HEIGHT_M` above the floor
    (0.35 m, above the duck) or farther than 1.5 m are dropped: the duck walks under tables.
    **A drop is in the way too.** A steep beam (at least 15° below the horizon) that comes back from
    more than 5 cm below the floor, plus 3 cm per metre it landed out, went over an edge: down a
@@ -374,8 +469,11 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    floor seen earlier on the same bearing within the last 0.5 m walked. With neither, and no drop
    already known up to its edge, the edge may be under the beak: in the path, the drop is kept at
    the sensor, which stops the duck until it has turned well away.
-4. **Confirm before believing.** A hit counts only if a second hit, in the same frame or the one
-   before, lies within 8 cm of it. A single noisy zone stops nothing. A drop is confirmed by its
+4. **Confirm before believing.** A hit counts only where there was one within 8 cm in 3 of the last 6
+   frames, this one included: 0.13 s at 15 Hz. Two neighbours in one frame used to be enough, and on a
+   DVT's clear floor stray returns did that often enough to end most walks. Lower than 6 cm it takes 5 of
+   6: that is the floor read short, or an object the duck wants to walk up to. Replayed on two 3-minute
+   recordings of 2026-12-16, separate stops went from 7 to 4 and from 19 to 13. A drop is confirmed by its
    neighbour and seen twice instead.
 5. **Remember in the world.** Confirmed hits are stored in the odometry frame and re-expressed in
    the *current* body frame every tick, so a remembered chair leg keeps getting closer as the duck
@@ -399,7 +497,14 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    | hit under `STOP_M` (0.15 m) | spin away |
    | three hard stops within the heat window | a boxed-in break-out spin |
 
-**After a drop stops it, the duck turns away from the edge before it steps.** The ToF only sees
+**A drop stops it, and it goes back the way it came** (`going back the way it came`). It keeps the last
+3 m it walked, in odometry's frame. It turns once, to the point of that trail 0.55 m away, and walks
+there: the one floor it knows is there. Turning about at the edge instead, ending each wander at once
+because the goal lay past the edge, let the drift of each turn carry it over. Only what the ToF sees on
+the way stops it; an edge there empties the trail, and then, or with a trail too short, what follows is
+all there is.
+
+**With no way back, the duck turns away from the edge before it steps.** The ToF only sees
 ahead, and a turn in place drifts a few centimetres. So a duck that stops for a drop, turns, sees
 floor and steps, then stops again, can work its way over the edge sideways. Where a drop stopped
 the duck is remembered for 60 s, in odometry's frame. Within 45 cm of such a spot, and less than
@@ -466,7 +571,9 @@ odometry's frame for the same reason: that is footing.
   sees stopped matching), a walking duck stops into a survey, and from then on it alternates surveys with short turns in place — the
   stops the map's search needs, made where it lost itself rather than metres away. It walks again
   as soon as the map finds itself, or after 90 s regardless: a place the map never recognises
-  becomes an island the map may join later, and the duck has a life to live. Nothing else
+  becomes an island the map may join later, and the duck has a life to live. With an object in its
+  beak it walks over to somebody it sees, which takes no map, and looks for somebody rather than
+  surveying. Nothing else
   changes while lost — the laser, the ball, naps and petting carry on. The novelty grid is not
   written while lost, since where the robot is is exactly what is not known.
 
@@ -502,6 +609,8 @@ at the first fix, when the map's frame is known to be the same one.
   brain, not as modes beside it. Attention and company (§4) are the first of them. The duck
   looks at people and goes over to them; it does not yet remember faces, greet the first person of
   the day, or read where a sound came from.
+- **Fetching for a reason.** Looking for objects on purpose, bringing one to another duck, or home
+  to a nest once the map can be trusted to lead there.
 - **A real arbitration layer in `robotd`.** That would let the app or a remote peer preempt as
   well (`architecture.md` §6). §3 is two cooperating clients, which is all that two local clients
   need.

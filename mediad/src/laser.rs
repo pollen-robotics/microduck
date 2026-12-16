@@ -103,14 +103,20 @@ impl Geometry {
     /// The ray for a pixel of the *upright* picture — where a detector's boxes are — given the
     /// delivered frame's size: [`Geometry::ray`] after undoing [`Geometry::upright_px`].
     pub fn ray_upright(&self, ux: f64, uy: f64, width: usize, height: usize) -> [f64; 2] {
-        let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
-        let (u, v) = match self.turn {
-            Turn::None => (ux, uy),
-            Turn::Right => (uy, h - ux),
-            Turn::Half => (w - ux, h - uy),
-            Turn::Left => (w - uy, ux),
-        };
+        let [u, v] = self.source_px(ux, uy, width, height);
         self.ray(u, v)
+    }
+
+    /// Where a pixel of the upright picture is in the delivered frame: [`Self::upright_px`]
+    /// backwards.
+    pub fn source_px(&self, ux: f64, uy: f64, width: usize, height: usize) -> [f64; 2] {
+        let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
+        match self.turn {
+            Turn::None => [ux, uy],
+            Turn::Right => [uy, h - ux],
+            Turn::Half => [w - ux, h - uy],
+            Turn::Left => [w - uy, ux],
+        }
     }
 
     /// Where a pixel of the delivered frame lands in the upright picture, for a readout.

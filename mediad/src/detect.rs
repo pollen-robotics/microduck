@@ -482,6 +482,8 @@ struct Looker {
     geometry: crate::laser::Geometry,
     square: Vec<u8>,
     raw: Vec<f32>,
+    /// The shape finder's working memory, kept between looks.
+    shapes: uyvy::shape::ShapeFinder,
 }
 
 impl Looker {
@@ -519,18 +521,35 @@ impl Looker {
             }
             for found in decode(&self.raw, fit, model.threshold, 0.5) {
                 let [x0, y0, x1, y1] = found.box_.map(f64::from);
-                let cx = (x0 + x1) / 2.0;
+                let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
                 objects.push(proto::SeenObject {
                     label: model.label.to_owned(),
                     score: found.score,
                     box_px: [x0, y0, x1, y1],
-                    ray: self
-                        .geometry
-                        .ray_upright(cx, (y0 + y1) / 2.0, width, height),
+                    ray: self.geometry.ray_upright(cx, cy, width, height),
                     foot_ray: self.geometry.ray_upright(cx, y1, width, height),
+                    edge_rays: Some(
+                        [[x0, cy], [cx, y0], [x1, cy], [cx, y1]]
+                            .map(|[x, y]| self.geometry.ray_upright(x, y, width, height)),
+                    ),
+                    // Filled below, for one box of the look.
+                    axis_rays: None,
                     clipped: y1 >= upright_h as f64 - CLIPPED_PX,
                 });
             }
+        }
+        // The shape of one box a look, the surest `object`: it is what the fetch is after, and
+        // the cost stays one call a look (a fraction of a millisecond on the board) however
+        // many things are on the floor.
+        if let Some(best) = objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.label == SHAPED)
+            .max_by(|a, b| a.1.score.total_cmp(&b.1.score))
+            .map(|(i, _)| i)
+        {
+            let box_px = objects[best].box_px;
+            objects[best].axis_rays = self.axes(data, width, height, box_px);
         }
         proto::ObjectsSeen {
             objects,
@@ -540,7 +559,41 @@ impl Looker {
             took_ms: started.elapsed().as_secs_f64() * 1e3,
         }
     }
+
+    /// The long and short axes of the thing in a box of the upright picture, as rays: the box
+    /// taken back to the frame the camera delivered, where the pixels are
+    /// ([`uyvy::shape::shape_in_box`]), and each end out through the lens.
+    fn axes(
+        &mut self,
+        data: &[u8],
+        width: usize,
+        height: usize,
+        [x0, y0, x1, y1]: [f64; 4],
+    ) -> Option<[[f64; 2]; 4]> {
+        let a = self.geometry.source_px(x0, y0, width, height);
+        let b = self.geometry.source_px(x1, y1, width, height);
+        let source = [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+        ];
+        let shape = self.shapes.find(data, width, height, source)?;
+        Some(
+            [
+                shape.major[0],
+                shape.major[1],
+                shape.minor[0],
+                shape.minor[1],
+            ]
+            .map(|[u, v]| self.geometry.ray(u, v)),
+        )
+    }
 }
+
+/// The detector whose boxes get their thing's axes: the small objects a beak picks up. A duck
+/// or a person in a box is not lying on the floor in some direction.
+const SHAPED: &str = "object";
 
 /// The local subscription `media.detect`: answer, then one `media.detected` per look until the
 /// subscriber hangs up — [`crate::laser::serve_looks`], with the models as the scan.
@@ -590,6 +643,7 @@ where
         geometry,
         square: Vec::new(),
         raw: Vec::new(),
+        shapes: uyvy::shape::ShapeFinder::default(),
     };
     crate::laser::serve_looks(
         reader,
