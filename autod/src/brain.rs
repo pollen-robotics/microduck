@@ -507,6 +507,14 @@ const PUSH_AGAIN_S: f64 = 40.0;
 const REFUSE_CHANCE: f64 = 0.15;
 const REFUSE_EVERY_S: f64 = 120.0;
 const REFUSED_S: f64 = 12.0;
+/// What stood around it while it last moved, this near its beak and this long ago, is no hand: a
+/// wall it stopped at read as an offer, ten times in ten minutes of simulated room (2026-12-16). A
+/// hand comes nearer than that by a margin. The depth sensor sits this far ahead of the trunk.
+const STOOD_M: f64 = 0.5;
+const STOOD_S: f64 = 60.0;
+const STOOD_MARGIN_M: f64 = 0.08;
+const STOOD_RAD: f64 = 0.4;
+const SENSOR_AHEAD_M: f64 = 0.08;
 
 /// On the way to smell something it may stop this far off and shine its light on it.
 const INSPECT_CHANCE: f64 = 0.35;
@@ -1119,6 +1127,8 @@ pub struct Brain {
     pushed: Option<f64>,
     pushed_before: f64,
     refused_at: f64,
+    /// What stood around it as it moved, and when.
+    stood: Vec<([f64; 2], f64)>,
     /// It will look closer at what it goes to smell.
     inspect: bool,
     /// Somebody called: until when it looks for them, how many looks are left, and the last voice.
@@ -1306,6 +1316,7 @@ impl Brain {
             pushed: None,
             pushed_before: f64::NEG_INFINITY,
             refused_at: f64::NEG_INFINITY,
+            stood: Vec::new(),
             inspect: false,
             called_until: f64::NEG_INFINITY,
             called_after: f64::NEG_INFINITY,
@@ -3520,7 +3531,12 @@ impl Brain {
             self.jaw_closed = Some(closed);
             self.offer.set_closed(closed);
         }
+        if !self.offer.engaged() && self.cmd != [0.0; 3] {
+            self.note_what_stands(world);
+        }
+        let a_wall = !self.offer.engaged() && o.hand.is_some_and(|h| self.stood_there(h.range_m));
         let accepting = self.jaw_closed.is_some()
+            && !a_wall
             && self.clock - self.refused_at > REFUSED_S
             && !world.sitting
             && !self.beak_shut()
@@ -3567,6 +3583,40 @@ impl Brain {
             None => {}
         }
         self.offer.engaged().then_some(step.mouth)
+    }
+
+    fn note_what_stands(&mut self, world: &World) {
+        let [x, y, yaw] = self.last_pose;
+        let now = self.clock;
+        self.stood.retain(|(_, at)| now - at < STOOD_S);
+        for (bearing, gap) in world.ways.iter() {
+            let Some(gap) = gap.filter(|g| *g < STOOD_M) else {
+                continue;
+            };
+            let (s, c) = (yaw + bearing).sin_cos();
+            let r = crate::obstacle::BEAK_M + gap;
+            let p = [x + r * c, y + r * s];
+            match self
+                .stood
+                .iter_mut()
+                .find(|(q, _)| (q[0] - p[0]).hypot(q[1] - p[1]) < 0.05)
+            {
+                Some((_, at)) => *at = now,
+                None => self.stood.push((p, now)),
+            }
+        }
+    }
+
+    /// Whether what is this far in front of the beak was there before.
+    fn stood_there(&self, range_m: f64) -> bool {
+        let [x, y, yaw] = self.last_pose;
+        let facing = yaw + self.head_sent[2];
+        self.stood.iter().any(|(p, at)| {
+            let (dx, dy) = (p[0] - x, p[1] - y);
+            self.clock - at < STOOD_S
+                && wrap_angle(dy.atan2(dx) - facing).abs() < STOOD_RAD
+                && SENSOR_AHEAD_M + range_m > dx.hypot(dy) - STOOD_MARGIN_M
+        })
     }
 
     /// One tick of running off with a gift: its back to the giver first, then straight ahead.
@@ -5207,6 +5257,24 @@ mod tests {
         }
         assert!((up - BREATH_NECK_RAD).abs() < 0.01, "{up}");
         assert!(still > 4 * 50, "{still}");
+    }
+
+    /// A wall it stopped in front of is not held out to it. A hand in front of that wall is.
+    #[test]
+    fn a_wall_is_not_an_offer() {
+        for (range, offered) in [(0.14, false), (0.05, true)] {
+            let mut mouth = 0.0;
+            let mut bench = quiet_bench(4, 0.9);
+            let [x, y, yaw] = bench.pose;
+            bench.brain.enter(State::LookAround);
+            bench.brain.state_dur = 1e9;
+            offers(&mut bench, &mut mouth, 2.5, None, false);
+            let clock = bench.brain.clock;
+            let wall = [x + 0.26 * yaw.cos(), y + 0.26 * yaw.sin()];
+            bench.brain.stood.push((wall, clock));
+            offers(&mut bench, &mut mouth, 1.0, Some(range), false);
+            assert_eq!(bench.brain.state() == State::Offered, offered, "{range}");
+        }
     }
 
     /// What a hand holds out is turned down now and then: no, then it turns away, the beak never

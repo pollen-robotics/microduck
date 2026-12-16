@@ -424,6 +424,9 @@ has the gesture and its thresholds); here is what the duck does around them.
 - **Only standing about, or surveying.** Not seated, not walking: a hand in front of a walking duck is
   an obstacle. The space in front of the beak must have been clear first. Nothing is taken before the
   beak has been measured shut on nothing for 0.6 s, which is what a grab is judged against.
+- **Not a wall.** What stood within half a metre of the beak while the duck last moved is remembered for a
+  minute, and something in front of the beak that is not at least 8 cm nearer is that, not a hand. A wall first
+  seen in a glance can still pass for one.
 - **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
   Petting and quacks wait.
 - **Three times in ten, it runs off with it.** It turns its back on the giver, for at most 3 s, then runs
