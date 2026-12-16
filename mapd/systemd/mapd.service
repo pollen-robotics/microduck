@@ -22,8 +22,9 @@ RestartSec=5s
 # Background work: a relocalization search is a second or two of one core, and it must lose every
 # argument about the CPU to the control loop.
 Nice=10
-# The map lives here, across updates and rollbacks — it is the robot's, not the release's.
-StateDirectory=mapd
+# The map lives here, across updates and rollbacks — it is the robot's, not the release's. Under
+# robot/ because on an A/B image only /var/lib/robot outlives an OS update, or even a reboot.
+StateDirectory=robot/mapd
 # Traversable, not listable, by others; the map file itself is handed to `robot`, so the people who
 # may read the map over the socket may also copy the file to look at why a robot stayed lost.
 StateDirectoryMode=0751

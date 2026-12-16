@@ -2039,7 +2039,7 @@ impl Default for MapParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            path: PathBuf::from("/var/lib/mapd/map.json"),
+            path: PathBuf::from("/var/lib/robot/mapd/map.json"),
             autosave_s: 60,
             state_hz: 25,
             tof_latency_ms: 60.0,
