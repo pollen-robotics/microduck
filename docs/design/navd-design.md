@@ -110,7 +110,10 @@ the adapter.
   - Everything is `CLOCK_MONOTONIC`, the runtime's clock too.
 - **The head.** `robotd`'s idle look-around starts after 2 s without a head command, so `navd`
   resends the navigation pose at 20 Hz while the runtime is up.
-  - The survey turns the head.
+  - The survey turns the head. The yaw joint sits after the pitches, so on a lowered head the turn
+    also rolls the camera: 20-33° at 60-75° of yaw with the head 0.48 rad down (measured on Ducky,
+    2026-12-16). There the floor model called up to 20 % of the floor an obstacle, against 1-2 %
+    straight ahead. `navd` rolls the head back, up to the joint's 25°.
   - `is_back` reads the measured head yaw.
   - The head cannot glance down.
 - **The head IMU's "up" settled** by about 0.6° over its first ~10 s with Navette's own filter;

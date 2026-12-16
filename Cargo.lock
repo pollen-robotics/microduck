@@ -3537,6 +3537,7 @@ dependencies = [
  "anyhow",
  "clap",
  "duck-ipc-proto",
+ "kinematics",
  "libc",
  "navette-core",
  "navette-runtime",

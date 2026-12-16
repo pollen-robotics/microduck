@@ -56,6 +56,8 @@ pub const HEAD_HZ: f64 = 20.0;
 const HEAD_MOVE_S: f64 = 0.8;
 /// Measured head yaw this close to the navigation pose: back.
 const HEAD_BACK_RAD: f64 = 0.05;
+/// The head's roll joint goes 25 degrees each way (`kinematics/assets/alpha/robot_walk.xml`), rad.
+const HEAD_ROLL_MAX: f64 = 0.436;
 /// Looks waiting for the runtime; older ones are dropped (counted).
 const LOOK_QUEUE: usize = 4;
 const RECONNECT: Duration = Duration::from_secs(2);
@@ -797,6 +799,15 @@ impl Base for DuckBase {
 // ---------------------------------------------------------------------------------------------
 // Head
 
+/// The roll that keeps the camera level with the head turned to `yaw`. The yaw joint sits after the
+/// two pitch joints, so on a lowered head it turns about a tilted axis, and turning alone rolls the
+/// camera: about 30 degrees at the end of the survey's sweep with the head 0.48 rad down, where the
+/// floor model then calls floor an obstacle.
+fn level_roll(nav: [f64; 4], yaw: f64) -> f64 {
+    let down = nav[1] - nav[0]; // how far the yaw axis leans forward; the two pitches oppose
+    (yaw.sin() * down.tan()).atan()
+}
+
 /// The head for the survey's sweep: the navigation pose plus a yaw, resent at [`HEAD_HZ`] by a
 /// thread until the robot is closed.
 pub struct DuckHead {
@@ -811,7 +822,8 @@ impl DuckHead {
             neck_pitch: nav[0],
             head_pitch: nav[1],
             head_yaw: nav[2] + yaw,
-            head_roll: nav[3],
+            head_roll: (nav[3] + level_roll(nav, nav[2] + yaw))
+                .clamp(-HEAD_ROLL_MAX, HEAD_ROLL_MAX),
             alpha: None,
         })
     }
@@ -1388,6 +1400,37 @@ pub(crate) mod tests {
         );
         robot.hooks.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The turned head keeps the camera level, by the neck's own kinematics: the command is an
+    /// offset from the home pose (0.3491 rad on both pitches), and unlevelled it rolls 24 degrees.
+    #[test]
+    fn a_turned_head_keeps_the_camera_level() {
+        let roll_deg = |h: [f64; 4]| {
+            let pose = kinematics::head::HeadFk::alpha().camera_in_trunk_cv2([
+                0.3491 + h[0],
+                0.3491 + h[1],
+                h[2],
+                h[3],
+            ]);
+            let r = qmat(pose.quat.wxyz());
+            r[2][0].atan2(-r[2][1]).to_degrees() // the picture's right, against the trunk's level
+        };
+        let sent = |nav, yaw| {
+            let proto::Call::RobotHead(h) = DuckHead::target(nav, yaw) else {
+                unreachable!()
+            };
+            [h.neck_pitch, h.head_pitch, h.head_yaw, h.head_roll]
+        };
+        let nav = [0.0, 0.48, 0.0, 0.0];
+        for yaw in [-60f64, -30.0, 0.0, 30.0, 60.0].map(f64::to_radians) {
+            let left = roll_deg(sent(nav, yaw));
+            assert!(left.abs() < 2.0, "yaw {yaw:.2}: {left:.1} deg");
+        }
+        assert!(roll_deg([0.0, 0.48, 60f64.to_radians(), 0.0]).abs() > 20.0);
+        // never past the joint's travel, and a level head is sent no roll at all
+        assert_eq!(sent([0.0, 0.8, 0.0, 0.0], 1.5)[3], HEAD_ROLL_MAX);
+        assert_eq!(sent([0.0; 4], 1.0)[3], 0.0);
     }
 
     /// The chip's "up" is pushed for the sample it belongs to, at the sample's own time; a zero
