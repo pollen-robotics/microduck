@@ -537,6 +537,12 @@ impl Model {
         if skill.command != [0.0; 3] {
             entry["command"] = toml_edit::value(array_of(skill.command));
         }
+        if let Some(min) = skill.command_min {
+            entry["command_min"] = toml_edit::value(array_of(min));
+        }
+        if let Some(max) = skill.command_max {
+            entry["command_max"] = toml_edit::value(array_of(max));
+        }
         if skill.unwind_s > 0.0 {
             entry["unwind"] = toml_edit::value(array_of(skill.unwind));
             entry["unwind_s"] = toml_edit::value(skill.unwind_s);
@@ -2250,6 +2256,42 @@ mod tests {
         assert_eq!(flamingo.name, "flamingo");
         assert_eq!(flamingo.command, [1.0, 1.0, 0.0]);
         assert_eq!(flamingo.unwind_s, 3.0);
+    }
+
+    /// A command range is written only when the skill has one, and what is written is a range
+    /// to the daemon's own loader.
+    #[test]
+    fn a_command_range_is_written_and_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("robotd.toml");
+        std::fs::write(&config, "[policy]\n").expect("write");
+
+        set_skill(
+            &config,
+            &crate::SkillDef {
+                name: "object-grasp".into(),
+                path: Some(PathBuf::from("/srv/g.onnx")),
+                duration: 3.0,
+                command: [0.10, 0.0, 0.0],
+                command_min: Some([0.05, -0.05, 0.0]),
+                command_max: Some([0.15, 0.05, 0.0]),
+                ..Default::default()
+            },
+        )
+        .expect("added");
+
+        let written = std::fs::read_to_string(&config).expect("read");
+        assert!(written.contains("command_min"), "{written}");
+        assert!(written.contains("command_max"), "{written}");
+        let parsed = Params::load(&config, true).expect("robotd would accept it");
+        let grasp = parsed.policy.resolved().skills.pop().expect("the skill");
+        assert_eq!(
+            grasp.command_range(),
+            Ok(Some(crate::CommandRange {
+                min: [0.05, -0.05, 0.0],
+                max: [0.15, 0.05, 0.0],
+            }))
+        );
     }
 
     /// Removing says whether there was anything to remove, so a typo says so instead of looking

@@ -101,7 +101,7 @@ Where the state lives, and what survives an update:
 | `/var/lib/robot/robotd.toml` | the keys somebody changed on this robot, over the one above key by key — every writer (`robotctl configure`, `policy`, `pad`, and `robotd` serving the phone) writes here and only here (below) |
 | `/run/padd/pad-battery.json` | the connected pad's battery, written by `padd` (it can open the pad; `configd`'s private `/dev` cannot) and read by `configd` for `pad.status` and by `robotctl monitor`; gone with `padd` and with the boot ([`pair-a-gamepad.md`](../robot/pair-a-gamepad.md#the-pads-battery)) |
 | `/var/lib/robot/hf-token` | the Hugging Face sign-in, written by `updaterd` and read by `mediad` ([`remote-access-design.md`](remote-access-design.md) §2.5) |
-| `/var/lib/robot/config/config.json` | robot name and pairing PIN — a file plus `flock`, owned by `configd` (§3.1) |
+| `/var/lib/robot/config/config.json` | robot name, pairing PIN, and the shell colour and stickers picked in the app — a file plus `flock`, owned by `configd` (§3.1) |
 | `/var/lib/robot/vetbook.json` | the vet book — the robot's lifetime record, owned by `robotd` (`robotd/src/vetbook.rs`) |
 | NetworkManager profiles | wifi credentials; we never store them (§3) |
 | `/opt/robot/daemon/releases/<ver>/` | binaries, policies and shipped defaults — replaced atomically |

@@ -156,7 +156,7 @@ def facts(s: Stats) -> list[str]:
         every = s.walking_h * 60 / s.falls
         out.append((5, f"a tumble every {every:.0f} minutes of walking" if every >= 1.5 else "falls about every minute, bless it"))
     if s.falls >= 10 and s.soft_landings:
-        out.append((4, f"lands softly {100 * s.soft_landings / s.falls:.0f}% of the time"))
+        out.append((4, f"lands softly {min(100, 100 * s.soft_landings / s.falls):.0f}% of the time"))
     if s.awake_h >= 1 and s.pickups:
         out.append((4, f"{s.pickups / s.awake_h:.1f} cuddles an hour"))
     streak = num(s.hi.get("walk_streak_m"))

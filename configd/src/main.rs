@@ -551,6 +551,7 @@ async fn dispatch(
                 serial: service.serial.clone(),
                 simulated: service.simulated,
                 uptime_seconds: uptime_seconds(),
+                looks: service.store.looks(),
             },
         ),
         proto::Call::SystemSetName(params) => match service.store.set_name(&params.name) {
@@ -566,6 +567,18 @@ async fn dispatch(
                 proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
             ),
         },
+        proto::Call::SystemSetLooks(params) => {
+            match service.store.set_looks(&params.colour, &params.pattern) {
+                Ok(looks) => {
+                    tracing::info!(colour = %looks.colour, pattern = %looks.pattern, "looks changed");
+                    proto::Response::ok(Some(id), &looks)
+                }
+                Err(e) => proto::Response::err(
+                    Some(id),
+                    proto::Error::new(proto::code::INVALID_PARAMS, e.to_string()),
+                ),
+            }
+        }
         proto::Call::SystemPairingPin => {
             let pin = service.store.name_and_pin_result();
             proto::Response::ok(Some(id), &pin)

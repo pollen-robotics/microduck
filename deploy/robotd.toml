@@ -761,6 +761,10 @@ mode = "walk"
 #
 # Needs [audio] on, since a duck with no voice has nothing to sing with.
 # accept = false
+#
+# Where pieces from `robotctl chorale download` are read. Must match `chorale_library` in
+# updater.toml, which writes them. Only the simulator moves it.
+# library = "/var/lib/robot/chorale"
 
 [idle]
 # The robot looking around while nothing is happening: after `after_s` with no motion asked for

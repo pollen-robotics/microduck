@@ -47,6 +47,26 @@ Only a constant-command `episodic` policy can be a generic one-shot. A `phase` o
 policy is refused by `policy add` and belongs in the slot the daemon drives (`policy load
 ground_pick …`, `policy load sitstand …`). The daemon guards this on the encoding, not the name.
 
+**The constant is the default, not the only value.** `policy add --command X,Y,Z` stores the
+twist a skill runs on; `robot.do` may carry a `command` of its own — `robotctl robot do <name>
+--command X,Y,Z` — which replaces it for that one run. That is how a policy that reads its twist
+as *where* is aimed: an object grasp fed `[x, y, 0]`, the object's place on the floor in metres
+from the trunk, x ahead and y left. The twist is still constant for the whole window, written
+once when the move starts, so nothing about the manifest changes; `idle`, on the way back, is
+never replaced. A `phase` or `posture_flag` slot refuses a `command`, since its slots are already
+spoken for.
+
+**A skill takes a `command` only inside a range it was given.** `policy add --command-min X,Y,Z
+--command-max X,Y,Z` stores, per axis, the least and the most a `robot.do` `command` may be, as
+`command_min` and `command_max` in the skill's `[[policy.skill]]` entry. A request outside it on
+any axis is refused, naming the axis, the value and the range — refused, not clamped, because an
+aim that is 40 cm off is not an aim at the edge of the policy's reach. **Without a range the
+skill takes no `command` at all**, only its stored constant: every one-shot published before
+this was trained on one twist. So say the trained range in `command.twist` and the README — it
+is what whoever adds the skill types, and without it the skill cannot be aimed. For the object grasp that is x 0.05 to 0.15 m, y −0.05 to 0.05 m and a
+third value of exactly 0 — trained on x 0.07 to 0.13 and y ±0.03, with the few centimetres beyond
+that it tolerates. The manifest carries no range of its own; this is the robot's config.
+
 ## Fields
 
 Everything is optional except `file` inside a set. Absent fields are not evidence: a robot refuses

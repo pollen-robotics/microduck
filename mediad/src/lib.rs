@@ -41,6 +41,7 @@ pub mod turn;
 pub mod upstream;
 pub mod vetbook;
 pub mod web;
+pub mod wedge;
 
 /// The GStreamer pipeline and the datachannel.
 ///

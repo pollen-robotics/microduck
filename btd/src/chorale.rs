@@ -416,6 +416,7 @@ mod tests {
             round: 7,
             timed: true,
             roster: vec![(56, 0x3D), (180, 0x11)],
+            piece_check: 0,
         }
     }
 

@@ -282,6 +282,7 @@ fn sit_toggle(control: &mut Client) -> Result<(), Failure> {
     let outcome: proto::IntentResult = decode(&result_of(control.call(
         &proto::Call::RobotDo(proto::DoParams {
             skill: "sit_toggle".to_owned(),
+            command: None,
         }),
     )?)?)?;
     if outcome.accepted {
