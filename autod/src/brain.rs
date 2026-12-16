@@ -1137,8 +1137,8 @@ pub struct Brain {
     pushed_next: Option<State>,
     pushed_before: f64,
     refused_at: f64,
-    /// What is in front of the beak is a wall: said once.
-    wall_said: bool,
+    /// When it last said that what is in front of the beak is a wall.
+    wall_said_at: f64,
     /// It will look closer at what it goes to smell.
     inspect: bool,
     /// Somebody called: until when it looks for them, how many looks are left, and the last voice.
@@ -1328,7 +1328,7 @@ impl Brain {
             pushed_next: None,
             pushed_before: f64::NEG_INFINITY,
             refused_at: f64::NEG_INFINITY,
-            wall_said: false,
+            wall_said_at: f64::NEG_INFINITY,
             inspect: false,
             called_until: f64::NEG_INFINITY,
             called_after: f64::NEG_INFINITY,
@@ -3562,10 +3562,10 @@ impl Brain {
             .hand
             .filter(|h| h.range_m <= offer::Config::default().offer_m);
         let a_wall = !self.offer.engaged() && near.is_some_and(|h| self.wall_at_beak(h.range_m));
-        if a_wall && !self.wall_said {
+        if a_wall && self.clock - self.wall_said_at > 60.0 {
+            self.wall_said_at = self.clock;
             tracing::info!("a wall in front of the beak, not an offer");
         }
-        self.wall_said = a_wall;
         let accepting = self.jaw_closed.is_some()
             && !a_wall
             && self.clock - self.refused_at > REFUSED_S
