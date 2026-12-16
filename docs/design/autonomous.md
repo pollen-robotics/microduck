@@ -20,9 +20,9 @@ have, and it is safe to kill: the deadman stops the robot within `[safety] deadm
   tofd ── tof.frame (15 Hz) ──┐            │
                               ▼  ◀─────────┘
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
-     ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
+     ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle, emotions) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
-     │                        │        robot.object · robot.fetch
+     │                        │        robot.object · robot.fetch · robot.flashlight
      └────────────────────────┘
 ```
 
@@ -160,6 +160,9 @@ states come over:
 | Carry | something in the beak: stands and looks for somebody to bring it to |
 | Offered | something is held out to the beak: stands still, beak open, takes it (below) |
 | RunOff | runs off with what it was given, now and then |
+| Emote | plays an emotion, standing (below) |
+| LookBack | pushed from behind: looks over its shoulder |
+| Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
 
@@ -174,7 +177,7 @@ Across all states:
 - **Quack bursts.** One to four `chirp`s, with the mouth and a head toss.
 - **Head bob while walking.**
 - **Sounds.** A voice gets an attentive perk and a quacked answer after a beat, and turns the duck
-  toward whoever it last saw, if that was within a minute (below). A sharp noise
+  toward whoever it last saw, if that was within a minute (below), or brings it over ("Called", below). A sharp noise
   stirs a dozing duck without waking it. The duck's own sounds never count: anything heard within
   1.5 s of the brain asking for a sound, or while the wheee plays, is dropped.
 
@@ -305,7 +308,9 @@ on switches the laser off.
 - **The ball is something the duck goes looking for**, picked from the standing pool like any other
   state when its energy is above 0.35 and no cooldown is running, with a weight that falls with
   energy and with boredom. It switches autonomous soccer on and stands aside.
-  - **No ball in 20 s** is no ball around: it gives up, and does not look again for 3 minutes,
+  - **Looking for it** is `robotd`'s: it stands and glances about, turns part of the way round, and
+    looks again.
+  - **No ball in 26 s** is no ball around: it gives up, and does not look again for 3 minutes,
     doubling with every miss in a row up to 30. A room with no ball stops costing a spin.
   - **A game** ends on a kick goal of 3 to 8, after a play time of 1 to 3 minutes that shrinks with
     boredom, when the ball has not been seen for 15 s, or below 0.2 energy. Then a ruffle, and no
@@ -337,8 +342,8 @@ got, and how `autod` keeps out of the way.
 - **A better look first.** Half out of the picture, or with no shape yet, it is not turned down: the duck
   stops, turns its head to it and its body if it is far to the side, for at most 3 s (`having a better
   look at it`), and goes as soon as the object is whole. The same one is looked at so every 20 s at most.
-- **Five minutes apart at least**, whether it got it or not. The spot where one failed, and the spot where
-  something was put down, are left alone for 10 minutes.
+- **30 seconds apart at least**, whether it got it or not. The spot where one failed, and the spot where
+  something was put down, are left alone for 3 minutes.
 - **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
   person in view is walked to, or a duck when there is no person, map or no map. There the duck looks
   at their face (up, or level for a duck) and quacks with the beak shut,
@@ -364,6 +369,65 @@ On a robot (2026-12-16) it fetched on its own and held on to what it got. Not ye
 often the detector sees things that are not there, what it costs beside the other detectors, whether
 an object stays in the beak over a few metres, and whether it blocks the ToF's view.
 
+**Feelings.** Things that happen stir an emotion: one of those in `robotd/emotions/`, asked for with
+`robot.do`. Each trigger has its odds, a time before it can stir again, and a few emotions by weight,
+all in one table, `FEELINGS` in `brain.rs`. That table is the duck's temper, and the place to change it.
+
+| what happened | odds | what it may play |
+|---|---|---|
+| somebody turns up after two minutes alone | 70 % | excited, yes_fast |
+| whoever was with it for 20 s has been gone 12 s | 70 % | sad |
+| somebody there for 75 s and nothing said or done | always | impatient, mock |
+| spoken to by somebody close | 50 % | yes, mmh, curious, laugh |
+| turns down an offer | always | no |
+| pushed | always | angry, defiant, mock |
+| smelled an object | 60 % | curious, mmh, no |
+| gave somebody what it carried | 60 % | excited, laugh, yes |
+| the petting hand has gone | 30 % | mmh, laugh |
+| a ball game ended, or the ball got away | 80 % | excited, laugh; or impatient, sad, mmh |
+
+- **`robotd` has the head, the body and the beak** while one plays, and says nothing of it in
+  `robot.state`. So the brain stands in `Emote` for as long as the emotion lasts; the lengths are in
+  `EMOTION_S` and must follow the files.
+- **Never seated, nor with something in the beak**, which an emotion may open. At least 10 s apart,
+  except after a push or a refusal, which answer somebody.
+- **Its own voice is not heard**: what the microphone counts is dropped until 1.5 s after the end.
+
+**Pushed.** Standing still for 1.5 s with no twist sent, a trunk turning faster than 1.5 rad/s was
+pushed. On the robot, standing about stays under 0.9. The brain waits 0.6 s before it answers: a duck
+being picked up reads `held` by then, and a petting hand has shown. Pushed twice in 40 s, it walks off
+after saying so. The way the trunk tips says where the push came from: from behind, two times in three, it looks
+over that shoulder first.
+
+**Turning an offer down.** About one offer in seven, at most once in two minutes, gets a no. It then turns
+away and takes nothing for 12 s. This is mood, not taste: nothing tells it what the hand holds.
+
+**Called.** A voice after 3 s of quiet is a call, unless somebody is already within 0.8 m and being
+looked at. The duck walks over to whoever it sees, whatever its company or the approach cooldown say. Seeing
+nobody, it turns to where it last saw a person, then looks round up to three times with a turn between
+them, and gives up after 25 s. The microphone gives no direction. A voice from a television is a
+call too.
+
+**Breathing, and eyes that move.** Standing about, the duck breathes: the neck rises by 0.08 rad, the head
+tips back as much, so that the camera keeps its aim, and the body by 6 mm. It rests 1 to 2.6 s between
+breaths, longer when tired; the motion detector needs that stillness. Looking at a person who is not moving, it
+looks at their face most of the time, at their feet for a second, or away for a moment, and cocks its head now
+and then.
+
+**A closer look.** About one time in three, on its way to smell an object, it stops 40 cm off, lights the
+flashlight for 3 s and moves its head round the object. Then it walks up and smells it. The light goes off as soon
+as the brain stops asking for it, also when the pad takes over. A board without a flashlight refuses,
+and the duck looks without it.
+
+**A light in the dark.** When it is dark the duck lights its way with the flashlight at a tenth. `mediad`
+says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
+read every 5 s and only while somebody subscribes to `media.motion`, so on the duck's own only in
+autonomous mode. A lit room reads about 10 ms, a dim one 80, a dark one 310 to 390 (measured on one beta,
+16 December 2026). Over 180 for 6 s it lights up; under 60 for 6 s it puts the light out. In between it
+keeps what it had. With its own light at a tenth the dark room still read 160 to 330; at a third and more it
+read like the dim one, which is why it is kept low. Close to a wall its light can still read as day: dark again
+within 20 s of putting it out, it waits four times longer the next time, up to 5 minutes. The light is off in a nap, and goes off with autonomous mode.
+
 **Taking a gift.** A small object held out in front of the beak is taken. The decisions are
 `kinematics::offer`'s, the ones `robotctl object-offer` runs (the [cheat sheet](../robot/cheatsheet.md)
 has the gesture and its thresholds); here is what the duck does around them.
@@ -371,11 +435,13 @@ has the gesture and its thresholds); here is what the duck does around them.
 - **Only standing about, or surveying.** Not seated, not walking: a hand in front of a walking duck is
   an obstacle. The space in front of the beak must have been clear first. Nothing is taken before the
   beak has been measured shut on nothing for 0.6 s, which is what a grab is judged against.
+- **Not a wall.** Something in front of the beak within 6 cm of a wall on the map is the wall. Lost in the map,
+  or by a wall not on it yet, a wall can still pass for an offer.
 - **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
   Petting and quacks wait.
 - **Three times in ten, it runs off with it.** It turns its back on the giver, for at most 3 s, then runs
-  5 to 8 m with the wheee. A wall turns it about 70° toward the clearer side and it runs on, up to 8
-  times. It puts the object down at the end, or where an edge, no progress in 4 s or 45 s of running
+  2.5 to 4 m with the wheee. A wall turns it about 70° toward the clearer side and it runs on, up to 8
+  times. It puts the object down at the end, or where an edge, no progress in 4 s or 23 s of running
   stopped it, and smells it. It does not bring it to anybody: the giver is the nearest person.
 - **Otherwise** it looks around with it for 5 s, then half the time puts it down there and smells it, half
   the time carries it to somebody, as it does what it fetched.
@@ -383,7 +449,8 @@ has the gesture and its thresholds); here is what the duck does around them.
   margin, not at the fetch's wider `held_mouth_deg`.
 
 **Smelling an object.** One it does not fetch, too big or too soon after the last, is walked up to
-and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. At most one every 20 s,
+and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. It stands still for a second
+before it bends: straight out of a walk, a robot tipped over. At most one every 20 s,
 the same spot not again for 3 minutes, and nothing the duck put down itself. It needs six looks, as a
 fetch does, energy above 0.2, and no known edge next to it. Something in the way stops it on the spot
 for up to 2.5 s before it gives up: a hand or a stray return is gone by then.
@@ -414,9 +481,19 @@ metre of its start on a robot.
   straight path crosses the least-visited ground of the novelty grid, preferring far over near,
   with a small cost for turning.
 - **Avoiding dead ends.** It avoids paths within 0.4 m of where an obstacle stopped the duck in the
-  last five minutes, so the next goal is not behind the same wall.
+  last five minutes, or where the ToF just saw less than 45 cm open, so the next goal is not behind
+  the same wall.
 - **Walking it.** The duck pivots first when the goal is more than 0.7 rad off its heading, or
   when it faces an edge (§5), steers as it walks, and slows inside 0.4 m.
+- **Going round what is in the way.** Something within the stopping distance used to end the bout,
+  and in a furnished office on a robot most bouts ended within 40 cm. Now the duck stands for 2.4 s
+  and looks left and right. It takes the open way nearest to its goal's: 36 cm wide (it can turn on it), 45 cm deep past
+  the beak, not toward an edge, and seen by the ToF during that look. It walks up to 70 cm along it,
+  then heads for its goal again, four times a bout at most. With no such way, the next stop turns it
+  away (§5) and ends the bout. Approach does the same. Edges are never gone round: they keep the rules
+  of §5. With its goal more than 0.7 rad off its nose the duck only turns: what is ahead is not in its
+  way, and does not bend the turn. (In the twin the gait often stands still at a pure turn, which
+  ends bouts at 0 m after 8 s. Two recordings of a robot turning on the spot do not show it.)
 - **Ending a bout.** A bout ends on arrival (0.25 m), after 8 s without getting 10 cm closer, or
   when the way to the goal sets off toward an edge (§5).
   A timer computed from distance and speed was wrong, because the gait does not walk as fast as it
@@ -512,6 +589,28 @@ and when a chase or a game comes back near one. Before this, a second drop on th
 trail, and a duck left at the edge ended walk after walk there with a turn on the spot: that was every fall
 in the twin.
 
+**It does not turn on the spot beside an edge.** A turn slides: on the robot 3 cm/s, 5 cm a turn as a
+rule and 24 cm at worst, over 69 turns. On a table (2026-12-16) it stopped for the edge as it should,
+then turned about there until a foot went over. So the depth model also keeps the floor around the feet
+for 60 s, in odometry's frame, by 4 cm cell: floor, where a steep beam saw it or the duck walked, or
+none, where one went past it. The sensor sees no floor nearer than 35 cm with the head level, so an edge
+is taken to be at the last floor seen short of a void, or 20 cm short of the void if that is further.
+Then, for every turn the brain asks for:
+
+- **Looking first** (`looking at the floor before turning`). Where the floor 32 cm out round the front
+  was not seen, it stands and looks down, one side then the other, for 2.4 s. Once per spot.
+- **Stepping clear** (`stepping clear first`). With an edge within 32 cm of the trunk it walks straight,
+  at most 35 cm, until it is 38 cm off, and only then turns. Straight ahead over floor it sees, or
+  **straight back, the one time it walks backwards on purpose**: nothing sees behind, so only over the
+  floor it walked on in the last 20 s, and not with a wall the map knows there.
+- **One tight turn.** Where no step helps, as along an edge, a BackOff still turns toward its way out
+  with 25 cm to spare.
+- **Staying put.** With less, it stands 15 s before trying again, and calls, once a minute at most.
+  Set down right at an edge, it waits to be moved.
+
+Standing about, it turns only its head there: facing somebody is not worth a foot over the edge. Such an
+edge also counts as one that stopped it, below, so a chase or a game beside it ends.
+
 **It never steps toward an edge that stopped it.** The ToF only sees
 ahead, and a turn in place drifts a few centimetres. So a duck that stops for a drop, turns, sees
 floor and steps, then stops again, can work its way over the edge sideways. Where a drop stopped
@@ -531,7 +630,12 @@ wall, turns away from the side the spots are on, whatever the ToF says about the
 they lie straight ahead or behind, or as much to one side as the other. The 60 s are the brain's
 clock, which stands still while the pad drives.
 
-**Nothing sees behind, so the duck must not go there.** The brain never asks for a backward twist.
+**A pick-up forgets all of it**: edges, trail, remembered hits and the walk under way. Odometry does not
+know where the duck was set down, and on a table it ran from an edge that was not there at the real
+one.
+
+**Nothing sees behind, so the duck must not go there.** The brain asks for a backward twist
+only to step clear of an edge, above.
 The robot backs up anyway: the walking policy drifts backwards when it turns in place (to be fixed
 in the policy), autonomous soccer steps back to line up a kick, and the gait may step back to hold
 a body pose that leans. Three things keep that off the walls, all needing the map's grid (§6) —
@@ -547,7 +651,8 @@ without it nothing knows what is behind, and backing up is only logged:
   backwards is logged once per stretch with what was moving the robot (`walking backwards`, with
   the brain's state, its command, the body pose and the ball). With a wall within 35 cm behind,
   the duck braces: whatever it was doing ends (a chase or a ball game with it), the body pose is
-  let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands.
+  let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands. Not during a fetch,
+  which steps back to line up, nor for a push.
 
 ## 6. The map
 
@@ -606,9 +711,9 @@ at the first fix, when the map's frame is known to be the same one.
     need. Not yet tried on a robot: what the long test runs are for.
   - A polished floor's mirror image of a wall comes back long, and below the floor: on such a floor
     the duck may stop for edges that are not there. Not yet tried on a robot.
-- **An edge the duck drifts over.** A turn in place close to an edge can still carry the duck
-  over it, and so can backing up: the rule in §5 only keeps it from stepping there. That needs the
-  policy's drift fixed, or edges on the map.
+- **An edge behind it that it never saw.** Nothing sees behind, so a duck set down with its back to an
+  edge can still slide over it in a turn (§5). That needs the policy's drift fixed, or edges on the map.
+- **An edge beside a chase or a game.** `robotd` turns the duck there, without the look down.
 - **Going somewhere on purpose.** Planning a path on the grid around what the map knows — back to a
   favourite nap spot, to where the ball was last seen. Goals are still straight lines.
 - **A wiped map leaves the saved novelty grid behind**, in a frame that no longer exists. It fades

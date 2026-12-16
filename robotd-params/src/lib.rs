@@ -2396,8 +2396,8 @@ impl FetchParams {
 /// holds only how autonomous soccer sees and moves. **Every key applies live**, for the laser's
 /// reason — tuning it is many small edits with a robot on the floor.
 ///
-/// What it does, in order: no ball known, it turns in place at `search_vyaw` (0 to stand still)
-/// with the head on the idle look-around; a ball farther than `approach_m` is turned to in place
+/// What it does, in order: no ball known, it stands and glances about, turns part of the way
+/// round at about `search_vyaw` (0 to stand still), and looks again; a ball farther than `approach_m` is turned to in place
 /// until within `align_rad`, then walked at; nearer, it picks the foot on the ball's side, turns to
 /// aim that foot at it, and steps until the ball sits at (`kick_x_m`, ±`kick_y_m`) in front of
 /// the trunk, within `tol_x_m`/`tol_y_m`, for `settle_ms`; then it kicks, waits `cooldown_ms`, and
@@ -2444,7 +2444,8 @@ pub struct SoccerParams {
     pub max_range_m: f64,
     /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
     pub floor_offset_m: f64,
-    /// Turn rate while no ball is known, rad/s; positive is left. 0 stands still.
+    /// Turn rate while no ball is known, rad/s, about: it turns a part of the way round at a time,
+    /// either way, and looks in between. 0 stands still.
     pub search_vyaw: f64,
     /// Nearer than this, metres, the robot stops walking at the ball and lines its foot up.
     pub approach_m: f64,

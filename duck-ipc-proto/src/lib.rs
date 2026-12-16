@@ -843,7 +843,12 @@ pub const JSONRPC_VERSION: &str = "2.0";
 ///
 /// [`SoundParams::muffled`]: the same sound, as it comes out round something held in the beak. An
 /// older `robotd` refuses it by name. Sent only when it is wanted, so nothing else changes.
-pub const API_VERSION: u32 = 85;
+///
+/// # v86 — how dark it is
+///
+/// [`MotionSeen::camera_ms`], for `autod`'s flashlight. An older `mediad` leaves it out, and the duck
+/// does not light its way.
+pub const API_VERSION: u32 = 86;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -4412,6 +4417,11 @@ pub struct MotionSeen {
     pub hz: f64,
     /// Scan time for this look, milliseconds.
     pub took_ms: f64,
+    /// How dark it is: the camera's shutter time multiplied by its gain, milliseconds, read every few
+    /// seconds. About 10 in a lit room, 80 in a dim one, over 300 in the dark. Absent until the first
+    /// reading, and without a sensor to read. (v86)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_ms: Option<f64>,
 }
 
 /// What the follower sees and does, in [`RobotState::follow`]. (v71)

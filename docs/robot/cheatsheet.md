@@ -574,6 +574,13 @@ A keyframe with `"skill": "sit"` sits the robot down (devastated); it stays seat
 toggle stands it up. The directory is read once at startup, so new files need the restart;
 `[emotions] dir` moves it, and in the simulator it is the checkout's `robotd/emotions/`.
 
+Each duck sings them in its own voice. The shipped sounds were made in one duck's voice, and their
+files say so (`"voice_seed": 4145077059` in the json); at startup robotd sings every such sound
+again in this duck's voice (`/run/robotd/emotion-voice/`), same timing and melody, its own pitch
+and timbre. A file of yours without `voice_seed` plays exactly as it is; with one, it is re-voiced
+the same way. To hear one in another voice on a laptop:
+`sounds revoice sad.wav out.wav --from 4145077059 --seed 21`.
+
 #### Putting it all back
 
 ```
@@ -1416,9 +1423,10 @@ robot that stays put):
   trunk, within `tol_x_m`/`tol_y_m`, for `settle_ms`. +`kick_y_m` is the left foot (`kick_left`); a
   robot whose kicks come out mirrored wants it negative. `cooldown_ms` covers the kick and the ball
   rolling away.
+- **Searching.** With no ball known it stands and glances about, turns 50 to 90° at about `search_vyaw`
+  (0 stands still), and looks again.
 - **Walking.** It turns in place until it faces the ball within `align_rad`, then walks straight
-  at it; within `approach_m` it does the same aiming the kicking foot. `search_vyaw` (0 stands
-  still while searching), `k_x`, `k_y`, `k_yaw`, `vx_max`, `vy_max`, `vyaw_max`.
+  at it; within `approach_m` it does the same aiming the kicking foot. `k_x`, `k_y`, `k_yaw`, `vx_max`, `vy_max`, `vyaw_max`.
 - **No kick?** `spot +x +y` in the readout is how far the ball is from the kick spot, metres. The
   robot kicks once that is inside `tol_x_m`/`tol_y_m` for `settle_ms`, or inside twice them for
   `stall_ms` (it has stalled short) — then it stands still with its head neutral for `ready_ms`

@@ -169,8 +169,14 @@ scripts/autod-soak --world table --minutes 10 --runs 3
 
 `--world table` is a 1.6 × 1.2 m top with the floor 75 cm below, so the ToF sees nothing past the
 edge. `step` is the same top 20 cm up, so it sees a floor below. `floor` is the plain scene, for
-falls, stalls and how the time is spent. It exits non-zero if any run went over the edge, and
+falls, stalls and how the time is spent. `room` is a 4 × 4 m room with boxes, chair legs and table
+legs, for how far its walks get (`wander_covered_m`). It exits non-zero if any run went over the edge, and
 `--json` keeps every run's summary. Run it before a change to `autod` reaches a robot.
+
+`--top 0.8 0.7` makes the table that size (metres): a small one has an edge near every turn. Walk with
+the policy the robot has: the simulator takes the official set it fetched once, which may be older than
+the robot's. Compare `sha256sum` of the `walk` file in `robotd`'s params on both, and put the robot's
+set in `policies/` if they differ. The gait decides how far a turn slides.
 
 ## Knobs
 

@@ -291,6 +291,7 @@ pub fn seen(
         },
         hz,
         took_ms,
+        camera_ms: None,
     }
 }
 
@@ -327,6 +328,7 @@ where
         notification,
     };
     let mut motion = Motion::default();
+    let mut light = crate::light::Light::default();
     crate::laser::serve_looks(
         reader,
         write,
@@ -337,7 +339,9 @@ where
             let started = std::time::Instant::now();
             let found = motion.look(data, w, h, &params);
             let took_ms = started.elapsed().as_secs_f64() * 1e3;
-            seen(&found, &geometry, w, h, hz, took_ms)
+            let mut seen = seen(&found, &geometry, w, h, hz, took_ms);
+            seen.camera_ms = light.camera_ms(started);
+            seen
         },
     )
     .await

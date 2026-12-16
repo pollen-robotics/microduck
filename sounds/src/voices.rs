@@ -18,7 +18,7 @@ fn attack(p: &Personality, dur: f64, snappy: f64) -> f64 {
 }
 
 /// Shared core: harmonic osc + vibrato + jitter + (optional) AM buzz + breath.
-fn voice(
+pub(crate) fn voice(
     p: &Personality,
     t: &[f32],
     freq: &[f32],

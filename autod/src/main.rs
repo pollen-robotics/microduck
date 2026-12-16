@@ -176,6 +176,8 @@ struct Shared {
     grid: Option<(Arc<map::Grid>, u64)>,
     /// People and ducks seen since the loop last looked, placed in the odometry frame.
     sightings: Vec<attention::Sighting>,
+    /// How hard the camera works ([`proto::MotionSeen::camera_ms`]), as last read.
+    camera_ms: Option<f64>,
     /// The brain wants the camera's looks: not while `robotd` has it for a dot or the ball.
     looking: bool,
 }
@@ -184,6 +186,8 @@ struct Shared {
 #[derive(Debug, Clone)]
 struct Latest {
     sample: obstacle::Sample,
+    /// How fast the trunk turns, rad/s, in its own frame.
+    gyro: [f64; 3],
     policy: String,
     fallen: bool,
     source: Option<String>,
@@ -397,6 +401,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
             let mouth = proto::JOINT_NAMES.iter().position(|n| *n == "mouth");
             let latest = Latest {
                 sample: obstacle::Sample::of(&state),
+                gyro: state.imu.as_ref().map_or([0.0; 3], |i| i.gyro),
                 policy: state.policy,
                 fallen: state.safety.fallen,
                 source: state.movement.source,
@@ -677,6 +682,7 @@ fn motion_feed() -> CameraFeed {
             let Ok(seen) = serde_json::from_value::<proto::MotionSeen>(params) else {
                 return;
             };
+            s.camera_ms = seen.camera_ms.or(s.camera_ms);
             if seen.moved.is_empty() || seen.hz <= 0.0 {
                 return;
             }
@@ -1128,6 +1134,19 @@ fn soccer_switch(on: bool) -> proto::Call {
     })
 }
 
+/// How long after the brain last wanted its light the light goes off; and the one for the dark, which
+/// stays on through a skill, a hand or the pad.
+const LIGHT_LINGER: Duration = Duration::from_millis(60);
+const NIGHT_LINGER: Duration = Duration::from_secs(60);
+
+fn flashlight(level: Option<f64>) -> proto::Call {
+    proto::Call::RobotFlashlight(proto::FlashlightParams {
+        on: level.is_some(),
+        brightness: level,
+        ..proto::FlashlightParams::default()
+    })
+}
+
 /// The tick loop.
 fn drive(
     args: &Args,
@@ -1189,6 +1208,8 @@ fn drive(
         brain.restore_visits(restored);
     }
     let mut visits_saved = Instant::now();
+    // The flashlight, when the brain lit it: how bright, and when it last wanted it.
+    let mut lit: Option<(f64, Instant)> = None;
 
     loop {
         let tick = Instant::now();
@@ -1196,6 +1217,14 @@ fn drive(
         last_tick = tick;
 
         let (state, lost) = latest(shared);
+        // Whatever took the robot from the brain, its light does not stay on behind it.
+        if lit.is_some_and(|(level, at)| {
+            let night = level == brain::NIGHT_LIGHT && state.as_ref().is_some_and(|s| s.autonomous);
+            tick.duration_since(at) > if night { NIGHT_LINGER } else { LIGHT_LINGER }
+        }) {
+            lit = None;
+            switch(commands, next_id, flashlight(None))?;
+        }
         if lost {
             return Err(std::io::Error::other("robotd closed the state stream"));
         }
@@ -1450,6 +1479,12 @@ fn drive(
                 );
                 idle_reason = Some("off");
             }
+            if state.policy == "held" {
+                // Set down somewhere else, perhaps: what was around it is not any more.
+                brain.picked_up();
+                let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                shared.model.forget();
+            }
             sleep_rest(period, tick);
             continue;
         }
@@ -1457,9 +1492,14 @@ fn drive(
 
         let sitting = seated(&state.policy);
         let busy = state.fallen || !(standing(&state.policy) || sitting);
-        let obstacle = {
+        let (obstacle, ways, footing) = {
             let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-            shared.model.summary(&state.sample)
+            let model = &shared.model;
+            (
+                model.summary(&state.sample),
+                model.ways(&state.sample),
+                model.footing(&state.sample),
+            )
         };
         let fix = {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -1504,6 +1544,10 @@ fn drive(
             can_sit_stand: abilities.sit_stand,
             sitting,
             obstacle,
+            ways,
+            footing,
+            gyro: state.gyro,
+            camera_ms: shared.lock().unwrap_or_else(|p| p.into_inner()).camera_ms,
             pose: state.sample.pose,
             laser: state.laser,
             ball: state.ball,
@@ -1529,6 +1573,16 @@ fn drive(
         if let Some(on) = fetch.ask(step.fetch, state.fetch.running, tick) {
             tracing::info!(on, "fetch");
             switch(commands, next_id, fetch_switch(on))?;
+        }
+
+        if let Some(level) = step.light {
+            if lit.is_none_or(|(was, _)| was != level) {
+                switch(commands, next_id, flashlight(Some(level)))?;
+            }
+            lit = Some((level, tick));
+        } else if lit.is_some() {
+            lit = None;
+            switch(commands, next_id, flashlight(None))?;
         }
 
         if busy {
@@ -1644,6 +1698,10 @@ fn drive(
             switch(commands, next_id, look)?;
         }
 
+        if let Some((emotion, secs)) = step.emotion {
+            quiet_until = tick + Duration::from_secs_f64(secs) + SELF_AUDIO;
+            skill(commands, next_id, emotion)?;
+        }
         if step.ground_pick {
             skill(commands, next_id, "ground_pick")?;
         }
