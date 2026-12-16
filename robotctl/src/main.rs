@@ -303,17 +303,17 @@ enum Namespace {
     ///
     /// A prototype built from the head ToF, the jaw's measured angle and the mouth intent; it runs
     /// until Ctrl-C (letting go of anything it holds on the way out). Hold an object within
-    /// `--offer-cm` of the beak for a moment and the beak opens; bring it into the beak and hold
-    /// still (or move the hand out of the sensor's view) and the beak closes. The jaw's angle says whether it got
+    /// `--offer-cm` of the beak for a moment and the beak opens; bring it into the beak and keep
+    /// hold of it until the beak closes. The jaw's angle says whether it got
     /// something — a miss reopens once. To get it back, take your hand away and hold it in front
     /// of the beak again for a second. The robot must be standing (a policy driving): robotd
     /// only moves the mouth then.
     ObjectOffer {
         /// An offer is something this close to the beak, cm.
-        #[arg(long, default_value_t = 20.0)]
+        #[arg(long, default_value_t = 15.0)]
         offer_cm: f64,
-        /// A hand that came this close and then vanished put something in the beak, cm.
-        #[arg(long, default_value_t = 16.0)]
+        /// Something this close to the sensor is in the beak, cm.
+        #[arg(long, default_value_t = 9.0)]
         insert_cm: f64,
         /// A hand past this while the beak is open is leaving, cm.
         #[arg(long, default_value_t = 40.0)]
@@ -321,11 +321,15 @@ enum Namespace {
         /// How long an offer must stay before the beak opens, ms.
         #[arg(long, default_value_t = 500)]
         dwell_ms: u64,
-        /// How long a near hand must have vanished before the beak closes, ms.
+        /// How long a hand that came near must be gone from there before the beak closes, ms.
         #[arg(long, default_value_t = 300)]
         gone_ms: u64,
+        /// The beak closes this long after a hand came within `--insert-cm`, whatever the hand
+        /// has done since, ms.
+        #[arg(long, default_value_t = 1500)]
+        near_ms: u64,
         /// A hand held still within `--insert-cm` this long closes the beak, ms. 0 is off.
-        #[arg(long, default_value_t = 800)]
+        #[arg(long, default_value_t = 300)]
         still_ms: u64,
         /// How much the hand's range may move and still count as still, cm.
         #[arg(long, default_value_t = 2.0)]
@@ -334,7 +338,7 @@ enum Namespace {
         #[arg(long, default_value_t = 8.0)]
         open_timeout_s: f64,
         /// How far short of fully closed the jaw must stop to count as holding, degrees.
-        #[arg(long, default_value_t = 4.0)]
+        #[arg(long, default_value_t = 1.0)]
         hold_margin_deg: f64,
         /// How wide the beak opens, 0..1.
         #[arg(long, default_value_t = 1.0)]
@@ -349,10 +353,18 @@ enum Namespace {
         /// No sounds.
         #[arg(long)]
         quiet: bool,
-        /// Leave the head to the idle look-around even while holding something, instead of
-        /// holding it straight ahead. The look-around yawns, which opens the beak.
+        /// Leave the head to the idle look-around even during an offer, instead of holding it
+        /// where it was. The look-around turns away from the hand, and yawns, opening the beak.
         #[arg(long)]
         free_head: bool,
+        /// Save every depth frame, jaw reading and decision to this new file (JSON lines), along
+        /// with what you type: Enter when the object is in the beak, then how it went.
+        #[arg(long, value_name = "FILE")]
+        record: Option<PathBuf>,
+        /// Decide a recording again with these thresholds and print both timelines. Talks to no
+        /// robot, so it runs on a laptop.
+        #[arg(long, value_name = "FILE", conflicts_with = "record")]
+        replay: Option<PathBuf>,
     },
 
     /// The duck sits and turns its head to whatever moves — `media.motion` alone, on the bench.
@@ -6561,6 +6573,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             leave_cm,
             dwell_ms,
             gone_ms,
+            near_ms,
             still_ms,
             still_cm,
             open_timeout_s,
@@ -6570,6 +6583,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
             retries,
             quiet,
             free_head,
+            record,
+            replay,
         } => {
             let config = offer::Config {
                 offer_m: offer_cm / 100.0,
@@ -6577,6 +6592,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 leave_m: leave_cm / 100.0,
                 dwell: Duration::from_millis(dwell_ms),
                 gone_after: Duration::from_millis(gone_ms),
+                near_for: Duration::from_millis(near_ms),
                 still_for: Duration::from_millis(still_ms),
                 still_m: still_cm / 100.0,
                 open_timeout: Duration::from_secs_f64(open_timeout_s.max(0.0)),
@@ -6586,8 +6602,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 retries,
                 ..offer::Config::default()
             };
+            if let Some(path) = replay {
+                return offer::replay(&path, config);
+            }
             let options = offer::Options {
                 config,
+                record,
                 quiet,
                 hold_head: !free_head,
             };
