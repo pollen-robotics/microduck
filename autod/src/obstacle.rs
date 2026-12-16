@@ -232,6 +232,14 @@ fn to_body(pose: [f64; 3], world: [f64; 2]) -> [f64; 2] {
 }
 
 impl Model {
+    /// For the real sensor's frames ([`Reprojector::measured`]).
+    pub fn measured() -> Self {
+        Self {
+            reprojector: Reprojector::measured(),
+            ..Self::default()
+        }
+    }
+
     /// Fold one frame in, seen from `at`.
     pub fn observe(&mut self, frame: &proto::TofFrame, at: &Sample) {
         let n = frame.distance_mm.len().min(frame.status.len());
@@ -1087,6 +1095,56 @@ mod tests {
         beak_gap_m: Option<f64>,
     }
 
+    /// Open floor in front of a DVT on 2026-12-16 (both streams, recorded): as
+    /// the plain geometry reads it, it is an obstacle a good part of the time, and no walk got
+    /// further than 30 cm. As the sensor really is, it is floor.
+    #[test]
+    fn a_real_floor_is_not_an_obstacle() {
+        #[derive(serde::Deserialize)]
+        struct Frame {
+            t_ns: u64,
+            at_ns: u64,
+            head: [f64; 4],
+            gravity: [f64; 3],
+            trunk_height_m: f64,
+            pose: [f64; 3],
+            distance_mm: Vec<i16>,
+            status: Vec<u8>,
+        }
+        let frames: Vec<Frame> =
+            serde_json::from_str(include_str!("../tests/fixtures/real_floor.json")).unwrap();
+        let stopped = |mut model: Model| {
+            let mut n = 0;
+            for f in &frames {
+                let at = Sample {
+                    t_ns: f.at_ns,
+                    head: f.head,
+                    gravity: f.gravity,
+                    trunk_height_m: Some(f.trunk_height_m),
+                    pose: f.pose,
+                };
+                let frame = proto::TofFrame {
+                    seq: 0,
+                    at_us: 0,
+                    t_ns: f.t_ns,
+                    rows: 8,
+                    cols: 8,
+                    distance_mm: f.distance_mm.clone(),
+                    status: f.status.clone(),
+                };
+                model.observe(&frame, &at);
+                let o = model.summary(&at);
+                n += usize::from(o.is_some_and(|o| o.ahead_m < STOP_M));
+                assert!(o.is_none_or(|o| o.drop_m == f64::INFINITY), "a drop");
+            }
+            n as f64 / frames.len() as f64
+        };
+        let (plain, measured) = (stopped(Model::default()), stopped(Model::measured()));
+        println!("stopped {plain:.2} of the time, {measured:.2} as measured");
+        assert!(plain > 0.15, "{plain:.2}");
+        assert!(measured < plain / 3.0, "{measured:.2} against {plain:.2}");
+    }
+
     /// What the duck saw walking off a step in duck-sim (`tests/fixtures/edge_approach.py`).
     #[test]
     fn a_step_recorded_in_the_twin_reads_as_a_drop_short_of_its_edge() {
@@ -1094,47 +1152,50 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/edge_approach.json")).unwrap();
         assert!(cases.iter().any(|c| c.drop_m == 0.0));
         for case in &cases {
-            let mut model = Model::default();
-            let mut stop = None;
-            for f in &case.frames {
-                let sample = Sample {
-                    t_ns: f.at_ns,
-                    head: f.head,
-                    gravity: f.gravity,
-                    trunk_height_m: Some(f.trunk_height_m),
-                    pose: f.pose,
-                };
-                model.observe(
-                    &proto::TofFrame {
-                        seq: 0,
-                        at_us: 0,
-                        t_ns: f.t_ns,
-                        rows: 8,
-                        cols: 8,
-                        distance_mm: f.distance_mm.clone(),
-                        status: f.status.clone(),
-                    },
-                    &sample,
-                );
-                let drop_m = model.summary(&sample).map_or(f64::INFINITY, |o| o.drop_m);
-                if case.drop_m == 0.0 {
-                    assert_eq!(
-                        drop_m,
-                        f64::INFINITY,
-                        "{}: a drop on a flat floor",
+            // The twin's sensor reads along each beam; the robot's correction, wrong
+            // for it, must not hide an edge from it either.
+            for mut model in [Model::default(), Model::measured()] {
+                let mut stop = None;
+                for f in &case.frames {
+                    let sample = Sample {
+                        t_ns: f.at_ns,
+                        head: f.head,
+                        gravity: f.gravity,
+                        trunk_height_m: Some(f.trunk_height_m),
+                        pose: f.pose,
+                    };
+                    model.observe(
+                        &proto::TofFrame {
+                            seq: 0,
+                            at_us: 0,
+                            t_ns: f.t_ns,
+                            rows: 8,
+                            cols: 8,
+                            distance_mm: f.distance_mm.clone(),
+                            status: f.status.clone(),
+                        },
+                        &sample,
+                    );
+                    let drop_m = model.summary(&sample).map_or(f64::INFINITY, |o| o.drop_m);
+                    if case.drop_m == 0.0 {
+                        assert_eq!(
+                            drop_m,
+                            f64::INFINITY,
+                            "{}: a drop on a flat floor",
+                            case.name
+                        );
+                    } else if stop.is_none() && drop_m < STOP_M {
+                        stop = f.beak_gap_m;
+                    }
+                }
+                if case.drop_m > 0.0 {
+                    let gap = stop.unwrap_or_else(|| panic!("{}: walked over the edge", case.name));
+                    assert!(
+                        gap > 0.10,
+                        "{}: stopped {gap:.2} m from the edge",
                         case.name
                     );
-                } else if stop.is_none() && drop_m < STOP_M {
-                    stop = f.beak_gap_m;
                 }
-            }
-            if case.drop_m > 0.0 {
-                let gap = stop.unwrap_or_else(|| panic!("{}: walked over the edge", case.name));
-                assert!(
-                    gap > 0.10,
-                    "{}: stopped {gap:.2} m from the edge",
-                    case.name
-                );
             }
         }
     }

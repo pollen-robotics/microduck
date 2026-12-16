@@ -242,7 +242,10 @@ fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
         let first_sight = at_start && on_at_start;
         at_start = false;
 
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            model: obstacle::Model::measured(),
+            ..Shared::default()
+        }));
         let abilities = subscribe(&args.socket, &shared, api)?;
         tracing::warn!(?abilities, "autonomous — the duck is on its own");
         spawn_depth(args.tof_socket.clone(), Arc::clone(&shared));
