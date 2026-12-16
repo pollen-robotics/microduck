@@ -81,6 +81,9 @@ pub mod laser;
 /// Finding the purple ball for `robotd`'s autonomous soccer — the laser detector's sibling.
 pub mod ball;
 
+/// Finding the tag on the charging dock for `robotd`'s docking — the ball's sibling.
+pub mod tag;
+
 /// What moved between one look and the next, for `autod`'s attention. Portable like [`ball`];
 /// its subscription is gated with [`pipeline`].
 pub mod motion;

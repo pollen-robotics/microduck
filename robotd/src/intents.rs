@@ -197,6 +197,8 @@ pub struct Intents {
     object: Mutex<Option<duck_ipc_proto::ObjectAskParams>>,
     /// The newest `robot.fetch` the loop has not taken yet: start one, or stop.
     fetch: Mutex<Option<FetchRequest>>,
+    /// The newest `robot.dock` the loop has not taken yet, the same way.
+    dock: Mutex<Option<DockRequest>>,
     /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
     /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
     /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
@@ -310,6 +312,14 @@ pub enum FetchRequest {
     Stop,
 }
 
+/// What `robot.dock` asked of the loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DockRequest {
+    /// Start one, with the configuration as it was read when it was asked.
+    Start(Box<crate::dock_eye::Setup>),
+    Stop,
+}
+
 /// What the loop reads at the top of a tick.
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
@@ -362,6 +372,7 @@ impl Intents {
             laser: AtomicU8::new(THEREMIN_NONE),
             object: Mutex::new(None),
             fetch: Mutex::new(None),
+            dock: Mutex::new(None),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
@@ -794,6 +805,16 @@ impl Intents {
     /// The pending `robot.fetch`, cleared by the read.
     pub fn take_fetch(&self) -> Option<FetchRequest> {
         self.fetch.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Ask for a docking to start or stop (`robot.dock`): the loop takes it on its next tick.
+    pub fn request_dock(&self, request: DockRequest) {
+        *self.dock.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    }
+
+    /// The pending `robot.dock`, cleared by the read.
+    pub fn take_dock(&self) -> Option<DockRequest> {
+        self.dock.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.

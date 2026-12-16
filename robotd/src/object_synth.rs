@@ -19,7 +19,7 @@ use std::time::SystemTime;
 use super::*;
 
 /// The ray a point is seen along from `pose`.
-pub(super) fn ray_to(pose: &Pose, world: [f64; 3]) -> [f64; 2] {
+pub(crate) fn ray_to(pose: &Pose, world: [f64; 3]) -> [f64; 2] {
     let fk = HeadFk::alpha();
     let camera = fk.camera_in_trunk_cv2(pose.head);
     let origin = camera_origin(&fk, pose);
@@ -32,11 +32,11 @@ pub(super) fn ray_to(pose: &Pose, world: [f64; 3]) -> [f64; 2] {
     [seen[0] / seen[2], seen[1] / seen[2]]
 }
 
-pub(super) const FRAME: [f64; 2] = [1280.0, 720.0];
+pub(crate) const FRAME: [f64; 2] = [1280.0, 720.0];
 
 /// `mediad::laser::Geometry::ray`, for an upright camera: a pixel back to a direction by the
 /// same eight rounds of fixed-point undistortion.
-pub(super) fn ray_of(k: &CameraIntrinsics, [u, v]: [f64; 2]) -> [f64; 2] {
+pub(crate) fn ray_of(k: &CameraIntrinsics, [u, v]: [f64; 2]) -> [f64; 2] {
     let (xd, yd) = ((u - k.cx) / k.fx, (v - k.cy) / k.fy);
     let d = &k.distortion;
     let (k1, k2, p1, p2, k3) = (d[0], d[1], d[2], d[3], d[4]);
@@ -53,11 +53,11 @@ pub(super) fn ray_of(k: &CameraIntrinsics, [u, v]: [f64; 2]) -> [f64; 2] {
 }
 
 /// A small deterministic generator: the table must be the same on every machine.
-pub(super) struct Rng(pub(super) u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     /// Uniform in `-1..1`.
-    pub(super) fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;

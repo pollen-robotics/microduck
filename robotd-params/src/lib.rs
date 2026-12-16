@@ -551,6 +551,9 @@ pub struct Params {
     /// The fetch: find the object, walk to it on footsteps, pick it up. Read by `robotd` each
     /// time a fetch starts (`robot.fetch`) — see [`FetchParams`].
     pub fetch: FetchParams,
+    /// Docking: find the charging dock by its tag, back onto it, sit. Read by `robotd` each time
+    /// one starts (`robot.dock`) — see [`DockParams`].
+    pub dock: DockParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -2384,6 +2387,316 @@ impl FetchParams {
             if v == 0 {
                 return Some((key, "must be above 0"));
             }
+        }
+        None
+    }
+}
+
+/// `[dock]` — find the charging dock by the tag on its deck, back up onto it, sit down
+/// (`robotd/src/dock.rs`, `docs/robot/dock.md`).
+///
+/// Nothing here starts it: `robot.dock` does (`robotctl robot dock`). The section is read each
+/// time one starts, so an edit applies to the next docking without a restart. Where the camera
+/// really points and how late a frame is are the robot's, not the dock's: `[object]
+/// camera_yaw_deg`, `camera_pitch_deg` and `latency_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DockParams {
+    /// The tag's number in the AprilTag 36h11 family (OpenCV's `DICT_APRILTAG_36h11`).
+    pub tag_id: u32,
+    /// The side of the tag's black square, metres — measured on the print, which a printer scales.
+    pub tag_size_m: f64,
+    /// The tag's middle, metres ahead of where a docked robot's trunk is, the way that robot faces.
+    /// The tag's printed top points the same way: towards the ramps.
+    pub tag_ahead_m: f64,
+    /// The small tag behind it, between the robot's feet as it backs up: what it knows its place
+    /// by when its feet hide the big one. Its number, its side and how far ahead its middle is,
+    /// the same way. A side of 0 is no small tag.
+    pub near_tag_id: u32,
+    pub near_tag_size_m: f64,
+    pub near_tag_ahead_m: f64,
+    /// How high the deck the tag lies on is above the floor, metres.
+    pub deck_m: f64,
+    /// Where the robot stands facing the dock to measure it, metres ahead of the docked trunk.
+    pub stage_m: f64,
+    /// Where it stands once turned round, before it backs up, metres ahead of the docked trunk.
+    pub turn_m: f64,
+    /// Where the middle of the feet goes before it sits, metres ahead of the docked trunk: sitting
+    /// carries the trunk back by this much.
+    pub stand_m: f64,
+    /// And how far to the left of the docked trunk's middle line, metres; less than 0 is to the
+    /// right. The sitting down leans to one side, and slides off the seat when the feet start
+    /// from the middle: in simulation from 5 to 12 mm to the right ends up in the seat, and from
+    /// the middle or the left does not.
+    pub stand_left_m: f64,
+    /// Where backing up the ramps stops to look, metres ahead of the docked trunk: just onto the
+    /// deck. A foot that slips on a ramp's edge is a step the odometry does not see, so the last
+    /// centimetres are walked by the tags.
+    pub land_m: f64,
+    /// How far from there the feet may be, along the dock and across it, and the robot still sit,
+    /// metres.
+    pub accept_x_m: f64,
+    pub accept_y_m: f64,
+    /// And how far its heading may be off, degrees.
+    pub accept_yaw_deg: f64,
+    /// How far from its place the trunk may end up after sitting, along the dock and across it,
+    /// metres, before the robot stands up and tries again.
+    pub seat_x_m: f64,
+    pub seat_y_m: f64,
+    /// How fast it backs up the ramps on its ordinary walking gait, m/s. 0 backs up on footsteps,
+    /// which is also what takes over when the walking gait gets nowhere.
+    pub back_speed: f64,
+    /// How many times it may correct where it stands on the deck, per try.
+    pub max_corrections: u32,
+    /// How many times it tries — find, back up, sit — before giving up.
+    pub max_tries: u32,
+    /// How far it turns in place when looking round with the head found no tag, degrees. 0 never
+    /// turns.
+    pub turn_deg: f64,
+    /// How long it looks for the tag before giving up, milliseconds.
+    pub find_timeout_ms: u64,
+    /// How long it stands after a walk before believing a look, milliseconds.
+    pub settle_ms: u64,
+    /// How long one measurement waits for its looks, milliseconds.
+    pub look_ms: u64,
+    /// How many looks one measurement is the middle of.
+    pub looks_min: u32,
+    /// How long sitting down is given, milliseconds.
+    pub sit_ms: u64,
+    /// The longest a whole docking may take, milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for DockParams {
+    fn default() -> Self {
+        Self {
+            tag_id: 42,
+            tag_size_m: 0.056,
+            tag_ahead_m: 0.122,
+            near_tag_id: 43,
+            near_tag_size_m: 0.020,
+            near_tag_ahead_m: 0.068,
+            deck_m: 0.0062,
+            stage_m: 0.32,
+            turn_m: 0.23,
+            stand_m: 0.066,
+            stand_left_m: -0.010,
+            land_m: 0.125,
+            accept_x_m: 0.012,
+            accept_y_m: 0.005,
+            accept_yaw_deg: 6.0,
+            seat_x_m: 0.025,
+            seat_y_m: 0.015,
+            back_speed: 0.15,
+            max_corrections: 6,
+            max_tries: 5,
+            turn_deg: 60.0,
+            find_timeout_ms: 45_000,
+            settle_ms: 700,
+            look_ms: 4000,
+            looks_min: 5,
+            sit_ms: 4000,
+            timeout_ms: 400_000,
+        }
+    }
+}
+
+impl DockParams {
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let ranges: &[(&'static str, f64, f64, f64, &'static str)] = &[
+            (
+                "tag_size_m",
+                self.tag_size_m,
+                0.02,
+                0.2,
+                "must be between 0.02 and 0.2",
+            ),
+            (
+                "tag_ahead_m",
+                self.tag_ahead_m,
+                0.0,
+                0.5,
+                "must be between 0 and 0.5",
+            ),
+            (
+                "near_tag_size_m",
+                self.near_tag_size_m,
+                0.0,
+                0.2,
+                "must be between 0 and 0.2",
+            ),
+            (
+                "near_tag_ahead_m",
+                self.near_tag_ahead_m,
+                0.0,
+                0.5,
+                "must be between 0 and 0.5",
+            ),
+            (
+                "deck_m",
+                self.deck_m,
+                0.0,
+                0.05,
+                "must be between 0 and 0.05",
+            ),
+            (
+                "stage_m",
+                self.stage_m,
+                0.25,
+                0.6,
+                "must be between 0.25 and 0.6",
+            ),
+            (
+                "turn_m",
+                self.turn_m,
+                0.2,
+                0.5,
+                "must be between 0.2 and 0.5",
+            ),
+            (
+                "stand_m",
+                self.stand_m,
+                0.0,
+                0.15,
+                "must be between 0 and 0.15",
+            ),
+            (
+                "stand_left_m",
+                self.stand_left_m,
+                -0.03,
+                0.03,
+                "must be between -0.03 and 0.03",
+            ),
+            (
+                "land_m",
+                self.land_m,
+                0.0,
+                0.25,
+                "must be between 0 and 0.25",
+            ),
+            (
+                "accept_x_m",
+                self.accept_x_m,
+                0.002,
+                0.05,
+                "must be between 0.002 and 0.05",
+            ),
+            (
+                "accept_y_m",
+                self.accept_y_m,
+                0.002,
+                0.05,
+                "must be between 0.002 and 0.05",
+            ),
+            (
+                "accept_yaw_deg",
+                self.accept_yaw_deg,
+                1.0,
+                30.0,
+                "must be between 1 and 30",
+            ),
+            (
+                "seat_x_m",
+                self.seat_x_m,
+                0.005,
+                0.1,
+                "must be between 0.005 and 0.1",
+            ),
+            (
+                "seat_y_m",
+                self.seat_y_m,
+                0.005,
+                0.1,
+                "must be between 0.005 and 0.1",
+            ),
+            (
+                "back_speed",
+                self.back_speed,
+                0.0,
+                0.3,
+                "must be between 0 and 0.3",
+            ),
+            (
+                "max_corrections",
+                f64::from(self.max_corrections),
+                0.0,
+                20.0,
+                "must be between 0 and 20",
+            ),
+            (
+                "max_tries",
+                f64::from(self.max_tries),
+                1.0,
+                10.0,
+                "must be between 1 and 10",
+            ),
+            (
+                "turn_deg",
+                self.turn_deg,
+                -180.0,
+                180.0,
+                "must be between -180 and 180",
+            ),
+            (
+                "find_timeout_ms",
+                self.find_timeout_ms as f64,
+                1000.0,
+                600_000.0,
+                "must be between 1000 and 600000",
+            ),
+            (
+                "settle_ms",
+                self.settle_ms as f64,
+                0.0,
+                5000.0,
+                "must be between 0 and 5000",
+            ),
+            (
+                "look_ms",
+                self.look_ms as f64,
+                500.0,
+                30_000.0,
+                "must be between 500 and 30000",
+            ),
+            (
+                "looks_min",
+                f64::from(self.looks_min),
+                1.0,
+                50.0,
+                "must be between 1 and 50",
+            ),
+            (
+                "sit_ms",
+                self.sit_ms as f64,
+                1000.0,
+                20_000.0,
+                "must be between 1000 and 20000",
+            ),
+            (
+                "timeout_ms",
+                self.timeout_ms as f64,
+                10_000.0,
+                3_600_000.0,
+                "must be between 10000 and 3600000",
+            ),
+        ];
+        for &(key, value, low, high, why) in ranges {
+            if !(low..=high).contains(&value) {
+                return Some((key, why));
+            }
+        }
+        if self.turn_m > self.stage_m {
+            return Some(("turn_m", "must not be farther out than stage_m"));
+        }
+        if self.land_m < self.stand_m || self.land_m > self.turn_m {
+            return Some(("land_m", "must be between stand_m and turn_m"));
+        }
+        if self.stand_m >= self.tag_ahead_m {
+            return Some((
+                "stand_m",
+                "must be less than tag_ahead_m: the robot stands behind the tag, or its feet \
+                 hide it",
+            ));
         }
         None
     }
@@ -4620,6 +4933,12 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: dock.{key} {reason}")]
+    Dock {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -4831,6 +5150,13 @@ impl Params {
         }
         if let Some((key, reason)) = self.fetch.check() {
             return Err(ParamsError::Fetch {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.dock.check() {
+            return Err(ParamsError::Dock {
                 path: path.display().to_string(),
                 key,
                 reason,

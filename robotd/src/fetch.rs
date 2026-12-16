@@ -138,7 +138,7 @@ const SLOW_OVER_M: f64 = 0.15;
 /// Where the stance centre is from the trunk origin with the robot standing, when the soles
 /// are not known: the foot sites are 31 mm behind the trunk origin and the sole centres 7 mm
 /// ahead of them.
-const STANCE_DEFAULT: Stance = Stance {
+pub(crate) const STANCE_DEFAULT: Stance = Stance {
     offset: [-0.024, 0.0],
     yaw: 0.0,
 };
@@ -154,18 +154,18 @@ const HEAD_SLACK: f64 = 0.03;
 /// there.
 const HEAD_GAIN: f64 = 0.15;
 
-fn wrap(a: f64) -> f64 {
+pub(crate) fn wrap(a: f64) -> f64 {
     let two_pi = std::f64::consts::TAU;
     let a = (a + std::f64::consts::PI).rem_euclid(two_pi);
     a - std::f64::consts::PI
 }
 
-fn rot([x, y]: [f64; 2], a: f64) -> [f64; 2] {
+pub(crate) fn rot([x, y]: [f64; 2], a: f64) -> [f64; 2] {
     let (s, c) = a.sin_cos();
     [x * c - y * s, x * s + y * c]
 }
 
-fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+pub(crate) fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
@@ -188,7 +188,7 @@ impl Stance {
 
     /// The footstep goal — the stance centre's pose — that has the trunk at `trunk`, heading
     /// `heading`.
-    fn goal(self, trunk: [f64; 2], heading: f64) -> [f64; 3] {
+    pub(crate) fn goal(self, trunk: [f64; 2], heading: f64) -> [f64; 3] {
         let at = rot(self.offset, heading);
         [trunk[0] + at[0], trunk[1] + at[1], wrap(heading + self.yaw)]
     }

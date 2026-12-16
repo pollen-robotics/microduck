@@ -1366,6 +1366,17 @@ detector and a grasp skill added with a command range, and says which is missing
 [`fetch.md`](fetch.md) has the setup, every ending and the `[fetch]` keys. The stick, Ctrl-C or
 `fetch stop` end it at once.
 
+### Go and charge
+
+```
+robotctl robot dock
+robotctl robot dock stop
+```
+
+Finds the wireless charging dock by the tags on its deck, backs up onto it and sits down; prints
+each phase and how it ended. Put the robot within 80 cm of the dock. [`dock.md`](dock.md) has the
+tags to print, every ending and the `[dock]` keys. The stick, Ctrl-C or `dock stop` end it at once.
+
 ### Play soccer
 
 ```

@@ -2007,6 +2007,7 @@ mod tests {
                 "follow",
                 "object",
                 "fetch",
+                "dock",
                 "head_imu",
                 "map",
                 "audio",

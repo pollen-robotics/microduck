@@ -20,6 +20,8 @@
 
 mod chorale;
 mod control;
+mod dock;
+mod dock_eye;
 mod emotion;
 mod fetch;
 mod follow;
@@ -2990,6 +2992,10 @@ async fn control_loop<T: RobotIo>(
     let fetch_record = fetch::record_path();
     let mut fetch_plan: Option<fetch::Plan> = None;
     let mut fetch_plans: u64 = 0;
+    // Docking: the tag's reader is a sleeping thread and nothing is asked of `mediad` until
+    // `robot.dock` starts one.
+    let mut dock = dock::Dock::new();
+    let mut dock_eye = dock_eye::Eye::spawn(params.media.intrinsics.clone());
     // The robot was picked up last tick — the pick-up watch runs further down the tick than
     // the fetch does.
     let mut was_picked_up = false;
@@ -3538,6 +3544,96 @@ async fn control_loop<T: RobotIo>(
             }
             fetch::record(fetch_record.as_deref(), fetch.take_records());
         }
+        // Docking, in the fetch's place and by its rules: what it asks for here is taken further
+        // down this same tick. The two never run together — each refuses to start over the other
+        // (`Busy`), and a race between the two requests is settled here for the docking.
+        match intents.take_dock() {
+            Some(intents::DockRequest::Start(setup)) => {
+                fetch.stop("docking started");
+                dock.start(*setup, tick_start);
+            }
+            Some(intents::DockRequest::Stop) => dock.stop("stopped"),
+            None => {}
+        }
+        let mut dock_state = None;
+        let mut dock_goal_asked = false;
+        if !dock.running() {
+            dock_eye.rest();
+        }
+        if let Some(pose) = camera_pose.as_ref()
+            && dock.active()
+        {
+            let sight = dock.looking().and_then(|(setup, on_deck)| {
+                let soles = safety.imu_ready().then(|| odometry.sole_poses());
+                dock_eye.tick(pose, soles, on_deck, setup, tick_start)
+            });
+            let client_twist = snapshot.twist_age < Duration::from_millis(params.safety.deadman_ms)
+                && snapshot.command.twist.iter().any(|v| *v != 0.0);
+            let camera = dock_eye.camera();
+            let at = odometry.position();
+            let inputs = dock::Inputs {
+                now: tick_start,
+                trunk: [at[0], at[1]],
+                yaw: odometry.yaw(),
+                stance: safety
+                    .imu_ready()
+                    .then(|| duck_footstep_control::stance_frame(odometry.sole_poses())),
+                sight,
+                camera: &camera,
+                walking: controller.as_ref().is_some_and(Controller::footstepping),
+                driving: snapshot.enabled
+                    && bringup == Bringup::Ready
+                    && shutdown_sit.is_none()
+                    && !was_picked_up,
+                fallen: safety.fallen(),
+                stick: client_twist,
+                other: if soccer_switch.autonomous {
+                    Some("soccer")
+                } else if laser_state.is_some() {
+                    Some("laser tracking")
+                } else if follow_state.as_ref().is_some_and(|f| f.walk) {
+                    Some("following")
+                } else if snapshot.pose.active {
+                    Some("body-pose mode")
+                } else if playing.is_some() {
+                    Some("an emotion")
+                } else {
+                    None
+                },
+                sitting: controller.as_ref().is_some_and(|c| c.is_sitting()),
+                busy: controller.as_ref().is_some_and(|c| c.busy()),
+            };
+            let neck_now = snapshot.command.head[0];
+            let drive = dock.tick(&inputs);
+            if let Some(drive) = drive {
+                if let (Some(gaze), Some((setup, on_deck))) = (drive.gaze, dock.looking()) {
+                    snapshot.command.head = dock_eye.look_at(
+                        pose,
+                        gaze.at,
+                        on_deck,
+                        gaze.neck.unwrap_or(neck_now),
+                        &setup.dock,
+                    );
+                    snapshot.head_age = Duration::ZERO;
+                }
+                if drive.stop_walk {
+                    intents.request_footstep_stop();
+                }
+                if let Some(twist) = drive.twist {
+                    snapshot.command.twist = twist;
+                    snapshot.twist_age = Duration::ZERO;
+                }
+                if let Some(goal) = drive.goal {
+                    intents.request_footstep_goal(goal);
+                    dock_goal_asked = true;
+                }
+                if drive.sit_toggle {
+                    intents.request_sit_toggle();
+                }
+                dock_state = Some(drive.state);
+            }
+        }
+
         // Nobody else gives the planner an obstacle: without a fetch there is none.
         if fetch_obstacle.is_none()
             && let Some(c) = controller.as_mut()
@@ -5033,6 +5129,8 @@ async fn control_loop<T: RobotIo>(
                     // The fetch's own goal, answered on the tick it asked.
                     if std::mem::take(&mut fetch_goal_asked) {
                         fetch.goal_outcome(started);
+                    } else if std::mem::take(&mut dock_goal_asked) {
+                        dock.goal_outcome(started);
                     }
                 }
                 if let Some(steps) = intents.take_footsteps()
@@ -5088,7 +5186,7 @@ async fn control_loop<T: RobotIo>(
             Ordering::Relaxed,
         );
         state.busy.store(
-            Busy::of(fetch.active(), controller.as_ref()) as u8,
+            Busy::of(fetch.active(), dock.running(), controller.as_ref()) as u8,
             Ordering::Relaxed,
         );
         let at = odometry.position();
@@ -5395,6 +5493,7 @@ async fn control_loop<T: RobotIo>(
                 // The walk's own view, with the object the estimator is tracking put on it: the
                 // two are in the same odometry frame, and the console draws them on one floor.
                 fetch: fetch_state.clone(),
+                dock: dock_state.clone(),
                 // The camera, while either of those has something on the floor to draw.
                 camera_view: camera_pose
                     .as_ref()
@@ -6881,12 +6980,16 @@ enum Busy {
     Footsteps = 2,
     Skill = 3,
     Move = 4,
+    Docking = 5,
 }
 
 impl Busy {
-    fn of(fetching: bool, controller: Option<&Controller>) -> Busy {
+    fn of(fetching: bool, docking: bool, controller: Option<&Controller>) -> Busy {
         if fetching {
             return Busy::Fetching;
+        }
+        if docking {
+            return Busy::Docking;
         }
         let Some(controller) = controller else {
             return Busy::Idle;
@@ -6907,6 +7010,7 @@ impl Busy {
             2 => Busy::Footsteps,
             3 => Busy::Skill,
             4 => Busy::Move,
+            5 => Busy::Docking,
             _ => Busy::Idle,
         }
     }
@@ -6915,6 +7019,7 @@ impl Busy {
         match self {
             Busy::Idle => None,
             Busy::Fetching => Some("a fetch is running"),
+            Busy::Docking => Some("the robot is docking"),
             Busy::Footsteps => Some("the robot is walking to a place"),
             Busy::Skill => Some("a skill is running"),
             Busy::Move => Some("the robot is sitting down, standing up or picking something up"),
@@ -6978,6 +7083,33 @@ fn footsteps_arrived(state: &RobotState, intents: &Intents, now: Instant) -> boo
     }
 }
 
+/// Why a docking cannot start now, or what it starts with: `[dock]`, and what `[object]` says
+/// about the camera.
+fn dock_refusal(state: &RobotState, intents: &Intents) -> Result<dock_eye::Setup, String> {
+    if let Some(refused) = footstep_refusal(state, intents) {
+        return Err(refused
+            .reason
+            .unwrap_or_else(|| "the robot cannot walk on footsteps now".to_owned()));
+    }
+    if state.policies.load().sitstand.is_none() {
+        return Err("this robot has no sitstand policy, so it cannot sit on the dock".to_owned());
+    }
+    if intents.soccer().autonomous {
+        return Err("autonomous soccer is on — switch it off first".to_owned());
+    }
+    if Busy::from_u8(state.busy.load(Ordering::Relaxed)) == Busy::Fetching {
+        return Err("a fetch is running — `robotctl robot fetch stop` first".to_owned());
+    }
+    let config = params::Params::load(&state.config_path, false)
+        .map_err(|e| format!("the configuration will not load: {e}"))?;
+    Ok(dock_eye::Setup {
+        dock: config.dock,
+        socket: config.object.socket,
+        camera_deg: [config.object.camera_yaw_deg, config.object.camera_pitch_deg],
+        latency: Duration::from_millis(config.object.latency_ms),
+    })
+}
+
 /// Why a fetch cannot start now, or the `[fetch]` section it starts with.
 ///
 /// Everything it needs, asked in the order somebody setting a robot up meets them: the policy
@@ -6985,6 +7117,9 @@ fn footsteps_arrived(state: &RobotState, intents: &Intents, now: Instant) -> boo
 /// other game on, a `[fetch]` that loads, the grasp skill it names — configured, with a command
 /// range, and an aim inside it — and the `object` detector's model on the disk.
 fn fetch_refusal(state: &RobotState, intents: &Intents) -> Result<params::FetchParams, String> {
+    if Busy::from_u8(state.busy.load(Ordering::Relaxed)) == Busy::Docking {
+        return Err("the robot is docking — `robotctl robot dock stop` first".to_owned());
+    }
     if let Some(refused) = footstep_refusal(state, intents) {
         return Err(refused
             .reason
@@ -7374,6 +7509,23 @@ fn dispatch(
                     Err(reason) => proto::IntentResult::refused(reason),
                     Ok(params) => {
                         intents.request_fetch(intents::FetchRequest::Start(Box::new(params)));
+                        proto::IntentResult::accepted()
+                    }
+                }
+            };
+            proto::Response::ok(Some(id), &result)
+        }
+
+        // Walk onto the charging dock, or stop: the fetch's shape.
+        proto::Call::RobotDock(p) => {
+            let result = if p.stop {
+                intents.request_dock(intents::DockRequest::Stop);
+                proto::IntentResult::accepted()
+            } else {
+                match dock_refusal(state, intents) {
+                    Err(reason) => proto::IntentResult::refused(reason),
+                    Ok(setup) => {
+                        intents.request_dock(intents::DockRequest::Start(Box::new(setup)));
                         proto::IntentResult::accepted()
                     }
                 }
@@ -9150,6 +9302,7 @@ mod tests {
         assert!(s.safe_to_restart().safe);
         for (busy, word) in [
             (Busy::Fetching, "fetch"),
+            (Busy::Docking, "docking"),
             (Busy::Footsteps, "walking to a place"),
             (Busy::Skill, "skill"),
             (Busy::Move, "picking"),
@@ -9162,8 +9315,9 @@ mod tests {
         }
         s.busy.store(Busy::Idle as u8, Ordering::Relaxed);
         assert!(s.safe_to_restart().safe);
-        assert_eq!(Busy::of(true, None), Busy::Fetching);
-        assert_eq!(Busy::of(false, None), Busy::Idle);
+        assert_eq!(Busy::of(true, false, None), Busy::Fetching);
+        assert_eq!(Busy::of(false, true, None), Busy::Docking);
+        assert_eq!(Busy::of(false, false, None), Busy::Idle);
         assert_eq!(Busy::from_u8(200), Busy::Idle);
     }
 

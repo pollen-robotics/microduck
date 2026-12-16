@@ -46,6 +46,10 @@ libc = "0.2"
 duck-detect = { path = "../duck-detect" }
 # The sampler both the detector and the snapshot routes take a frame through.
 uyvy = { path = "../uyvy" }
+# The reference AprilTag detector, for the tag on the charging dock (`media.tag`). C, built from
+# the source the crate carries by `cc`: no system package, and it cross-compiles with the board's
+# toolchain. No OpenCV on a robot; the family it looks for, 36h11, is one OpenCV's ArUco reads too.
+apriltag = "0.4"
 # JPEG for the frame stream and PNG for lossless console snapshots.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # The console's one route. Already in `Cargo.lock` — `updater` uses it for its test mirror — so it

@@ -799,6 +799,60 @@ mode = "walk"
 # The longest a whole fetch may take, milliseconds.
 # timeout_ms = 120000
 
+[dock]
+# Docking: `robotctl robot dock` finds the wireless charging dock by the tags on its deck, backs up
+# the ramps and sits on it. Nothing here starts it. It needs [policy] footstep_control (on by
+# default) with its two networks, and the camera. docs/robot/dock.md is the manual. Read each time
+# a docking starts; the camera's corrections and socket are [object]'s.
+
+# The tags scripts/dock_tag_sheet.py prints, AprilTag 36h11: number, side of the black square
+# (measure the print), and how far the middle is ahead of a docked robot's trunk. Metres.
+# tag_id = 42
+# tag_size_m = 0.056
+# tag_ahead_m = 0.122
+# near_tag_id = 43
+# near_tag_size_m = 0.020
+# near_tag_ahead_m = 0.068
+# deck_m = 0.0062
+
+# Where the robot stands, metres ahead of the docked trunk: to measure the dock, facing it; turned
+# round, before it backs up; just onto the deck, to look; and before it sits. stand_left_m is how
+# far to the left of the middle line it sits down from (less than 0 is to the right).
+# stage_m = 0.32
+# turn_m = 0.23
+# land_m = 0.125
+# stand_m = 0.066
+# stand_left_m = -0.010
+
+# How far from there its feet may be and it still sits; and how far from the middle of the seat its
+# trunk may end up before it stands up and tries again.
+# accept_x_m = 0.012
+# accept_y_m = 0.005
+# accept_yaw_deg = 6.0
+# seat_x_m = 0.025
+# seat_y_m = 0.015
+
+# Backing up the ramps on the ordinary walking gait, m/s. 0 uses footsteps, which also take over
+# when the gait gets nowhere.
+# back_speed = 0.15
+
+# Corrections on the deck within one try; tries before giving up.
+# max_corrections = 6
+# max_tries = 5
+
+# Looking for the dock: the turn in place when the head sweep found nothing (0 never turns), and
+# how long before giving up.
+# turn_deg = 60.0
+# find_timeout_ms = 45000
+
+# A measurement: the wait after a walk, how long it waits for its looks, and how many it takes.
+# Then how long sitting down is given, and the longest a whole docking may take. Milliseconds.
+# settle_ms = 700
+# look_ms = 4000
+# looks_min = 5
+# sit_ms = 4000
+# timeout_ms = 400000
+
 [duck_detector]
 # Finding other Microducks in the head camera, all the time, for the console's overlay. Read by
 # `mediad`, not `robotd` — the frames are on `mediad`'s pipeline and perception belongs next to the

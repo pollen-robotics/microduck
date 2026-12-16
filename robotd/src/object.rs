@@ -841,7 +841,7 @@ fn in_range([x, y]: [f64; 2], range: ([f64; 2], [f64; 2])) -> bool {
 }
 
 /// `k` of the way from `a` to `b`.
-fn blend(a: &Pose, b: &Pose, k: f64) -> Pose {
+pub(crate) fn blend(a: &Pose, b: &Pose, k: f64) -> Pose {
     let lerp = |x: f64, y: f64| x + k * (y - x);
     let head = std::array::from_fn(|i| lerp(a.head[i], b.head[i]));
     let odom = std::array::from_fn(|i| lerp(a.odom[i], b.odom[i]));
@@ -860,7 +860,7 @@ fn blend(a: &Pose, b: &Pose, k: f64) -> Pose {
 }
 
 /// The camera's place in the world.
-fn camera_origin(fk: &HeadFk, pose: &Pose) -> [f64; 3] {
+pub(crate) fn camera_origin(fk: &HeadFk, pose: &Pose) -> [f64; 3] {
     let offset = imu_quat(pose.imu).rotate(fk.camera_in_trunk_cv2(pose.head).pos);
     [
         pose.odom[0] + offset[0],
@@ -881,7 +881,7 @@ pub(crate) fn correct([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<
 }
 
 /// [`correct`], undone: a ray in the model's camera, as the real camera sees it.
-fn uncorrect([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<[f64; 2]> {
+pub(crate) fn uncorrect([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<[f64; 2]> {
     let [x, y, z] = uncorrect3([x, y, 1.0], yaw_deg, pitch_deg);
     (z > 1e-6).then(|| [x / z, y / z])
 }
@@ -1322,7 +1322,7 @@ fn subscribe(
 }
 
 #[path = "object_synth.rs"]
-mod synth;
+pub(crate) mod synth;
 
 #[cfg(test)]
 #[path = "object_sim.rs"]

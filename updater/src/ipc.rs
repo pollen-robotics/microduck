@@ -1165,6 +1165,7 @@ impl Server {
             | Call::RobotLaserTrack(_)
             | Call::RobotObject(_)
             | Call::RobotFetch(_)
+            | Call::RobotDock(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)

@@ -322,6 +322,7 @@ fn permits(call: &proto::Call) -> bool {
         // Fetching walks the robot to something and bites it. It is started by somebody watching
         // it — a terminal, the console — and the app has no screen for it yet.
         RobotFetch(_) => false,
+        RobotDock(_) => false,
         // The chorale stays refused: it starts the robot listening for other ducks, and the
         // animation that follows was asked for by none of the people in the room.
         RobotChorale(_) => false,

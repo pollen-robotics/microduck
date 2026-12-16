@@ -86,6 +86,8 @@ fn permits(call: &proto::Call) -> bool {
         // Fetching the object walks the robot as the ball game does, from the same person, who
         // is watching it through this peer's picture.
         RobotFetch(_) => true,
+        // Docking walks the robot too, from the same person.
+        RobotDock(_) => true,
         // Somebody watching through the camera is who wants the room lit.
         RobotFlashlight(_) => true,
 

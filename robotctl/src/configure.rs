@@ -182,6 +182,7 @@ fn apply_for(key: &str) -> Option<Apply> {
         "soccer" | "follow" | "object" => Apply::Live("robotd"),
         // `[fetch]` is read each time a fetch starts: an edit is the next fetch's.
         "fetch" => Apply::Live("robotd"),
+        "dock" => Apply::Live("robotd"),
         // The editor writes the mixer as the slider moves, and robotd re-applies the saved level
         // at its next start: nothing to restart for it.
         "audio" if name == "volume" => Apply::Live("the speaker"),

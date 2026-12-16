@@ -1278,6 +1278,142 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Integer,
         "The longest a whole fetch may take, milliseconds",
     ),
+    // ── [dock] ───────────────────────────────────────────────────────────────
+    entry(
+        "dock.tag_id",
+        Kind::Integer,
+        "Number of the tag on the dock, in the AprilTag 36h11 family",
+    ),
+    entry(
+        "dock.tag_size_m",
+        Kind::Float,
+        "Side of the dock tag's black square, metres: measure the print",
+    ),
+    entry(
+        "dock.tag_ahead_m",
+        Kind::Float,
+        "The dock tag's middle, metres ahead of a docked robot's trunk",
+    ),
+    entry(
+        "dock.near_tag_id",
+        Kind::Integer,
+        "Number of the small tag behind it, between the robot's feet",
+    ),
+    entry(
+        "dock.near_tag_size_m",
+        Kind::Float,
+        "Side of the small tag's black square, metres; 0 for none",
+    ),
+    entry(
+        "dock.near_tag_ahead_m",
+        Kind::Float,
+        "The small tag's middle, metres ahead of a docked robot's trunk",
+    ),
+    entry(
+        "dock.deck_m",
+        Kind::Float,
+        "Height of the dock's deck above the floor, metres",
+    ),
+    entry(
+        "dock.stage_m",
+        Kind::Float,
+        "Where the robot stands to measure the dock, metres ahead of the docked trunk",
+    ),
+    entry(
+        "dock.turn_m",
+        Kind::Float,
+        "Where the robot stands turned round, before backing up, metres ahead of the docked trunk",
+    ),
+    entry(
+        "dock.stand_m",
+        Kind::Float,
+        "Where the feet go before sitting, metres ahead of the docked trunk",
+    ),
+    entry(
+        "dock.stand_left_m",
+        Kind::Float,
+        "And how far to the left of its middle line, metres: the sitting down leans to one side",
+    ),
+    entry(
+        "dock.land_m",
+        Kind::Float,
+        "Where backing up stops to look at the tags, metres ahead of the docked trunk",
+    ),
+    entry(
+        "dock.accept_x_m",
+        Kind::Float,
+        "How far along the dock the feet may be off and the robot still sit, metres",
+    ),
+    entry(
+        "dock.accept_y_m",
+        Kind::Float,
+        "How far across the dock the feet may be off and the robot still sit, metres",
+    ),
+    entry(
+        "dock.accept_yaw_deg",
+        Kind::Float,
+        "How far off the heading may be and the robot still sit, degrees",
+    ),
+    entry(
+        "dock.seat_x_m",
+        Kind::Float,
+        "How far along the dock the trunk may be off after sitting, metres",
+    ),
+    entry(
+        "dock.seat_y_m",
+        Kind::Float,
+        "How far across the dock the trunk may be off after sitting, metres",
+    ),
+    entry(
+        "dock.back_speed",
+        Kind::Float,
+        "Backing speed on the walking gait, m/s; 0 backs up on footsteps",
+    ),
+    entry(
+        "dock.max_corrections",
+        Kind::Integer,
+        "Corrections of the stance on the deck, per try",
+    ),
+    entry(
+        "dock.max_tries",
+        Kind::Integer,
+        "How many times a docking tries before giving up",
+    ),
+    entry(
+        "dock.turn_deg",
+        Kind::Float,
+        "Turn in place when no dock is in sight, degrees",
+    ),
+    entry(
+        "dock.find_timeout_ms",
+        Kind::Integer,
+        "How long to look for the dock before giving up, ms",
+    ),
+    entry(
+        "dock.settle_ms",
+        Kind::Integer,
+        "How long to stand after a walk before believing a look, ms",
+    ),
+    entry(
+        "dock.look_ms",
+        Kind::Integer,
+        "How long one measurement of the dock waits for its looks, ms",
+    ),
+    entry(
+        "dock.looks_min",
+        Kind::Integer,
+        "Looks one measurement of the dock takes",
+    ),
+    entry(
+        "dock.sit_ms",
+        Kind::Integer,
+        "How long sitting down is given, ms",
+    ),
+    entry(
+        "dock.timeout_ms",
+        Kind::Integer,
+        "The longest a whole docking may take, ms",
+    ),
     // ── [head_imu] ───────────────────────────────────────────────────────────
     feature(
         "head_imu.enabled",

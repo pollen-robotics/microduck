@@ -5299,6 +5299,7 @@ mod tests {
         proto::RobotState {
             footsteps: None,
             fetch: None,
+            dock: None,
             camera_view: None,
             t: 1.0,
             movement: proto::MoveState {

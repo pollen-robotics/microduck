@@ -551,6 +551,8 @@ pub struct Hub {
     pub geometry: std::sync::OnceLock<Geometry>,
     pub dots: tokio::sync::broadcast::Sender<std::sync::Arc<LaserDot>>,
     pub balls: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::BallSeen>>,
+    /// `media.tag`'s looks. Nothing on the console draws them yet.
+    pub tags: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::TagsSeen>>,
     /// `media.detect`'s looks, and what it may run — set by `main` from the config.
     pub objects: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::ObjectsSeen>>,
     /// `media.motion`'s looks, for the console's overlay.
@@ -566,6 +568,7 @@ impl Default for Hub {
             // A handful: a console that falls behind wants the newest dot, not a queue of old ones.
             dots: tokio::sync::broadcast::channel(4).0,
             balls: tokio::sync::broadcast::channel(4).0,
+            tags: tokio::sync::broadcast::channel(4).0,
             objects: tokio::sync::broadcast::channel(4).0,
             motions: tokio::sync::broadcast::channel(4).0,
             #[cfg(any(target_os = "linux", feature = "gstreamer"))]

@@ -959,6 +959,24 @@ enum RobotCommand {
         json: bool,
     },
 
+    /// Dock: find the wireless charging dock by its tag, back up onto it and sit down.
+    ///
+    /// `robotctl robot dock` starts it and follows it to the end, a line per phase; `dock stop`
+    /// ends it, and so does Ctrl-C or a stick. Put the robot within about 80 cm of the dock's
+    /// front. It needs the tag from `scripts/dock_tag_sheet.py` on the deck, the policy driving
+    /// (Start) and `[policy] footstep_control` with its two networks. `docs/robot/dock.md` is the
+    /// setup, the reasons it gives and the settings (`[dock]`).
+    Dock {
+        /// `stop` ends the docking that is running.
+        #[arg(value_parser = ["stop"])]
+        stop: Option<String>,
+        /// Return as soon as the robot has accepted.
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Walk a scripted footstep pattern, to check where the feet land against marks on the floor.
     ///
     /// `pattern.json` comes with its 1:1 A4 sheet from microduck_rl `scripts/footsteps_patterns.py`:
@@ -4787,6 +4805,12 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             }),
             *json,
         ),
+        RobotCommand::Dock { stop, json, .. } => (
+            proto::Call::RobotDock(proto::DockParams {
+                stop: stop.is_some(),
+            }),
+            *json,
+        ),
         RobotCommand::Mode { json } => (proto::Call::RobotMode, *json),
         RobotCommand::Object { .. } => unreachable!("answered above"),
         RobotCommand::Look {
@@ -4887,6 +4911,11 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             )
         }
         RobotCommand::Fetch { .. } => return wait_for_fetch(socket, &mut client),
+        RobotCommand::Dock { stop: Some(_), .. } => println!("stopping the docking"),
+        RobotCommand::Dock { no_wait: true, .. } => {
+            println!("docking — `robotctl logs robotd | grep dock` says how it goes")
+        }
+        RobotCommand::Dock { .. } => return wait_for_dock(socket, &mut client),
         RobotCommand::Mode { .. } | RobotCommand::Look { .. } | RobotCommand::Object { .. } => {
             unreachable!("answered above")
         }
@@ -5031,9 +5060,44 @@ fn wait_for_footsteps(socket: &Path, client: &mut Client) -> Result<(), Failure>
     }
 }
 
+/// What a game on the state stream says this frame, for [`follow_to_the_end`].
+enum Told {
+    /// Nothing of it there.
+    Absent,
+    Running(String),
+    Ended(Result<(), Failure>),
+}
+
 /// Follow a fetch on the state stream to its end, a line per change of phase. Ctrl-C stops the
 /// fetch as well as the wait.
 fn wait_for_fetch(socket: &Path, client: &mut Client) -> Result<(), Failure> {
+    let stop = proto::Call::RobotFetch(proto::FetchParams { stop: true });
+    follow_to_the_end(socket, client, "fetch", &stop, |state| match &state.fetch {
+        None => Told::Absent,
+        Some(fetch) if fetch.running => Told::Running(fetch_line(fetch)),
+        Some(fetch) => Told::Ended(fetch_verdict(fetch)),
+    })
+}
+
+/// The same for a docking.
+fn wait_for_dock(socket: &Path, client: &mut Client) -> Result<(), Failure> {
+    let stop = proto::Call::RobotDock(proto::DockParams { stop: true });
+    follow_to_the_end(socket, client, "dock", &stop, |state| match &state.dock {
+        None => Told::Absent,
+        Some(dock) if dock.running => Told::Running(dock_line(dock)),
+        Some(dock) => Told::Ended(dock_verdict(dock)),
+    })
+}
+
+/// Read the state stream until what `told` watches ends, printing each new line it gives. `what`
+/// names it in the failures and in the journal; `stop` is what Ctrl-C sends.
+fn follow_to_the_end(
+    socket: &Path,
+    client: &mut Client,
+    what: &str,
+    stop: &proto::Call,
+    told: impl Fn(&proto::RobotState) -> Told,
+) -> Result<(), Failure> {
     // SAFETY: a handler whose whole body is one relaxed atomic store.
     unsafe {
         libc::signal(
@@ -5056,8 +5120,8 @@ fn wait_for_fetch(socket: &Path, client: &mut Client) -> Result<(), Failure> {
     loop {
         if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) && !stop_sent {
             stop_sent = true;
-            let _ = client.call(&proto::Call::RobotFetch(proto::FetchParams { stop: true }));
-            eprintln!("\nstopping the fetch…");
+            let _ = client.call(stop);
+            eprintln!("\nstopping the {what}…");
         }
         line.clear();
         match stream.reader.read_line(&mut line) {
@@ -5082,35 +5146,78 @@ fn wait_for_fetch(socket: &Path, client: &mut Client) -> Result<(), Failure> {
         else {
             continue;
         };
-        match state.fetch {
-            // The fetch before this one, still on the stream: not this one's ending.
-            Some(fetch) if !fetch.running && !running => {}
-            Some(fetch) if fetch.running => {
+        match told(&state) {
+            // The one before this one, still on the stream: not this one's ending.
+            Told::Ended(_) if !running => {}
+            Told::Running(now) => {
                 running = true;
-                let now = fetch_line(&fetch);
                 if now != said {
                     println!("{now}");
                     said = now;
                 }
             }
-            Some(fetch) => return fetch_verdict(&fetch),
-            None if running => {
+            Told::Ended(verdict) => return verdict,
+            Told::Absent if running => {
                 return Err(Failure::new(
                     exit::FAILED,
-                    "the fetch ended without saying how — `robotctl logs robotd | grep fetch`"
-                        .into(),
+                    format!(
+                        "the {what} ended without saying how — `robotctl logs robotd | grep {what}`"
+                    ),
                 ));
             }
-            None if started.elapsed() > std::time::Duration::from_secs(3) => {
+            Told::Absent if started.elapsed() > std::time::Duration::from_secs(3) => {
                 return Err(Failure::new(
                     exit::FAILED,
-                    "the robot accepted the fetch and did not start it — `robotctl logs robotd \
-                     | grep fetch` says why"
-                        .into(),
+                    format!(
+                        "the robot accepted the {what} and did not start it — `robotctl logs \
+                         robotd | grep {what}` says why"
+                    ),
                 ));
             }
-            None => {}
+            Told::Absent => {}
         }
+    }
+}
+
+/// One line for what a docking is doing.
+fn dock_line(dock: &proto::DockState) -> String {
+    let mut line = format!("try {}/{} · {}", dock.tries, dock.max_tries, dock.phase);
+    if !dock.detail.is_empty() {
+        line.push_str(&format!(" — {}", dock.detail));
+    }
+    if dock.phase == "finding" && !dock.camera.starts_with("looking") {
+        line.push_str(&format!(" · camera: {}", dock.camera));
+    }
+    if let Some(reason) = dock.reason.as_deref().filter(|_| dock.phase == "finding") {
+        line.push_str(&format!(" (last try: {reason})"));
+    }
+    line
+}
+
+fn dock_verdict(dock: &proto::DockState) -> Result<(), Failure> {
+    let reason = dock.reason.as_deref().unwrap_or("no reason given");
+    match dock.phase.as_str() {
+        "docked" => {
+            match dock.seat_m {
+                Some([x, y]) => println!(
+                    "sitting on the dock — {:+.0} mm along and {:+.0} mm across from the middle, \
+                     try {}. Nothing on the board says whether it charges: look at the dock",
+                    x * 1e3,
+                    y * 1e3,
+                    dock.tries
+                ),
+                None => println!("sitting on the dock — try {}", dock.tries),
+            }
+            Ok(())
+        }
+        "failed" => Err(Failure::new(
+            exit::FAILED,
+            format!("not docked after try {}: {reason}", dock.tries),
+        )),
+        _ => Err(Failure::new(
+            exit::FAILED,
+            format!("the docking was aborted on try {}: {reason}", dock.tries),
+        )),
     }
 }
 

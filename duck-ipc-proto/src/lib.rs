@@ -838,7 +838,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::MEDIA_DETECT`], for change rather than things — one [`MotionSeen`] per look, each
 /// region carrying the camera ray of its centre. Its client is `autod`'s attention. An older
 /// `mediad` refuses the method, and `autod` says once that the duck will not notice motion.
-pub const API_VERSION: u32 = 84;
+///
+/// v85 docks the robot: [`method::ROBOT_DOCK`] walks it backwards onto its charging dock and sits
+/// it there, with [`RobotState::dock`] ([`DockState`]) saying how that goes, and
+/// [`method::MEDIA_TAG`] is the local subscription it finds the dock with — AprilTags in the
+/// camera's frames, as camera rays ([`TagsSeen`]). An older `robotd` answers METHOD_NOT_FOUND by
+/// name; an older `mediad` refuses the subscription, and the dock block's `camera` says so.
+pub const API_VERSION: u32 = 85;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1047,6 +1053,15 @@ pub mod method {
     /// was found.
     pub const MEDIA_BALL_SEEN: &str = "media.ballSeen";
 
+    /// Look for AprilTags (family 36h11) in the camera frames, on `mediad`'s local socket — the
+    /// ball's subscription, for tags: answered with `null`, then one [`MEDIA_TAG_SEEN`] per look
+    /// until the connection closes. Local-only and not a `Call`; its client is `robotd`'s
+    /// docking. Params are [`super::TagDetectParams`]. (v85)
+    pub const MEDIA_TAG: &str = "media.tag";
+    /// `mediad` → subscriber: one look's answer, [`super::TagsSeen`], sent whether or not a tag
+    /// was found. (v85)
+    pub const MEDIA_TAG_SEEN: &str = "media.tagSeen";
+
     /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
     /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
     /// the connection closes. Local-only and not a `Call`; its clients are `robotd`'s follower
@@ -1238,6 +1253,11 @@ pub mod method {
     /// `object` detector model. What it is doing is [`ROBOT_STATE`]'s `fetch` block. See
     /// [`FetchParams`]. (v80)
     pub const ROBOT_FETCH: &str = "robot.fetch";
+    /// Walk onto the charging dock and sit on it, or stop doing so. The answer is an
+    /// [`super::IntentResult`] that says whether it *started*; how it goes is
+    /// [`super::RobotState::dock`].
+    /// Params are [`super::DockParams`]. (v85)
+    pub const ROBOT_DOCK: &str = "robot.dock";
     /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
     /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
     /// The answer comes when a tag has been written and read back, or when none was touched in
@@ -1762,6 +1782,7 @@ pub enum Call {
     /// Fetch the object on the floor, or stop fetching. Discrete; the answer is
     /// [`IntentResult`], and what it is doing is in [`RobotState::fetch`].
     RobotFetch(FetchParams),
+    RobotDock(DockParams),
     /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
     RobotSoccer(SoccerParams),
     /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
@@ -2013,6 +2034,7 @@ impl Call {
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
             Call::RobotObject(_) => method::ROBOT_OBJECT,
             Call::RobotFetch(_) => method::ROBOT_FETCH,
+            Call::RobotDock(_) => method::ROBOT_DOCK,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
             Call::NfcHold(_) => method::NFC_HOLD,
@@ -2275,6 +2297,7 @@ impl Call {
             | Call::RobotLaserTrack(_)
             | Call::RobotObject(_)
             | Call::RobotFetch(_)
+            | Call::RobotDock(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -2432,6 +2455,7 @@ impl Call {
             Call::RobotLaserTrack(p) => encode(p),
             Call::RobotObject(p) => encode(p),
             Call::RobotFetch(p) => encode(p),
+            Call::RobotDock(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
             Call::NfcHold(p) => encode(p),
@@ -2549,6 +2573,7 @@ impl Call {
             method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
             method::ROBOT_OBJECT => Call::RobotObject(decode(params)?),
             method::ROBOT_FETCH => Call::RobotFetch(decode(params)?),
+            method::ROBOT_DOCK => Call::RobotDock(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
                 let empty = Value::Object(serde_json::Map::new());
@@ -2800,6 +2825,7 @@ pub mod test_support {
                 truth_m: None,
             }),
             Call::RobotFetch(FetchParams { stop: true }),
+            Call::RobotDock(DockParams { stop: true }),
             Call::RobotMode,
             Call::RobotPolicies,
             Call::RobotModel,
@@ -3639,6 +3665,85 @@ pub struct ObjectState {
     pub suggest_deg: Option<[f64; 2]>,
 }
 
+/// See [`method::ROBOT_DOCK`]. (v85)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DockParams {
+    /// Stop docking now instead of starting to. Always accepted; with none running it does
+    /// nothing.
+    #[serde(skip_serializing_if = "not")]
+    pub stop: bool,
+}
+
+/// The phases [`DockState::phase`] takes, in the order a docking that works goes through them.
+/// The last three are endings.
+pub const DOCK_PHASES: &[&str] = &[
+    "finding",
+    "approaching",
+    "measuring",
+    "turning",
+    "backing",
+    "checking",
+    "correcting",
+    "sitting",
+    "docked",
+    "failed",
+    "aborted",
+];
+
+/// How the docking goes, in [`RobotState::dock`]. Present while one runs and for a few seconds
+/// after it ends, absent otherwise. (v85)
+///
+/// The **dock's frame** has its origin where a docked robot's trunk is, x the way a docked robot
+/// faces — away from the backstop, over the tag and the ramps — and y to its left.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockState {
+    /// One of [`DOCK_PHASES`].
+    pub phase: String,
+    /// False once it has ended: `phase` is then how (`docked`, `failed`, `aborted`).
+    #[serde(skip_serializing_if = "not")]
+    pub running: bool,
+    /// What the current phase is doing or waiting for, in a few words.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The try this is, from 1, and how many it may take.
+    pub tries: u32,
+    pub max_tries: u32,
+    /// Why the last try failed, or why it was aborted. Kept while the next try runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The tag detector's side: `off`, `connecting`, `looking`, or why it cannot.
+    pub camera: String,
+    /// The dock's frame in the odometry's world, `[x, y, yaw]` (m, m, rad), as last measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_odom: Option<[f64; 3]>,
+    /// How long ago the tag was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_age_ms: Option<u64>,
+    /// How far the last look's four corners were from the square they should make, metres (root
+    /// mean square). A wrong tag size or a wrong lens shows here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_fit_m: Option<f64>,
+    /// The middle of the feet in the dock's frame, `[x, y]` metres, and the stance's heading
+    /// there, degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stance_m: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stance_yaw_deg: Option<f64>,
+    /// Where the trunk ended up after sitting, in the dock's frame, metres: 0, 0 is centred.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_m: Option<[f64; 2]>,
+    /// The footstep goal last sent: the stance centre's pose in the odometry's world.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<[f64; 3]>,
+    /// Which walk has the robot now: `velstand` or `footsteps`. Empty while it stands.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gait: String,
+    /// Corrections made standing on the deck, on this try.
+    pub corrections: u32,
+}
+
 /// See [`method::ROBOT_FETCH`]. (v80)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -4253,6 +4358,60 @@ pub struct BallSeen {
     /// Why the biggest blob was rejected: `"too small"`, `"not round"`, `"not filled"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Scan time for this look, milliseconds.
+    pub took_ms: f64,
+}
+
+/// [`method::MEDIA_TAG`]'s params. (v85)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TagDetectParams {
+    /// The least decision margin — how far apart the black and white cells read, 0 to 255 —
+    /// for a tag to be believed.
+    pub min_margin: f32,
+    /// Looks per second with no tag in sight.
+    pub search_hz: f64,
+    /// Looks per second while a tag is seen, and for a second after.
+    pub track_hz: f64,
+}
+
+impl Default for TagDetectParams {
+    fn default() -> Self {
+        Self {
+            min_margin: 30.0,
+            search_hz: 4.0,
+            track_hz: 8.0,
+        }
+    }
+}
+
+/// One tag in one look ([`TagsSeen::tags`]). (v85)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenTag {
+    /// Its number in the 36h11 family.
+    pub id: u32,
+    /// The four corners of its black square as cv2 rays `[x, y, 1]` of the camera **upright** —
+    /// mount and intrinsics undone, as [`LaserDot::ray`]. In the order OpenCV gives them: the
+    /// printed tag's top left, top right, bottom right, bottom left.
+    pub corners: [[f64; 2]; 4],
+    /// The same corners in the upright picture, pixels.
+    pub px: [[f64; 2]; 4],
+    /// The decision margin ([`TagDetectParams::min_margin`]).
+    pub margin: f32,
+}
+
+/// One look's answer, the params of [`method::MEDIA_TAG_SEEN`]. (v85)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TagsSeen {
+    /// Every tag believed. Empty is still a message: the tracker needs to hear it.
+    pub tags: Vec<SeenTag>,
+    /// The upright picture's size, `[width, height]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[u32; 2]>,
     /// The rate this look was taken at, looks per second.
     pub hz: f64,
     /// Scan time for this look, milliseconds.
@@ -6488,6 +6647,10 @@ pub struct RobotState {
     /// after it ends. Absent otherwise — see [`FetchState`]. (v80)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch: Option<FetchState>,
+    /// How the docking goes ([`method::ROBOT_DOCK`]), while it runs and for a few seconds after
+    /// it ends. Absent otherwise — see [`DockState`]. (v85)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock: Option<DockState>,
     /// The head camera's pose and model, while [`RobotState::footsteps`] or
     /// [`RobotState::fetch`] is there: what a client needs to draw their floor points into the
     /// video. Absent otherwise — see [`CameraView`]. (v82)
@@ -9016,7 +9179,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            102,
+            103,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -10005,6 +10168,7 @@ mod tests {
         RobotState {
             footsteps: None,
             fetch: None,
+            dock: None,
             camera_view: None,
             t: 1.5,
             movement: MoveState {
