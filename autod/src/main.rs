@@ -103,6 +103,8 @@ const SWITCH_OFF_RETRY: Duration = Duration::from_millis(500);
 const OBJECT_ASK: Duration = Duration::from_secs(1);
 const OBJECT_HOLD_MS: u64 = 3000;
 
+/// A depth frame older than this shows no hand.
+const HAND_STALE: Duration = Duration::from_millis(500);
 /// The fetch calls a beak open by `[fetch] held_mouth_deg` holding; this much under it, whatever
 /// it held is gone. A beak with nothing in it shuts to about -3 degrees, and the gap is for what
 /// a small object reads while the duck walks.
@@ -159,6 +161,8 @@ fn main() -> std::process::ExitCode {
 /// What the state thread last saw, and what the depth thread has made of the room.
 #[derive(Default)]
 struct Shared {
+    /// The newest depth frame, ranges and statuses, and when it came: what a hand is looked for in.
+    depth: Option<(Vec<i16>, Vec<u8>, Instant)>,
     history: obstacle::History,
     model: obstacle::Model,
     latest: Option<Latest>,
@@ -195,8 +199,10 @@ struct Latest {
     object: Option<brain::Thing>,
     /// Somebody is steering the head by the object estimate: their ask, not to be replaced.
     object_theirs: bool,
-    /// The beak's measured opening, degrees.
-    jaw_deg: Option<f64>,
+    /// The beak's measured opening and what it is commanded to, radians, and its current.
+    jaw_rad: Option<f64>,
+    jaw_target_rad: Option<f64>,
+    jaw_ma: Option<f64>,
     /// When this `robotd` started, whole seconds of `CLOCK_MONOTONIC`: which `robotd` it is. A new
     /// one comes up with the robot limp, which nobody chose.
     robotd_started_s: i64,
@@ -388,6 +394,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
             let Some(state) = request.as_state() else {
                 continue;
             };
+            let mouth = proto::JOINT_NAMES.iter().position(|n| *n == "mouth");
             let latest = Latest {
                 sample: obstacle::Sample::of(&state),
                 policy: state.policy,
@@ -415,11 +422,9 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
                     .map_or_else(brain::Fetch::default, fetch_of),
                 object: state.object.as_ref().and_then(thing_of),
                 object_theirs: state.object.as_ref().is_some_and(|o| o.head != "off"),
-                jaw_deg: proto::JOINT_NAMES
-                    .iter()
-                    .position(|n| *n == "mouth")
-                    .and_then(|i| state.joints.get(i))
-                    .map(|rad| rad.to_degrees()),
+                jaw_rad: mouth.and_then(|i| state.joints.get(i).copied()),
+                jaw_target_rad: mouth.and_then(|i| state.targets.get(i).copied()),
+                jaw_ma: mouth.and_then(|i| state.currents_ma.get(i).copied()),
                 robotd_started_s: (state.t_ns as f64 / 1e9 - state.t).round() as i64,
             };
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -510,6 +515,7 @@ fn depth(socket: &Path, shared: &Mutex<Shared>) -> std::io::Result<()> {
         if let Some(at) = shared.history.nearest(frame.t_ns) {
             shared.model.observe(&frame, &at);
         }
+        shared.depth = Some((frame.distance_mm, frame.status, Instant::now()));
     }
 }
 
@@ -1137,6 +1143,9 @@ fn drive(
         .map_or(0x5eed, |d| d.as_nanos() as u64);
     // The pad's full stick, so the duck on its own never goes faster — or slower — than the
     // person holding the pad could make it. Read once, like the rest of `[autonomous]`.
+    let mut hands = kinematics::hand::Tracker::new(kinematics::offer::tracker_config(
+        kinematics::offer::Config::default().leave_m + 0.10,
+    ));
     let mut brain = brain::Brain::new(params.pad_drive.vx_max, params.pad_drive.vyaw_max, seed);
     let period = Duration::from_secs_f64(1.0 / f64::from(args.hz));
     let mut last_tick = Instant::now();
@@ -1477,6 +1486,14 @@ fn drive(
         if !seen.is_empty() {
             brain.see(&seen);
         }
+        let hand = {
+            let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+            shared
+                .depth
+                .as_ref()
+                .filter(|(.., at)| tick.duration_since(*at) < HAND_STALE)
+                .and_then(|(mm, status, _)| hands.track(mm, status, tick))
+        };
         let world = brain::World {
             busy,
             petting: state.hearing.is_some_and(|h| h.petting),
@@ -1492,9 +1509,15 @@ fn drive(
             can_fetch: abilities.fetch,
             fetch: state.fetch,
             object: state.object,
-            jaw_empty: state
-                .jaw_deg
-                .is_some_and(|deg| deg < params.fetch.held_mouth_deg - JAW_EMPTY_BELOW_DEG),
+            jaw_empty: state.jaw_rad.is_some_and(|rad| {
+                rad.to_degrees() < params.fetch.held_mouth_deg - JAW_EMPTY_BELOW_DEG
+            }),
+            offer: brain::OfferInput {
+                hand,
+                jaw_rad: state.jaw_rad,
+                jaw_target_rad: state.jaw_target_rad,
+                jaw_ma: state.jaw_ma,
+            },
         };
         let step = brain.step(dt, &world);
         shared.lock().unwrap_or_else(|p| p.into_inner()).looking = !step.hands_off;
@@ -1585,6 +1608,7 @@ fn drive(
                     brain::Sound::Chirp => proto::SoundTag::Chirp,
                     brain::Sound::Coo => proto::SoundTag::Coo,
                     brain::Sound::Bwep => proto::SoundTag::Bwep,
+                    brain::Sound::Inquire => proto::SoundTag::Inquire,
                 },
                 hold: None,
             }))?;

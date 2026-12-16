@@ -1219,7 +1219,8 @@ robotctl object-offer
 Hold a small object out in front of the beak. The duck opens its beak, takes the object and
 closes on it. Runs until Ctrl-C, and lets go of anything it holds on the way out. The robot must
 be standing: robotd only moves the mouth while a policy is driving. The command is a client of
-`tofd` and `robotd`, so nothing in the daemons changes for it.
+`tofd` and `robotd`, so nothing in the daemons changes for it. The duck on its own takes objects the
+same way ([`autonomous.md`](../design/autonomous.md) §4): use one or the other, not both at once.
 
 1. **Offer.** Something arrives within `--offer-cm` (15) of the beak and stays `--dwell-ms` (500).
    The beak opens with a rising quack. The space in front must have been clear first, so a wall the

@@ -15,11 +15,14 @@
 //! `+head_pitch` looks down, and `main.rs` flips it on the way out.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Obstacle, REACT_M, STALE_S, STOP_M};
+use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
+use kinematics::offer::{self, Event as OfferEvent, Jaw};
 
 /// What the microphone heard this tick, already cleared of the duck's own voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub enum Sound {
     Coo,
     /// The little retch of letting go of what the beak held.
     Bwep,
+    /// The rising question: something is being held out.
+    Inquire,
 }
 
 /// Laser tracking, as `robot.state` reports it.
@@ -102,6 +107,17 @@ pub enum MapFix {
     Known(Se2),
 }
 
+/// What taking an object from a hand needs ([`kinematics::offer`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OfferInput {
+    /// The nearest thing in front of the beak, from the head ToF.
+    pub hand: Option<Hand>,
+    /// The jaw's measured angle, and what it is commanded to, radians.
+    pub jaw_rad: Option<f64>,
+    pub jaw_target_rad: Option<f64>,
+    pub jaw_ma: Option<f64>,
+}
+
 /// Everything the brain reads, once a tick.
 #[derive(Debug, Clone, Copy)]
 pub struct World {
@@ -130,6 +146,7 @@ pub struct World {
     pub object: Option<Thing>,
     /// The beak is measured shut further than anything held would let it.
     pub jaw_empty: bool,
+    pub offer: OfferInput,
 }
 
 /// One tick's output. Targets are smoothed by `robotd` (and by `head_alpha`); events are edges.
@@ -504,6 +521,20 @@ const DUCK_FACE_Z_M: f64 = 0.12;
 const FACE_Z_M: f64 = 1.4;
 const FACE_Z_RANGE_M: (f64, f64) = (0.4, 1.7);
 
+/// A jaw commanded to or below this is the beak shut (the closed end of its travel is -5°), and
+/// where it settles after `JAW_SETTLE_S` is what a grab is judged against.
+const JAW_SHUT_TARGET_RAD: f64 = -4.5 * std::f64::consts::PI / 180.0;
+const JAW_SETTLE_S: f64 = 0.6;
+/// An offer not settled by then is given up on; the offer's own time-out is 8 s an opening.
+const OFFERED_MAX_S: f64 = 20.0;
+/// Running off with a gift: this far, after turning its back on the giver for at most that long.
+const RUN_M: (f64, f64) = (1.5, 2.5);
+const RUN_TURN_MAX_S: f64 = 3.0;
+const RUN_MAX_S: f64 = 12.0;
+/// Less than this far, that long after turning, is stuck: it is put down there.
+const RUN_STALL_M: f64 = 0.3;
+const RUN_STALL_S: f64 = 4.0;
+
 /// What the beak carries.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Holding {
@@ -515,6 +546,8 @@ struct Holding {
     goes: u32,
     /// How long the beak has been shut on nothing.
     empty_s: f64,
+    /// Taken from a hand: run off with, not brought to anybody.
+    gift: bool,
 }
 
 /// Wrap an angle to (-π, π].
@@ -578,6 +611,10 @@ pub enum State {
     GroundPick,
     /// Walking up to an object to smell it; the ground pick does the smelling.
     Sniff,
+    /// Something is held out to the beak: stands still, beak open, and takes it.
+    Offered,
+    /// Running off with what it was given.
+    RunOff,
     /// Sit, and either doze (head sinking, snapping back awake, dream twitches) or relax seated.
     /// Ends by standing up, usually into a Stretch.
     Nap,
@@ -790,6 +827,22 @@ pub struct Brain {
     /// The object last logged, so each is said once.
     thing_logged: Option<[f64; 2]>,
     holding: Option<Holding>,
+    /// Taking what a hand holds out, on the brain's clock (`epoch + clock`).
+    offer: offer::Machine,
+    epoch: Instant,
+    /// The jaw shut on nothing, once measured (no offer is taken before), and for how long it has
+    /// been commanded shut.
+    jaw_closed: Option<f64>,
+    jaw_shut_s: f64,
+    /// The head as last sent, kept still from the first sight of an offer.
+    head_sent: [f64; 4],
+    /// The way off with a gift, from where, how far, and since when it is running.
+    run_heading: f64,
+    run_from: [f64; 2],
+    run_m: f64,
+    run_since: Option<f64>,
+    /// It smells what it puts down.
+    give_smell: bool,
     /// PutDown: whose feet, and which of its moments have passed.
     give_to: Option<[f64; 2]>,
     /// Who it is for is a duck: its face is level, not up.
@@ -918,6 +971,16 @@ impl Brain {
             fetch_avoid: Vec::new(),
             thing_logged: None,
             holding: None,
+            offer: offer::Machine::new(offer::Config::default(), 0.0),
+            epoch: Instant::now(),
+            jaw_closed: None,
+            jaw_shut_s: 0.0,
+            head_sent: [0.0; 4],
+            run_heading: 0.0,
+            run_from: [0.0; 2],
+            run_m: 0.0,
+            run_since: None,
+            give_smell: false,
             give_to: None,
             give_duck: false,
             give_said: false,
@@ -1145,6 +1208,7 @@ impl Brain {
         self.enter(State::Chill);
         // Whoever had the robot, or the fall, had the beak too.
         self.holding = None;
+        self.offer.cancel();
         self.pick_pending = false;
         self.pick_seen_busy = false;
         self.nap_sit_sent = false;
@@ -1229,7 +1293,7 @@ impl Brain {
         // Energy: motion burns, rest restores. Continuous wandering drains a fresh duck in about
         // a minute and a half; a nap refills most of it.
         let de = match self.state {
-            State::Zoomies => -dt / 25.0,
+            State::Zoomies | State::RunOff => -dt / 25.0,
             State::Wander | State::Approach | State::Sniff => -dt / 110.0,
             State::TurnInPlace => -dt / 70.0,
             State::Nap => dt / 40.0,
@@ -1387,7 +1451,8 @@ impl Brain {
             && self.holding.is_none()
             && !matches!(
                 self.state,
-                State::Petted | State::Nap | State::Fetch | State::PutDown
+                // The giving hand may brush the head.
+                State::Petted | State::Nap | State::Fetch | State::PutDown | State::Offered
             )
         {
             // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle.
@@ -1457,6 +1522,7 @@ impl Brain {
         self.notice_object(world);
         self.maybe_fetch(world);
         self.maybe_sniff(world);
+        let offered = self.take_offer(dt, world, &mut sound);
         self.hold(dt, world);
 
         match self.state {
@@ -1590,6 +1656,16 @@ impl Brain {
             }
             State::Approach => self.approach(dt, world, &mut sound),
             State::Sniff => self.sniff(dt, world),
+            State::Offered => {
+                self.cmd = [0.0; 3];
+                if self.t_state > OFFERED_MAX_S {
+                    self.offer.cancel();
+                }
+                if !self.offer.engaged() {
+                    self.enter(State::LookAround);
+                }
+            }
+            State::RunOff => self.run_off(dt, world),
             State::TurnInPlace => {
                 let vx = self.creep(&world.obstacle, dt);
                 self.cmd = [vx, 0.0, self.turn_rate];
@@ -2061,7 +2137,7 @@ impl Brain {
                 self.fetch_ran |= world.fetch.running;
                 if world.fetch.running {
                 } else if self.fetch_ran && world.fetch.held {
-                    self.start_carrying();
+                    self.start_carrying(false);
                 } else if self.fetch_ran {
                     // Shakes it off.
                     self.enter(State::Ruffle);
@@ -2086,7 +2162,7 @@ impl Brain {
                     self.head = [0.0, 0.15, (0.6 * off).clamp(-0.6, 0.6), 0.0];
                 }
             }
-            State::PutDown => self.put_down(&mut head_alpha, &mut sound),
+            State::PutDown => self.put_down(world.can_ground_pick, &mut head_alpha, &mut sound),
             State::GroundPick => {
                 self.cmd = [0.0; 3];
                 self.head = [0.0; 4];
@@ -2205,7 +2281,13 @@ impl Brain {
             || self.could_fetch(world)
             || self.state == State::Sniff
             || self.could_sniff(world) && self.clock >= self.sniff_next;
-        let head = self.gaze(self.head, &mut head_alpha);
+        // The beak and the sensor are in the head: turning it takes both off the hand.
+        let head = if self.offer.guards_beak() {
+            self.head_sent
+        } else {
+            self.gaze(self.head, &mut head_alpha)
+        };
+        self.head_sent = head;
         self.log_gaze(watching, head);
         Step {
             cmd: self.cmd,
@@ -2213,7 +2295,9 @@ impl Brain {
             head_alpha,
             body,
             body_active,
-            mouth: if self.letting_go() {
+            mouth: if let Some(open) = offered {
+                open
+            } else if self.letting_go() {
                 1.0
             } else if self.beak_shut() {
                 0.0
@@ -2223,7 +2307,8 @@ impl Brain {
             sound,
             ground_pick,
             sit_toggle,
-            wheee: self.state == State::Zoomies,
+            wheee: self.state == State::Zoomies
+                || self.state == State::RunOff && self.run_since.is_some(),
             laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
             // Asked for only once nothing else is driving: the laser on, a body pose or a twist
@@ -2487,12 +2572,14 @@ impl Brain {
     pub fn fetched_elsewhere(&mut self, held: bool) {
         self.fetch_next = self.fetch_next.max(self.clock + FETCH_EVERY_S);
         if held {
-            self.start_carrying();
+            self.start_carrying(false);
         }
     }
 
-    fn start_carrying(&mut self) {
-        self.fetch_misses = 0;
+    fn start_carrying(&mut self, gift: bool) {
+        if !gift {
+            self.fetch_misses = 0;
+        }
         self.fetch_next = self.clock + FETCH_EVERY_S;
         self.holding = Some(Holding {
             since: self.clock,
@@ -2500,9 +2587,15 @@ impl Brain {
             carry_m: self.rng.range(CARRY_M.0, CARRY_M.1),
             goes: 0,
             empty_s: 0.0,
+            gift,
         });
-        tracing::info!("got it — who wants it?");
-        self.enter(State::Carry);
+        if gift {
+            tracing::info!("took it — running off with it");
+            self.enter(State::RunOff);
+        } else {
+            tracing::info!("got it — who wants it?");
+            self.enter(State::Carry);
+        }
     }
 
     /// The fetch ended with nothing: later, and not there.
@@ -2517,13 +2610,124 @@ impl Brain {
         tracing::info!(misses = self.fetch_misses, retry_s = wait, "did not get it");
     }
 
+    /// Something held out to the beak, one tick: the mouth it wants while it is at it. Only
+    /// standing about, or surveying, which a lost duck does for a long time.
+    fn take_offer(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) -> Option<f64> {
+        let o = world.offer;
+        let shut = !self.offer.engaged()
+            && !self.beak_shut()
+            && o.jaw_target_rad.is_some_and(|t| t <= JAW_SHUT_TARGET_RAD);
+        self.jaw_shut_s = if shut { self.jaw_shut_s + dt } else { 0.0 };
+        if let Some(angle) = o.jaw_rad.filter(|_| self.jaw_shut_s >= JAW_SETTLE_S) {
+            if self.jaw_closed.is_none() {
+                tracing::info!(
+                    deg = format_args!("{:.1}", angle.to_degrees()),
+                    "beak measured shut — taking what a hand holds out"
+                );
+            }
+            let closed = self.jaw_closed.map_or(angle, |c| c + 0.05 * (angle - c));
+            self.jaw_closed = Some(closed);
+            self.offer.set_closed(closed);
+        }
+        let accepting = self.jaw_closed.is_some()
+            && !world.sitting
+            && !self.beak_shut()
+            && matches!(
+                self.state,
+                State::Chill | State::LookAround | State::Survey | State::Offered
+            );
+        let jaw = o.jaw_rad.map(|angle_rad| Jaw {
+            angle_rad,
+            current_ma: o.jaw_ma,
+        });
+        let now = self.epoch + Duration::from_secs_f64(self.clock);
+        let step = self.offer.step(now, o.hand, jaw, accepting);
+        match step.event {
+            Some(OfferEvent::Opened) => {
+                tracing::info!(
+                    range_m = o.hand.map(|h| h.range_m),
+                    "something held out — beak open"
+                );
+                self.enter(State::Offered);
+                *sound = Some(Sound::Inquire);
+            }
+            Some(OfferEvent::Grabbed) => {
+                // From here it is carried like anything else. A fresh machine, so the hand that
+                // gave it does not get it back.
+                self.offer =
+                    offer::Machine::new(offer::Config::default(), self.jaw_closed.unwrap_or(0.0));
+                *sound = Some(Sound::Chirp);
+                self.start_carrying(true);
+                return Some(0.0);
+            }
+            Some(e) => tracing::info!(what = e.describe(), "offer"),
+            None => {}
+        }
+        self.offer.engaged().then_some(step.mouth)
+    }
+
+    /// One tick of running off with a gift: its back to the giver first, then straight ahead.
+    fn run_off(&mut self, dt: f64, world: &World) {
+        let [x, y, yaw] = self.last_pose;
+        let off = wrap_angle(self.run_heading - yaw);
+        let Some(since) = self.run_since else {
+            if off.abs() < 0.4 || self.t_state >= RUN_TURN_MAX_S {
+                if off.abs() >= 0.4 {
+                    self.run_heading = yaw;
+                }
+                self.run_since = Some(self.t_state);
+                self.run_from = [x, y];
+            }
+            let side = off.signum();
+            self.cmd = [
+                self.creep(&world.obstacle, dt),
+                0.0,
+                0.9 * self.max_turn * side,
+            ];
+            self.head = [0.0, 0.1, 0.6 * side, 0.15 * side];
+            return;
+        };
+        let ran_m = (x - self.run_from[0]).hypot(y - self.run_from[1]);
+        let ran_s = self.t_state - since;
+        if ran_m >= self.run_m
+            || ran_s >= RUN_MAX_S
+            || ran_s >= RUN_STALL_S && ran_m < RUN_STALL_M
+            || self.toward_edge(off)
+        {
+            tracing::info!(
+                ran_m = format_args!("{ran_m:.2}"),
+                ran_s = format_args!("{ran_s:.1}"),
+                "far enough with it"
+            );
+            self.cmd = [0.0; 3];
+            self.enter_put_down(None);
+            return;
+        }
+        let wz = (1.2 * off).clamp(-0.6, 0.6);
+        let (vx, wz, _) = self.apply_obstacle_gate(self.max_speed, wz, &world.obstacle);
+        // A wall or an edge stopped it: it turns away, then puts it down there.
+        if self.state != State::RunOff {
+            return;
+        }
+        self.head = [0.0, -0.05, (0.5 * wz).clamp(-0.35, 0.35), 0.0];
+        self.cmd = [self.walkable(vx, dt), 0.0, wz];
+    }
+
     /// What the beak carries, one tick: lost on the way, or far enough with nobody around.
     fn hold(&mut self, dt: f64, world: &World) {
         let Some(h) = self.holding.as_mut() else {
             return;
         };
         let letting_go = self.state == State::PutDown;
-        h.empty_s = if world.jaw_empty && !letting_go {
+        // What a hand gave may be thinner than anything a fetch picks up.
+        let empty = match (h.gift, world.offer.jaw_rad, self.jaw_closed) {
+            (true, Some(jaw), Some(closed)) => {
+                jaw <= closed + offer::Config::default().hold_margin_rad / 2.0
+            }
+            (true, ..) => false,
+            _ => world.jaw_empty,
+        };
+        h.empty_s = if empty && !letting_go {
             h.empty_s + dt
         } else {
             0.0
@@ -2539,7 +2743,10 @@ impl Brain {
                 "lost it on the way"
             );
             self.holding = None;
-            if matches!(self.state, State::Carry | State::Approach | State::Wander) {
+            if matches!(
+                self.state,
+                State::Carry | State::Approach | State::Wander | State::RunOff
+            ) {
                 self.enter(State::LookAround);
             }
         } else if self.state == State::Wander && (carried_m >= h.carry_m || carried_s >= CARRY_S) {
@@ -2567,7 +2774,8 @@ impl Brain {
         let carried_s = self.clock - h.since;
         let [x, y, yaw] = self.last_pose;
         let somebody = self.somebody_in_view();
-        if carried_s >= CARRY_MAX_S {
+        // Cut short on its way off, it has run far enough.
+        if h.gift || carried_s >= CARRY_MAX_S {
             self.enter_put_down(None);
             return;
         }
@@ -2610,6 +2818,7 @@ impl Brain {
     fn enter_put_down(&mut self, to: Option<[f64; 2]>) {
         tracing::info!(to_somebody = to.is_some(), "putting it down");
         self.give_to = to;
+        self.give_smell = self.holding.is_some_and(|h| h.gift);
         self.enter(State::PutDown);
     }
 
@@ -2648,7 +2857,7 @@ impl Brain {
 
     /// One tick of putting it down. For somebody: up at their face and a quack with the beak shut
     /// on it — look what I have — then down at their feet, and up again, quacking.
-    fn put_down(&mut self, head_alpha: &mut f64, sound: &mut Option<Sound>) {
+    fn put_down(&mut self, can_smell: bool, head_alpha: &mut f64, sound: &mut Option<Sound>) {
         self.cmd = [0.0; 3];
         *head_alpha = 0.2;
         let t = self.t_state;
@@ -2679,7 +2888,12 @@ impl Brain {
             // A look at it, then on with life.
             self.head = [0.0, -0.4, 0.0, 0.25];
             if t >= shut + DROP_LOOK_S {
-                self.enter(State::Chill);
+                if std::mem::take(&mut self.give_smell) && can_smell {
+                    self.enter(State::GroundPick);
+                    self.smelling = true;
+                } else {
+                    self.enter(State::Chill);
+                }
             }
             return;
         };
@@ -2713,6 +2927,7 @@ impl Brain {
                     | State::Brace
                     | State::Fetch
                     | State::PutDown
+                    | State::Offered
             )
             // A chase with something in the beak would be a walk nobody asked for.
             && self.holding.is_none()
@@ -3382,6 +3597,20 @@ impl Brain {
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
             State::Sniff => SNIFF_WALK_S,
+            State::Offered => {
+                self.next_quack_in = self.next_quack_in.max(OFFERED_MAX_S);
+                self.quacks_left = 0;
+                self.reply_in = -1.0;
+                OFFERED_MAX_S + 1.0
+            }
+            State::RunOff => {
+                self.run_heading = self.last_pose[2] + std::f64::consts::PI + self.rng.sym(0.5);
+                self.run_since = None;
+                self.run_m = self.rng.range(RUN_M.0, RUN_M.1);
+                // The wheee is its soundtrack; a quack would cut it.
+                self.next_quack_in = self.next_quack_in.max(RUN_TURN_MAX_S + RUN_MAX_S + 3.0);
+                RUN_TURN_MAX_S + RUN_MAX_S
+            }
             // Both end by themselves (see `step`); the cap is a safety net.
             State::Laser => {
                 self.laser_seen_at = 0.0;
@@ -3888,6 +4117,7 @@ mod tests {
             fetch: Fetch::default(),
             object: None,
             jaw_empty: false,
+            offer: OfferInput::default(),
         }
     }
 
@@ -5466,6 +5696,101 @@ mod tests {
             news += usize::from(bench.brain.state() == State::Sniff);
         }
         assert!(news <= 2, "{news} times");
+    }
+
+    /// The jaw and the hand as a robot reports them: the jaw follows the mouth, stops 2° short of
+    /// its target on nothing, and further open on a gift.
+    fn held_out(hand: Option<f64>, mouth: f64, in_beak: bool) -> OfferInput {
+        let target = (-5.0 + 35.0 * mouth).to_radians();
+        let stop: f64 = if in_beak { 1.0 } else { -3.0 };
+        OfferInput {
+            hand: hand.map(|range_m| Hand {
+                range_m,
+                closeness: 0.5,
+                zones: 10,
+                held: false,
+            }),
+            jaw_rad: Some(target.max(stop.to_radians())),
+            jaw_target_rad: Some(target),
+            jaw_ma: Some(20.0),
+        }
+    }
+
+    /// Runs `secs` with a hand at that range and something in the beak or not.
+    fn offers(bench: &mut Bench, mouth: &mut f64, secs: f64, hand: Option<f64>, in_beak: bool) {
+        for _ in 0..(secs * 50.0) as usize {
+            *mouth = bench
+                .tick(|w| w.offer = held_out(hand, *mouth, in_beak))
+                .mouth;
+        }
+    }
+
+    /// Standing about, takes a gift and has just shut its beak on it.
+    fn given(seed: u64, mouth: &mut f64) -> Bench {
+        let mut bench = quiet_bench(seed, 0.9);
+        bench.brain.enter(State::LookAround);
+        bench.brain.state_dur = 1e9;
+        offers(&mut bench, mouth, 2.5, None, false);
+        offers(&mut bench, mouth, 0.8, Some(0.12), false);
+        assert_eq!(bench.brain.state(), State::Offered);
+        assert_eq!((*mouth, bench.brain.cmd), (1.0, [0.0; 3]));
+        offers(&mut bench, mouth, 1.5, Some(0.05), true);
+        bench
+    }
+
+    #[test]
+    fn what_a_hand_holds_out_is_taken_run_off_with_dropped_and_smelled() {
+        for seed in 0..5 {
+            let mut mouth = 0.0;
+            let mut bench = given(seed, &mut mouth);
+            let from = bench.pose;
+            let (mut in_beak, mut picked, mut wheee) = (true, false, false);
+            for _ in 0..(40 * 50) {
+                let out = bench.tick(|w| w.offer = held_out(None, mouth, in_beak));
+                mouth = out.mouth;
+                wheee |= out.wheee;
+                if in_beak && mouth > 0.0 {
+                    assert_eq!(bench.brain.state(), State::PutDown, "dropped on the way");
+                    let ran = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
+                    assert!(ran > 1.2, "{ran:.2} m");
+                    in_beak = false;
+                }
+                picked |= out.ground_pick;
+                if picked {
+                    break;
+                }
+            }
+            assert!(!in_beak && picked && wheee, "seed {seed}");
+        }
+    }
+
+    /// Pulled back out of its beak on the run, it is not run off with any further.
+    #[test]
+    fn a_gift_that_falls_out_is_noticed() {
+        let mut mouth = 0.0;
+        let mut bench = given(2, &mut mouth);
+        assert!(bench.brain.holding.is_some());
+        offers(&mut bench, &mut mouth, 2.0, None, false);
+        assert!(bench.brain.holding.is_none());
+        assert_ne!(bench.brain.state(), State::RunOff);
+    }
+
+    /// A hand that shows nothing gets its beak back; one already there at the start, or in front of
+    /// a walking duck, is no offer.
+    #[test]
+    fn only_a_hand_that_arrives_at_a_standing_duck_is_an_offer() {
+        let mut mouth = 0.0;
+        let mut bench = quiet_bench(1, 0.9);
+        bench.brain.enter(State::LookAround);
+        bench.brain.state_dur = 1e9;
+        offers(&mut bench, &mut mouth, 5.0, Some(0.12), false);
+        assert_ne!(bench.brain.state(), State::Offered, "it was always there");
+        offers(&mut bench, &mut mouth, 2.5, None, false);
+        offers(&mut bench, &mut mouth, 0.8, Some(0.12), false);
+        assert_eq!(bench.brain.state(), State::Offered);
+        offers(&mut bench, &mut mouth, 12.0, None, false);
+        assert_ne!(bench.brain.state(), State::Offered, "they left");
+        assert!(bench.brain.holding.is_none());
     }
 
     /// The ground pick is for smelling something: never out of nowhere.

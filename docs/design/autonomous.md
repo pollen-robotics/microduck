@@ -158,6 +158,8 @@ states come over:
 | Approach | walks over to a person and stops at their feet, looking up — or to another duck, to say hello (company, below) |
 | Fetch | picking up a small object it saw on the floor: `robot.fetch`, `robotd` drives (below) |
 | Carry | something in the beak: stands and looks for somebody to bring it to |
+| Offered | something is held out to the beak: stands still, beak open, takes it (below) |
+| RunOff | runs off with what it was given |
 | PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
 
 Across all states:
@@ -347,6 +349,21 @@ got, and how `autod` keeps out of the way.
 On a robot (2026-12-16) it fetched on its own and held on to what it got. Not yet measured: how
 often the detector sees things that are not there, what it costs beside the other detectors, whether
 an object stays in the beak over a few metres, and whether it blocks the ToF's view.
+
+**Taking a gift.** A small object held out in front of the beak is taken. The decisions are
+`kinematics::offer`'s, the ones `robotctl object-offer` runs (the [cheat sheet](../robot/cheatsheet.md)
+has the gesture and its thresholds); here is what the duck does around them.
+
+- **Only standing about, or surveying.** Not seated, not walking: a hand in front of a walking duck is
+  an obstacle. The space in front of the beak must have been clear first. Nothing is taken before the
+  beak has been measured shut on nothing for 0.6 s, which is what a grab is judged against.
+- **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
+  Petting and quacks wait.
+- **It runs off with it.** It turns its back on the giver, for at most 3 s, then runs 1.5 to 2.5 m with
+  the wheee. It puts the object down there, or where a wall, an edge or no progress in 4 s stopped it,
+  and smells it. It does not bring it to anybody: the giver is the nearest person.
+- **A thin object counts.** A gift is called lost when the beak reads shut to within half the offer's own
+  margin, not at the fetch's wider `held_mouth_deg`.
 
 **Smelling an object.** One it does not fetch, too long or too soon after the last, is walked up to
 and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. At most one a minute,
