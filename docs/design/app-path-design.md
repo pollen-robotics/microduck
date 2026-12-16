@@ -497,12 +497,22 @@ state per characteristic (§3.2), so a second central does not get a second sess
 the first — a connectable advertisement was inviting something this daemon cannot honour, and the
 client that accepted the invitation broke the session someone else was using.
 
-Two things this does not do. The address **changes**: the kernel requires privacy on a
-non-connectable set and gives it a non-resolvable private address, so a busy robot is a different
-peripheral identity to a scanner, matched by name and service UUID rather than by address. And a
-central that unsubscribes without disconnecting leaves `btd` registering a connectable advertisement
-the kernel will not enable — BlueZ accepts the registration either way — which is the old behaviour
-until the link drops, and self-heals when it does.
+The address **changes**: the kernel requires privacy on a non-connectable set and gives it a
+non-resolvable private address, so a busy robot is a different peripheral identity to a scanner,
+matched by name and service UUID rather than by address.
+
+A central that unsubscribes keeps the broadcast going: `btd` turns connectable again only once no LE
+central is connected, including at bring-up, after a restart under a live link. It hangs up on one
+still connected without a session: after 5 s if its session ended on that link (CoreBluetooth can
+keep a link its client has cancelled), after a minute if it never had one (Android's first pairing
+prompt) or never wrote in it. When BlueZ cannot say who is connected, `btd` leaves the advertisement
+as it is, and at bring-up starts non-connectable, until it answers. On the WQ9201S (beta board) this
+is not only tidiness. A connectable set enabled while the last central was still connected handed
+the next one LE handle 20, and every handle-20 connection faulted the controller (`hardware error
+0x00`, all links dropped, the gamepad's too) right after the robot's Security Request — 23 of 23
+faults, measured 2026-12-14. Waiting for the link to drop keeps connections on handles 17 and 19: 80
+reconnects from a phone and a laptop, no fault. Nor does the Security Request alone: 150 reconnects
+from a bonded iPhone, each with one, all on 17 and 19.
 
 ### 3.8 A Linux laptop connects through a second, extended advertisement  · **measured** (2026-10-01)
 
