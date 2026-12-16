@@ -1195,7 +1195,7 @@ be standing: robotd only moves the mouth while a policy is driving. The command 
    case. A hand that backs off past `--leave-cm` (40), or stays out of reach for a second and a
    half, without having come near closes the beak without a grab. With `--push-ma N` set, a push on
    the open jaw (its current rising N mA above baseline) also closes it.
-3. **Check.** A jaw that stops more than `--hold-margin-deg` (4) short of where it closes on
+3. **Check.** A jaw that stops more than `--hold-margin-deg` (1) short of where it closes on
    nothing is holding something (chirp). Otherwise it missed and reopens `--retries` (1) times. The
    empty angle is measured at start and corrected whenever the jaw closes further.
 4. **Give back.** Take your hand away, then hold it in front of the beak for a second. The beak

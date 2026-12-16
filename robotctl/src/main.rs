@@ -338,7 +338,7 @@ enum Namespace {
         #[arg(long, default_value_t = 8.0)]
         open_timeout_s: f64,
         /// How far short of fully closed the jaw must stop to count as holding, degrees.
-        #[arg(long, default_value_t = 4.0)]
+        #[arg(long, default_value_t = 1.0)]
         hold_margin_deg: f64,
         /// How wide the beak opens, 0..1.
         #[arg(long, default_value_t = 1.0)]

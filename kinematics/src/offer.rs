@@ -102,7 +102,9 @@ impl Default for Config {
             open_for: Duration::from_millis(800),
             open_timeout: Duration::from_secs(8),
             settle: Duration::from_millis(600),
-            hold_margin_rad: 4f64.to_radians(),
+            // Recorded on a robot: settled, an empty beak reads within 0.2 degrees of closed and
+            // the thinnest things people gave it 1.8. At 4 it dropped those.
+            hold_margin_rad: 1f64.to_radians(),
             open: 1.0,
             push_ma: 0.0,
             retries: 1,
@@ -110,6 +112,10 @@ impl Default for Config {
         }
     }
 }
+
+/// A jaw that has stayed within [`JAW_STILL_RAD`] for this long has stopped closing.
+const JAW_STILL_FOR: Duration = Duration::from_millis(120);
+const JAW_STILL_RAD: f64 = 0.3 * std::f64::consts::PI / 180.0;
 
 /// The jaw, as `robot.state` measured it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,7 +150,12 @@ pub enum Phase {
         retries_left: u32,
     },
     /// Closing on whatever is there.
-    Closing { since: Instant, retries_left: u32 },
+    Closing {
+        since: Instant,
+        /// Where the jaw is, and since when it has not moved from there.
+        at_rest: Option<(f64, Instant)>,
+        retries_left: u32,
+    },
     /// Something is in the beak.
     Holding {
         /// The space in front has been clear since the grab (the giving hand has gone).
@@ -435,6 +446,7 @@ impl Machine {
                     event = Some(Event::Closing);
                     Phase::Closing {
                         since: now,
+                        at_rest: None,
                         retries_left,
                     }
                 } else if (nearest.is_none()
@@ -458,11 +470,20 @@ impl Machine {
             }
             Phase::Closing {
                 since,
+                at_rest,
                 retries_left,
             } => {
-                if now.duration_since(since) < c.settle {
+                // A jaw still on its way down is not yet stopped by anything.
+                let at_rest = jaw.map(|j| match at_rest {
+                    Some((at, t)) if (j.angle_rad - at).abs() <= JAW_STILL_RAD => (at, t),
+                    _ => (j.angle_rad, now),
+                });
+                let resting = at_rest.is_none_or(|(_, t)| now.duration_since(t) >= JAW_STILL_FOR);
+                let closing_for = now.duration_since(since);
+                if closing_for < c.settle || (!resting && closing_for < 2 * c.settle) {
                     Phase::Closing {
                         since,
+                        at_rest,
                         retries_left,
                     }
                 } else if jaw.is_none_or(|j| self.holds_something(j)) {
@@ -926,6 +947,27 @@ mod tests {
         assert_eq!(rig.events, vec![Event::Opened]);
         rig.run(500, hand_at(0.34), jaw(30.0));
         assert_eq!(rig.events.last(), Some(&Event::Closing));
+    }
+
+    /// Recorded on a robot: a thin object stopped the jaw 1.8 degrees short, an empty beak 0.2.
+    #[test]
+    fn a_thin_object_is_held_and_an_empty_beak_is_not() {
+        for (short, event) in [(1.8, Event::Grabbed), (0.2, Event::Missed)] {
+            let mut rig = Rig::new().opened().inserted();
+            rig.run(800, None, jaw(short));
+            assert_eq!(rig.events.last(), Some(&event), "{short} degrees");
+        }
+    }
+
+    #[test]
+    fn a_jaw_still_closing_is_not_holding() {
+        let mut rig = Rig::new().opened().inserted();
+        for i in 0..40 {
+            rig.run(20, None, jaw(20.0 - f64::from(i) * 0.5));
+        }
+        rig.run(200, None, jaw(0.0));
+        assert_eq!(rig.events.last(), Some(&Event::Missed));
+        assert!(!rig.events.contains(&Event::Grabbed));
     }
 
     /// After a miss with nobody there, the room behind is not a reason to keep gaping.
