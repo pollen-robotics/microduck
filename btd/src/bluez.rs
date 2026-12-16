@@ -29,6 +29,7 @@
 //! pauses every [`NOTIFY_BURST`] chunks. The IO model has the readiness signal this wants and
 //! still cannot be used, for the reason above — it serves only the `Acquire*` paths.
 
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -191,8 +192,28 @@ const SESSION_POLL: Duration = Duration::from_secs(1);
 /// pairing prompt on a first connection; the same minute as an idle session.
 const LINGER: Duration = Duration::from_secs(60);
 
+/// How long a central whose session ended on this same link may stay connected.
+///
+/// It has had its session, so [`LINGER`]'s minute for reaching a subscription does not apply. The
+/// app lets go 1–2 s after unsubscribing; CoreBluetooth (`duckctl` on macOS, an iPhone) can keep
+/// the link after its client cancels, which held the robot busy for the whole minute.
+///
+/// Only for a central that wrote: the write callback is what learns its address. One that
+/// subscribes and unsubscribes without writing still gets [`LINGER`]; the app and `duckctl` always
+/// write.
+const AFTER_SESSION: Duration = Duration::from_secs(5);
+
 /// The reconcile tick while an LE central lingers, so the robot is connectable soon after it goes.
 const LINGER_POLL: Duration = Duration::from_millis(100);
+
+/// The bound on one [`le_centrals`] scan: it runs every tick, on a single-threaded runtime, and a
+/// stalled BlueZ must not stall the advertisement with it. The same second `watch_session_peer`
+/// gives its own `is_connected`.
+const CENTRALS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The centrals whose session ended while their link stayed up: hung up on after
+/// [`AFTER_SESSION`] rather than [`LINGER`]. Pruned as they disconnect.
+type EndedSet = Arc<StdMutex<HashSet<bluer::Address>>>;
 
 /// The live session's inbound sender, or `None` when no central is subscribed.
 ///
@@ -352,8 +373,17 @@ async fn serve_on_an_adapter(
         // robot that boots onto a network it already knows would otherwise broadcast `0.0.0.0` for
         // the first few seconds, and a listing cannot tell that from a robot with no wifi at all.
         address: ask_address(&sockets, None).await,
-        // Nothing has been served yet: the GATT application below is not even registered.
-        connectable: true,
+        // Nothing has been served yet, but an LE central may still be connected: btd restarted
+        // under a phone's link, or a hang-up failed. Connectable sets enabled under a live link are
+        // the WQ9201S fault's trigger (see `reconcile_advertisement`), so the same rule applies here.
+        // No answer starts non-connectable; the reconcile loop's next good one turns it on.
+        connectable: match le_centrals(&adapter).await {
+            Ok(centrals) => centrals.is_empty(),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot list LE centrals; starting non-connectable");
+                false
+            }
+        },
         // Read once: it is derived from the SoC serial, which does not change under a process.
         first_name: robotd_params::serial::this_first_name(),
     };
@@ -400,6 +430,8 @@ async fn serve_on_an_adapter(
     let peer: PeerSlot = Arc::new(StdMutex::new(None));
     let for_peer = peer.clone();
     let for_hangup = (adapter.clone(), peer.clone());
+    let ended: EndedSet = Arc::new(StdMutex::new(HashSet::new()));
+    let for_ended = ended.clone();
     let reset_registration = Arc::new(tokio::sync::Notify::new());
     let for_reset = reset_registration.clone();
 
@@ -536,6 +568,7 @@ async fn serve_on_an_adapter(
                         let secure = secure.clone();
                         let reset_registration = for_reset.clone();
                         let (adapter, peer) = for_hangup.clone();
+                        let ended = for_ended.clone();
                         let mtu = mtu.clone();
                         async move {
                             tokio::spawn(async move {
@@ -616,6 +649,12 @@ async fn serve_on_an_adapter(
                                         // its reassembly buffer and its upstream connections.
                                         slot.take();
                                         session.abort();
+                                        let address = peer
+                                            .lock()
+                                            .expect("peer slot poisoned")
+                                            .clone()
+                                            .filter(|(_, tx)| tx.same_channel(&mine))
+                                            .map(|(address, _)| address);
                                         // Which of the two it was, because they need different
                                         // next moves and the old line said "unsubscribed" for
                                         // both — including for a reply this pump could not
@@ -628,6 +667,14 @@ async fn serve_on_an_adapter(
                                             tracing::info!(
                                                 "the central is gone; session discarded"
                                             );
+                                            // Unsubscribed, perhaps with the link still up: the
+                                            // reconcile loop gives it `AFTER_SESSION`, not a minute.
+                                            if let Some(address) = address {
+                                                ended
+                                                    .lock()
+                                                    .expect("ended set poisoned")
+                                                    .insert(address);
+                                            }
                                             None
                                         } else {
                                             // The central is still subscribed, and BlueZ will not
@@ -635,12 +682,6 @@ async fn serve_on_an_adapter(
                                             // connection gets a fresh session. Re-registering
                                             // instead moves every handle, and Android can come
                                             // out of that with an empty list of services.
-                                            let address = peer
-                                                .lock()
-                                                .expect("peer slot poisoned")
-                                                .clone()
-                                                .filter(|(_, tx)| tx.same_channel(&mine))
-                                                .map(|(address, _)| address);
                                             tracing::info!(
                                                 peer = ?address,
                                                 "the outbound queue closed; session discarded"
@@ -714,6 +755,7 @@ async fn serve_on_an_adapter(
             name.pinned.is_some(),
             handle,
             &current,
+            &ended,
         ) => {}
     }
     Ok(())
@@ -1060,43 +1102,70 @@ async fn reconcile_advertisement(
     pinned_name: bool,
     mut handle: Option<OnAir>,
     session: &SessionSlot,
+    ended: &EndedSet,
 ) {
     let mut asked = tokio::time::Instant::now();
-    let mut lingering_since: Option<tokio::time::Instant> = None;
+    let mut lingering: HashMap<bluer::Address, tokio::time::Instant> = HashMap::new();
+    // Whether the last scan for centrals failed, so an outage is logged once and not every tick.
+    let mut blind = false;
     loop {
         // Faster while a central lingers: the phone that just let go is scanning for the robot
         // now, and only hears it once it is connectable again.
-        tokio::time::sleep(if lingering_since.is_some() {
-            LINGER_POLL
-        } else {
+        tokio::time::sleep(if lingering.is_empty() {
             SESSION_POLL
+        } else {
+            LINGER_POLL
         })
         .await;
 
         // Connectable again only once no LE central is connected. Turning the connectable sets back
         // on under a live link — a central that unsubscribes, then disconnects a second later —
         // makes the WQ9201S number the next connection 18 or 20, and on handle 20 its firmware
-        // faults at the first Security Request (measured 2026-12-14: 22 faults, all on 20).
+        // faults at the first Security Request (measured 2026-12-14: 23 faults, all on 20).
         let busy = serving(session);
         let centrals = if busy {
             Vec::new()
         } else {
-            le_centrals(adapter).await
+            match le_centrals(adapter).await {
+                Ok(centrals) => {
+                    if std::mem::take(&mut blind) {
+                        tracing::info!("BlueZ lists its LE centrals again");
+                    }
+                    centrals
+                }
+                // Unknown is not "none": turning connectable here could be under a live link, and
+                // an empty list would forget every clock. Change nothing until BlueZ answers.
+                Err(e) => {
+                    if !std::mem::replace(&mut blind, true) {
+                        tracing::warn!(error = %e, "cannot list LE centrals; advertisement left as is");
+                    }
+                    continue;
+                }
+            }
         };
-        if centrals.is_empty() {
-            lingering_since = None;
-        } else if lingering_since
-            .get_or_insert_with(tokio::time::Instant::now)
-            .elapsed()
-            >= LINGER
-        {
-            for address in &centrals {
+        // A central's clock starts when it is connected with no session, so serving one resets it.
+        if busy {
+            lingering.clear();
+        } else {
+            let due = {
+                let mut ended = ended.lock().expect("ended set poisoned");
+                crate::linger::due_for_hang_up(
+                    &centrals,
+                    &mut lingering,
+                    &mut ended,
+                    crate::linger::Limits {
+                        fresh: LINGER,
+                        after: AFTER_SESSION,
+                    },
+                    tokio::time::Instant::now(),
+                )
+            };
+            for address in due {
                 tracing::info!(peer = %address, "connected with no session; hanging up");
-                if let Err(e) = disconnect(adapter, *address).await {
+                if let Err(e) = disconnect(adapter, address).await {
                     tracing::warn!(peer = %address, error = %e, "could not hang up");
                 }
             }
-            lingering_since = None;
         }
 
         let due = asked.elapsed() >= ADV_POLL;
@@ -1154,24 +1223,47 @@ async fn reconcile_advertisement(
 ///
 /// BlueZ on this board says nothing else about a link's transport (`Bearer.LE1` has no
 /// `Connected`), and a Class only comes from BR/EDR: the gamepad has one, phones and laptops that
-/// only ever reached the robot over LE do not. A failed read counts as not connected, so a BlueZ
-/// hiccup leaves the robot connectable, as it was before this check existed.
+/// only ever reached the robot over LE do not.
+///
+/// An error means unknown, never "none": a caller that took it for none would turn connectable
+/// under a live link. A scan longer than [`CENTRALS_TIMEOUT`] is an error too. A device BlueZ
+/// removed since it was listed is simply not connected.
 ///
 /// shortcut: an LE gamepad (Xbox, which `configd` can pair) has no Class either and would count
 /// as a central: busy robot, pad hung up every [`LINGER`]. Pads are classic for now; to support LE
 /// ones, test `!is_trusted()` instead, since `configd` trusts every pad and no phone is trusted.
-async fn le_centrals(adapter: &bluer::Adapter) -> Vec<bluer::Address> {
-    let mut centrals = Vec::new();
-    for address in adapter.device_addresses().await.unwrap_or_default() {
-        let Ok(device) = adapter.device(address) else {
-            continue;
-        };
-        if device.is_connected().await.unwrap_or(false) && matches!(device.class().await, Ok(None))
-        {
-            centrals.push(address);
+async fn le_centrals(adapter: &bluer::Adapter) -> bluer::Result<Vec<bluer::Address>> {
+    let scan = async {
+        let mut centrals = Vec::new();
+        for address in adapter.device_addresses().await? {
+            match is_le_central(adapter, address).await {
+                Ok(true) => centrals.push(address),
+                Ok(false) => {}
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        bluer::ErrorKind::NotFound | bluer::ErrorKind::DoesNotExist
+                    ) => {}
+                Err(e) => return Err(e),
+            }
         }
-    }
-    centrals
+        Ok(centrals)
+    };
+    tokio::time::timeout(CENTRALS_TIMEOUT, scan)
+        .await
+        .unwrap_or_else(|_| {
+            Err(bluer::Error {
+                kind: bluer::ErrorKind::Failed,
+                message: format!("no answer from BlueZ within {CENTRALS_TIMEOUT:?}"),
+            })
+        })
+}
+
+/// Class is read only for a connected device: the list holds every device BlueZ has seen in a
+/// scan, and most of them are not connected.
+async fn is_le_central(adapter: &bluer::Adapter, address: bluer::Address) -> bluer::Result<bool> {
+    let device = adapter.device(address)?;
+    Ok(device.is_connected().await? && device.class().await?.is_none())
 }
 
 async fn disconnect(adapter: &bluer::Adapter, address: bluer::Address) -> bluer::Result<()> {
