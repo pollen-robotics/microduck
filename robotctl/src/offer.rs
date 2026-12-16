@@ -211,7 +211,9 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
             }
         }
 
-        if now.duration_since(last_drawn) >= Duration::from_millis(66) {
+        // Not while recording: redrawing the line would write over what is being typed, and the
+        // recording holds everything the line shows.
+        if recorder.is_none() && now.duration_since(last_drawn) >= Duration::from_millis(66) {
             last_drawn = now;
             let seen = match hand {
                 Some(h) => format!(
@@ -292,7 +294,8 @@ fn drain(
             Update::Tof(f) => *frame = Some((f, Instant::now())),
             Update::State(s) => *state = Some(s),
             Update::Lost(why) => println!("\r⚠ {why}{:40}", ""),
-            Update::Mark(_) => {}
+            Update::Mark(text) if text.is_empty() => println!("  ✓ noted: in the beak"),
+            Update::Mark(text) => println!("  ✓ noted: {text}"),
         }
         next = rx.try_recv().ok();
     }
