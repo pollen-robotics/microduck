@@ -1210,6 +1210,19 @@ yawns and a yawn would drop the object; `--free-head` turns that off. While it w
 it sends nothing, so other features that move the head or the beak (the photo tag) are not
 fought — an offer arriving during one of them still takes the beak.
 
+To measure it, record a session:
+
+```
+robotctl object-offer --record offers.jsonl
+```
+
+Press Enter the moment the object is in the beak, and after each offer type how it went and what
+the object was (`ok lego`, `dropped pen`), then Enter. The file holds every depth frame, jaw
+reading and decision; an existing file is refused rather than overwritten. On a laptop,
+`robotctl object-offer --replay offers.jsonl` decides the same offers again with whatever
+thresholds it is given, and prints that beside what the robot did and what you typed. It shows
+when the beak would open and close, not whether a close at another moment would have held.
+
 ### Follow a laser dot
 
 ```

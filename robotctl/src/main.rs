@@ -353,6 +353,14 @@ enum Namespace {
         /// holding it straight ahead. The look-around yawns, which opens the beak.
         #[arg(long)]
         free_head: bool,
+        /// Save every depth frame, jaw reading and decision to this new file (JSON lines), along
+        /// with what you type: Enter when the object is in the beak, then how it went.
+        #[arg(long, value_name = "FILE")]
+        record: Option<PathBuf>,
+        /// Decide a recording again with these thresholds and print both timelines. Talks to no
+        /// robot, so it runs on a laptop.
+        #[arg(long, value_name = "FILE", conflicts_with = "record")]
+        replay: Option<PathBuf>,
     },
 
     /// The duck sits and turns its head to whatever moves — `media.motion` alone, on the bench.
@@ -6570,6 +6578,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
             retries,
             quiet,
             free_head,
+            record,
+            replay,
         } => {
             let config = offer::Config {
                 offer_m: offer_cm / 100.0,
@@ -6586,8 +6596,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 retries,
                 ..offer::Config::default()
             };
+            if let Some(path) = replay {
+                return offer::replay(&path, config);
+            }
             let options = offer::Options {
                 config,
+                record,
                 quiet,
                 hold_head: !free_head,
             };
