@@ -313,6 +313,9 @@ const EDGE_FACING_RAD: f64 = 1.3;
 const BACK_OFF_M: f64 = 0.55;
 const BACK_OFF_ARRIVE_M: f64 = 0.12;
 const BACK_OFF_MAX_S: f64 = 12.0;
+/// Ways out tried in a row before it stands where it is, and for how long.
+const BACK_OFF_TRIES: u32 = 4;
+const NO_WAY_OUT_S: f64 = 15.0;
 /// The way it came, a point every `TRAIL_STEP_M`, `TRAIL_M` of it. A jump past `TRAIL_JUMP_M` is not
 /// walking.
 const TRAIL_STEP_M: f64 = 0.05;
@@ -878,6 +881,9 @@ pub struct Brain {
     /// Where it walked, odometry, oldest first; and the point of it BackOff goes to.
     trail: VecDeque<[f64; 2]>,
     back_to: Option<[f64; 2]>,
+    /// Ways out tried without getting there, and until when it stands still after the last.
+    back_tries: u32,
+    no_way_until: f64,
     /// The object it is having, or last had, a better look at, and since when.
     peer: Option<([f64; 2], f64)>,
     /// How long something has been in the way of a sniff.
@@ -1026,6 +1032,8 @@ impl Brain {
             give_smell: false,
             trail: VecDeque::new(),
             back_to: None,
+            back_tries: 0,
+            no_way_until: f64::NEG_INFINITY,
             peer: None,
             sniff_wait_s: 0.0,
             ran_m: 0.0,
@@ -1101,10 +1109,10 @@ impl Brain {
             tracing::info!(state = ?was, "an edge ahead — taking the legs back");
             self.apply_obstacle_gate(0.0, 0.0, &Some(Obstacle { age_s: 0.0, ..o }));
         } else if matches!(was, State::Laser | State::BallPlay | State::Fetch) && !near.is_empty() {
-            let side: f64 = near.iter().map(|b| b.sin()).sum();
             tracing::info!(state = ?was, "back near an edge — taking the legs back");
-            self.enter(State::TurnInPlace);
-            self.turn_rate = self.turn_rate.abs() * if side > 0.0 { -1.0 } else { 1.0 };
+            if !self.leave_edge() {
+                self.enter(State::LookAround);
+            }
         } else {
             return;
         }
@@ -1120,12 +1128,7 @@ impl Brain {
     fn toward_edge(&self, bearing: f64) -> bool {
         let near = self.edges_near();
         // Half the widest gap between them, less a margin, is all there is to keep off each.
-        let gap = (0..near.len())
-            .map(|i| match near.get(i + 1) {
-                Some(next) => next - near[i],
-                None => near[0] + std::f64::consts::TAU - near[i],
-            })
-            .fold(0.0, f64::max);
+        let gap = widest_gap(&near).map_or(0.0, |(gap, _)| gap);
         let keep_off = (gap / 2.0 - 0.25).clamp(EDGE_CORNER_RAD, EDGE_FACING_RAD);
         near.iter()
             .any(|b| wrap_angle(b - bearing).abs() < keep_off)
@@ -1149,20 +1152,40 @@ impl Brain {
         }
     }
 
-    /// Back the way it came, if it came from far enough. Not twice in a row: an edge met on the way
-    /// back is one the trail does not know.
+    /// Away from an edge: back the way it came, or with no such way, out through the middle of the
+    /// widest gap between the edges around it. False with neither, or after `BACK_OFF_TRIES` that
+    /// led to another edge: it then stays where it is for a while, as turning there drifts.
     fn leave_edge(&mut self) -> bool {
-        if self.state == State::BackOff {
-            self.trail.clear();
+        if self.clock < self.no_way_until {
             return false;
         }
-        let [x, y, _] = self.last_pose;
-        let far = |p: &&[f64; 2]| (p[0] - x).hypot(p[1] - y) >= BACK_OFF_M;
-        let Some(&to) = self.trail.iter().rev().find(far) else {
+        let [x, y, yaw] = self.last_pose;
+        let open = |p: &[f64; 2]| {
+            let (dx, dy) = (p[0] - x, p[1] - y);
+            dx.hypot(dy) >= BACK_OFF_M && !self.toward_edge(wrap_angle(dy.atan2(dx) - yaw))
+        };
+        let back = self.trail.iter().rev().copied().find(open);
+        let to = back.or_else(|| {
+            let (_, mid) = widest_gap(&self.edges_near())?;
+            let a = yaw + mid;
+            (!self.toward_edge(mid)).then(|| [x + BACK_OFF_M * a.cos(), y + BACK_OFF_M * a.sin()])
+        });
+        self.back_tries += 1;
+        let Some(to) = to.filter(|_| self.back_tries <= BACK_OFF_TRIES) else {
+            tracing::info!(
+                tries = self.back_tries,
+                "no way out from this edge — staying put"
+            );
+            self.back_tries = 0;
+            self.no_way_until = self.clock + NO_WAY_OUT_S;
             return false;
         };
         self.back_to = Some(to);
-        tracing::info!("going back the way it came");
+        if back.is_some() {
+            tracing::info!("going back the way it came");
+        } else {
+            tracing::info!("going out between the edges");
+        }
         self.enter(State::BackOff);
         true
     }
@@ -1174,6 +1197,7 @@ impl Brain {
         let to = self.back_to.unwrap_or([x, y]);
         let (dx, dy) = (to[0] - x, to[1] - y);
         if dx.hypot(dy) <= BACK_OFF_ARRIVE_M {
+            self.back_tries = 0;
             self.cmd = [0.0; 3];
             self.t_state = self.state_dur;
             return;
@@ -2391,7 +2415,17 @@ impl Brain {
             } else {
                 self.pick_next_state(can_zoom, can_nap, can_ball)
             };
-            self.enter(next);
+            // Next to an edge it goes clear of it before anything on its feet: ended walks and
+            // turns there, one after another, are how it drifted over.
+            let on_foot = matches!(
+                next,
+                State::Wander | State::TurnInPlace | State::Zoomies | State::Dance
+            );
+            if !on_foot || self.edges_near().is_empty() {
+                self.enter(next);
+            } else if !self.leave_edge() {
+                self.enter(State::LookAround);
+            }
         }
 
         self.was_posing = body_active;
@@ -3656,7 +3690,10 @@ impl Brain {
                         self.blocked
                             .push(([x + reach * yaw.cos(), y + reach * yaw.sin()], self.clock));
                     }
-                    if o.drop_m < STOP_M && self.leave_edge() {
+                    if o.drop_m < STOP_M {
+                        if !self.leave_edge() {
+                            self.enter(State::LookAround);
+                        }
                         return (0.0, 0.0, Gate::Stopped);
                     }
                     self.enter(State::TurnInPlace);
@@ -3968,6 +4005,19 @@ impl Brain {
             }
         }
     }
+}
+
+/// The widest gap between these sorted bearings, all the way round, and its middle.
+fn widest_gap(near: &[f64]) -> Option<(f64, f64)> {
+    (0..near.len())
+        .map(|i| {
+            let next = match near.get(i + 1) {
+                Some(next) => *next,
+                None => near[0] + std::f64::consts::TAU,
+            };
+            (next - near[i], wrap_angle((next + near[i]) / 2.0))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 #[cfg(test)]
@@ -5178,11 +5228,11 @@ mod tests {
         brain.step(0.02, &w);
         assert_eq!(brain.edges.len(), 1);
 
-        // Zoomies stop for it the same, and turn away.
+        // Zoomies stop for it the same, and leave it.
         brain.enter(State::Zoomies);
         w.obstacle = stopped_by(0.0, 0.0, 1.0);
         brain.step(0.02, &w);
-        assert_eq!(brain.state(), State::TurnInPlace);
+        assert_eq!(brain.state(), State::BackOff);
         assert_eq!(brain.edges.len(), 2);
 
         // The next one, after `EDGE_S`, finds them forgotten.
@@ -5260,36 +5310,62 @@ mod tests {
         }
     }
 
-    /// Stopped with an edge remembered to one side, by a drop or by a wall, the duck turns to the
-    /// other, whatever the ToF says of the sides. With that edge straight ahead the ToF picks.
+    /// Stopped by a wall with an edge remembered to one side, the duck turns to the other, whatever
+    /// the ToF says of the sides. With that edge straight ahead the ToF picks.
     #[test]
     fn a_stop_by_an_edge_turns_away_from_it() {
-        let turn = |edge_off: f64, drop_m: f64, away: f64| {
-            let edge = [[0.3 * edge_off.cos(), 0.3 * edge_off.sin()]];
-            let (mut brain, mut w) = wandering_by(&edge, [0.0; 3], 0.0);
-            w.obstacle = stopped_by(0.0, drop_m, away);
+        let turn = |edges_off: &[f64], away: f64| {
+            let at: Vec<[f64; 2]> = edges_off
+                .iter()
+                .map(|a| [0.3 * a.cos(), 0.3 * a.sin()])
+                .collect();
+            let (mut brain, mut w) = wandering_by(&at, [0.0; 3], 0.0);
+            w.obstacle = stopped_by(0.0, f64::INFINITY, away);
             let out = brain.step(0.02, &w);
             assert_eq!(brain.state(), State::TurnInPlace);
             out.cmd[2].signum()
         };
-        assert_eq!(turn(1.5, 0.0, 1.0), -1.0, "edge on the left: right");
-        assert_eq!(turn(-1.5, 0.0, -1.0), 1.0, "edge on the right: left");
-        assert_eq!(turn(0.3, 0.0, 1.0), -1.0);
-        assert_eq!(turn(0.1, 0.0, 1.0), 1.0, "edge ahead: the ToF's side");
-        assert_eq!(turn(1.5, f64::INFINITY, 1.0), -1.0, "and for a wall");
-
-        // One on the left and four ahead: still right.
-        let ahead = [1.5, 0.0, 0.05, -0.05, 0.02].map(|a: f64| [0.3 * a.cos(), 0.3 * a.sin()]);
-        let (mut brain, mut w) = wandering_by(&ahead, [0.0; 3], 0.0);
-        w.obstacle = stopped_by(0.0, 0.0, 1.0);
-        assert!(brain.step(0.02, &w).cmd[2] < 0.0);
-
-        // One on each side: the ToF's side again.
+        assert_eq!(turn(&[1.5], 1.0), -1.0, "edge on the left: right");
+        assert_eq!(turn(&[-1.5], -1.0), 1.0, "edge on the right: left");
+        assert_eq!(turn(&[0.3], 1.0), -1.0);
+        assert_eq!(turn(&[0.1], 1.0), 1.0, "edge ahead: the ToF's side");
+        assert_eq!(turn(&[1.5, 0.0, 0.05, -0.05, 0.02], 1.0), -1.0);
         for away in [1.0, -1.0] {
-            let sides = [[0.0, 0.3], [0.0, -0.3]];
-            let (mut brain, mut w) = wandering_by(&sides, [0.0; 3], 0.0);
-            w.obstacle = stopped_by(0.0, 0.0, away);
-            assert_eq!(brain.step(0.02, &w).cmd[2].signum(), away);
+            let sides = [std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2];
+            assert_eq!(turn(&sides, away), away, "one on each side: the ToF's");
+        }
+    }
+
+    /// Going back, it meets another edge: out between the two, not turning about there. With edges
+    /// on every try it stands where it is.
+    #[test]
+    fn a_second_edge_on_the_way_back_sends_it_out_between_them() {
+        let mut bench = quiet_bench(6, 0.9);
+        bench.brain.enter(State::Wander);
+        let drop = |w: &mut World| w.obstacle = stopped_by(0.1, 0.1, 1.0);
+        bench.tick(drop);
+        let first = bench.brain.back_to.unwrap();
+        assert!(first[0] < -0.5, "no way back known: straight away from it");
+        bench.pose[2] = 2.7;
+        bench.tick(drop);
+        assert_eq!(bench.brain.state(), State::BackOff);
+        let to = bench.brain.back_to.unwrap();
+        assert!(to[1] < -0.5, "{to:?}");
+        for _ in 0..BACK_OFF_TRIES {
+            if bench.brain.state() == State::BackOff {
+                let to = bench.brain.back_to.unwrap();
+                bench.pose[2] = to[1].atan2(to[0]);
+                bench.tick(drop);
+            }
+        }
+        assert_eq!(bench.brain.state(), State::LookAround);
+        for _ in 0..(10 * 50) {
+            assert_eq!(
+                bench.tick(|_| {}).cmd,
+                [0.0; 3],
+                "{:?}",
+                bench.brain.state()
+            );
         }
     }
 
@@ -5355,7 +5431,7 @@ mod tests {
     }
 
     /// Laser and soccer walk the duck from `robotd`, past the gate, so a drop ends them: the legs
-    /// come back to `autod` that tick, the edge is remembered and the duck turns away from it. Next
+    /// come back to `autod` that tick, the edge is remembered and the duck leaves it. Next
     /// to that edge neither starts again.
     #[test]
     fn a_drop_ends_the_chase_and_the_ball_game() {
@@ -5375,15 +5451,12 @@ mod tests {
                 on(w);
                 w.obstacle = stopped_by(0.10, 0.10, 1.0);
             });
-            assert_eq!(bench.brain.state(), State::TurnInPlace, "{playing:?}");
+            assert_eq!(bench.brain.state(), State::BackOff, "{playing:?}");
             assert!(
                 !out.hands_off && !out.laser && !out.soccer,
                 "{playing:?}: the legs are back"
             );
-            assert!(
-                out.cmd[0] == 0.0 && out.cmd[2] > 0.0,
-                "turning to the clear side"
-            );
+            assert_eq!(out.cmd[0], 0.0);
             assert_eq!(bench.brain.edges_near().len(), 1, "{playing:?}");
             if playing == State::BallPlay {
                 assert!(bench.brain.ball_next_try - bench.brain.clock >= BALL_RETRY_S - 0.1);
@@ -5481,12 +5554,12 @@ mod tests {
                     ..stopped_by(0.10, 0.10, 1.0).unwrap()
                 });
             });
-            assert_eq!(bench.brain.state(), State::TurnInPlace, "{age_s} s old");
+            assert_eq!(bench.brain.state(), State::BackOff, "{age_s} s old");
         }
     }
 
     /// Soccer steps sideways and back, where the ToF does not look: a game that comes back near
-    /// an edge the duck stopped at ends, turning away from it.
+    /// an edge the duck stopped at ends, and it goes clear of it.
     #[test]
     fn a_game_that_comes_back_near_an_edge_ends() {
         for playing in [State::Laser, State::BallPlay] {
@@ -5500,11 +5573,10 @@ mod tests {
                 };
                 w.ball.on = playing == State::BallPlay;
             });
-            assert_eq!(bench.brain.state(), State::TurnInPlace, "{playing:?}");
-            assert!(
-                !out.hands_off && out.cmd[2] < 0.0,
-                "{playing:?}: away from the edge on the left"
-            );
+            assert_eq!(bench.brain.state(), State::BackOff, "{playing:?}");
+            assert!(!out.hands_off);
+            let to = bench.brain.back_to.unwrap();
+            assert!(to[1] < -0.5, "{playing:?}: away from the edge on the left");
         }
     }
 
@@ -5520,7 +5592,7 @@ mod tests {
             };
             w.obstacle = stopped_by(0.10, 0.10, 1.0);
         });
-        assert_eq!(bench.brain.state(), State::TurnInPlace);
+        assert_eq!(bench.brain.state(), State::BackOff);
         assert!(!out.laser, "and the laser goes off");
     }
 

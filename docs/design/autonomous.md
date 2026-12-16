@@ -316,8 +316,8 @@ on switches the laser off.
 
 While `robotd` drives the dot or the ball, the brain still stops at an edge the ToF sees. A drop
 ahead (§5) ends the chase or the game, and so does coming back near an edge that stopped the duck,
-since soccer also steps back and sideways where the ToF does not look; the duck then turns away
-from it. Neither starts within 0.45 m of such an edge, the laser comes back only 0.6 m from it,
+since soccer also steps back and sideways where the ToF does not look; the duck then goes clear
+of it (§5). Neither starts within 0.45 m of such an edge, the laser comes back only 0.6 m from it,
 and it stays off for 30 s after a dot walked the duck to one. One edge is one stop: `robotd`
 says the laser is on for a few frames after the brain switches it off, and those frames do not stop
 the duck again for 1.5 s. Walls are left alone. A game started from the pad is not the brain's and
@@ -501,10 +501,18 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
 3 m it walked, in odometry's frame. It turns once, to the point of that trail 0.55 m away, and walks
 there: the one floor it knows is there. Turning about at the edge instead, ending each wander at once
 because the goal lay past the edge, let the drift of each turn carry it over. Only what the ToF sees on
-the way stops it; an edge there empties the trail, and then, or with a trail too short, what follows is
-all there is.
+the way stops it.
 
-**With no way back, the duck turns away from the edge before it steps.** The ToF only sees
+**With no way back, it goes out between the edges** (`going out between the edges`). With a trail too
+short, or one that runs along an edge that stopped it, it goes 0.55 m through the middle of the widest gap
+between the edges around it: straight away from a single one. An edge on that way is one more to choose by,
+and it chooses again, four times in all. Then it stands where it is for 15 s (`no way out from this edge`).
+It also goes clear this way before any walk, turn, zoomies or dance of its own with an edge within 45 cm,
+and when a chase or a game comes back near one. Before this, a second drop on the way back emptied the
+trail, and a duck left at the edge ended walk after walk there with a turn on the spot: that was every fall
+in the twin.
+
+**It never steps toward an edge that stopped it.** The ToF only sees
 ahead, and a turn in place drifts a few centimetres. So a duck that stops for a drop, turns, sees
 floor and steps, then stops again, can work its way over the edge sideways. Where a drop stopped
 the duck is remembered for 60 s, in odometry's frame. Within 45 cm of such a spot, and less than
