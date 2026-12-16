@@ -303,8 +303,8 @@ enum Namespace {
     ///
     /// A prototype built from the head ToF, the jaw's measured angle and the mouth intent; it runs
     /// until Ctrl-C (letting go of anything it holds on the way out). Hold an object within
-    /// `--offer-cm` of the beak for a moment and the beak opens; bring it into the beak and hold
-    /// still (or move the hand out of the sensor's view) and the beak closes. The jaw's angle says whether it got
+    /// `--offer-cm` of the beak for a moment and the beak opens; bring it into the beak and keep
+    /// hold of it until the beak closes. The jaw's angle says whether it got
     /// something — a miss reopens once. To get it back, take your hand away and hold it in front
     /// of the beak again for a second. The robot must be standing (a policy driving): robotd
     /// only moves the mouth then.
@@ -321,9 +321,13 @@ enum Namespace {
         /// How long an offer must stay before the beak opens, ms.
         #[arg(long, default_value_t = 500)]
         dwell_ms: u64,
-        /// How long a near hand must have vanished before the beak closes, ms.
+        /// How long a hand that came near must be gone from there before the beak closes, ms.
         #[arg(long, default_value_t = 300)]
         gone_ms: u64,
+        /// The beak closes this long after a hand came within `--insert-cm`, whatever the hand
+        /// has done since, ms.
+        #[arg(long, default_value_t = 1500)]
+        near_ms: u64,
         /// A hand held still within `--insert-cm` this long closes the beak, ms. 0 is off.
         #[arg(long, default_value_t = 800)]
         still_ms: u64,
@@ -6569,6 +6573,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             leave_cm,
             dwell_ms,
             gone_ms,
+            near_ms,
             still_ms,
             still_cm,
             open_timeout_s,
@@ -6587,6 +6592,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 leave_m: leave_cm / 100.0,
                 dwell: Duration::from_millis(dwell_ms),
                 gone_after: Duration::from_millis(gone_ms),
+                near_for: Duration::from_millis(near_ms),
                 still_for: Duration::from_millis(still_ms),
                 still_m: still_cm / 100.0,
                 open_timeout: Duration::from_secs_f64(open_timeout_s.max(0.0)),

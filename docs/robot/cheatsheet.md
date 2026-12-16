@@ -1190,10 +1190,12 @@ be standing: robotd only moves the mouth while a policy is driving. The command 
    so a wall the duck is already facing never triggers it.
 2. **Give.** Bring the object into the beak and hold still. The beak closes once the hand has
    stayed within `--insert-cm` (16), its range moving less than `--still-cm` (2), for
-   `--still-ms` (800). It also closes if the hand came within `--insert-cm` and then vanished
-   from view for `--gone-ms` (300), as when you move your hand out of the beam. The sensor
-   cannot see under about 10 cm. A hand that backs off past `--leave-cm` (40) closes the beak
-   without a grab. With `--push-ma N` set, a push on the open jaw (its current rising N mA above baseline)
+   `--still-ms` (800). It also closes once a hand that came within `--insert-cm` has
+   been gone from there for `--gone-ms` (300). The sensor cannot see under about 10 cm, so that is
+   what putting the object in the beak looks like, whether or not your arm is still in view. Whatever the
+   hand does, the beak closes `--near-ms` (1500) after it came that close. Keep hold of the object
+   until the beak has it. A hand that backs off past `--leave-cm` (40) without
+   having come near closes the beak without a grab. With `--push-ma N` set, a push on the open jaw (its current rising N mA above baseline)
    also closes it.
 3. **Check.** At start the beak closes on nothing and its angle is measured. A jaw that stops
    more than `--hold-margin-deg` (4) short of that angle is holding something (chirp).
