@@ -522,6 +522,17 @@ impl Model {
         self.around.retain(|_, at| t_s - *at <= LOOK_S);
     }
 
+    /// Nothing seen so far is where it was: the duck was picked up.
+    pub fn forget(&mut self) {
+        self.hazards.clear();
+        self.previous.clear();
+        self.previous_drop = [false; ZONES];
+        self.floor_seen = [None; ZONES];
+        self.seen = None;
+        self.around.clear();
+        self.looked = [f64::NEG_INFINITY; SECTORS];
+    }
+
     /// The ways round the front of the duck from `at`, now.
     pub fn ways(&self, at: &Sample) -> Ways {
         let now = secs(at.t_ns);

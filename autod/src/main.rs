@@ -1450,6 +1450,12 @@ fn drive(
                 );
                 idle_reason = Some("off");
             }
+            if state.policy == "held" {
+                // Set down somewhere else, perhaps: what was around it is not any more.
+                brain.picked_up();
+                let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                shared.model.forget();
+            }
             sleep_rest(period, tick);
             continue;
         }

@@ -1483,6 +1483,22 @@ impl Brain {
         self.back_v = 0.0;
     }
 
+    /// In somebody's hands. Where odometry then puts it says nothing of where they set it down, so
+    /// the edges, the way it came and the walk under way are over.
+    pub fn picked_up(&mut self) {
+        self.edges.clear();
+        self.trail.clear();
+        self.back_to = None;
+        self.back_tries = 0;
+        self.no_way_until = f64::NEG_INFINITY;
+        if matches!(
+            self.state,
+            State::BackOff | State::Wander | State::Approach | State::Sniff | State::RunOff
+        ) {
+            self.enter(State::LookAround);
+        }
+    }
+
     /// Advance by `dt` seconds.
     pub fn step(&mut self, dt: f64, world: &World) -> Step {
         let mut sound: Option<Sound> = None;
@@ -4759,6 +4775,21 @@ mod tests {
             }
         }
         panic!("never turned away");
+    }
+
+    /// Picked up on its way from an edge and set down elsewhere, the duck does not go on running from
+    /// an edge that is not there: in a test on a table it ran at the real one (2026-12-16).
+    #[test]
+    fn a_pick_up_forgets_the_edges() {
+        let (mut brain, mut w) = wandering_by(&[], [0.0; 3], 0.0);
+        w.obstacle = stopped_by(0.05, 0.05, 1.0);
+        brain.step(0.02, &w);
+        assert_eq!(brain.state(), State::BackOff);
+        brain.picked_up();
+        assert!(brain.edges.is_empty() && !brain.toward_edge(0.0));
+        w.obstacle = clear_ahead();
+        brain.step(0.02, &w);
+        assert_eq!(brain.state(), State::LookAround);
     }
 
     /// Its goal to one side or behind, and something ahead, right at the beak or a little off: the duck

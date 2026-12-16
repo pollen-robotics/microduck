@@ -542,6 +542,10 @@ wall, turns away from the side the spots are on, whatever the ToF says about the
 they lie straight ahead or behind, or as much to one side as the other. The 60 s are the brain's
 clock, which stands still while the pad drives.
 
+**A pick-up forgets all of it**: edges, trail, remembered hits and the walk under way. Odometry does not
+know where the duck was set down, and on a table it ran from an edge that was not there at the real
+one.
+
 **Nothing sees behind, so the duck must not go there.** The brain never asks for a backward twist.
 The robot backs up anyway: the walking policy drifts backwards when it turns in place (to be fixed
 in the policy), autonomous soccer steps back to line up a kick, and the gait may step back to hold
