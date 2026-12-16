@@ -134,6 +134,10 @@ FAULT that says why, when:
   robot up.
 
 **How the legs are driven.** While running, the runtime sends its `(v, w)` at `controller.cmd_hz`.
+- **A turn on the spot** (`v` = 0) goes out at 1.5 rad/s or more, whatever the runtime's `w` and
+  `w_max`: from a settled stand the gait may ignore a slower one. Measured on one duck (2026-12-16):
+  0.6 rad/s never turned it, 1.2 only to the right, 1.5 both ways (at about 0.8 rad/s). The run's
+  `commands.csv` and `nav.status` show the runtime's `w`, not this one.
 - **On a stop**, the base sends **one** zero `robot.move`, then nothing, so it does not fight the pad
   that just took over.
 - **Leaving `navd`** (SIGTERM) stops the run.
