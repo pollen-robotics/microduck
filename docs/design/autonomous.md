@@ -342,8 +342,7 @@ got, and how `autod` keeps out of the way.
 - **A better look first.** Half out of the picture, or with no shape yet, it is not turned down: the duck
   stops, turns its head to it and its body if it is far to the side, for at most 3 s (`having a better
   look at it`), and goes as soon as the object is whole. The same one is looked at so every 20 s at most.
-- **Five minutes apart at least**, whether it got it or not. The spot where one failed, and the spot where
-  something was put down, are left alone for 10 minutes.
+- **30 seconds apart at least**, whether it got it or not. The spot where one failed, and the spot where something was put down, are left alone for 3 minutes.
 - **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
   person in view is walked to, or a duck when there is no person, map or no map. There the duck looks
   at their face (up, or level for a duck) and quacks with the beak shut,

@@ -692,7 +692,7 @@ const WATCH_COOL_S: f64 = 20.0;
 
 /// Fetching. Never sooner than this after the last one ended (Antoine, 16 Dec 2026), and not in the
 /// first minute.
-const FETCH_EVERY_S: f64 = 300.0;
+const FETCH_EVERY_S: f64 = 30.0;
 const FETCH_FIRST_S: f64 = 60.0;
 const FETCH_MIN_E: f64 = 0.35;
 /// An object is believed after this many looks, at this score.
@@ -707,7 +707,7 @@ const FETCH_LENGTH_M: (f64, f64) = (0.01, 0.20);
 const PEER_S: f64 = 3.0;
 const PEER_AGAIN_S: f64 = 20.0;
 /// Where a fetch failed, or where the duck put something down, is left alone this long.
-const FETCH_AVOID_S: f64 = 600.0;
+const FETCH_AVOID_S: f64 = 180.0;
 const FETCH_AVOID_M: f64 = 0.3;
 /// Smelling an object: this often, nothing twice within `SNIFF_AGAIN_S`, from no further than this.
 const SNIFF_EVERY_S: f64 = 20.0;
@@ -7857,7 +7857,7 @@ mod tests {
         assert_ne!(bench.brain.state(), State::PutDown);
     }
 
-    /// Five minutes at least between two, and longer after each failure.
+    /// Half a minute at least between two, whether it got it or not.
     #[test]
     fn the_next_fetch_waits_whether_it_got_it_or_not() {
         for held in [false, true] {
