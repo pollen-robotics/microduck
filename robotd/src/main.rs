@@ -3833,6 +3833,18 @@ async fn control_loop<T: RobotIo>(
                             from,
                             since: tick_start,
                         };
+                        // Roller mode does not get up by itself: the wheeled policy was never
+                        // trained to, and letting it try on the floor is a risk to the robot.
+                        // Park instead — the same ramp to the home pose, then held there with
+                        // the policy off until somebody stands it on its feet.
+                        if policy_cfg.mode == Mode::Roller {
+                            tracing::warn!(
+                                "roller: no stand-up — parking at the home pose; stand it on \
+                                 its feet to hand it back, or Start twice"
+                            );
+                            standup = None;
+                            standup_parked = Some(Parked::default());
+                        }
                     } else {
                         limp_fall = LimpFall::Limp { since, landing };
                     }
@@ -3865,8 +3877,12 @@ async fn control_loop<T: RobotIo>(
                     && controller
                         .as_ref()
                         .is_some_and(|c| !c.busy() && !c.is_sitting());
-                if !still_ours || params.safety.limp_fall_standup_retries == 0 {
-                    // A disable, a skill, a sit, a shutdown: somebody else has the robot.
+                if !still_ours
+                    || params.safety.limp_fall_standup_retries == 0
+                    || policy_cfg.mode == Mode::Roller
+                {
+                    // A disable, a skill, a sit, a shutdown: somebody else has the robot. Or a
+                    // switch to roller mid-watch: the roller does not stand up.
                     standup = None;
                 } else if limp_fall != LimpFall::Idle || !was_driving {
                     // Posing for a retry, limping through a fresh fall, paused: the policy is
@@ -4394,8 +4410,10 @@ async fn control_loop<T: RobotIo>(
             // Every time the policy takes the robot, watch it get up — a robot that is already
             // standing passes in `limp_fall_arm_ms`. Kept, not restarted, across a retry's own
             // hand-back, or the retries would never run out.
+            // Not in roller mode: a retry is a stand-up, and the roller does not stand up.
             if params.safety.limp_fall
                 && params.safety.limp_fall_standup_retries > 0
+                && policy_cfg.mode == Mode::Walk
                 && standup.is_none()
             {
                 standup = Some(StandUp::new(tick_start));

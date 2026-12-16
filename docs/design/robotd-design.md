@@ -741,6 +741,11 @@ the home pose with the policy off — `driving` false (§1.4), as for a pick-up 
 upright and still for `limp_fall_standup_resume_ms` (1 s), which is somebody standing it on its
 feet and letting go, and then the policy takes it back. Start twice also ends the park.
 
+Roller mode does not get up by itself. The wheeled policy was never trained to stand up, and
+letting it try against the floor risks the robot, so in roller the sequence parks straight after
+the landing — the same pose ramp to home, then held there, policy off, until somebody stands it on
+its feet — and the stand-up watch and its retries do not run.
+
 It runs off the policy's path by construction: `driving` is false for the whole sequence
 (§1.4), so the targets come from the sequence rather than the controller, and they reach the
 motors through `apply` like anything else — no exemption, no back door. Nothing in `safety`
