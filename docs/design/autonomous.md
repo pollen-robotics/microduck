@@ -22,6 +22,7 @@ have, and it is safe to kill: the deadman stops the robot within `[safety] deadm
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
      ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
+     │                        │        robot.object · robot.fetch
      └────────────────────────┘
 ```
 
@@ -154,6 +155,9 @@ states come over:
 | Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
 | Approach | walks over to a person and stops at their feet, looking up — or to another duck, to say hello (company, below) |
+| Fetch | picking up a small object it saw on the floor: `robot.fetch`, `robotd` drives (below) |
+| Carry | something in the beak: stands and looks for somebody to bring it to |
+| PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
 
 Across all states:
 
@@ -301,6 +305,40 @@ and it stays off for 30 s after a dot walked the duck to one. One edge is one st
 says the laser is on for a few frames after the brain switches it off, and those frames do not stop
 the duck again for 1.5 s. Walls are left alone. A game started from the pad is not the brain's and
 has no edge stop: somebody is watching it.
+
+**Fetching an object.** `robotd`'s fetch does the walking and the grasping, and
+[`fetch.md`](../robot/fetch.md) owns how. Here is when the duck wants to, what it does with what it
+got, and how `autod` keeps out of the way.
+
+- **Only what it happens to see.** While the duck stands about or wanders, rested and with no fetch
+  due later, it keeps a `robot.object` lease with the head left alone: the camera looks, the duck
+  does not search. Nothing is asked for, and nothing runs on the NPU, at any other time.
+- **Small and compact.** The object must be whole in the picture, seen in 6 looks at a score of 0.6,
+  1 to 6 cm long and at most 1.7 times longer than wide. Long and flat things mostly fail. Each
+  object is logged once as `an object on the floor`, with `not_taken` saying why it was left.
+- **Five minutes apart at least.** 10 minutes after a failure, doubling up to 40. The spot where
+  one failed, and the spot where something was put down, are left alone for 30 minutes.
+- **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
+  person in view is walked to. There the duck looks up at their face and quacks with the beak shut,
+  puts the object at their feet, then looks up and quacks again. With nobody around it carries the
+  object about a metre and puts it down. It never carries anything for more than about a minute.
+- **The beak stays shut** from the start of the fetch until the object is put down. A quack is then
+  a sound only: opening would drop the object, or spoil the fetch's own check. A beak that closes
+  further than anything held would let it lost the object, and the duck moves on.
+- **Quiet first.** A fetch ends as soon as laser tracking is on, a twist arrives or a body pose is
+  held. So the laser goes off and the twist to zero before the fetch is asked for, and stay so.
+- **Edges.** The fetch does not look for them. While it turns or walks, a drop ahead ends it, also
+  on footsteps, when the brain is otherwise frozen. No object next to a known edge is gone for.
+  Walls are not checked.
+- **The get-up watch (§2) waits** while a fetch runs. A missed grasp often tips the duck onto its
+  beak; `robotd` gets it up and tries again on footsteps, and the watch would cut that second try.
+- **A fetch somebody else started is theirs**, as a ball game is (§3). If it ends with something in
+  the beak, the duck carries on from there as if the fetch had been its own.
+
+Run in the simulator only so far, where an object cannot really be held. Not yet measured on a
+robot: how often the detector sees things that are not there, what it costs beside the other
+detectors, whether an object stays in the beak over a few metres, and whether it blocks the ToF's
+view.
 
 **Left behind on purpose:**
 
@@ -502,6 +540,8 @@ at the first fix, when the map's frame is known to be the same one.
   brain, not as modes beside it. Attention and company (§4) are the first of them. The duck
   looks at people and goes over to them; it does not yet remember faces, greet the first person of
   the day, or read where a sound came from.
+- **Fetching for a reason.** Looking for objects on purpose, bringing one to another duck, or home
+  to a nest once the map can be trusted to lead there.
 - **A real arbitration layer in `robotd`.** That would let the app or a remote peer preempt as
   well (`architecture.md` §6). §3 is two cooperating clients, which is all that two local clients
   need.

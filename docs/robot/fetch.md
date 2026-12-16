@@ -11,6 +11,9 @@ It strings together three things that each have their own page, and owns none of
 | walking to a place | the walking policy most of the way, a footstep goal for the last of it | [`footsteps.md`](footsteps.md) |
 | picking it up | a skill that takes `[x, y, 0]` | [cheat sheet](cheatsheet.md), *Skills* |
 
+The duck on its own starts fetches too: [`autonomous.md`](../design/autonomous.md) §4 says when, and
+what it does with the object.
+
 This page is how to set those up for a fetch, how to run one, what each ending means, and what
 to tune.
 
