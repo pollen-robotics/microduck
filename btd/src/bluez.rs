@@ -197,6 +197,10 @@ const LINGER: Duration = Duration::from_secs(60);
 /// It has had its session, so [`LINGER`]'s minute for reaching a subscription does not apply. The
 /// app lets go 1–2 s after unsubscribing; CoreBluetooth (`duckctl` on macOS, an iPhone) can keep
 /// the link after its client cancels, which held the robot busy for the whole minute.
+///
+/// Only for a central that wrote: the write callback is what learns its address. One that
+/// subscribes and unsubscribes without writing still gets [`LINGER`]; the app and `duckctl` always
+/// write.
 const AFTER_SESSION: Duration = Duration::from_secs(5);
 
 /// The reconcile tick while an LE central lingers, so the robot is connectable soon after it goes.
@@ -372,7 +376,14 @@ async fn serve_on_an_adapter(
         // Nothing has been served yet, but an LE central may still be connected: btd restarted
         // under a phone's link, or a hang-up failed. Connectable sets enabled under a live link are
         // the WQ9201S fault's trigger (see `reconcile_advertisement`), so the same rule applies here.
-        connectable: le_centrals(&adapter).await.is_empty(),
+        // No answer starts non-connectable; the reconcile loop's next good one turns it on.
+        connectable: match le_centrals(&adapter).await {
+            Ok(centrals) => centrals.is_empty(),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot list LE centrals; starting non-connectable");
+                false
+            }
+        },
         // Read once: it is derived from the SoC serial, which does not change under a process.
         first_name: robotd_params::serial::this_first_name(),
     };
@@ -1095,6 +1106,8 @@ async fn reconcile_advertisement(
 ) {
     let mut asked = tokio::time::Instant::now();
     let mut lingering: HashMap<bluer::Address, tokio::time::Instant> = HashMap::new();
+    // Whether the last scan for centrals failed, so an outage is logged once and not every tick.
+    let mut blind = false;
     loop {
         // Faster while a central lingers: the phone that just let go is scanning for the robot
         // now, and only hears it once it is connectable again.
@@ -1113,7 +1126,22 @@ async fn reconcile_advertisement(
         let centrals = if busy {
             Vec::new()
         } else {
-            le_centrals(adapter).await
+            match le_centrals(adapter).await {
+                Ok(centrals) => {
+                    if std::mem::take(&mut blind) {
+                        tracing::info!("BlueZ lists its LE centrals again");
+                    }
+                    centrals
+                }
+                // Unknown is not "none": turning connectable here could be under a live link, and
+                // an empty list would forget every clock. Change nothing until BlueZ answers.
+                Err(e) => {
+                    if !std::mem::replace(&mut blind, true) {
+                        tracing::warn!(error = %e, "cannot list LE centrals; advertisement left as is");
+                    }
+                    continue;
+                }
+            }
         };
         // A central's clock starts when it is connected with no session, so serving one resets it.
         if busy {
@@ -1195,39 +1223,47 @@ async fn reconcile_advertisement(
 ///
 /// BlueZ on this board says nothing else about a link's transport (`Bearer.LE1` has no
 /// `Connected`), and a Class only comes from BR/EDR: the gamepad has one, phones and laptops that
-/// only ever reached the robot over LE do not. A failed read counts as not connected, so a BlueZ
-/// hiccup leaves the robot connectable, as it was before this check existed.
+/// only ever reached the robot over LE do not.
+///
+/// An error means unknown, never "none": a caller that took it for none would turn connectable
+/// under a live link. A scan longer than [`CENTRALS_TIMEOUT`] is an error too. A device BlueZ
+/// removed since it was listed is simply not connected.
 ///
 /// shortcut: an LE gamepad (Xbox, which `configd` can pair) has no Class either and would count
 /// as a central: busy robot, pad hung up every [`LINGER`]. Pads are classic for now; to support LE
 /// ones, test `!is_trusted()` instead, since `configd` trusts every pad and no phone is trusted.
-///
-/// Bounded by [`CENTRALS_TIMEOUT`], and a scan that runs out counts as no central, like a failed
-/// read.
-async fn le_centrals(adapter: &bluer::Adapter) -> Vec<bluer::Address> {
+async fn le_centrals(adapter: &bluer::Adapter) -> bluer::Result<Vec<bluer::Address>> {
     let scan = async {
         let mut centrals = Vec::new();
-        for address in adapter.device_addresses().await.unwrap_or_default() {
-            let Ok(device) = adapter.device(address) else {
-                continue;
-            };
-            // Class only for a connected device: the list holds every device BlueZ has seen in a
-            // scan, and most of them are not connected.
-            if device.is_connected().await.unwrap_or(false)
-                && matches!(device.class().await, Ok(None))
-            {
-                centrals.push(address);
+        for address in adapter.device_addresses().await? {
+            match is_le_central(adapter, address).await {
+                Ok(true) => centrals.push(address),
+                Ok(false) => {}
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        bluer::ErrorKind::NotFound | bluer::ErrorKind::DoesNotExist
+                    ) => {}
+                Err(e) => return Err(e),
             }
         }
-        centrals
+        Ok(centrals)
     };
-    match tokio::time::timeout(CENTRALS_TIMEOUT, scan).await {
-        Ok(centrals) => centrals,
-        Err(_) => {
-            tracing::warn!(timeout = ?CENTRALS_TIMEOUT, "BlueZ did not list its centrals in time");
-            Vec::new()
-        }
-    }
+    tokio::time::timeout(CENTRALS_TIMEOUT, scan)
+        .await
+        .unwrap_or_else(|_| {
+            Err(bluer::Error {
+                kind: bluer::ErrorKind::Failed,
+                message: format!("no answer from BlueZ within {CENTRALS_TIMEOUT:?}"),
+            })
+        })
+}
+
+/// Class is read only for a connected device: the list holds every device BlueZ has seen in a
+/// scan, and most of them are not connected.
+async fn is_le_central(adapter: &bluer::Adapter, address: bluer::Address) -> bluer::Result<bool> {
+    let device = adapter.device(address)?;
+    Ok(device.is_connected().await? && device.class().await?.is_none())
 }
 
 async fn disconnect(adapter: &bluer::Adapter, address: bluer::Address) -> bluer::Result<()> {
