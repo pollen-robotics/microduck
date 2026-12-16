@@ -176,6 +176,8 @@ struct Shared {
     grid: Option<(Arc<map::Grid>, u64)>,
     /// People and ducks seen since the loop last looked, placed in the odometry frame.
     sightings: Vec<attention::Sighting>,
+    /// How hard the camera works ([`proto::MotionSeen::camera_ms`]), as last read.
+    camera_ms: Option<f64>,
     /// The brain wants the camera's looks: not while `robotd` has it for a dot or the ball.
     looking: bool,
 }
@@ -680,6 +682,7 @@ fn motion_feed() -> CameraFeed {
             let Ok(seen) = serde_json::from_value::<proto::MotionSeen>(params) else {
                 return;
             };
+            s.camera_ms = seen.camera_ms.or(s.camera_ms);
             if seen.moved.is_empty() || seen.hz <= 0.0 {
                 return;
             }
@@ -1131,13 +1134,15 @@ fn soccer_switch(on: bool) -> proto::Call {
     })
 }
 
-/// How long after the brain last wanted its light the light goes off.
+/// How long after the brain last wanted its light the light goes off; and the one for the dark, which
+/// stays on through a skill, a hand or the pad.
 const LIGHT_LINGER: Duration = Duration::from_millis(60);
+const NIGHT_LINGER: Duration = Duration::from_secs(60);
 
-fn flashlight(on: bool) -> proto::Call {
+fn flashlight(level: Option<f64>) -> proto::Call {
     proto::Call::RobotFlashlight(proto::FlashlightParams {
-        on,
-        brightness: Some(0.6),
+        on: level.is_some(),
+        brightness: level,
         ..proto::FlashlightParams::default()
     })
 }
@@ -1203,20 +1208,23 @@ fn drive(
         brain.restore_visits(restored);
     }
     let mut visits_saved = Instant::now();
-    // The flashlight, when the brain lit it, and when it last wanted it.
-    let mut lit: Option<Instant> = None;
+    // The flashlight, when the brain lit it: how bright, and when it last wanted it.
+    let mut lit: Option<(f64, Instant)> = None;
 
     loop {
         let tick = Instant::now();
-        // Whatever took the robot from the brain, its light does not stay on behind it.
-        if lit.is_some_and(|at| tick.duration_since(at) > LIGHT_LINGER) {
-            lit = None;
-            switch(commands, next_id, flashlight(false))?;
-        }
         let dt = tick.duration_since(last_tick).as_secs_f64().min(0.1);
         last_tick = tick;
 
         let (state, lost) = latest(shared);
+        // Whatever took the robot from the brain, its light does not stay on behind it.
+        if lit.is_some_and(|(level, at)| {
+            let night = level == brain::NIGHT_LIGHT && state.as_ref().is_some_and(|s| s.autonomous);
+            tick.duration_since(at) > if night { NIGHT_LINGER } else { LIGHT_LINGER }
+        }) {
+            lit = None;
+            switch(commands, next_id, flashlight(None))?;
+        }
         if lost {
             return Err(std::io::Error::other("robotd closed the state stream"));
         }
@@ -1539,6 +1547,7 @@ fn drive(
             ways,
             footing,
             gyro: state.gyro,
+            camera_ms: shared.lock().unwrap_or_else(|p| p.into_inner()).camera_ms,
             pose: state.sample.pose,
             laser: state.laser,
             ball: state.ball,
@@ -1566,11 +1575,14 @@ fn drive(
             switch(commands, next_id, fetch_switch(on))?;
         }
 
-        if step.light {
-            if lit.is_none() {
-                switch(commands, next_id, flashlight(true))?;
+        if let Some(level) = step.light {
+            if lit.is_none_or(|(was, _)| was != level) {
+                switch(commands, next_id, flashlight(Some(level)))?;
             }
-            lit = Some(tick);
+            lit = Some((level, tick));
+        } else if lit.is_some() {
+            lit = None;
+            switch(commands, next_id, flashlight(None))?;
         }
 
         if busy {

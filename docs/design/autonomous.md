@@ -342,7 +342,8 @@ got, and how `autod` keeps out of the way.
 - **A better look first.** Half out of the picture, or with no shape yet, it is not turned down: the duck
   stops, turns its head to it and its body if it is far to the side, for at most 3 s (`having a better
   look at it`), and goes as soon as the object is whole. The same one is looked at so every 20 s at most.
-- **30 seconds apart at least**, whether it got it or not. The spot where one failed, and the spot where something was put down, are left alone for 3 minutes.
+- **30 seconds apart at least**, whether it got it or not. The spot where one failed, and the spot where
+  something was put down, are left alone for 3 minutes.
 - **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
   person in view is walked to, or a duck when there is no person, map or no map. There the duck looks
   at their face (up, or level for a duck) and quacks with the beak shut,
@@ -417,6 +418,15 @@ and then.
 flashlight for 3 s and moves its head round the object. Then it walks up and smells it. The light goes off as soon
 as the brain stops asking for it, also when the pad takes over. A board without a flashlight refuses,
 and the duck looks without it.
+
+**A light in the dark.** When it is dark the duck lights its way with the flashlight at a tenth. `mediad`
+says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
+read every 5 s and only while somebody subscribes to `media.motion`, so on the duck's own only in
+autonomous mode. A lit room reads about 10 ms, a dim one 80, a dark one 310 to 390 (measured on one beta,
+16 December 2026). Over 180 for 6 s it lights up; under 60 for 6 s it puts the light out. In between it
+keeps what it had. With its own light at a tenth the dark room still read 160 to 330; at a third and more it
+read like the dim one, which is why it is kept low. Close to a wall its light can still read as day: dark again
+within 20 s of putting it out, it waits four times longer the next time, up to 5 minutes. The light is off in a nap, and goes off with autonomous mode.
 
 **Taking a gift.** A small object held out in front of the beak is taken. The decisions are
 `kinematics::offer`'s, the ones `robotctl object-offer` runs (the [cheat sheet](../robot/cheatsheet.md)

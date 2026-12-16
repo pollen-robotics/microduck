@@ -504,6 +504,12 @@ fn main() -> ExitCode {
         // V4L2 controls through `ioctl`, so it exists only where a real camera can. Nothing else
         // in this function cares: the other two sources have no sensor to meter.
         #[cfg(target_os = "linux")]
+        if let mediad::pipeline::Source::Camera(camera) = &source
+            && let Some(found) = mediad::pipeline::sensor()
+        {
+            mediad::light::metered_by(camera.device.clone(), found.sensor.exposure);
+        }
+        #[cfg(target_os = "linux")]
         let _exposure = match (&source, args.no_auto_exposure) {
             // The pipeline found the sensor to start at all, so this is always `Some` here.
             (mediad::pipeline::Source::Camera(camera), false) => {

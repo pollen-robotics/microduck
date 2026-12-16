@@ -139,6 +139,8 @@ pub struct World {
     pub ways: Ways,
     /// How fast the trunk turns (rad/s), in its own frame: x ahead, y left, z up.
     pub gyro: [f64; 3],
+    /// How hard the camera works to see (ms of shutter times gain): how dark it is.
+    pub camera_ms: Option<f64>,
     /// The floor around its feet ([`crate::obstacle::Footing`]).
     pub footing: Footing,
     /// Odometry `[x, y, yaw]`, for the novelty grid and wander headings.
@@ -187,8 +189,8 @@ pub struct Step {
     pub look_for_objects: bool,
     /// Play this emotion, which lasts that many seconds: `robotd` has the head and beak meanwhile.
     pub emotion: Option<(&'static str, f64)>,
-    /// The flashlight on.
-    pub light: bool,
+    /// The flashlight, this bright (0 to 1), or off.
+    pub light: Option<f64>,
     /// `robotd` is driving — a dot, the ball or a fetch — so the legs and the head are not the brain's:
     /// `cmd` and `head` are zero, and `main.rs` sends them as zero, which `robotd` reads as nobody
     /// asking.
@@ -526,6 +528,70 @@ const INSPECT_CHANCE: f64 = 0.35;
 const INSPECT_M: f64 = 0.42;
 const INSPECT_S: f64 = 4.0;
 const INSPECT_LIGHT_S: f64 = 0.5;
+const INSPECT_LIGHT: f64 = 0.6;
+
+/// In the dark it lights its way, low. Dark is the camera working this hard (ms) for this long, and
+/// light again is under the second: a dark room reads 310 to 390, a dim one 80, a lit one 10, and the
+/// dark one 160 and more with this light on (robot, 2026-12-16). Brighter, its own light would read as
+/// the dim room's.
+pub const NIGHT_LIGHT: f64 = 0.1;
+const DARK_MS: f64 = 180.0;
+const DAY_MS: f64 = 60.0;
+const DARK_FOR_S: f64 = 6.0;
+/// Dark again this soon after the light went off, it was its own light it saw, off something close: the
+/// next time it wants to be surer, this many times longer each time, up to the second.
+const RELIT_S: f64 = 20.0;
+const SURER: f64 = 4.0;
+const SUREST_S: f64 = 300.0;
+
+/// Whether it is dark, from [`World::camera_ms`].
+struct Night {
+    dark: bool,
+    /// Since when the reading says otherwise.
+    since: Option<f64>,
+    off_at: f64,
+    sure_s: f64,
+}
+
+impl Night {
+    fn new() -> Self {
+        Self {
+            dark: false,
+            since: None,
+            off_at: f64::NEG_INFINITY,
+            sure_s: DARK_FOR_S,
+        }
+    }
+
+    fn step(&mut self, now: f64, camera_ms: Option<f64>) {
+        let Some(ms) = camera_ms else { return };
+        let (otherwise, for_s) = if self.dark {
+            (ms < DAY_MS, self.sure_s)
+        } else {
+            (ms > DARK_MS, DARK_FOR_S)
+        };
+        if !otherwise {
+            self.since = None;
+            return;
+        }
+        if now - *self.since.get_or_insert(now) < for_s {
+            return;
+        }
+        self.since = None;
+        self.dark = !self.dark;
+        if !self.dark {
+            self.off_at = now;
+            tracing::info!(camera_ms = ms as u32, "light enough — flashlight off");
+            return;
+        }
+        self.sure_s = if now - self.off_at < RELIT_S {
+            (self.sure_s * SURER).min(SUREST_S)
+        } else {
+            DARK_FOR_S
+        };
+        tracing::info!(camera_ms = ms as u32, "it is dark — lighting its way");
+    }
+}
 
 /// Called: a voice after this much quiet, by somebody not already there. It looks for them, turning
 /// part way round between looks, and goes over.
@@ -1141,6 +1207,7 @@ pub struct Brain {
     wall_said_at: f64,
     /// It will look closer at what it goes to smell.
     inspect: bool,
+    night: Night,
     /// Somebody called: until when it looks for them, how many looks are left, and the last voice.
     called_until: f64,
     called_after: f64,
@@ -1330,6 +1397,7 @@ impl Brain {
             refused_at: f64::NEG_INFINITY,
             wall_said_at: f64::NEG_INFINITY,
             inspect: false,
+            night: Night::new(),
             called_until: f64::NEG_INFINITY,
             called_after: f64::NEG_INFINITY,
             called_looks: 0,
@@ -2050,7 +2118,7 @@ impl Brain {
                 fetch: self.state == State::Fetch && self.fetch_ran,
                 look_for_objects: false,
                 emotion: None,
-                light: false,
+                light: self.night.dark.then_some(NIGHT_LIGHT),
                 hands_off: self.state == State::Fetch,
             };
         }
@@ -2317,6 +2385,7 @@ impl Brain {
         self.maybe_fetch(world);
         self.maybe_sniff(world);
         let offered = self.take_offer(dt, world, &mut sound);
+        self.night.step(self.clock, world.camera_ms);
         self.mind_pushes(dt, world);
         self.mind_company(dt, world);
         self.shift_gaze();
@@ -3206,8 +3275,14 @@ impl Brain {
                     || (self.t_state >= FETCH_SETTLE_S && !world.laser.on && !world.ball.on)),
             look_for_objects,
             emotion: self.emote.take(),
-            light: self.state == State::Inspect
-                && (INSPECT_LIGHT_S..self.state_dur - 0.2).contains(&self.t_state),
+            light: if self.state == State::Inspect
+                && (INSPECT_LIGHT_S..self.state_dur - 0.2).contains(&self.t_state)
+            {
+                Some(INSPECT_LIGHT)
+            } else {
+                // It sleeps in the dark.
+                (self.night.dark && self.state != State::Nap).then_some(NIGHT_LIGHT)
+            },
             hands_off: matches!(self.state, State::Laser | State::BallPlay | State::Fetch),
         }
     }
@@ -5256,7 +5331,7 @@ mod tests {
         let (mut lit, mut down) = (0, 0.0f64);
         while bench.brain.state() != State::GroundPick && bench.brain.clock < 40.0 {
             let out = bench.tick(|w| w.can_ground_pick = true);
-            if out.light {
+            if out.light.is_some() {
                 assert_eq!(out.cmd, [0.0; 3]);
                 lit += 1;
                 down = down.min(out.head[1]);
@@ -5313,6 +5388,44 @@ mod tests {
             assert_eq!((15..38).contains(&looked), behind, "{looked} of 40");
             assert!(behind || looked == 0);
         }
+    }
+
+    /// The rooms as the robot read them: dark lights it, dim or lit does not, its own light does not
+    /// put it out, day does, and it sleeps with it off.
+    #[test]
+    fn it_lights_its_way_in_the_dark() {
+        let mut bench = feeling(7);
+        let stay = |bench: &mut Bench, ms: f64, secs: usize| {
+            let mut light = None;
+            for _ in 0..(secs * 50) {
+                bench.brain.state_dur = 1e9;
+                light = bench.tick(|w| w.camera_ms = Some(ms)).light;
+            }
+            light
+        };
+        assert_eq!(stay(&mut bench, 10.0, 20), None);
+        assert_eq!(stay(&mut bench, 80.0, 20), None);
+        assert_eq!(stay(&mut bench, 350.0, 3), None);
+        assert_eq!(stay(&mut bench, 350.0, 10), Some(NIGHT_LIGHT));
+        assert_eq!(stay(&mut bench, 160.0, 60), Some(NIGHT_LIGHT));
+        assert_eq!(stay(&mut bench, 10.0, 10), None);
+        stay(&mut bench, 350.0, 10);
+        bench.brain.enter(State::Nap);
+        assert_eq!(bench.tick(|w| w.camera_ms = Some(350.0)).light, None);
+    }
+
+    /// Its light off a wall close by reads as day: it does not blink on and off there for long.
+    #[test]
+    fn its_own_light_does_not_make_it_blink() {
+        let mut night = Night::new();
+        let (mut blinks, mut was) = (0, false);
+        for k in 0..(1800 * 5) {
+            let ms = if night.dark { 40.0 } else { 350.0 };
+            night.step(f64::from(k) * 0.2, Some(ms));
+            blinks += u32::from(was && !night.dark);
+            was = night.dark;
+        }
+        assert!(blinks <= 9, "{blinks} in half an hour");
     }
 
     /// What a hand holds out is turned down now and then: no, then it turns away, the beak never
@@ -5653,6 +5766,7 @@ mod tests {
             obstacle: clear_ahead(),
             ways: Ways::default(),
             gyro: [0.0; 3],
+            camera_ms: None,
             footing: Footing {
                 seen: true,
                 ..Footing::default()
