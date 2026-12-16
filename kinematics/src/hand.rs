@@ -57,6 +57,19 @@ pub struct Config {
     /// How long the last hand is held through a dropout. Long enough to bridge the sensor's
     /// flicker, short enough that a hand actually withdrawn stops the note.
     pub hold: Duration,
+    /// Which of the returns in the band are the hand.
+    pub pick: Pick,
+}
+
+/// Which of the returns in the band are the hand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pick {
+    /// A low percentile of everything in the band: steady, which is what a pitch wants. An arm or
+    /// a body behind a small hand outnumbers it and becomes the answer.
+    LowPercentile,
+    /// The nearest [`Config::min_zones`] returns that agree to within this many metres, whatever
+    /// is behind them.
+    Nearest { within_m: f64 },
 }
 
 impl Default for Config {
@@ -72,6 +85,7 @@ impl Default for Config {
             // 30 cm, and they are in because a pitch does not need a millimetre.
             statuses: vec![4, 5, 6, 9, 10, 12, 13],
             hold: Duration::from_millis(250),
+            pick: Pick::LowPercentile,
         }
     }
 }
@@ -143,9 +157,8 @@ impl Tracker {
             }
         }
 
-        // The band must hold at least one zone whatever `min_zones` says: at 0 the length
-        // check passes on an empty band, and the percentile index below would panic on it.
-        if in_band.len() < self.config.min_zones.max(1) {
+        in_band.sort_by(|a, b| a.partial_cmp(b).expect("ranges are finite"));
+        let Some((range_m, zones)) = self.pick(&in_band) else {
             // Hold the last hand briefly. This is the whole anti-chop mechanism: the note
             // rides over a dropout, and stops when one lasts.
             return match self.last {
@@ -157,21 +170,41 @@ impl Tracker {
                     None
                 }
             };
-        }
+        };
 
-        in_band.sort_by(|a, b| a.partial_cmp(b).expect("ranges are finite"));
-        // A low percentile, not the minimum: single-zone fliers a few centimetres short of
-        // the truth are routine here, and as the pitch input one would be a chirp.
-        let range_m = in_band[in_band.len() / 5];
         let span = (self.config.far_m - self.config.near_m).max(1e-6);
         let hand = Hand {
             range_m,
             closeness: ((self.config.far_m - range_m) / span).clamp(0.0, 1.0),
-            zones: in_band.len(),
+            zones,
             held: false,
         };
         self.last = Some((hand, now));
         Some(hand)
+    }
+
+    /// The hand's range and how many zones it covers, from the band's returns, nearest first.
+    fn pick(&self, in_band: &[f64]) -> Option<(f64, usize)> {
+        // At least one zone whatever `min_zones` says: at 0 an empty band would pass.
+        let need = self.config.min_zones.max(1);
+        if in_band.len() < need {
+            return None;
+        }
+        match self.config.pick {
+            // Not the minimum: single-zone fliers a few centimetres short of the truth are
+            // routine here, and as the pitch input one would be a chirp.
+            Pick::LowPercentile => Some((in_band[in_band.len() / 5], in_band.len())),
+            Pick::Nearest { within_m } => {
+                let group = in_band
+                    .windows(need)
+                    .find(|group| group[need - 1] - group[0] <= within_m)?;
+                let zones = in_band
+                    .iter()
+                    .filter(|&&r| r >= group[0] && r - group[0] <= within_m)
+                    .count();
+                Some((group[need / 2], zones))
+            }
+        }
     }
 
     /// Forget the held hand — for putting the instrument down, so picking it back up does

@@ -9,7 +9,7 @@
 //! this file is the plumbing around them and the live readout.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +20,10 @@ pub use kinematics::offer::Config;
 use kinematics::offer::{Event, Jaw, Machine, tracker_config};
 
 use crate::{Client, Failure, exit};
+
+mod recording;
+pub use recording::replay;
+use recording::{Entry, Recorder};
 
 /// Index of the mouth in `robot.state`'s joint arrays.
 const MOUTH: usize = 9;
@@ -40,10 +44,12 @@ enum Update {
     Tof(Box<proto::TofFrame>),
     State(Box<proto::RobotState>),
     Lost(String),
+    /// A line typed at the terminal, for the recording. Empty is a bare Enter.
+    Mark(String),
 }
 
-/// How often the head is resent while the beak holds something: the idle look-around (which
-/// yawns, opening the beak) starts after two seconds without a `robot.head`.
+/// How often the head is resent from an offer to the end of a hold: the idle look-around (which
+/// turns the head off the hand, and yawns) starts after two seconds without a `robot.head`.
 const HOLD_HEAD_EVERY: Duration = Duration::from_millis(400);
 /// While engaged, the mouth intent is resent this often even when unchanged, so a robotd restart
 /// mid-run picks it back up.
@@ -55,9 +61,11 @@ const LET_GO_ON_EXIT: Duration = Duration::from_millis(1500);
 
 pub struct Options {
     pub config: Config,
+    /// Write everything the decisions were made from to this file, for `--replay`.
+    pub record: Option<PathBuf>,
     pub quiet: bool,
-    /// Keep the head straight ahead while holding something, which keeps the idle look-around
-    /// (and its yawn) away.
+    /// Keep the head where it was when the offer arrived, until the object is let go. That keeps
+    /// the idle look-around (and its yawn) away.
     pub hold_head: bool,
 }
 
@@ -66,7 +74,18 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
     let mut control = Client::connect_to("robotd", robot_socket)?;
     control.hello()?;
 
+    // Opened before the beak moves: a path that cannot be written is worth knowing first.
+    let mut recorder = options
+        .record
+        .as_deref()
+        .map(Recorder::create)
+        .transpose()?;
+
     let (tx, rx) = mpsc::channel();
+    if recorder.is_some() {
+        let tx = tx.clone();
+        thread::spawn(move || read_marks(&tx));
+    }
     {
         let tx = tx.clone();
         let socket = robot_socket.to_path_buf();
@@ -90,6 +109,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
         quiet: options.quiet,
         hold_head: options.hold_head,
         last_mouth: None,
+        held_head: None,
         last_head: None,
     };
 
@@ -97,7 +117,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
     println!("closing the beak to measure it…");
     let mut latest_state: Option<Box<proto::RobotState>> = None;
     let mut latest_frame: Option<(Box<proto::TofFrame>, Instant)> = None;
-    let calibrate_until = Instant::now() + Duration::from_millis(800);
+    let calibrate_until = Instant::now() + Duration::from_millis(1500);
     out.mouth(0.0, false)?;
     while Instant::now() < calibrate_until {
         drain(
@@ -105,7 +125,10 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
             Duration::from_millis(50),
             &mut latest_state,
             &mut latest_frame,
+            None,
         );
+        // Keeps the idle yawn away: a closed mouth intent does not, and a yawn is not closed.
+        out.head(latest_state.as_ref().map(|s| s.head))?;
         if interrupted() {
             return Ok(());
         }
@@ -113,7 +136,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
     let Some(state) = latest_state.as_ref() else {
         return Err(Failure::new(
             exit::UNREACHABLE,
-            "no robot.state from robotd in 0.8 s".to_owned(),
+            "no robot.state from robotd in 1.5 s".to_owned(),
         ));
     };
     let Some(&closed_rad) = state.joints.get(MOUTH) else {
@@ -134,6 +157,14 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
         options.config.offer_m * 100.0
     );
 
+    if let Some(recorder) = recorder.as_mut() {
+        recorder.write(&Entry::Start { closed_rad });
+        println!(
+            "recording · press Enter the moment the object is in the beak; after each offer type \
+             what happened and the object (\"ok lego\", \"dropped pen\") and Enter"
+        );
+    }
+
     let mut tracker = Tracker::new(tracker_config(options.config.leave_m + 0.10));
     let mut machine = Machine::new(options.config, closed_rad);
     let mut last_drawn = Instant::now() - Duration::from_secs(1);
@@ -145,13 +176,13 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
             Duration::from_millis(30),
             &mut latest_state,
             &mut latest_frame,
+            recorder.as_mut(),
         );
         let now = Instant::now();
 
         let fresh = latest_frame
             .as_ref()
             .filter(|(_, at)| now.duration_since(*at) < FRAME_STALE);
-        let short = fresh.map_or(0, |(frame, _)| short_returns(frame));
         let hand =
             fresh.and_then(|(frame, _)| tracker.track(&frame.distance_mm, &frame.status, now));
         if fresh.is_none() && !no_frames_said {
@@ -169,15 +200,24 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
 
         let step = machine.step(now, hand, jaw, true);
         out.mouth(step.mouth, machine.engaged())?;
-        out.head(machine.guards_beak())?;
+        // Where the head is, not straight ahead: the hand came to the beak where it was.
+        let head = latest_state.as_ref().map(|s| s.head);
+        out.head(head.filter(|_| machine.guards_beak()))?;
         if let Some(event) = step.event {
             println!("\r{:<78}", event.describe());
+            if let Some(recorder) = recorder.as_mut() {
+                recorder.write(&Entry::Event {
+                    name: format!("{event:?}"),
+                });
+            }
             if let Some(tag) = sound_of(event) {
                 out.sound(tag);
             }
         }
 
-        if now.duration_since(last_drawn) >= Duration::from_millis(66) {
+        // Not while recording: redrawing the line would write over what is being typed, and the
+        // recording holds everything the line shows.
+        if recorder.is_none() && now.duration_since(last_drawn) >= Duration::from_millis(66) {
             last_drawn = now;
             let seen = match hand {
                 Some(h) => format!(
@@ -200,7 +240,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
             };
             let policy = latest_state.as_ref().map_or("?", |s| s.policy.as_str());
             print!(
-                "\r  {:<9} {seen} <10cm {short:2}  {beak}  policy {policy:<6}   ",
+                "\r  {:<9} {seen}  {beak}  policy {policy:<6}   ",
                 machine.phase().name()
             );
             let _ = std::io::stdout().flush();
@@ -221,19 +261,8 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
         out.last_mouth = None;
         out.mouth(0.0, false)?;
     }
-    Ok(())
-}
-
-/// Zones reporting a valid range under 10 cm — below the hand tracker's floor, so not part of any
-/// decision. Shown because whether the sensor sees an object sitting in the beak (rather than
-/// cover-glass crosstalk) is the open question for a better close trigger.
-fn short_returns(frame: &proto::TofFrame) -> usize {
-    frame
-        .distance_mm
-        .iter()
-        .zip(&frame.status)
-        .filter(|&(&mm, &code)| mm > 0 && mm < 100 && matches!(code, 5 | 9))
-        .count()
+    // Last, so a full disk never keeps the beak from letting go.
+    recorder.map_or(Ok(()), Recorder::finish)
 }
 
 fn interrupted() -> bool {
@@ -246,13 +275,19 @@ fn drain(
     wait: Duration,
     state: &mut Option<Box<proto::RobotState>>,
     frame: &mut Option<(Box<proto::TofFrame>, Instant)>,
+    mut recorder: Option<&mut Recorder>,
 ) {
     let mut next = rx.recv_timeout(wait).ok();
     while let Some(update) = next {
+        if let Some(recorder) = recorder.as_deref_mut() {
+            recorder.update(&update);
+        }
         match update {
             Update::Tof(f) => *frame = Some((f, Instant::now())),
             Update::State(s) => *state = Some(s),
             Update::Lost(why) => println!("\r⚠ {why}{:40}", ""),
+            Update::Mark(text) if text.is_empty() => println!("  ✓ noted: in the beak"),
+            Update::Mark(text) => println!("  ✓ noted: {text}"),
         }
         next = rx.try_recv().ok();
     }
@@ -264,6 +299,8 @@ struct Out {
     quiet: bool,
     hold_head: bool,
     last_mouth: Option<(f64, Instant)>,
+    /// Where the head is being held, taken when the hold began.
+    held_head: Option<[f64; 4]>,
     last_head: Option<Instant>,
 }
 
@@ -284,10 +321,15 @@ impl Out {
         Ok(())
     }
 
-    /// Hold the head straight ahead while `active`; send nothing otherwise.
-    fn head(&mut self, active: bool) -> Result<(), Failure> {
-        if !active
-            || !self.hold_head
+    /// Hold the head where it was at the first `Some`, until a `None`; send nothing otherwise.
+    fn head(&mut self, at: Option<[f64; 4]>) -> Result<(), Failure> {
+        let Some(at) = at else {
+            self.held_head = None;
+            self.last_head = None;
+            return Ok(());
+        };
+        let [neck_pitch, head_pitch, head_yaw, head_roll] = *self.held_head.get_or_insert(at);
+        if !self.hold_head
             || self
                 .last_head
                 .is_some_and(|t| t.elapsed() < HOLD_HEAD_EVERY)
@@ -296,7 +338,13 @@ impl Out {
         }
         self.control
             .send(&proto::Request::notify(&proto::Call::RobotHead(
-                proto::HeadParams::default(),
+                proto::HeadParams {
+                    neck_pitch,
+                    head_pitch,
+                    head_yaw,
+                    head_roll,
+                    alpha: None,
+                },
             )))?;
         self.last_head = Some(Instant::now());
         Ok(())
@@ -317,6 +365,16 @@ impl Out {
 
 /// How long a reader waits before reconnecting a stream that ended.
 const RETRY: Duration = Duration::from_secs(2);
+
+/// Lines typed while recording. Ends quietly when there is no terminal to read.
+fn read_marks(tx: &mpsc::Sender<Update>) {
+    for line in std::io::stdin().lines() {
+        let Ok(line) = line else { return };
+        if tx.send(Update::Mark(line.trim().to_owned())).is_err() {
+            return;
+        }
+    }
+}
 
 fn read_state(socket: &Path, tx: &mpsc::Sender<Update>) {
     loop {

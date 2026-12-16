@@ -2648,6 +2648,7 @@ impl ThereminParams {
             min_zones: self.min_zones,
             statuses: self.statuses.clone(),
             hold: std::time::Duration::from_millis(self.hold_ms),
+            pick: kinematics::hand::Pick::LowPercentile,
         }
     }
 }
