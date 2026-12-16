@@ -2268,8 +2268,15 @@ pub struct PolicyParams {
     /// normal update ships them; point one elsewhere to try a build without cutting a
     /// release. The literal `"none"` disables a slot outright — the prototype's convention.
     pub walk: Option<PathBuf>,
-    /// Standing policy. Without one the walking policy runs at every velocity.
+    /// Standing policy. Without one the walking policy runs at every velocity. In roller mode
+    /// this slot is the get-up network instead: see `roller_getup`.
     pub stand: Option<PathBuf>,
+    /// Roller mode gets up after a fall with the walking gait. The roller network was never
+    /// trained to stand up, and the velstand gait stands a robot on wheels up as it does one on
+    /// feet, so in roller mode `stand` defaults to `velstand.onnx` and is run only to get up —
+    /// never selected by command magnitude, never by body pose. Off, a fallen roller parks at
+    /// the home pose until somebody stands it on its feet.
+    pub roller_getup: bool,
     /// Commanded sit↔stand (posture flag in the twist `vx` slot). Sit toggle and the shutdown
     /// sit both need it.
     pub sitstand: Option<PathBuf>,
@@ -3117,6 +3124,9 @@ pub struct ResolvedPolicy {
     pub kick_right: Option<PathBuf>,
     pub roulade: Option<PathBuf>,
     pub action_scale: f64,
+    /// The scale the get-up runs at in roller mode: the walking mode's, since it is the walking
+    /// gait getting up as it does walking.
+    pub getup_action_scale: f64,
     pub standing_action_scale: f64,
     pub standing_gain_ratio: f64,
     pub gain: u16,
@@ -3298,9 +3308,12 @@ impl PolicyParams {
             // unloaded, deliberately: the prototype loads the standing network in roller
             // mode and then skips every standing transition while `roller_mode` is set, so
             // it never runs — not loading it is the same robot without the dead session.
+            //
+            // With `roller_getup`, the standing slot holds the walking gait, for the one thing
+            // it does in roller mode: get the robot up after a fall.
             Mode::Roller => (
                 "roller.onnx",
-                None,
+                self.roller_getup.then_some("velstand.onnx"),
                 Some("alpha_sitstand.onnx"),
                 Some("roller_crouch.onnx"),
             ),
@@ -3347,6 +3360,7 @@ impl PolicyParams {
                 Mode::Walk => 0.9,
                 Mode::Roller => 0.8,
             }),
+            getup_action_scale: self.action_scale.unwrap_or(0.9),
             standing_action_scale: self.standing_action_scale,
             standing_gain_ratio: self.standing_gain_ratio,
             gain: self.gain,
@@ -3469,6 +3483,7 @@ impl Default for PolicyParams {
             mode: Mode::Walk,
             walk: None,
             stand: None,
+            roller_getup: true,
             sitstand: None,
             ground_pick: None,
             kick_left: None,
@@ -6451,12 +6466,24 @@ mod tests {
         assert_eq!(c.head_alpha, 0.2);
     }
 
+    /// `roller_getup = false` leaves the standing slot empty: a fallen roller parks.
+    #[test]
+    fn roller_getup_off_loads_no_standing_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "[policy]\nmode = \"roller\"\nroller_getup = false\n",
+        );
+        let p = Params::load(&path, true).unwrap().policy.resolved();
+        assert_eq!(p.stand, None);
+    }
+
     /// One line — `mode = "roller"` — must reproduce the prototype's whole roller preset,
     /// which its installer rebased on the alpha defaults: the roller policy and its tuning
     /// (kp 200, scale 0.8, the crouch on the ground-pick trigger at 3 s / 0.8), and
     /// everything else exactly as walking mode has it — sit/stand, kicks, roulade, the
-    /// trained low-pass. Only the standing network stays out (the prototype loads it and
-    /// then skips every standing transition in roller mode, so it never runs).
+    /// trained low-pass. The standing slot holds the walking gait, for getting up after a fall
+    /// (`roller_getup`), at the walking mode's scale.
     #[test]
     fn roller_mode_resolves_to_the_prototype_roller_preset() {
         let dir = tempfile::tempdir().unwrap();
@@ -6466,9 +6493,11 @@ mod tests {
         assert_eq!(p.mode, Mode::Roller);
         assert_eq!(p.walk, PathBuf::from(POLICY_DIR).join("roller.onnx"));
         assert_eq!(
-            p.stand, None,
-            "the prototype never runs standing in roller mode"
+            p.stand,
+            Some(PathBuf::from(POLICY_DIR).join("velstand.onnx")),
+            "the roller gets up with the walking gait"
         );
+        assert_eq!(p.getup_action_scale, 0.9);
         assert!(
             p.sitstand
                 .as_ref()

@@ -741,10 +741,16 @@ the home pose with the policy off — `driving` false (§1.4), as for a pick-up 
 upright and still for `limp_fall_standup_resume_ms` (1 s), which is somebody standing it on its
 feet and letting go, and then the policy takes it back. Start twice also ends the park.
 
-Roller mode does not get up by itself. The wheeled policy was never trained to stand up, and
-letting it try against the floor risks the robot, so in roller the sequence parks straight after
-the landing — the same pose ramp to home, then held there, policy off, until somebody stands it on
-its feet — and the stand-up watch and its retries do not run.
+Roller mode gets up with the walking gait. The roller network was never trained to stand up, and
+handing it a robot on the floor is a risk to the robot; velstand gets a robot on wheels up as it
+gets one on feet. So with `[policy] roller_getup` (on by default) the roller's standing slot holds
+`velstand.onnx`, reserved: command magnitude never selects it and body pose never reaches it. The
+hand-back after the landing — or an enable on a robot lying down — runs it at a zero command, the
+client's twist, head and body withheld, at the walking mode's action scale and full gain, under the
+same stand-up watch, retries and park as walking. "Up" is held for a second rather than
+`limp_fall_arm_ms`, because on a roller it switches networks: the roller network takes the robot
+back, with the client's command, only once the stand-up has finished. With `roller_getup` off the
+sequence parks straight after the landing, and the watch does not run.
 
 It runs off the policy's path by construction: `driving` is false for the whole sequence
 (§1.4), so the targets come from the sequence rather than the controller, and they reach the

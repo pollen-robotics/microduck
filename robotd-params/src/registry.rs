@@ -226,6 +226,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalPath,
         "Standing policy; unset = this robot's own",
     ),
+    feature(
+        "policy.roller_getup",
+        Kind::Bool,
+        "Roller mode gets up after a fall with the walking gait (velstand); off = it parks",
+    ),
     entry(
         "policy.sitstand",
         Kind::OptionalPath,
@@ -1789,6 +1794,7 @@ mod tests {
                 "bus.battery_voltage_based_pwm_limit",
                 "policy.enabled",
                 "policy.mode",
+                "policy.roller_getup",
                 "policy.voltage_adapt",
                 "policy.allow_community",
                 "safety.battery_empty_shutdown",

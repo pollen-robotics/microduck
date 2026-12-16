@@ -183,6 +183,11 @@ const COAST_TICKS: u32 = 3;
 /// the very jolt it exists to prevent.
 const RESET_AFTER_PAUSE: Duration = Duration::from_millis(200);
 
+/// How long a roller getting up with the walking gait must be upright before the roller network
+/// takes it back. Longer than walking mode's [`StandUp`] test, which only stops the watch: here
+/// "up" switches networks, and a switch mid-rise would hand the roller a robot still rising.
+const ROLLER_GETUP_UPRIGHT: Duration = Duration::from_secs(1);
+
 /// Where the limp-fall sequence is (`[safety] limp_fall`).
 ///
 /// The daemon's only answer to a fall, and it runs *during* one rather than after it: the
@@ -2377,6 +2382,7 @@ fn try_controller(
             gain: policy_cfg.gain,
             head_lowpass: policy_cfg.head_lowpass,
             legs_lowpass: policy_cfg.legs_lowpass,
+            getup_action_scale: policy_cfg.getup_action_scale,
         };
         let skills = SkillTuning {
             ground_pick_period: policy_cfg.ground_pick_period,
@@ -2402,10 +2408,12 @@ fn try_controller(
         };
         match Policy::load(&paths, DEFAULT_STANDING_THRESHOLD) {
             Ok(mut policy) => {
-                // Roller mode has no standing network — command magnitude stops selecting
-                // it. Nothing else reserves it: limp-fall hands back by *letting* the
+                // Roller mode's standing slot, when it has one, is the walking gait kept for
+                // getting up (`[policy] roller_getup`) — command magnitude must never select it.
+                // In walk mode nothing reserves it: limp-fall hands back by *letting* the
                 // standing network be selected, which is what stands the robot up.
-                if policy_cfg.mode == Mode::Roller {
+                let roller = policy_cfg.mode == Mode::Roller;
+                if roller {
                     policy.set_standing_disabled(true);
                 }
                 tracing::warn!(
@@ -2419,7 +2427,11 @@ fn try_controller(
                     limp_fall,
                     "policy loaded"
                 );
-                Ok(Some(Controller::new(policy, tuning, skills)))
+                let mut controller = Controller::new(policy, tuning, skills);
+                if roller {
+                    controller.reserve_stand_for_getup();
+                }
+                Ok(Some(controller))
             }
             Err(e) => Err(e),
         }
@@ -3749,6 +3761,9 @@ async fn control_loop<T: RobotIo>(
         // the whole sequence, so the controller is not stepped and the targets below come
         // from this block. Nothing in `safety` needs telling: the fall verdict gates
         // nothing, so the pose ramp moves a robot lying on the floor like any other tick.
+        // Roller mode with the walking gait kept for getting up (`[policy] roller_getup`).
+        let roller_getup =
+            policy_cfg.mode == Mode::Roller && controller.as_ref().is_some_and(|c| c.can_get_up());
         if params.safety.limp_fall {
             // Abandoned mid-sequence: someone cut the torque, disabled the policy, or the
             // shutdown sit started. Whatever took over owns the robot now — drop out rather
@@ -3833,11 +3848,12 @@ async fn control_loop<T: RobotIo>(
                             from,
                             since: tick_start,
                         };
-                        // Roller mode does not get up by itself: the wheeled policy was never
-                        // trained to, and letting it try on the floor is a risk to the robot.
-                        // Park instead — the same ramp to the home pose, then held there with
-                        // the policy off until somebody stands it on its feet.
-                        if policy_cfg.mode == Mode::Roller {
+                        // The roller network was never trained to get up, and letting it try on
+                        // the floor is a risk to the robot. With the walking gait kept for it
+                        // (`[policy] roller_getup`), that gets up instead — see the hand-back
+                        // below. Without, park: the same ramp to the home pose, then held there
+                        // with the policy off until somebody stands it on its feet.
+                        if policy_cfg.mode == Mode::Roller && !roller_getup {
                             tracing::warn!(
                                 "roller: no stand-up — parking at the home pose; stand it on \
                                  its feet to hand it back, or Start twice"
@@ -3863,6 +3879,13 @@ async fn control_loop<T: RobotIo>(
                         if let Some(controller) = controller.as_mut() {
                             controller.reset();
                         }
+                        // Roller mode: the walking gait gets it up, watched as walking mode's
+                        // stand-up is, and hands back to the roller network once it is up. Not
+                        // after the give-up's own ramp, which parks.
+                        if roller_getup && standup_parked.is_none() && standup.is_none() {
+                            tracing::warn!("roller: getting up with the walking gait");
+                            standup = Some(StandUp::new(tick_start));
+                        }
                     }
                 }
             }
@@ -3879,28 +3902,42 @@ async fn control_loop<T: RobotIo>(
                         .is_some_and(|c| !c.busy() && !c.is_sitting());
                 if !still_ours
                     || params.safety.limp_fall_standup_retries == 0
-                    || policy_cfg.mode == Mode::Roller
+                    || (policy_cfg.mode == Mode::Roller && !roller_getup)
                 {
                     // A disable, a skill, a sit, a shutdown: somebody else has the robot. Or a
-                    // switch to roller mid-watch: the roller does not stand up.
+                    // roller with nothing to get up with.
                     standup = None;
                 } else if limp_fall != LimpFall::Idle || !was_driving {
                     // Posing for a retry, limping through a fresh fall, paused: the policy is
                     // not the one failing to stand it up right now.
                     watch.restart(tick_start);
                 } else {
+                    // A roller hands back to the roller network on "up", so up has to be the
+                    // stand-up finished rather than rocking through vertical: held longer, with
+                    // the timeout stretched by as much.
+                    let (upright_for, timeout) = if roller_getup {
+                        (
+                            ROLLER_GETUP_UPRIGHT,
+                            standup_timeout + ROLLER_GETUP_UPRIGHT.saturating_sub(standup_upright),
+                        )
+                    } else {
+                        (standup_upright, standup_timeout)
+                    };
                     match watch.observe(
                         fresh.as_ref().map(|s| s.imu.gravity[2]),
                         tick_start,
                         period,
                         params.safety.limp_fall_tilt_z,
-                        standup_upright,
-                        standup_timeout,
+                        upright_for,
+                        timeout,
                     ) {
                         StandUpVerdict::Waiting => {}
                         StandUpVerdict::Up => {
                             if watch.retries > 0 {
                                 tracing::warn!(retries = watch.retries, "stood up after retrying");
+                            }
+                            if roller_getup {
+                                tracing::warn!("roller: up — handing back to the roller network");
                             }
                             standup = None;
                         }
@@ -3978,6 +4015,11 @@ async fn control_loop<T: RobotIo>(
             }
         }
         let in_limp_fall = limp_fall != LimpFall::Idle;
+        // A roller getting up is the stand-up watch running: the walking gait drives until the
+        // watch calls it up, gives up and parks, or something else takes the robot.
+        if let Some(controller) = controller.as_mut() {
+            controller.set_getup(roller_getup && standup.is_some());
+        }
 
         // Pick-up detection (`[pickup]`): pause the walking/standing networks while somebody
         // holds the robot, hand it back when it is on the floor. Watches only while those two
@@ -4410,10 +4452,11 @@ async fn control_loop<T: RobotIo>(
             // Every time the policy takes the robot, watch it get up — a robot that is already
             // standing passes in `limp_fall_arm_ms`. Kept, not restarted, across a retry's own
             // hand-back, or the retries would never run out.
-            // Not in roller mode: a retry is a stand-up, and the roller does not stand up.
+            // In roller mode only for a robot enabled lying down, with the walking gait to get
+            // it up: watching a roller enabled on its wheels would hand it to the walking gait.
             if params.safety.limp_fall
                 && params.safety.limp_fall_standup_retries > 0
-                && policy_cfg.mode == Mode::Walk
+                && (policy_cfg.mode == Mode::Walk || (roller_getup && safety.fallen()))
                 && standup.is_none()
             {
                 standup = Some(StandUp::new(tick_start));
@@ -7885,7 +7928,8 @@ mod tests {
         );
     }
 
-    /// Roller mode has no standing network, and the published set must say so.
+    /// Roller mode's standing slot is the walking gait kept for getting up, and the published
+    /// set must say so.
     ///
     /// This is the reason the names are swapped as a set rather than left at what startup
     /// resolved: `dispatch` refuses a `robot.do` for a skill whose slot is `None`, so a stale set
@@ -7901,9 +7945,15 @@ mod tests {
         let mut rolling = Params::default();
         rolling.policy.mode = Mode::Roller;
         let roller = PolicyNames::of(&rolling.policy.resolved());
+        assert_eq!(
+            roller.stand.as_deref(),
+            Some("velstand.onnx"),
+            "roller mode's standing slot is the get-up"
+        );
+        rolling.policy.roller_getup = false;
         assert!(
-            roller.stand.is_none(),
-            "roller mode loads no standing network"
+            PolicyNames::of(&rolling.policy.resolved()).stand.is_none(),
+            "and empty without one"
         );
         assert_ne!(
             walk.walk, roller.walk,

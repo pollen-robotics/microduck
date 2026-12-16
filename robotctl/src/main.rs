@@ -7547,7 +7547,7 @@ mod tests {
         let empty = policies_of(vec![slot_state(Slot::Stand, None, false)]);
         assert!(
             !slot_holds(&empty.slots[0], Some(Path::new("none"))),
-            "roller mode has no standing network, and nobody asked for that"
+            "a slot the robot lacks is not one somebody switched off"
         );
     }
 
