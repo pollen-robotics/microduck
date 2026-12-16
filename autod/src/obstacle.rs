@@ -87,6 +87,19 @@ const CELL_M: f64 = 0.04;
 /// Directions round the duck, for what has been looked at.
 const SECTORS: usize = 64;
 
+/// [`Footing`]: how long the floor is remembered (s), how far round the trunk it goes and in how
+/// many directions, the floor taken for granted under the feet, how far out and round the front a
+/// look down must have judged it, and how far out the beak hides it.
+const GROUND_S: f64 = 60.0;
+const FOOTING_M: f64 = 0.7;
+const FOOTING_BEARINGS: u32 = 24;
+const FEET_M: f64 = 0.1;
+/// Floor nobody looked at just short of a void is taken for missing, this much of it.
+const UNLOOKED_M: f64 = 0.2;
+const RING_M: f64 = 0.32;
+const RING_RAD: f64 = 0.9;
+const UNDER_BEAK_M: f64 = 0.28;
+
 /// ST status bytes whose distance is believed: the theremin's set (`[theremin] statuses`).
 /// ST documents only 5 and 9 as valid, and past ~30 cm a dark or moving target comes back 4 or 13
 /// with a distance that is fine. The confirmation rule is what keeps the extra noise out.
@@ -212,6 +225,29 @@ impl History {
     }
 }
 
+/// The floor around the feet, for a turn on the spot: it drifts, so an edge close by on any side
+/// is one to go clear of first. Trunk frame.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Footing {
+    /// Where the floor ends, by bearing, within [`FOOTING_M`]: the last floor seen short of where a
+    /// beam went past it. Between the two nobody looked, and the edge is somewhere there.
+    pub edges: Vec<[f64; 2]>,
+    /// The floor round the front was seen, [`RING_M`] out and up to any edge.
+    pub seen: bool,
+    /// Floor seen straight ahead without a break, from the trunk.
+    pub ahead_m: f64,
+}
+
+impl Footing {
+    /// How far `at` is from where the floor ends.
+    pub fn clearance(&self, at: [f64; 2]) -> f64 {
+        self.edges
+            .iter()
+            .map(|e| (e[0] - at[0]).hypot(e[1] - at[1]))
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
 /// Something in the way, in the odometry frame.
 #[derive(Debug, Clone, Copy)]
 struct Hazard {
@@ -245,6 +281,9 @@ pub struct Model {
     /// looked in, each with when last.
     around: HashMap<[i32; 2], f64>,
     looked: [f64; SECTORS],
+    /// For [`Footing`]: by cell of the odometry frame, when the floor there was last judged, and
+    /// whether there was none.
+    ground: HashMap<[i32; 2], (f64, bool)>,
 }
 
 impl Default for Model {
@@ -258,6 +297,7 @@ impl Default for Model {
             seen: None,
             around: HashMap::new(),
             looked: [f64::NEG_INFINITY; SECTORS],
+            ground: HashMap::new(),
         }
     }
 }
@@ -265,6 +305,10 @@ impl Default for Model {
 fn sector(azimuth: f64) -> usize {
     let turn = azimuth.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
     (turn * SECTORS as f64) as usize % SECTORS
+}
+
+fn cell(xy: [f64; 2]) -> [i32; 2] {
+    xy.map(|v| (v / CELL_M).round() as i32)
 }
 
 fn secs(t_ns: u64) -> f64 {
@@ -316,6 +360,10 @@ impl Model {
         let zones = self.reprojector.project(&ranges, at.head, &posture);
         let sensor = self.reprojector.sensor_in_trunk(at.head);
         let t_s = secs(frame.t_ns);
+
+        // It walked here, so this is floor, which the head never sees.
+        self.ground
+            .insert(cell([at.pose[0], at.pose[1]]), (t_s, false));
 
         let judged = self.reprojector.judged(at.head, &posture);
         let reach = self.reprojector.floor_reach(at.head, &posture);
@@ -407,11 +455,14 @@ impl Model {
                     let xy = to_world(at.pose, [point[0], point[1]]);
                     floor_here = Some(xy);
                     self.floor_seen[i] = Some((xy, at.pose));
+                    self.ground.insert(cell(xy), (t_s, false));
                 } else if let Some(edge) = edge_zone[i] {
                     drop_now[i] = true;
                     if !(row..ROWS).any(|r| self.previous_drop[r * COLS + col]) {
                         continue;
                     }
+                    let past = to_world(at.pose, [edge[0], edge[1]]);
+                    self.ground.insert(cell(past), (t_s, true));
                     let earlier = self.floor_seen[i]
                         .filter(|&(xy, from)| {
                             let b = to_body(at.pose, xy);
@@ -495,8 +546,7 @@ impl Model {
                 continue;
             }
             let xy = [hit[0], hit[1]];
-            self.around
-                .insert(xy.map(|v| (v / CELL_M).round() as i32), t_s);
+            self.around.insert(cell(xy), t_s);
             // A drop seen again where one is kept refreshes it rather than piling up.
             if drops[i]
                 && let Some(h) = self
@@ -520,6 +570,7 @@ impl Model {
         self.previous.push_back(hits);
         self.hazards.retain(|h| t_s - h.t_s <= STALE_S);
         self.around.retain(|_, at| t_s - *at <= LOOK_S);
+        self.ground.retain(|_, (at, _)| t_s - *at <= GROUND_S);
     }
 
     /// Nothing seen so far is where it was: the duck was picked up.
@@ -531,6 +582,62 @@ impl Model {
         self.seen = None;
         self.around.clear();
         self.looked = [f64::NEG_INFINITY; SECTORS];
+        self.ground.clear();
+    }
+
+    /// The floor around the feet from `at`, now.
+    pub fn footing(&self, at: &Sample) -> Footing {
+        let now = secs(at.t_ns);
+        let count = |body: [f64; 2], reach: i32, void: bool| {
+            let [x, y] = cell(to_world(at.pose, body));
+            (-reach..=reach)
+                .flat_map(|dx| (-reach..=reach).map(move |dy| [x + dx, y + dy]))
+                .filter_map(|c| self.ground.get(&c))
+                .filter(|(t, v)| *v == void && now - t <= GROUND_S)
+                .count()
+        };
+        // One void alone may be a stray beam.
+        let known = |body: [f64; 2]| {
+            if count(body, 0, true) + count(body, 1, true) > 0 && count(body, 2, true) >= 2 {
+                Some(false)
+            } else {
+                (count(body, 1, false) > 0).then_some(true)
+            }
+        };
+        let mut footing = Footing {
+            seen: true,
+            ..Footing::default()
+        };
+        let mut r = UNDER_BEAK_M;
+        while r <= FOOTING_M && known([r, 0.0]) == Some(true) {
+            footing.ahead_m = r;
+            r += CELL_M;
+        }
+        for k in 0..FOOTING_BEARINGS {
+            let a = crate::brain::wrap_angle(
+                f64::from(k) * std::f64::consts::TAU / f64::from(FOOTING_BEARINGS),
+            );
+            let (s, c) = a.sin_cos();
+            let (mut floor_m, mut void_m) = (FEET_M, None);
+            let mut r = FEET_M;
+            while r <= FOOTING_M && void_m.is_none() {
+                match known([r * c, r * s]) {
+                    Some(true) => floor_m = r,
+                    Some(false) => void_m = Some(r),
+                    None => {}
+                }
+                r += CELL_M;
+            }
+            let ahead = a.abs() < RING_RAD;
+            if let Some(void_m) = void_m {
+                let end_m = floor_m.max(void_m - UNLOOKED_M);
+                footing.edges.push([end_m * c, end_m * s]);
+                footing.seen &= !ahead || floor_m >= RING_M || void_m - floor_m <= 2.5 * CELL_M;
+            } else if ahead {
+                footing.seen &= floor_m >= RING_M - CELL_M;
+            }
+        }
+        footing
     }
 
     /// The ways round the front of the duck from `at`, now.
@@ -1088,6 +1195,29 @@ mod tests {
             }
         }
         f
+    }
+
+    /// Looking down short of an edge places it; looking level, the floor nobody saw before it is
+    /// not taken for floor. And a pick-up forgets it.
+    #[test]
+    fn the_floor_around_the_feet_ends_where_it_was_last_seen() {
+        let edge = |head: [f64; 4]| {
+            let mut model = Model::default();
+            let at = Sample {
+                head,
+                ..upright(0, [0.0; 3])
+            };
+            let now = looks(&mut model, &at, |t| {
+                edge_cols(t, [0.0; 3], head, 0..8, 0.34, 0.7)
+            });
+            let found = model.footing(&now);
+            model.forget();
+            assert_eq!(model.footing(&now).clearance([0.0; 2]), f64::INFINITY);
+            found
+        };
+        let down = edge([0.0, 0.55, 0.0, 0.0]).clearance([0.0; 2]);
+        assert!((0.24..=0.36).contains(&down), "looking down: {down:.2}");
+        assert!(!edge([0.0; 4]).seen, "level, it did not see the floor here");
     }
 
     /// With the head up past where any beam can see a drop, the path goes stale and the duck

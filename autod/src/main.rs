@@ -1463,10 +1463,14 @@ fn drive(
 
         let sitting = seated(&state.policy);
         let busy = state.fallen || !(standing(&state.policy) || sitting);
-        let (obstacle, ways) = {
+        let (obstacle, ways, footing) = {
             let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
             let model = &shared.model;
-            (model.summary(&state.sample), model.ways(&state.sample))
+            (
+                model.summary(&state.sample),
+                model.ways(&state.sample),
+                model.footing(&state.sample),
+            )
         };
         let fix = {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -1512,6 +1516,7 @@ fn drive(
             sitting,
             obstacle,
             ways,
+            footing,
             pose: state.sample.pose,
             laser: state.laser,
             ball: state.ball,

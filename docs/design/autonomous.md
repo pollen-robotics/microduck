@@ -523,6 +523,28 @@ and when a chase or a game comes back near one. Before this, a second drop on th
 trail, and a duck left at the edge ended walk after walk there with a turn on the spot: that was every fall
 in the twin.
 
+**It does not turn on the spot beside an edge.** A turn slides: on the robot 3 cm/s, 5 cm a turn as a
+rule and 24 cm at worst, over 69 turns. On a table (2026-12-16) it stopped for the edge as it should,
+then turned about there until a foot went over. So the depth model also keeps the floor around the feet
+for 60 s, in odometry's frame, by 4 cm cell: floor, where a steep beam saw it or the duck walked, or
+none, where one went past it. The sensor sees no floor nearer than 35 cm with the head level, so an edge
+is taken to be at the last floor seen short of a void, or 20 cm short of the void if that is further.
+Then, for every turn the brain asks for:
+
+- **Looking first** (`looking at the floor before turning`). Where the floor 32 cm out round the front
+  was not seen, it stands and looks down, one side then the other, for 2.4 s. Once per spot.
+- **Stepping clear** (`stepping clear first`). With an edge within 32 cm of the trunk it walks straight,
+  at most 35 cm, until it is 38 cm off, and only then turns. Straight ahead over floor it sees, or
+  **straight back, the one time it walks backwards on purpose**: nothing sees behind, so only over the
+  floor it walked on in the last 20 s, and not with a wall the map knows there.
+- **One tight turn.** Where no step helps, as along an edge, a BackOff still turns toward its way out
+  with 25 cm to spare.
+- **Staying put.** With less, it stands 15 s before trying again, and calls, once a minute at most.
+  Set down right at an edge, it waits to be moved.
+
+Standing about, it turns only its head there: facing somebody is not worth a foot over the edge. Such an
+edge also counts as one that stopped it, below, so a chase or a game beside it ends.
+
 **It never steps toward an edge that stopped it.** The ToF only sees
 ahead, and a turn in place drifts a few centimetres. So a duck that stops for a drop, turns, sees
 floor and steps, then stops again, can work its way over the edge sideways. Where a drop stopped
@@ -546,7 +568,8 @@ clock, which stands still while the pad drives.
 know where the duck was set down, and on a table it ran from an edge that was not there at the real
 one.
 
-**Nothing sees behind, so the duck must not go there.** The brain never asks for a backward twist.
+**Nothing sees behind, so the duck must not go there.** The brain asks for a backward twist
+only to step clear of an edge, above.
 The robot backs up anyway: the walking policy drifts backwards when it turns in place (to be fixed
 in the policy), autonomous soccer steps back to line up a kick, and the gait may step back to hold
 a body pose that leans. Three things keep that off the walls, all needing the map's grid (§6) —
@@ -621,9 +644,9 @@ at the first fix, when the map's frame is known to be the same one.
     need. Not yet tried on a robot: what the long test runs are for.
   - A polished floor's mirror image of a wall comes back long, and below the floor: on such a floor
     the duck may stop for edges that are not there. Not yet tried on a robot.
-- **An edge the duck drifts over.** A turn in place close to an edge can still carry the duck
-  over it, and so can backing up: the rule in §5 only keeps it from stepping there. That needs the
-  policy's drift fixed, or edges on the map.
+- **An edge behind it that it never saw.** Nothing sees behind, so a duck set down with its back to an
+  edge can still slide over it in a turn (§5). That needs the policy's drift fixed, or edges on the map.
+- **An edge beside a chase or a game.** `robotd` turns the duck there, without the look down.
 - **Going somewhere on purpose.** Planning a path on the grid around what the map knows — back to a
   favourite nap spot, to where the ball was last seen. Goals are still straight lines.
 - **A wiped map leaves the saved novelty grid behind**, in a frame that no longer exists. It fades

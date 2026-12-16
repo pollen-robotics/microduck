@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
-use crate::obstacle::{FRESH_S, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
+use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
 use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
 use kinematics::offer::{self, Event as OfferEvent, Jaw};
@@ -119,7 +119,7 @@ pub struct OfferInput {
 }
 
 /// Everything the brain reads, once a tick.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct World {
     /// Something else owns the robot right now: a skill or a sit transition is running, or the
     /// robot is down. The brain holds still and its clock stops.
@@ -137,6 +137,8 @@ pub struct World {
     pub obstacle: Option<Obstacle>,
     /// Which ways round it are open.
     pub ways: Ways,
+    /// The floor around its feet ([`crate::obstacle::Footing`]).
+    pub footing: Footing,
     /// Odometry `[x, y, yaw]`, for the novelty grid and wander headings.
     pub pose: [f64; 3],
     pub laser: Laser,
@@ -272,6 +274,15 @@ impl Bout {
     }
 }
 
+/// A straight step clear of an edge.
+#[derive(Debug, Clone, Copy)]
+struct StepAway {
+    back: bool,
+    from: [f64; 3],
+    far: f64,
+    since: f64,
+}
+
 /// Going round something in the way of a walk.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Round {
@@ -344,6 +355,23 @@ const TRAIL_STEP_M: f64 = 0.05;
 const TRAIL_M: f64 = 3.0;
 const TRAIL_JUMP_M: f64 = 0.3;
 const EDGE_CORNER_RAD: f64 = 1.0;
+/// No turn on the spot with the floor's end this close to the trunk: on the robot one drifts
+/// 3 cm/s, 5 cm as a rule and 24 at worst. A straight step clears it, by `STEP_SPARE_M` more and
+/// `STEP_AWAY_M` at most.
+const TURN_CLEAR_M: f64 = 0.32;
+/// With no such step, one turn toward the way out still starts with this much.
+const TURN_TIGHT_M: f64 = 0.25;
+const STEP_SPARE_M: f64 = 0.06;
+const STEP_AWAY_M: f64 = 0.35;
+const STEP_AWAY_MAX_S: f64 = 4.0;
+const STEP_BACK_VX: f64 = 0.2;
+/// Floor behind is known only where it walked this lately, within this much of straight back.
+const TROD_S: f64 = 20.0;
+const TROD_WIDE_M: f64 = 0.07;
+/// The look down before a turn: the head's pitch, and how near the last one still counts.
+const LOOK_DOWN: f64 = -0.55;
+const LOOKED_DOWN_M: f64 = 0.12;
+const CALL_EVERY_S: f64 = 60.0;
 
 /// The slowest forward command the gait actually walks at, m/s. Below it the walking policy
 /// stands still with its label still saying `walk` — measured on the twin: legs at rest under
@@ -903,9 +931,16 @@ pub struct Brain {
     run_swerves: u32,
     /// It smells what it puts down.
     give_smell: bool,
-    /// Where it walked, odometry, oldest first; and the point of it BackOff goes to.
-    trail: VecDeque<[f64; 2]>,
+    /// Where it walked, odometry, oldest first, and when; and the point of it BackOff goes to.
+    trail: VecDeque<([f64; 2], f64)>,
     back_to: Option<[f64; 2]>,
+    /// A straight step clear of an edge, before any turn there.
+    step: Option<StepAway>,
+    /// Looking down at the floor before a turn: since when, and where it last did.
+    look_down: Option<f64>,
+    looked_down: Option<[f64; 2]>,
+    /// When it last called for somebody to lift it off a spot with no way out.
+    called_at: f64,
     /// Going round something: how, how many are left this walk, and when it last was.
     round: Option<Round>,
     rounds_left: u32,
@@ -1062,6 +1097,10 @@ impl Brain {
             give_smell: false,
             trail: VecDeque::new(),
             back_to: None,
+            step: None,
+            look_down: None,
+            looked_down: None,
+            called_at: f64::NEG_INFINITY,
             round: None,
             rounds_left: ROUNDS,
             round_at: f64::NEG_INFINITY,
@@ -1173,14 +1212,14 @@ impl Brain {
         let step = self
             .trail
             .back()
-            .map_or(f64::INFINITY, |p| (p[0] - x).hypot(p[1] - y));
+            .map_or(f64::INFINITY, |(p, _)| (p[0] - x).hypot(p[1] - y));
         if step < TRAIL_STEP_M {
             return;
         }
         if step > TRAIL_JUMP_M {
             self.trail.clear();
         }
-        self.trail.push_back([x, y]);
+        self.trail.push_back(([x, y], self.clock));
         if self.trail.len() as f64 > TRAIL_M / TRAIL_STEP_M {
             self.trail.pop_front();
         }
@@ -1198,7 +1237,7 @@ impl Brain {
             let (dx, dy) = (p[0] - x, p[1] - y);
             dx.hypot(dy) >= BACK_OFF_M && !self.toward_edge(wrap_angle(dy.atan2(dx) - yaw))
         };
-        let back = self.trail.iter().rev().copied().find(open);
+        let back = self.trail.iter().rev().map(|(p, _)| *p).find(open);
         let to = back.or_else(|| {
             let (_, mid) = widest_gap(&self.edges_near())?;
             let a = yaw + mid;
@@ -1318,6 +1357,27 @@ impl Brain {
     /// sees now.
     fn back_off(&mut self, dt: f64, world: &World) {
         let [x, y, yaw] = self.last_pose;
+        if let Some(s) = self.step {
+            let gone = (x - s.from[0]).hypot(y - s.from[1]);
+            if gone >= s.far || self.clock - s.since > STEP_AWAY_MAX_S {
+                tracing::info!(gone_m = format_args!("{gone:.2}"), "stepped clear");
+                self.step = None;
+                self.cmd = [0.0; 3];
+                return;
+            }
+            self.head = [0.0, LOOK_DOWN / 2.0, 0.0, 0.0];
+            let wz = (1.5 * wrap_angle(s.from[2] - yaw)).clamp(-0.3, 0.3);
+            if s.back {
+                self.cmd = [-STEP_BACK_VX, 0.0, wz];
+            } else {
+                let (vx, wz, _) =
+                    self.apply_obstacle_gate(0.6 * self.max_speed, wz, &world.obstacle);
+                if self.state == State::BackOff && self.step.is_some() {
+                    self.cmd = [self.kicked(vx, dt), 0.0, wz];
+                }
+            }
+            return;
+        }
         let to = self.back_to.unwrap_or([x, y]);
         let (dx, dy) = (to[0] - x, to[1] - y);
         if dx.hypot(dy) <= BACK_OFF_ARRIVE_M {
@@ -1338,6 +1398,192 @@ impl Brain {
             return;
         }
         self.cmd = [self.kicked(vx, dt), 0.0, wz];
+    }
+
+    /// An edge too close to turn by is remembered like one that stopped it.
+    fn note_edge(&mut self, footing: &Footing) {
+        let from = |v: &[f64; 2]| v[0].hypot(v[1]);
+        if footing.clearance([0.0; 2]) >= TURN_CLEAR_M {
+            return;
+        }
+        let Some(v) = footing
+            .edges
+            .iter()
+            .min_by(|a, b| from(a).total_cmp(&from(b)))
+        else {
+            return;
+        };
+        let [x, y, yaw] = self.last_pose;
+        let (s, c) = yaw.sin_cos();
+        let p = [x + c * v[0] - s * v[1], y + s * v[0] + c * v[1]];
+        let now = self.clock;
+        self.edges.retain(|(e, at)| {
+            now - at <= EDGE_S && (e[0] - p[0]).hypot(e[1] - p[1]) > TRAIL_STEP_M
+        });
+        self.edges.push((p, now));
+    }
+
+    /// The last word on a turn on the spot, which drifts: none with an edge close by, and none
+    /// where the floor around the feet was not seen, until it has looked down. True while it looks.
+    fn mind_the_turn(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) -> bool {
+        let turning = self.cmd[0].abs() < 0.05 && self.cmd[2].abs() > 0.05;
+        if !turning || world.sitting || world.obstacle.is_none() {
+            self.look_down = None;
+            return false;
+        }
+        let [x, y, _] = self.last_pose;
+        let looked = self
+            .looked_down
+            .is_some_and(|p| (p[0] - x).hypot(p[1] - y) < LOOKED_DOWN_M);
+        let edge_m = world.footing.clearance([0.0; 2]);
+        let near = edge_m < TURN_CLEAR_M;
+        if near {
+            let on_foot = matches!(
+                self.state,
+                State::BackOff
+                    | State::TurnInPlace
+                    | State::Wander
+                    | State::Approach
+                    | State::Sniff
+                    | State::RunOff
+                    | State::Zoomies
+                    | State::Carry
+            );
+            let side = self.cmd[2];
+            self.cmd = [0.0; 3];
+            if !on_foot {
+                // Standing about: the head turns, the feet stay.
+                self.face = None;
+                self.look_down = None;
+                return false;
+            }
+            let sure = world.footing.seen || looked || self.offer.guards_beak();
+            if sure && self.clock >= self.no_way_until && self.step_away(world) {
+                self.look_down = None;
+                return false;
+            }
+            if sure && edge_m >= TURN_TIGHT_M && self.state == State::BackOff {
+                // No step helps, as along an edge, and there is room for most turns: this one
+                // leads away.
+                self.cmd[2] = side;
+                self.look_down = None;
+                return false;
+            }
+            if sure || self.clock < self.no_way_until {
+                if self.clock >= self.no_way_until {
+                    tracing::warn!(
+                        "an edge too close to turn, and no floor to step to — staying put"
+                    );
+                    self.no_way_until = self.clock + NO_WAY_OUT_S;
+                    if self.clock - self.called_at > CALL_EVERY_S {
+                        self.called_at = self.clock;
+                        self.start_quack_burst();
+                        *sound = Some(Sound::Chirp);
+                    }
+                }
+                self.look_down = None;
+                self.enter(State::LookAround);
+                return false;
+            }
+            self.cmd[2] = side;
+        } else if world.footing.seen || looked || self.offer.guards_beak() {
+            self.look_down = None;
+            return false;
+        }
+        let side = self.cmd[2].signum();
+        self.cmd = [0.0; 3];
+        let since = *self.look_down.get_or_insert_with(|| {
+            tracing::info!("looking at the floor before turning");
+            self.clock
+        });
+        let t = self.clock - since;
+        let yaw = if t < 0.4 * LOOK_S { side } else { -side };
+        self.head = [0.0, LOOK_DOWN, ROUND_YAW * yaw, 0.0];
+        // What it was doing waits.
+        self.t_state -= dt;
+        if t >= LOOK_S {
+            self.looked_down = Some([x, y]);
+            self.look_down = None;
+        }
+        true
+    }
+
+    /// Clear of an edge without turning: straight back over floor it has just walked, or straight
+    /// ahead over floor it sees. False when neither gets it further from the edge.
+    fn step_away(&mut self, world: &World) -> bool {
+        let f = &world.footing;
+        let here = f.clearance([0.0; 2]);
+        let back = if self.wall_behind(STEP_AWAY_M) {
+            0.0
+        } else {
+            self.trodden_behind()
+        };
+        let ahead = world
+            .obstacle
+            .filter(|o| o.age_s <= FRESH_S && !self.toward_edge(0.0))
+            .map_or(0.0, |o| {
+                (f.ahead_m - crate::obstacle::BEAK_M).min(o.ahead_m - STOP_M)
+            });
+        let mut best: Option<(bool, f64, f64)> = None;
+        for (is_back, most) in [(true, back), (false, ahead)] {
+            let mut d = 0.10;
+            while d <= most.min(STEP_AWAY_M) + 1e-9 {
+                let c = f.clearance([if is_back { -d } else { d }, 0.0]);
+                let c = c.min(TURN_CLEAR_M + STEP_SPARE_M);
+                if c > here + 0.04 && best.is_none_or(|(_, _, b)| c > b + 1e-9) {
+                    best = Some((is_back, d, c));
+                }
+                d += 0.05;
+            }
+        }
+        let Some((is_back, far, clear)) = best.filter(|_| self.back_tries <= BACK_OFF_TRIES) else {
+            return false;
+        };
+        self.back_tries += 1;
+        tracing::info!(
+            back = is_back,
+            far_m = format_args!("{far:.2}"),
+            edge_m = format_args!("{here:.2}"),
+            then_m = format_args!("{clear:.2}"),
+            "an edge too close to turn — stepping clear first"
+        );
+        if self.state != State::BackOff {
+            self.back_to = None;
+            self.enter(State::BackOff);
+        }
+        self.step = Some(StepAway {
+            back: is_back,
+            from: self.last_pose,
+            far,
+            since: self.clock,
+        });
+        true
+    }
+
+    /// How far straight behind it the floor is known: it walked there [`TROD_S`] ago at most.
+    /// Nothing sees behind.
+    fn trodden_behind(&self) -> f64 {
+        let [x, y, yaw] = self.last_pose;
+        let (s, c) = yaw.sin_cos();
+        let lately: Vec<[f64; 2]> = self
+            .trail
+            .iter()
+            .filter(|(_, at)| self.clock - at <= TROD_S)
+            .map(|(p, _)| (p[0] - x, p[1] - y))
+            .map(|(dx, dy)| [c * dx + s * dy, -s * dx + c * dy])
+            .collect();
+        let mut far = 0.0;
+        while far < STEP_AWAY_M {
+            let next = far + TRAIL_STEP_M;
+            if !lately
+                .iter()
+                .any(|p| (p[0] + next).abs() <= TRAIL_STEP_M && p[1].abs() <= TROD_WIDE_M)
+            {
+                break;
+            }
+            far = next;
+        }
+        far
     }
 
     /// A wall the map knows, or a spot where the ToF stopped the duck, within `d` behind it. Never
@@ -1489,6 +1735,8 @@ impl Brain {
         self.edges.clear();
         self.trail.clear();
         self.back_to = None;
+        self.looked_down = None;
+        self.look_down = None;
         self.back_tries = 0;
         self.no_way_until = f64::NEG_INFINITY;
         if matches!(
@@ -1618,6 +1866,7 @@ impl Brain {
         self.lay_trail();
         self.take_fix(world.map);
         self.ways = world.ways;
+        self.note_edge(&world.footing);
         if !self.edges_near().is_empty() {
             self.laser_near_edge = true;
         } else if self.edges_within(LASER_EDGE_CLEAR_M).is_empty() {
@@ -1627,7 +1876,7 @@ impl Brain {
         // with a wall behind.
         // Never while seated (the speed is held at zero above): without that, the nap and brace
         // checks traded the state every tick (#601).
-        let backing = self.back_v < BACK_V;
+        let backing = self.back_v < BACK_V && self.step.is_none();
         if backing && !self.backing_logged {
             self.backing_logged = true;
             tracing::warn!(
@@ -2577,6 +2826,8 @@ impl Brain {
             }
         }
 
+        let looking_down = self.mind_the_turn(dt, world, &mut sound);
+
         self.was_posing = body_active;
         // Standing about, it keeps an eye on the floor in case somebody throws it something.
         let watching =
@@ -2588,6 +2839,8 @@ impl Brain {
         // The beak and the sensor are in the head: turning it takes both off the hand.
         let head = if self.offer.guards_beak() {
             self.head_sent
+        } else if looking_down {
+            self.head
         } else {
             self.gaze(self.head, &mut head_alpha)
         };
@@ -3931,6 +4184,7 @@ impl Brain {
         }
         self.state = next;
         self.round = None;
+        self.step = None;
         self.rounds_left = ROUNDS;
         self.t_state = 0.0;
         self.retarget_in = 0.0;
@@ -4286,7 +4540,7 @@ mod tests {
             b.step(0.02, &w);
         }
         b.enter(State::Chill);
-        let mut voice = w;
+        let mut voice = w.clone();
         voice.heard = Some(Heard::Voice);
         let mut steps = vec![b.step(0.02, &voice)];
         steps.extend((0..25).map(|_| b.step(0.02, &w)));
@@ -4542,6 +4796,10 @@ mod tests {
             sitting: false,
             obstacle: clear_ahead(),
             ways: Ways::default(),
+            footing: Footing {
+                seen: true,
+                ..Footing::default()
+            },
             pose,
             laser: Laser::default(),
             ball: Ball::default(),
@@ -4868,7 +5126,7 @@ mod tests {
             State::GroundPick,
             "not running yet is not done"
         );
-        let mut busy = w;
+        let mut busy = w.clone();
         busy.busy = true;
         brain.step(0.02, &busy);
         brain.step(0.02, &w);
@@ -5588,6 +5846,170 @@ mod tests {
             let sides = [std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2];
             assert_eq!(turn(&sides, away), away, "one on each side: the ToF's");
         }
+    }
+
+    /// A table, and a duck whose turns on the spot slide as the robot's do: 3 cm/s, whichever way.
+    struct Table {
+        bench: Bench,
+        half: [f64; 2],
+        slide: f64,
+        since: f64,
+        t: f64,
+    }
+
+    impl Table {
+        fn new(seed: u64, half: [f64; 2]) -> Self {
+            Self {
+                bench: Bench::new(seed),
+                half,
+                slide: seed as f64 * 2.4,
+                since: 0.0,
+                t: 0.0,
+            }
+        }
+
+        /// How far the floor goes from the duck, `a` off its nose.
+        fn floor(&self, a: f64) -> f64 {
+            let [x, y, yaw] = self.bench.pose;
+            let (s, c) = (yaw + a).sin_cos();
+            let along = |p: f64, d: f64, half: f64| {
+                if d.abs() < 1e-6 {
+                    f64::INFINITY
+                } else {
+                    ((half * d.signum() - p) / d).max(0.0)
+                }
+            };
+            along(x, c, self.half[0]).min(along(y, s, self.half[1]))
+        }
+
+        fn spare(&self) -> f64 {
+            let [x, y, _] = self.bench.pose;
+            (self.half[0] - x.abs()).min(self.half[1] - y.abs())
+        }
+
+        fn tick(&mut self) -> Step {
+            let footing = Footing {
+                edges: (0..24)
+                    .map(|k| f64::from(k) * std::f64::consts::TAU / 24.0)
+                    .map(|a| (a, self.floor(a)))
+                    .filter(|(_, d)| *d < 0.7)
+                    .map(|(a, d)| [d * a.cos(), d * a.sin()])
+                    .collect(),
+                seen: true,
+                ahead_m: self.floor(0.0).min(0.7),
+            };
+            let gap = (self.floor(0.0) - crate::obstacle::BEAK_M).max(0.0);
+            let drop = if gap < 1.3 { gap } else { f64::INFINITY };
+            let out = self.bench.tick(|w| {
+                w.can_sit_stand = false;
+                w.obstacle = stopped_by(drop, drop, 1.0);
+                w.footing = footing.clone();
+            });
+            self.t += 0.02;
+            if out.cmd[0].abs() < 0.05 && out.cmd[2].abs() > 0.05 {
+                if self.t - self.since > 1.0 {
+                    self.slide += 2.4;
+                }
+                self.since = self.t;
+                self.bench.pose[0] += 0.03 * 0.02 * self.slide.cos();
+                self.bench.pose[1] += 0.03 * 0.02 * self.slide.sin();
+            }
+            out
+        }
+    }
+
+    /// The two falls of 2026-12-16, beside an edge and turning: half an hour on tables down to
+    /// 80 by 70 cm, with the robot's own slide, and the trunk stays where its feet have floor.
+    #[test]
+    fn a_duck_that_slides_as_it_turns_stays_on_its_table() {
+        for (seed, half) in [
+            (1, [0.4, 0.35]),
+            (2, [0.4, 0.35]),
+            (3, [0.5, 0.4]),
+            (4, [0.8, 0.6]),
+            (5, [0.8, 0.6]),
+            (6, [0.6, 0.6]),
+        ] {
+            let mut table = Table::new(seed, half);
+            let mut walked = 0.0;
+            for tick in 0..(5 * 60 * 50) {
+                let out = table.tick();
+                walked += out.cmd[0].abs() * 0.02;
+                assert!(
+                    table.spare() > 0.19,
+                    "{half:?} seed {seed}: {:.2} m from the edge at {:.1} s, {:?}",
+                    table.spare(),
+                    f64::from(tick) * 0.02,
+                    table.bench.brain.state()
+                );
+            }
+            // On the smallest it has no room to turn, and stands.
+            assert!(
+                walked > 1.0 || half[0] < 0.5,
+                "{half:?} seed {seed}: walked {walked:.1} m"
+            );
+        }
+    }
+
+    /// At an edge it steps straight back over what it has just walked before it turns. Set down
+    /// there, with nothing known behind, it stands and calls.
+    #[test]
+    fn it_steps_back_from_an_edge_before_turning() {
+        let mut table = Table::new(7, [0.6, 0.6]);
+        table.bench.brain.energy = 0.9;
+        for i in 0..25 {
+            table.bench.brain.clock += 0.1;
+            table.bench.brain.last_pose = [f64::from(i) * 0.01, 0.0, 0.0];
+            table.bench.brain.lay_trail();
+        }
+        table.bench.pose = [0.32, 0.0, 0.0];
+        table.bench.brain.enter(State::Wander);
+        table.bench.brain.goal = Some([2.0, 0.0]);
+        let mut back = 0.0;
+        for _ in 0..(6 * 50) {
+            let out = table.tick();
+            assert!(
+                out.cmd[2].abs() < 0.05 || table.spare() > TURN_CLEAR_M - 0.05 || out.cmd[0] != 0.0,
+                "turned {:.2} m from the edge",
+                table.spare()
+            );
+            back += (-out.cmd[0]).max(0.0) * 0.02;
+        }
+        assert!((0.05..=STEP_AWAY_M + 0.02).contains(&back), "{back:.2}");
+
+        let mut table = Table::new(8, [0.22, 0.22]);
+        table.bench.brain.enter(State::TurnInPlace);
+        let mut called = false;
+        for _ in 0..(4 * 50) {
+            let out = table.tick();
+            assert_eq!(out.cmd, [0.0; 3]);
+            called |= out.sound.is_some();
+        }
+        assert!(called);
+    }
+
+    /// Where the floor beside it was never seen, it looks down before it turns, once.
+    #[test]
+    fn it_looks_at_the_floor_before_it_turns_on_it() {
+        let mut bench = quiet_bench(3, 0.9);
+        bench.brain.enter(State::TurnInPlace);
+        bench.brain.turn_rate = 1.0;
+        let unseen = |w: &mut World| w.footing = Footing::default();
+        let mut looked = 0;
+        let mut turned = 0;
+        for _ in 0..(4 * 50) {
+            let out = bench.tick(unseen);
+            if bench.brain.look_down.is_some() {
+                assert_eq!(out.cmd, [0.0; 3]);
+                assert!(out.head[1] < -0.4, "{:?}", out.head);
+                looked += 1;
+            } else if out.cmd[2].abs() > 0.1 {
+                turned += 1;
+                assert!(looked > 0);
+            }
+        }
+        assert!((looked as f64 * 0.02 - LOOK_S).abs() < 0.1, "{looked}");
+        assert!(turned > 10, "{turned}");
     }
 
     /// Going back, it meets another edge: out between the two, not turning about there. With edges

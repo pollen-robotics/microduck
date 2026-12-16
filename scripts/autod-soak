@@ -174,10 +174,14 @@ def main():
     p.add_argument("--world", choices=WORLDS, default="table")
     p.add_argument("--minutes", type=float, default=10)
     p.add_argument("--runs", type=int, default=1, help="back to back, each from the start")
+    p.add_argument("--top", type=float, nargs=2, metavar=("X", "Y"), help="the table's size, metres")
     p.add_argument("--viewer", action="store_true", help="open the MuJoCo window")
     p.add_argument("--json", type=Path, help="write every run's summary here")
     p.add_argument("--trace", type=Path, help="write where it really was: [time, x, y, z, yaw] a line")
     args = p.parse_args()
+    if args.top:
+        global TOP
+        TOP = (args.top[0] / 2, args.top[1] / 2)
     results = []
     for i in range(args.runs):
         s = run(args)
