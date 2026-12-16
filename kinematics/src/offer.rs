@@ -861,11 +861,11 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_hovering_at_the_edge_of_near_does_not_close_it() {
+    fn a_hand_hovering_at_the_edge_of_near_is_not_gone() {
         let mut rig = Rig::new().opened();
         rig.run(100, hand_at(0.158), jaw(30.0));
-        rig.run(3_000, hand_at(0.17), jaw(30.0));
-        assert_eq!(rig.events, vec![Event::Opened]);
+        rig.run(1_300, hand_at(0.17), jaw(30.0));
+        assert_eq!(rig.events, vec![Event::Opened], "only `near_for` may");
     }
 
     #[test]

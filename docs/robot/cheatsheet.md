@@ -1189,14 +1189,14 @@ be standing: robotd only moves the mouth while a policy is driving. The command 
    (500). The beak opens with a rising quack. The space in front must have been clear first,
    so a wall the duck is already facing never triggers it.
 2. **Give.** Bring the object into the beak and hold still. The beak closes once the hand has
-   stayed within `--insert-cm` (16), its range moving less than `--still-cm` (2), for
-   `--still-ms` (800). It also closes once a hand that came within `--insert-cm` has
-   been gone from there for `--gone-ms` (300). The sensor cannot see under about 10 cm, so that is
-   what putting the object in the beak looks like, whether or not your arm is still in view. Whatever the
-   hand does, the beak closes `--near-ms` (1500) after it came that close. Keep hold of the object
-   until the beak has it. A hand that backs off past `--leave-cm` (40) without
-   having come near closes the beak without a grab. With `--push-ma N` set, a push on the open jaw (its current rising N mA above baseline)
-   also closes it.
+   stayed within `--insert-cm` (16), its range moving less than `--still-cm` (2), for `--still-ms`
+   (800). It also closes once a hand that came within `--insert-cm` has been gone from there for
+   `--gone-ms` (300). The sensor cannot see under about 10 cm, so that is what putting the object
+   in the beak looks like, whether or not your arm is still in view. Whatever the hand does, the
+   beak closes `--near-ms` (1500) after it came that close. Keep hold of the object until the beak
+   has it. A hand that backs off past `--leave-cm` (40) without having come near closes the beak
+   without a grab. With `--push-ma N` set, a push on the open jaw (its current rising N mA above
+   baseline) also closes it.
 3. **Check.** At start the beak closes on nothing and its angle is measured. A jaw that stops
    more than `--hold-margin-deg` (4) short of that angle is holding something (chirp).
    Otherwise it missed and reopens `--retries` (1) times.
@@ -1204,12 +1204,13 @@ be standing: robotd only moves the mouth while a policy is driving. The command 
    opens ("bwep") and closes once you have gone. If the object is pulled out or falls, the jaw
    notices and the duck re-arms.
 
-The live line shows the phase, the nearest return in front of the beak (range and zone
-count), how many zones report a valid range under 10 cm (below the tracker's floor and not used
-for any decision; it shows whether the sensor sees an object sitting in the beak), the jaw angle
-relative to closed, and its current. That line is how the thresholds get tuned. From the first sight of an offer until it lets go, the
-head stays where it was: the idle look-around would turn the beak off your hand, and its yawn would
-drop the object; `--free-head` turns that off. While it waits for an offer it sends nothing, so other features that move the head or the beak (the photo tag) are not
+The live line shows the phase, the nearest return in front of the beak (range and zone count), how
+many zones report a valid range under 10 cm (below the tracker's floor and not used for any
+decision; it shows whether the sensor sees an object sitting in the beak), the jaw angle relative
+to closed, and its current. That line is how the thresholds get tuned. From the first sight of an
+offer until it lets go, the head stays where it was: the idle look-around would turn the beak off
+your hand, and its yawn would drop the object; `--free-head` turns that off. While it waits for an
+offer it sends nothing, so other features that move the head or the beak (the photo tag) are not
 fought — an offer arriving during one of them still takes the beak.
 
 To measure it, record a session:
