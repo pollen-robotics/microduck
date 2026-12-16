@@ -776,14 +776,14 @@ const JAW_SETTLE_S: f64 = 0.6;
 /// An offer not settled by then is given up on; the offer's own time-out is 8 s an opening.
 const OFFERED_MAX_S: f64 = 20.0;
 /// Running off with a gift: this far, after turning its back on the giver for at most that long.
-const RUN_M: (f64, f64) = (5.0, 8.0);
+const RUN_M: (f64, f64) = (2.5, 4.0);
 /// Not every gift: the rest are put down there and smelled, or carried to somebody.
 const RUN_CHANCE: f64 = 0.3;
 /// A wall on the way turns it by about this; that many of them, and it puts it down.
 const RUN_SWERVE_RAD: f64 = 1.2;
 const RUN_SWERVES: u32 = 8;
 const RUN_TURN_MAX_S: f64 = 3.0;
-const RUN_MAX_S: f64 = 45.0;
+const RUN_MAX_S: f64 = 23.0;
 /// Less than this far, that long after turning, is stuck: it is put down there.
 const RUN_STALL_M: f64 = 0.3;
 const RUN_STALL_S: f64 = 4.0;
@@ -7769,7 +7769,7 @@ mod tests {
                 if in_beak && mouth > 0.0 {
                     assert_eq!(bench.brain.state(), State::PutDown, "dropped on the way");
                     let ran = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
-                    assert!(ran > 4.5, "{ran:.2} m");
+                    assert!(ran > 2.0, "{ran:.2} m");
                     in_beak = false;
                 }
                 picked |= out.ground_pick;

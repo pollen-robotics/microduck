@@ -430,8 +430,8 @@ has the gesture and its thresholds); here is what the duck does around them.
 - **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
   Petting and quacks wait.
 - **Three times in ten, it runs off with it.** It turns its back on the giver, for at most 3 s, then runs
-  5 to 8 m with the wheee. A wall turns it about 70° toward the clearer side and it runs on, up to 8
-  times. It puts the object down at the end, or where an edge, no progress in 4 s or 45 s of running
+  2.5 to 4 m with the wheee. A wall turns it about 70° toward the clearer side and it runs on, up to 8
+  times. It puts the object down at the end, or where an edge, no progress in 4 s or 23 s of running
   stopped it, and smells it. It does not bring it to anybody: the giver is the nearest person.
 - **Otherwise** it looks around with it for 5 s, then half the time puts it down there and smells it, half
   the time carries it to somebody, as it does what it fetched.
