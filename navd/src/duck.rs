@@ -47,6 +47,9 @@ const STATE_STALE_S: f64 = 1.0;
 const ODOM_SPAN_S: f64 = 0.2;
 /// Policies whose legs take a twist; anything else is somebody's choice.
 const WALKING: [&str; 2] = ["walk", "stand"];
+/// Slowest turn on the spot sent to the legs, rad/s: from a settled stand the gait may ignore a slower one
+/// (docs/design/navd-design.md §4).
+const TURN_IN_PLACE_MIN_W: f64 = 1.5;
 /// `robot.head` resent this often (`robotd`'s idle look-around starts after 2 s without one).
 pub const HEAD_HZ: f64 = 20.0;
 /// A move back from a 90° sweep under `robotd`'s head smoothing (`[control] head_alpha` 0.2).
@@ -692,6 +695,11 @@ impl DuckBase {
         if self.dry.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let w = if v == 0.0 && w != 0.0 {
+            w.signum() * w.abs().max(TURN_IN_PLACE_MIN_W)
+        } else {
+            w
+        };
         self.commands
             .send(&proto::Call::RobotMove(proto::MoveParams {
                 vx: v,
@@ -1342,6 +1350,8 @@ pub(crate) mod tests {
         base.start().unwrap();
         assert_eq!(base.status().unwrap().state, BaseState::Driving);
         base.command(0.2, 0.1).unwrap();
+        base.command(0.0, -0.3).unwrap(); // on the spot: fast enough for the gait to step
+        base.command(0.0, 2.0).unwrap(); // already fast enough: as asked
         base.stop().unwrap();
         base.command(0.3, 0.0).unwrap(); // outside a session: nothing
         let head = robot.head.as_mut().unwrap();
@@ -1351,9 +1361,11 @@ pub(crate) mod tests {
         robot.hooks.close();
         std::thread::sleep(Duration::from_millis(100));
         let moves = told(&t, "robot.move");
-        assert_eq!(moves.len(), 2, "{moves:?}");
-        assert_eq!(moves[0]["vx"], 0.2);
-        assert_eq!(moves[1]["vx"], 0.0);
+        let sent: Vec<_> = moves
+            .iter()
+            .map(|m| (m["vx"].as_f64().unwrap(), m["vyaw"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(sent, [(0.2, 0.1), (0.0, -1.5), (0.0, 2.0), (0.0, 0.0)]);
         let heads = told(&t, "robot.head");
         assert!(heads.len() > 4, "held at 20 Hz: {}", heads.len());
         assert!(heads.iter().any(|h| h["head_yaw"] == 0.5));
