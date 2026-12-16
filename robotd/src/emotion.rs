@@ -31,6 +31,9 @@
 //! into this duck's register and timbre. Until that is done, and for a file that does not say, the
 //! wav plays as it is.
 //!
+//! **The beak is sent ahead of its sound** by [`MOUTH_LEAD_S`]: the keyframes put it on the sound, and
+//! the servo takes that long to get there.
+//!
 //! Head values are the head command (radians, `head_pitch` > 0 is beak down), the body pitch and
 //! height are the body pose, the mouth is 0..1. A missing field is 0, other fields are ignored, and
 //! the emotion ends at the last keyframe. `"skill": "sit"` sits the robot at that keyframe, if it is
@@ -44,6 +47,10 @@ use duck_ipc_proto as proto;
 use serde::Deserialize;
 
 use crate::intents::{PoseIntent, Snapshot};
+
+/// How far ahead of the keyframes the beak is commanded, seconds, so that it is seen to open with the
+/// sound. An estimate, not a measurement: the mouth's 35° take an XL330 about 0.1 s flat out.
+const MOUTH_LEAD_S: f64 = 0.1;
 
 /// One keyframe as the file has it.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -160,36 +167,42 @@ impl Emotion {
             .or(self.sound.as_deref())
     }
 
-    /// The frame `t` seconds in, interpolated between keyframes, or `None` past the last one.
-    pub fn frame_at(&self, t: f64) -> Option<Frame> {
-        let last = self.keys.last()?;
-        if t > last.t {
-            return None;
-        }
+    /// The keyframes either side of `t`, and how far between them it is, 0..1. Past either end it
+    /// is that end's keyframe.
+    fn around(&self, t: f64) -> Option<(&Key, &Key, f64)> {
         let next = self.keys.partition_point(|k| k.t < t);
-        let (a, b) = match next {
-            0 => (&self.keys[0], &self.keys[0]),
-            i => (&self.keys[i - 1], &self.keys[i]),
-        };
+        let b = self.keys.get(next).or(self.keys.last())?;
+        let a = self.keys.get(next.saturating_sub(1))?;
         let w = if b.t > a.t {
             (t - a.t) / (b.t - a.t)
         } else {
             0.0
         };
-        let lerp = |x: f64, y: f64| x + (y - x) * w;
+        Some((a, b, w))
+    }
+
+    /// The frame `t` seconds in, interpolated between keyframes, or `None` past the last one. The
+    /// mouth is the one [`MOUTH_LEAD_S`] later.
+    pub fn frame_at(&self, t: f64) -> Option<Frame> {
+        if t > self.keys.last()?.t {
+            return None;
+        }
+        let lerp = |x: f64, y: f64, w: f64| x + (y - x) * w;
+        let (a, b, w) = self.around(t)?;
+        let (mouth_a, mouth_b, mouth_w) = self.around(t + MOUTH_LEAD_S)?;
         Some(Frame {
             head: [
-                lerp(a.neck, b.neck),
-                lerp(a.head_pitch, b.head_pitch),
-                lerp(a.head_yaw, b.head_yaw),
-                lerp(a.head_roll, b.head_roll),
+                lerp(a.neck, b.neck, w),
+                lerp(a.head_pitch, b.head_pitch, w),
+                lerp(a.head_yaw, b.head_yaw, w),
+                lerp(a.head_roll, b.head_roll, w),
             ],
             body: [
-                lerp(a.body_z, b.body_z),
+                lerp(a.body_z, b.body_z, w),
                 0.0,
-                lerp(a.body_pitch, b.body_pitch),
+                lerp(a.body_pitch, b.body_pitch, w),
             ],
-            mouth: lerp(a.mouth, b.mouth).clamp(0.0, 1.0),
+            mouth: lerp(mouth_a.mouth, mouth_b.mouth, mouth_w).clamp(0.0, 1.0),
         })
     }
 }
@@ -401,10 +414,46 @@ mod tests {
         );
         let mid = e.frame_at(0.05).expect("playing");
         assert!((mid.head[1] - 0.2).abs() < 1e-9);
-        assert!((mid.mouth - 0.5).abs() < 1e-9);
         assert!((mid.body[2] - 0.05).abs() < 1e-9);
         assert_eq!(e.frame_at(0.1).expect("last keyframe").head[1], 0.4);
         assert_eq!(e.frame_at(0.11), None, "over after the last keyframe");
+    }
+
+    /// The beak runs ahead of the head by the servo's lag, and holds its last opening at the end.
+    #[test]
+    fn the_mouth_leads_the_rest_of_the_frame() {
+        let e =
+            emotion(r#"{"keyframes": [{"t": 0.0}, {"t": 1.0, "head_pitch": 1.0, "mouth": 1.0}]}"#);
+        let f = e.frame_at(0.5).expect("playing");
+        assert!((f.head[1] - 0.5).abs() < 1e-9);
+        assert!((f.mouth - (0.5 + MOUTH_LEAD_S)).abs() < 1e-9);
+        assert_eq!(e.frame_at(1.0).expect("last keyframe").mouth, 1.0);
+    }
+
+    /// The shipped beaks are on their sounds: what the keyframes open follows the wav's loudness
+    /// better where it is than 0.1 s earlier or later. They were vendored 0.16 s late once, and
+    /// every duck's beak trailed its voice.
+    #[test]
+    fn the_shipped_beaks_are_on_their_sounds() {
+        const STEP: f64 = 0.02;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("emotions");
+        for (name, e) in &Library::load(&dir).0 {
+            let wav = sounds::read_wav(e.sound.as_deref().expect("a sound")).expect("a wav");
+            let loudness: Vec<f64> = wav
+                .chunks((f64::from(sounds::SR) * STEP) as usize)
+                .map(|c| (c.iter().map(|&x| f64::from(x * x)).sum::<f64>() / c.len() as f64).sqrt())
+                .collect();
+            let follows = |shift: f64| -> f64 {
+                let mouth = |i: usize| {
+                    let (a, b, w) = e.around(i as f64 * STEP + shift).expect("keyframes");
+                    a.mouth + (b.mouth - a.mouth) * w
+                };
+                loudness.iter().enumerate().map(|(i, l)| l * mouth(i)).sum()
+            };
+            let on = follows(0.0);
+            assert!(on > follows(0.1), "{name}: the beak is late");
+            assert!(on > follows(-0.1), "{name}: the beak is early");
+        }
     }
 
     /// The format is the emotions repo's, which carries fields this player has no use for
