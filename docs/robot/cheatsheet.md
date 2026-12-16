@@ -1205,9 +1205,9 @@ be standing: robotd only moves the mouth while a policy is driving. The command 
 The live line shows the phase, the nearest return in front of the beak (range and zone
 count), how many zones report a valid range under 10 cm (below the tracker's floor and not used
 for any decision; it shows whether the sensor sees an object sitting in the beak), the jaw angle
-relative to closed, and its current. That line is how the thresholds get tuned. While it holds something the head is held straight ahead, because the idle look-around
-yawns and a yawn would drop the object; `--free-head` turns that off. While it waits for an offer
-it sends nothing, so other features that move the head or the beak (the photo tag) are not
+relative to closed, and its current. That line is how the thresholds get tuned. From the first sight of an offer until it lets go, the
+head stays where it was: the idle look-around would turn the beak off your hand, and its yawn would
+drop the object; `--free-head` turns that off. While it waits for an offer it sends nothing, so other features that move the head or the beak (the photo tag) are not
 fought — an offer arriving during one of them still takes the beak.
 
 To measure it, record a session:
@@ -1218,7 +1218,8 @@ robotctl object-offer --record offers.jsonl
 
 Press Enter the moment the object is in the beak, and after each offer type how it went and what
 the object was (`ok lego`, `dropped pen`), then Enter. The file holds every depth frame, jaw
-reading and decision, and the live line is off so it does not write over what you type; an existing file is refused rather than overwritten. On a laptop,
+reading and decision. The live line is off, so it does not write over what you type, and an
+existing file is refused rather than overwritten. On a laptop,
 `robotctl object-offer --replay offers.jsonl` decides the same offers again with whatever
 thresholds it is given, and prints that beside what the robot did and what you typed. It shows
 when the beak would open and close, not whether a close at another moment would have held.

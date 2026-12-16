@@ -237,11 +237,20 @@ impl Machine {
         )
     }
 
-    /// Whether the idle look-around must be kept away: its yawn opens the beak, which would drop
-    /// what is in it. Only then is the head steered, because steering it all the time fought
-    /// every other client that moves it (the photo tag's look-up oscillated against it).
+    /// Whether the idle look-around must be kept away, from the first sight of an offer until
+    /// the object is let go. Turning the head moves the beak and the sensor off the hand — seen
+    /// on a robot, the sweep counted as the hand vanishing and closed the beak — and its yawn
+    /// opens the beak, which would drop what is in it. Waiting for an offer, the head is left
+    /// alone: steering it all the time fought every other client that moves it (the photo tag's
+    /// look-up oscillated against it).
     pub fn guards_beak(&self) -> bool {
-        matches!(self.phase, Phase::Closing { .. } | Phase::Holding { .. })
+        matches!(
+            self.phase,
+            Phase::Noticed { .. }
+                | Phase::Open { .. }
+                | Phase::Closing { .. }
+                | Phase::Holding { .. }
+        )
     }
 
     fn open_phase(&self, now: Instant, retries_left: u32) -> Phase {
@@ -712,15 +721,17 @@ mod tests {
         assert!(matches!(rig.m.phase(), Phase::Arming { .. }));
     }
 
-    /// Waiting for an offer, the mode leaves the head and beak to whoever else has them; it
-    /// steers the head only while something is in the beak.
+    /// Waiting for an offer, the mode leaves the head and beak to whoever else has them. The head
+    /// is held from the first sight of one: an idle turn would take the beak off the hand.
     #[test]
     fn it_takes_the_beak_and_head_only_when_it_needs_them() {
         let mut rig = Rig::new();
         rig.run(600, None, jaw(0.0));
         assert!(!rig.m.engaged() && !rig.m.guards_beak(), "ready");
-        let mut rig = rig.opened();
-        assert!(rig.m.engaged() && !rig.m.guards_beak(), "open");
+        rig.run(100, hand_at(0.18), jaw(0.0));
+        assert!(!rig.m.engaged() && rig.m.guards_beak(), "noticed");
+        rig.run(600, hand_at(0.18), jaw(30.0));
+        assert!(rig.m.engaged() && rig.m.guards_beak(), "open");
         rig = rig.inserted();
         rig.run(800, None, jaw(12.0));
         assert!(rig.m.holding() && rig.m.guards_beak(), "holding");

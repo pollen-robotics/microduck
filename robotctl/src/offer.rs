@@ -48,8 +48,8 @@ enum Update {
     Mark(String),
 }
 
-/// How often the head is resent while the beak holds something: the idle look-around (which
-/// yawns, opening the beak) starts after two seconds without a `robot.head`.
+/// How often the head is resent from an offer to the end of a hold: the idle look-around (which
+/// turns the head off the hand, and yawns) starts after two seconds without a `robot.head`.
 const HOLD_HEAD_EVERY: Duration = Duration::from_millis(400);
 /// While engaged, the mouth intent is resent this often even when unchanged, so a robotd restart
 /// mid-run picks it back up.
@@ -64,8 +64,8 @@ pub struct Options {
     /// Write everything the decisions were made from to this file, for `--replay`.
     pub record: Option<PathBuf>,
     pub quiet: bool,
-    /// Keep the head straight ahead while holding something, which keeps the idle look-around
-    /// (and its yawn) away.
+    /// Keep the head where it was when the offer arrived, until the object is let go. That keeps
+    /// the idle look-around (and its yawn) away.
     pub hold_head: bool,
 }
 
@@ -109,6 +109,7 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
         quiet: options.quiet,
         hold_head: options.hold_head,
         last_mouth: None,
+        held_head: None,
         last_head: None,
     };
 
@@ -198,7 +199,9 @@ pub fn run(robot_socket: &Path, tof_socket: &Path, options: Options) -> Result<(
 
         let step = machine.step(now, hand, jaw, true);
         out.mouth(step.mouth, machine.engaged())?;
-        out.head(machine.guards_beak())?;
+        // Where the head is, not straight ahead: the hand came to the beak where it was.
+        let head = latest_state.as_ref().map(|s| s.head);
+        out.head(head.filter(|_| machine.guards_beak()))?;
         if let Some(event) = step.event {
             println!("\r{:<78}", event.describe());
             if let Some(recorder) = recorder.as_mut() {
@@ -307,6 +310,8 @@ struct Out {
     quiet: bool,
     hold_head: bool,
     last_mouth: Option<(f64, Instant)>,
+    /// Where the head is being held, taken when the hold began.
+    held_head: Option<[f64; 4]>,
     last_head: Option<Instant>,
 }
 
@@ -327,10 +332,15 @@ impl Out {
         Ok(())
     }
 
-    /// Hold the head straight ahead while `active`; send nothing otherwise.
-    fn head(&mut self, active: bool) -> Result<(), Failure> {
-        if !active
-            || !self.hold_head
+    /// Hold the head where it was at the first `Some`, until a `None`; send nothing otherwise.
+    fn head(&mut self, at: Option<[f64; 4]>) -> Result<(), Failure> {
+        let Some(at) = at else {
+            self.held_head = None;
+            self.last_head = None;
+            return Ok(());
+        };
+        let [neck_pitch, head_pitch, head_yaw, head_roll] = *self.held_head.get_or_insert(at);
+        if !self.hold_head
             || self
                 .last_head
                 .is_some_and(|t| t.elapsed() < HOLD_HEAD_EVERY)
@@ -339,7 +349,13 @@ impl Out {
         }
         self.control
             .send(&proto::Request::notify(&proto::Call::RobotHead(
-                proto::HeadParams::default(),
+                proto::HeadParams {
+                    neck_pitch,
+                    head_pitch,
+                    head_yaw,
+                    head_roll,
+                    alpha: None,
+                },
             )))?;
         self.last_head = Some(Instant::now());
         Ok(())

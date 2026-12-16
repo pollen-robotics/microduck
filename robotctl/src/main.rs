@@ -349,8 +349,8 @@ enum Namespace {
         /// No sounds.
         #[arg(long)]
         quiet: bool,
-        /// Leave the head to the idle look-around even while holding something, instead of
-        /// holding it straight ahead. The look-around yawns, which opens the beak.
+        /// Leave the head to the idle look-around even during an offer, instead of holding it
+        /// where it was. The look-around turns away from the hand, and yawns, opening the beak.
         #[arg(long)]
         free_head: bool,
         /// Save every depth frame, jaw reading and decision to this new file (JSON lines), along
