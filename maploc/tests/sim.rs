@@ -1,6 +1,6 @@
 //! The mapper against a synthetic world with ground truth: does it actually know where it is?
 
-use maploc::mapper::{Event, Mapper, MapperConfig};
+use maploc::mapper::{Event, LostCause, Mapper, MapperConfig};
 use maploc::se2::{Pose2, wrap};
 use maploc::sim::{Drift, Out, Prism, Robot, Step, World};
 
@@ -584,4 +584,33 @@ fn a_map_of_one_stop_and_a_sit_starts_over_instead_of_staying_lost() {
         in_map > 5 && islands == 0,
         "{in_map} in the map, {islands} apart"
     );
+}
+
+/// A grasp bends past the fall verdict with its feet planted: the map keeps the robot. The same
+/// verdict without the skill is a fall.
+#[test]
+fn a_grasp_does_not_lose_the_robot_and_a_fall_does() {
+    for (bent, lost) in [(true, None), (false, Some(LostCause::Fell))] {
+        let mut steps = first_stop();
+        steps.extend(lap());
+        let mut r = run(Mapper::new(MapperConfig::default()), start(), &steps);
+        assert!(r.mapper.lost().is_none());
+        let stop = [Step::Stop {
+            secs: 0.36,
+            sweep: false,
+        }];
+        let mapper = &mut r.mapper;
+        r.robot.run(&stop, &mut |o| {
+            if let Out::State(mut s) = o {
+                s.activity.fallen = true;
+                s.activity.bent = bent;
+                mapper.on_state(s);
+            }
+        });
+        assert_eq!(r.mapper.lost(), lost);
+        if bent {
+            let off = r.mapper.pose().unwrap().dist(r.robot.truth);
+            assert!(off < 0.15, "{off:.3} m off");
+        }
+    }
 }
