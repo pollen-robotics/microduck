@@ -92,6 +92,9 @@ the adapter.
   - Measure it facing a wall with Navette's `tools/microduck/tof_check.py --fit`, which compares the
     camera's floor geometry with the head ToF.
   - With it set, the camera agrees with the ToF within about 1 cm from 0.5 m to 1.5 m.
+  - `[adapter] camera_roll_deg` does the same for a camera turned about its own axis, which puts the
+    floor too high on one side of the picture. Ducky's recordings (2026-12-16) fit best at 1.6°: with
+    it the standing looks to the side agree better with the ones ahead. Not confirmed by a run yet.
 - **The head ToF's range convention is open.** The DVT's wall tests (2026-12-04) fit a distance
   along the sensor's axis better than one along each zone's beam, which is how
   `kinematics/src/tof.rs` reads it; ST's forum answers on the VL53L5CX/L8CX say the same. Not

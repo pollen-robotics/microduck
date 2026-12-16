@@ -131,6 +131,7 @@ fn duck_cfg(cfg: &Config, robot_socket: &Path, media_socket: &Path) -> Result<Du
         floor_hz: (floor_hz > 0.0).then_some(floor_hz),
         state_lead_s: num("state_lead_s", 0.0)?,
         camera_pitch_deg: num("camera_pitch_deg", 0.0)?,
+        camera_roll_deg: num("camera_roll_deg", 0.0)?,
         head_nav,
         dry: Arc::new(AtomicBool::new(false)),
     })
@@ -158,6 +159,7 @@ mod tests {
         assert!(!cfg.survey.map_moving);
         assert_eq!(cfg.controller.v_max, 0.3);
         assert_eq!(duck.camera_pitch_deg, 0.0);
+        assert_eq!(duck.camera_roll_deg, 0.0);
         assert_eq!(duck.head_nav, Some([0.0; 4]));
         assert_eq!(duck.floor_hz, None);
         assert!((duck.state_lead_s - 0.021).abs() < 1e-12);
@@ -189,14 +191,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("navd-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("navette.toml");
-        std::fs::write(&path, BUILT_IN.replace("every_m = 1.5", "every_m = 3.0")).unwrap();
+        std::fs::write(
+            &path,
+            BUILT_IN
+                .replace("every_m = 1.5", "every_m = 3.0")
+                .replace("camera_roll_deg = 0.0", "camera_roll_deg = 1.6"),
+        )
+        .unwrap();
         let nav = NavParams {
             config: Some(path.display().to_string()),
             ..NavParams::default()
         };
         let (r, m) = sockets();
-        let (cfg, _, _) = build(&nav, &r, &m).unwrap();
+        let (cfg, duck, _) = build(&nav, &r, &m).unwrap();
         assert_eq!(cfg.survey.every_m, 3.0);
+        assert_eq!(duck.camera_roll_deg, 1.6);
         let nav = NavParams {
             config: Some(dir.join("absent.toml").display().to_string()),
             ..NavParams::default()

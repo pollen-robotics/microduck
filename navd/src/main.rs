@@ -89,6 +89,7 @@ async fn run(args: Args) -> Result<()> {
         config = %cfg.path,
         overrides = %overrides.join(", "),
         camera_pitch_deg = duck.camera_pitch_deg,
+        camera_roll_deg = duck.camera_roll_deg,
         survey = cfg.survey.enabled,
         map_moving = cfg.survey.map_moving,
         "Navette config"

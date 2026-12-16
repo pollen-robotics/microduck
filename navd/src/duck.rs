@@ -75,6 +75,7 @@ pub struct DuckCfg {
     pub floor_hz: Option<f64>,
     pub state_lead_s: f64,
     pub camera_pitch_deg: f64,
+    pub camera_roll_deg: f64,
     /// `[neck_pitch, head_pitch, head_yaw, head_roll]`, rad; None leaves the head alone.
     pub head_nav: Option<[f64; 4]>,
     /// Nothing is sent to the legs (`nav.mode watch`). Switchable while running.
@@ -135,10 +136,20 @@ pub(crate) fn apply(a: &M3, v: [f64; 3]) -> [f64; 3] {
 /// The camera's rotation in its kinematic frame: `pitch_deg > 0`, it looks that much further down
 /// than the kinematics say (the module tilted in the head, or its calibration's `cy`). About the
 /// camera's x axis (right).
-pub fn camera_tilt(pitch_deg: f64) -> M3 {
+fn pitch_tilt(pitch_deg: f64) -> M3 {
     let a = (-pitch_deg).to_radians();
     let (c, s) = (a.cos(), a.sin());
     [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+/// How the camera sits against the kinematics' camera: `pitch_deg` further down, then turned by
+/// `roll_deg` about its own optical axis (positive: clockwise, seen from behind it).
+pub fn camera_tilt(pitch_deg: f64, roll_deg: f64) -> M3 {
+    let (s, c) = roll_deg.to_radians().sin_cos();
+    mul(
+        &pitch_tilt(pitch_deg),
+        &[[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -221,12 +232,12 @@ pub struct States {
 }
 
 impl States {
-    pub fn new(lead_s: f64, camera_pitch_deg: f64) -> Self {
+    pub fn new(lead_s: f64, camera_pitch_deg: f64, camera_roll_deg: f64) -> Self {
         Self {
             hist: Mutex::new(VecDeque::new()),
             arrived: Mutex::new(None),
             lead_ns: (lead_s.max(0.0) * 1e9).round() as u64,
-            tilt: camera_tilt(camera_pitch_deg),
+            tilt: camera_tilt(camera_pitch_deg, camera_roll_deg),
             down: Mutex::new(Some("waiting for robot.state".into())),
         }
     }
@@ -928,7 +939,11 @@ pub fn open(
     cfg: &DuckCfg,
     timeout: Duration,
 ) -> Result<(Robot, Arc<std::sync::atomic::AtomicU64>, Arc<ChipUp>), OpenError> {
-    let states = Arc::new(States::new(cfg.state_lead_s, cfg.camera_pitch_deg));
+    let states = Arc::new(States::new(
+        cfg.state_lead_s,
+        cfg.camera_pitch_deg,
+        cfg.camera_roll_deg,
+    ));
     let mut feeds = Vec::new();
     {
         let states = states.clone();
@@ -1106,6 +1121,7 @@ pub fn open(
         "policy": p.policy,
         "state_lead_s": cfg.state_lead_s,
         "camera_pitch_deg": cfg.camera_pitch_deg,
+        "camera_roll_deg": cfg.camera_roll_deg,
         "head_nav": cfg.head_nav,
         "T_base_cam": p.t_base_cam(),
         "R_cam_imu": p.imu_to_camera(),
@@ -1345,6 +1361,7 @@ pub(crate) mod tests {
             floor_hz: Some(10.0),
             state_lead_s: 0.021,
             camera_pitch_deg: pitch,
+            camera_roll_deg: 0.0,
             head_nav: Some([0.0, 0.1, 0.0, 0.0]),
             dry: Arc::new(AtomicBool::new(false)),
         };
@@ -1374,7 +1391,7 @@ pub(crate) mod tests {
             }
         };
         assert!((navette_runtime::clock::monotonic() - frame.t).abs() < 0.5);
-        let want = mul(&qmat(CAM_Q), &camera_tilt(1.0));
+        let want = mul(&qmat(CAM_Q), &camera_tilt(1.0, 0.0));
         for (row, (w, p)) in frame.t_base_cam.iter().zip(want.iter().zip(CAM_POS)) {
             assert!(row[..3].iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-12));
             assert_eq!(row[3], p);
@@ -1433,11 +1450,32 @@ pub(crate) mod tests {
         assert_eq!(sent([0.0; 4], 1.0)[3], 0.0);
     }
 
+    /// A camera turned clockwise on its axis sees "up" leaning to its left; where it looks, and so
+    /// the heading, stays.
+    #[test]
+    fn a_rolled_camera_leans_the_up_and_keeps_the_heading() {
+        let at = |roll: f64| {
+            let s = States::new(0.0, 0.0, roll);
+            s.push(&state(1_000, "walk", 0.0));
+            s.latest().unwrap()
+        };
+        let (level, rolled) = (at(0.0), at(1.6));
+        let r = rolled.imu_to_camera().unwrap();
+        let up = up_in_camera([1.0, 0.0, 0.0, 0.0], &r).unwrap();
+        let (s, c) = 1.6f64.to_radians().sin_cos();
+        for (got, want) in up.iter().zip([-s, -c, 0.0]) {
+            assert!((got - want).abs() < 1e-9, "up {up:?}");
+        }
+        for (a, b) in level.cam_rot.iter().zip(&rolled.cam_rot) {
+            assert!((a[2] - b[2]).abs() < 1e-12, "the optical axis moved");
+        }
+    }
+
     /// The chip's "up" is pushed for the sample it belongs to, at the sample's own time; a zero
     /// quaternion leaves that sample without one.
     #[test]
     fn the_imu_sample_comes_with_its_up() {
-        let states = States::new(0.0, 0.0);
+        let states = States::new(0.0, 0.0, 0.0);
         states.push(&state(1_000, "walk", 0.0));
         let (samples, chip, imu_ns) =
             (Mutex::new(Vec::new()), ChipUp::default(), AtomicU64::new(0));
@@ -1483,7 +1521,7 @@ pub(crate) mod tests {
     /// newest "up" for it); one before it is not.
     #[test]
     fn looks_newer_than_the_imu_are_counted() {
-        let states = Arc::new(States::new(0.0, 0.0));
+        let states = Arc::new(States::new(0.0, 0.0, 0.0));
         states.push(&state(1_000_000_000, "walk", 0.0));
         let intrinsics = proto::FloorIntrinsics {
             fx: 5.0,
