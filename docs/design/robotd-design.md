@@ -781,7 +781,10 @@ It watches only the walking and standing networks in walk mode. A skill, a sit, 
 disable or the shutdown sit owns the robot outright; any of them ends a pause and empties the
 window, and the next verdict waits for a full second of fresh history — the model was only shown
 complete windows, and one padded at startup paused a simulated robot a tenth of a second after
-boot. Roller mode is not watched at all: the model has never seen wheels.
+boot. Roller mode is not watched unless `[pickup] roller` asks (off by default): the model has
+never seen wheels, so on a roller it is a trial — it may pause a robot rolling normally or miss
+one lifted. A roller pause holds home, the roller's own stance, rather than the walking pause
+pose.
 
 The model is trained entirely in simulation, in `microduck_rl` (`pickup/`, `scripts/pickup_*.py`):
 the deployed velstand walks, stands and falls under the training randomisation while a simulated

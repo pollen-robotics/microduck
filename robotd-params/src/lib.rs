@@ -1931,6 +1931,10 @@ pub struct PickupParams {
     /// fixed pose, from tipping before the policy has it back — at the price of more false
     /// resumes in the hand.
     pub resume_threshold: f32,
+    /// Watch in roller mode too. **Off by default, and a trial:** the classifier was trained on
+    /// the walking policy only and has never seen wheels. Paused on wheels, the robot holds its
+    /// roller stance (home) rather than the walking one.
+    pub roller: bool,
 }
 
 impl Default for PickupParams {
@@ -1940,6 +1944,7 @@ impl Default for PickupParams {
             model: None,
             pause_threshold: 0.8,
             resume_threshold: 0.35,
+            roller: false,
         }
     }
 }

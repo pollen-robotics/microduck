@@ -623,6 +623,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Resume below this p(held), held for 80 ms — higher resumes sooner after a put-down",
     ),
+    feature(
+        "pickup.roller",
+        Kind::Bool,
+        "Watch in roller mode too — a trial: the model has never seen wheels",
+    ),
     // ── [theremin] ───────────────────────────────────────────────────────────
     feature(
         "theremin.enabled",
@@ -1793,6 +1798,7 @@ mod tests {
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",
+                "pickup.roller",
                 "theremin.enabled",
                 "laser.enabled",
                 "follow.enabled",

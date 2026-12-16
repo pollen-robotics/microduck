@@ -3983,10 +3983,10 @@ async fn control_loop<T: RobotIo>(
         // holds the robot, hand it back when it is on the floor. Watches only while those two
         // networks have the robot — everything that owns it outright (a skill, a sit, the
         // limp-fall, a disable, the shutdown sit) ends a pause and resets the watch. Roller mode
-        // is not watched: the model has never seen wheels.
+        // only with `[pickup] roller`: the model has never seen wheels, so it is a trial.
         let pickup_paused = match pickup_watch.as_mut() {
             Some(watch) => {
-                let watching = policy_cfg.mode == Mode::Walk
+                let watching = (policy_cfg.mode == Mode::Walk || params.pickup.roller)
                     && snapshot.enabled
                     && bringup == Bringup::Ready
                     && !in_limp_fall
@@ -4519,7 +4519,7 @@ async fn control_loop<T: RobotIo>(
                     .as_ref()
                     .expect("pickup_paused implies a watch");
                 (
-                    watch.target(),
+                    watch.target(policy_cfg.mode == Mode::Roller),
                     policy_cfg.gain,
                     watch.ramping(),
                     "held".into(),

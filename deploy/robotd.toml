@@ -450,6 +450,11 @@ mode = "walk"
 # pause_threshold = 0.8
 # resume_threshold = 0.35
 
+# Watch in roller mode too. **Off by default, and a trial:** the classifier was trained on the
+# walking policy only and has never seen wheels, so it may pause a robot rolling normally or miss
+# one lifted. Paused on wheels, the robot holds its roller stance (home), not the walking one.
+# roller = false
+
 [theremin]
 # The ToF theremin: a hand's distance in front of the beak becomes a note, and the mouth
 # opens with the pitch. Picked up with `robotctl theremin` (or `robot.theremin`) — this
