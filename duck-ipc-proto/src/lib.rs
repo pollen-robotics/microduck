@@ -773,13 +773,21 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
 /// not on the wire.
 ///
-/// # v78 — a configured skill that would not load
+/// # v78 — the duck's looks, kept on the robot
+///
+/// [`method::SYSTEM_SET_LOOKS`] stores the shell colour and sticker pattern its owner picked in the
+/// app, and [`SystemInfoResult::looks`] says them back, so a second phone draws the same duck and
+/// `vetbook.share` can put them in the published book ([`Looks`]). New route on `configd` and on
+/// `btd`: an older `configd` answers METHOD_NOT_FOUND, an older `btd` PERMISSION_DENIED, both by
+/// name — the robot then needs this release, and the looks stay on the phone as they did.
+///
+/// # v79 — a configured skill that would not load
 ///
 /// [`SkillParams::error`]: why a `[[policy.skill]]` entry was left out of what the robot is running.
 /// Such an entry used to take every policy down with it; now it costs its own skill, and this is
-/// where `robot.skills` says so. Absent when the skill is fine. A v77 client reading a robot with
+/// where `robot.skills` says so. Absent when the skill is fine. A v78 client reading a robot with
 /// such an entry refuses the unknown field, and needs this release to list that robot's skills.
-pub const API_VERSION: u32 = 78;
+pub const API_VERSION: u32 = 79;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1425,6 +1433,8 @@ pub mod method {
     pub const SYSTEM_LOGS: &str = "system.logs";
     /// Rename the robot. This is the name a phone sees.
     pub const SYSTEM_SET_NAME: &str = "system.setName";
+    /// Store the shell colour and sticker pattern the owner says the robot has.
+    pub const SYSTEM_SET_LOOKS: &str = "system.setLooks";
     /// Reboot, cleanly, through systemd.
     pub const SYSTEM_REBOOT: &str = "system.reboot";
     /// The Bluetooth pairing PIN. Never reachable over Bluetooth itself.
@@ -1757,6 +1767,7 @@ pub enum Call {
     /// The tail of one unit's journal; see [`method::SYSTEM_LOGS`].
     SystemLogs(LogsParams),
     SystemSetName(SetNameParams),
+    SystemSetLooks(SetLooksParams),
     SystemReboot,
     /// Read the pairing PIN.
     ///
@@ -1953,6 +1964,7 @@ impl Call {
             Call::SystemServices => method::SYSTEM_SERVICES,
             Call::SystemLogs(_) => method::SYSTEM_LOGS,
             Call::SystemSetName(_) => method::SYSTEM_SET_NAME,
+            Call::SystemSetLooks(_) => method::SYSTEM_SET_LOOKS,
             Call::SystemReboot => method::SYSTEM_REBOOT,
             Call::SystemPairingPin => method::SYSTEM_PAIRING_PIN,
             Call::SystemSetPairingPin(_) => method::SYSTEM_SET_PAIRING_PIN,
@@ -1992,6 +2004,7 @@ impl Call {
                 | Call::NetConnect(_)
                 | Call::NetForget(_)
                 | Call::SystemSetName(_)
+                | Call::SystemSetLooks(_)
                 | Call::SystemReboot
                 | Call::SystemSetPairingPin(_)
                 // Powering the machine off is at least as disruptive as rebooting it.
@@ -2174,6 +2187,7 @@ impl Call {
             | Call::SystemServices
             | Call::SystemLogs(_)
             | Call::SystemSetName(_)
+            | Call::SystemSetLooks(_)
             | Call::SystemReboot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)
@@ -2321,6 +2335,7 @@ impl Call {
             Call::NetForget(p) => encode(p),
             Call::SystemLogs(p) => encode(p),
             Call::SystemSetName(p) => encode(p),
+            Call::SystemSetLooks(p) => encode(p),
             Call::SystemSetPairingPin(p) => encode(p),
             Call::SystemAuthenticate(p) => encode(p),
             Call::PadPair(p) => encode(p),
@@ -2493,6 +2508,7 @@ impl Call {
             method::SYSTEM_SERVICES => Call::SystemServices,
             method::SYSTEM_LOGS => Call::SystemLogs(decode(params)?),
             method::SYSTEM_SET_NAME => Call::SystemSetName(decode(params)?),
+            method::SYSTEM_SET_LOOKS => Call::SystemSetLooks(decode(params)?),
             method::SYSTEM_REBOOT => Call::SystemReboot,
             method::SYSTEM_PAIRING_PIN => Call::SystemPairingPin,
             method::SYSTEM_SET_PAIRING_PIN => Call::SystemSetPairingPin(decode(params)?),
@@ -2726,6 +2742,10 @@ pub mod test_support {
             }),
             Call::SystemSetName(SetNameParams {
                 name: "duck-01".into(),
+            }),
+            Call::SystemSetLooks(SetLooksParams {
+                colour: "graphite".into(),
+                pattern: "wave".into(),
             }),
             Call::SystemReboot,
             Call::SystemPairingPin,
@@ -4937,6 +4957,14 @@ pub struct SetNameParams {
     pub name: String,
 }
 
+/// What to pass [`Call::SystemSetLooks`]: see [`Looks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLooksParams {
+    pub colour: String,
+    pub pattern: String,
+}
+
 /// Prove knowledge of the pairing PIN.
 ///
 /// [`Debug`] is hand-written to redact the PIN, for the same reason [`NetConnectParams`] is: this
@@ -6238,6 +6266,21 @@ pub struct SystemInfoResult {
     /// and absent means a real robot — which is right for every robot built so far.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub simulated: bool,
+    /// What its owner says it looks like. Absent: nobody has said, or an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks: Option<Looks>,
+}
+
+/// The shell colour and sticker pattern the owner picked in the app; the robot cannot see its own
+/// shell. Answer to [`Call::SystemSetLooks`], and part of [`SystemInfoResult`].
+///
+/// **Words, not enums.** The app owns the catalogue (`graphite`, `wave`; `none` for a plain shell),
+/// so a new sticker there needs no robot release, and whoever draws one it does not know falls back
+/// to the default head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looks {
+    pub colour: String,
+    pub pattern: String,
 }
 
 /// Answer to [`Call::SystemSetName`].
@@ -8302,7 +8345,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            96,
+            97,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -8583,6 +8626,7 @@ mod tests {
                 method::NET_CONNECT,
                 method::NET_FORGET,
                 method::SYSTEM_SET_NAME,
+                method::SYSTEM_SET_LOOKS,
                 method::SYSTEM_REBOOT,
                 method::SYSTEM_SET_PAIRING_PIN,
                 // Bonding a pad decides what may drive this robot. `pad.status` must stay off this

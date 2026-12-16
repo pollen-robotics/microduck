@@ -55,6 +55,16 @@ def test_a_book_with_nothing_in_it_still_makes_a_card():
     assert c.status.key == "egg" and c.badges == [] and c.style in cards.CARDS
 
 
+def test_looks_are_the_owners_or_absent():
+    b = book()
+    assert cards.card_for(b, "u", "duck").colour is None
+    b["share"]["looks"] = None  # a robot whose owner has not said
+    assert cards.card_for(b, "u", "duck").colour is None
+    b["share"]["looks"] = {"colour": "graphite", "pattern": "wave"}
+    c = cards.card_for(b, "u", "duck")
+    assert (c.colour, c.pattern) == ("graphite", "wave")
+
+
 def test_only_a_listed_book_is_in_the_gallery():
     b = book(distance_m=1234, pickups=7)
     assert gallery.entry(b, "u", "duck") is None
