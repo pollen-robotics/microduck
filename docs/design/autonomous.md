@@ -342,7 +342,8 @@ got, and how `autod` keeps out of the way.
 - **What it does with it.** It looks for somebody for 5 s, turning to where it last saw a person. A
   person in view is walked to, or a duck when there is no person, map or no map. There the duck looks
   at their face (up, or level for a duck) and quacks with the beak shut,
-  puts the object at their feet, then looks up and quacks again. With nobody around it carries the
+  puts the object at their feet, then looks up and quacks again. Stopped on three tries to get there,
+  it shows it to them from where it is and puts it down. With nobody around it carries the
   object about a metre and puts it down. It never carries anything for more than about a minute.
 - **The beak stays shut** from the start of the fetch until the object is put down. A quack is then
   a sound only: opening would drop the object, or spoil the fetch's own check. It sounds like it, too:

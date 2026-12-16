@@ -2977,6 +2977,10 @@ impl Brain {
                 self.approach_to = Some((p, self.clock));
                 return;
             }
+            // Stopped on the way every time, or an edge in between: they can come and get it.
+            self.give_duck = duck;
+            self.enter_put_down(Some(p));
+            return;
         }
         if carried_s >= CARRY_S {
             self.enter_put_down(None);
@@ -5806,6 +5810,35 @@ mod tests {
             pitch = bench.tick(|_| {}).head[1];
         }
         assert!(pitch < 0.4, "{pitch:.2}");
+    }
+
+    /// Stopped by something on every try, with somebody there all along: it shows it to them and puts
+    /// it down, rather than standing there starting over (a robot did for 14 s, 2026-12-16).
+    #[test]
+    fn stopped_on_every_try_it_puts_it_down_for_them() {
+        let mut bench = keen(5);
+        fetches(&mut bench, true);
+        let who = [bench.pose[0] + 2.5, bench.pose[1]];
+        let (mut carries, mut was) = (0, State::Carry);
+        for k in 0..(30 * 50) {
+            if k % 12 == 0 {
+                bench.brain.see(&person_at(who[0], who[1]));
+            }
+            bench.tick(|w| {
+                w.obstacle = Some(Obstacle {
+                    ahead_m: 0.1,
+                    ..clear_ahead().unwrap()
+                });
+            });
+            let now = bench.brain.state();
+            carries += usize::from(now == State::Carry && was != now);
+            was = now;
+            if now == State::PutDown {
+                break;
+            }
+        }
+        assert_eq!(was, State::PutDown);
+        assert!(bench.brain.give_to.is_some() && carries <= 4, "{carries}");
     }
 
     /// Most gifts are not run off with.
