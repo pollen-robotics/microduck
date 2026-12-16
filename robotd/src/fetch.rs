@@ -3257,7 +3257,7 @@ mod tests {
                 }
             }
             if let Some((skill, command)) = &drive.grasp {
-                assert_eq!(skill, "object-grasp-v3");
+                assert_eq!(skill, "object-grasp-v2");
                 self.grasps.push(*command);
                 if self.refuse_grasps {
                     fetch.grasp_outcome(Err("the robot is not settled".to_owned()), self.now);
@@ -3517,7 +3517,7 @@ mod tests {
         let drive = world.step(&mut fetch).unwrap();
         assert_eq!(drive.state.phase, "aborted");
         assert!(drive.stop_walk);
-        assert!(drive.state.reason.unwrap().contains("object-grasp-v3"));
+        assert!(drive.state.reason.unwrap().contains("object-grasp-v2"));
         assert!(world.grasps.is_empty());
     }
 
@@ -3829,7 +3829,7 @@ mod tests {
         let mut fetch = started(&world);
         world.until(&mut fetch, "placing");
         let state = world.last.clone().unwrap().state;
-        assert_eq!(state.skill, "object-grasp-v3");
+        assert_eq!(state.skill, "object-grasp-v2");
         assert_eq!(state.aim_m, [0.10, 0.0]);
         assert_eq!(state.range_x_m, [0.05, 0.15]);
         assert!(near(state.box_x_m[0], 0.085, 1e-9) && near(state.box_x_m[1], 0.115, 1e-9));
@@ -4633,7 +4633,7 @@ mod tests {
         assert_eq!(line["outcome"], "held");
         assert_eq!(line["kind"], "long");
         assert_eq!(line["length_cm"], 14.0);
-        assert_eq!(line["skill"], "object-grasp-v3");
+        assert_eq!(line["skill"], "object-grasp-v2");
         assert!(line["angle_deg"].as_f64().unwrap().abs() < 20.0);
         assert!(line["cmd"][0].as_f64().is_some() && line["secs"].as_f64().is_some());
         assert!(fetch.take_records().is_empty());

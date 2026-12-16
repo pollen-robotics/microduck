@@ -730,9 +730,9 @@ mode = "walk"
 # (docs/robot/fetch.md, "What it needs"). Read each time a fetch starts.
 
 # The grasp skill, by name. `updaterd` keeps two current, with their command ranges:
-# `object-grasp-v3`, told how a long object lies, and `object-grasp-v2`, the one before; another needs `robotctl policy add NAME ... --command-min ... --command-max ...`. The
+# `object-grasp-v2`, and `object-grasp-v3`, told how a long object lies, for testing; another needs `robotctl policy add NAME ... --command-min ... --command-max ...`. The
 # fetch never sends it a position outside the range it declares.
-# skill = "object-grasp-v3"
+# skill = "object-grasp-v2"
 
 # Where the object should be when the grasp is triggered, metres ahead of the trunk origin and to
 # its left, and how far from there, along each, the grasp is still triggered.

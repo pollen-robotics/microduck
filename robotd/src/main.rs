@@ -9176,14 +9176,14 @@ mod tests {
     #[test]
     fn only_followed_skills_are_dropped_from_a_failed_build() {
         let mut cfg = params::PolicyParams::default().resolved_with(None);
-        cfg.skills.retain(|s| s.name != params::GRASP_SKILL.name);
+        cfg.skills.retain(|s| s.name != params::GRASP_SKILL_V3.name);
         assert!(without_followed_skills(&cfg).is_none());
         let others = cfg.skills.len();
         cfg.skills.push(params::SkillDef {
-            name: params::GRASP_SKILL.name.to_owned(),
+            name: params::GRASP_SKILL_V3.name.to_owned(),
             path: Some(params::library_path(
-                params::GRASP_SKILL.repo,
-                params::GRASP_SKILL.file,
+                params::GRASP_SKILL_V3.repo,
+                params::GRASP_SKILL_V3.file,
             )),
             duration: 3.0,
             ..Default::default()
@@ -9195,14 +9195,14 @@ mod tests {
             ..Default::default()
         });
         let (reduced, dropped) = without_followed_skills(&cfg).unwrap();
-        assert_eq!(dropped, [params::GRASP_SKILL.name]);
+        assert_eq!(dropped, [params::GRASP_SKILL_V3.name]);
         assert_eq!(reduced.skills.len(), others + 1);
         assert!(reduced.skills.iter().any(|s| s.name == "my-grasp"));
         assert!(
             reduced
                 .skills
                 .iter()
-                .all(|s| s.name != params::GRASP_SKILL.name)
+                .all(|s| s.name != params::GRASP_SKILL_V3.name)
         );
     }
 
