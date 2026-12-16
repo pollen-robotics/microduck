@@ -137,8 +137,8 @@ pub struct World {
     pub obstacle: Option<Obstacle>,
     /// Which ways round it are open.
     pub ways: Ways,
-    /// How fast the trunk turns, any way (rad/s).
-    pub gyro: f64,
+    /// How fast the trunk turns (rad/s), in its own frame: x ahead, y left, z up.
+    pub gyro: [f64; 3],
     /// The floor around its feet ([`crate::obstacle::Footing`]).
     pub footing: Footing,
     /// Odometry `[x, y, yaw]`, for the novelty grid and wander headings.
@@ -503,17 +503,22 @@ const PUSH_WAIT_S: f64 = 0.6;
 /// A second one this soon, and it goes somewhere else.
 const PUSH_AGAIN_S: f64 = 40.0;
 
+/// Pushed from further round than this (rad off the nose), it looks over its shoulder, more often than
+/// not, before it says what it thinks: this far round, for this long.
+const PUSH_BEHIND_RAD: f64 = 1.9;
+const LOOK_BACK_CHANCE: f64 = 0.65;
+const LOOK_BACK_RAD: f64 = 2.1;
+const LOOK_BACK_S: f64 = 1.8;
+
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
 const REFUSE_EVERY_S: f64 = 120.0;
 const REFUSED_S: f64 = 12.0;
-/// What stood around it while it last moved, this near its beak and this long ago, is no hand: a
-/// wall it stopped at read as an offer, ten times in ten minutes of simulated room (2026-12-16). A
-/// hand comes nearer than that by a margin. The depth sensor sits this far ahead of the trunk.
-const STOOD_M: f64 = 0.5;
-const STOOD_S: f64 = 60.0;
-const STOOD_MARGIN_M: f64 = 0.08;
-const STOOD_RAD: f64 = 0.4;
+/// Something held out no further than this from a wall the map knows is the wall: one it stopped at
+/// read as an offer, ten times in ten minutes of simulated room (2026-12-16). Only the map tells them
+/// apart: remembering what the sensor saw while the duck moved made a wall of the giving hand. The
+/// depth sensor sits this far ahead of the trunk.
+const OFFER_WALL_M: f64 = 0.06;
 const SENSOR_AHEAD_M: f64 = 0.08;
 
 /// On the way to smell something it may stop this far off and shine its light on it.
@@ -861,6 +866,8 @@ pub enum State {
     Sniff,
     /// Plays an emotion ([`FEELINGS`]), standing.
     Emote,
+    /// Pushed from behind: looks over its shoulder.
+    LookBack,
     /// Shines its flashlight on an object, now and then, on the way to smell it.
     Inspect,
     /// Something is held out to the beak: stands still, beak open, and takes it.
@@ -1125,10 +1132,13 @@ pub struct Brain {
     /// Standing still for this long; pushed, when, and when before that.
     still_s: f64,
     pushed: Option<f64>,
+    /// The side it was pushed from, +left of the nose; and what it does after it has looked there.
+    pushed_side: f64,
+    pushed_next: Option<State>,
     pushed_before: f64,
     refused_at: f64,
-    /// What stood around it as it moved, and when.
-    stood: Vec<([f64; 2], f64)>,
+    /// What is in front of the beak is a wall: said once.
+    wall_said: bool,
     /// It will look closer at what it goes to smell.
     inspect: bool,
     /// Somebody called: until when it looks for them, how many looks are left, and the last voice.
@@ -1314,9 +1324,11 @@ impl Brain {
             contact_at: 0.0,
             still_s: 0.0,
             pushed: None,
+            pushed_side: 0.0,
+            pushed_next: None,
             pushed_before: f64::NEG_INFINITY,
             refused_at: f64::NEG_INFINITY,
-            stood: Vec::new(),
+            wall_said: false,
             inspect: false,
             called_until: f64::NEG_INFINITY,
             called_after: f64::NEG_INFINITY,
@@ -2133,7 +2145,10 @@ impl Brain {
         } else if self.back_v > BACK_V / 2.0 {
             self.backing_logged = false;
         }
-        if backing && self.state != State::Brace && self.wall_behind(REAR_M) {
+        // A fetch steps back on purpose to line up, and a push is not the duck's walking.
+        let its_own = !matches!(self.state, State::Brace | State::Fetch | State::Emote)
+            && self.pushed.is_none();
+        if backing && its_own && self.wall_behind(REAR_M) {
             tracing::warn!(state = ?self.state, "backing into a wall — stopping, stepping away");
             self.enter(State::Brace);
         }
@@ -2458,6 +2473,19 @@ impl Brain {
                 }
             }
             State::Inspect => self.inspect(&mut head_alpha),
+            State::LookBack => {
+                self.cmd = [0.0; 3];
+                // Round fast, level, then a small cock: who was that?
+                let cock = if self.t_state > 0.8 { 0.25 } else { 0.0 };
+                self.head = [0.0, 0.15, LOOK_BACK_RAD.copysign(self.pushed_side), cock];
+                head_alpha = 0.22;
+                if self.t_state >= self.state_dur - dt {
+                    let next = self.pushed_next.take();
+                    if !self.feel(Trigger::Pushed, next) {
+                        self.enter(next.unwrap_or(State::LookAround));
+                    }
+                }
+            }
             State::Approach => self.approach(dt, world, &mut sound),
             State::Sniff => self.sniff(dt, world),
             State::Offered => {
@@ -3191,7 +3219,6 @@ impl Brain {
             && self.holding.is_none()
             && self.clock >= self.fetch_next
             && self.energy > FETCH_MIN_E
-            && !self.lost_mode()
             && matches!(
                 self.state,
                 State::Chill | State::LookAround | State::Wander | State::TurnInPlace
@@ -3531,10 +3558,14 @@ impl Brain {
             self.jaw_closed = Some(closed);
             self.offer.set_closed(closed);
         }
-        if !self.offer.engaged() && self.cmd != [0.0; 3] {
-            self.note_what_stands(world);
+        let near = o
+            .hand
+            .filter(|h| h.range_m <= offer::Config::default().offer_m);
+        let a_wall = !self.offer.engaged() && near.is_some_and(|h| self.wall_at_beak(h.range_m));
+        if a_wall && !self.wall_said {
+            tracing::info!("a wall in front of the beak, not an offer");
         }
-        let a_wall = !self.offer.engaged() && o.hand.is_some_and(|h| self.stood_there(h.range_m));
+        self.wall_said = a_wall;
         let accepting = self.jaw_closed.is_some()
             && !a_wall
             && self.clock - self.refused_at > REFUSED_S
@@ -3585,38 +3616,15 @@ impl Brain {
         self.offer.engaged().then_some(step.mouth)
     }
 
-    fn note_what_stands(&mut self, world: &World) {
-        let [x, y, yaw] = self.last_pose;
-        let now = self.clock;
-        self.stood.retain(|(_, at)| now - at < STOOD_S);
-        for (bearing, gap) in world.ways.iter() {
-            let Some(gap) = gap.filter(|g| *g < STOOD_M) else {
-                continue;
-            };
-            let (s, c) = (yaw + bearing).sin_cos();
-            let r = crate::obstacle::BEAK_M + gap;
-            let p = [x + r * c, y + r * s];
-            match self
-                .stood
-                .iter_mut()
-                .find(|(q, _)| (q[0] - p[0]).hypot(q[1] - p[1]) < 0.05)
-            {
-                Some((_, at)) => *at = now,
-                None => self.stood.push((p, now)),
-            }
-        }
-    }
-
-    /// Whether what is this far in front of the beak was there before.
-    fn stood_there(&self, range_m: f64) -> bool {
-        let [x, y, yaw] = self.last_pose;
-        let facing = yaw + self.head_sent[2];
-        self.stood.iter().any(|(p, at)| {
-            let (dx, dy) = (p[0] - x, p[1] - y);
-            self.clock - at < STOOD_S
-                && wrap_angle(dy.atan2(dx) - facing).abs() < STOOD_RAD
-                && SENSOR_AHEAD_M + range_m > dx.hypot(dy) - STOOD_MARGIN_M
-        })
+    /// Whether the map has a wall this far in front of the beak.
+    fn wall_at_beak(&self, range_m: f64) -> bool {
+        let Some(grid) = self.grid.as_ref().filter(|_| self.in_map) else {
+            return false;
+        };
+        let [x, y, yaw] = self.here();
+        let (s, c) = (yaw + self.head_sent[2]).sin_cos();
+        let d = SENSOR_AHEAD_M + range_m;
+        grid.wall_near([x + d * c, y + d * s], OFFER_WALL_M)
     }
 
     /// One tick of running off with a gift: its back to the giver first, then straight ahead.
@@ -4280,10 +4288,18 @@ impl Brain {
             && !world.petting
             && !world.sitting;
         self.still_s = if still { self.still_s + dt } else { 0.0 };
+        let rate = world.gyro.iter().map(|v| v * v).sum::<f64>().sqrt();
         if world.petting {
             self.pushed = None;
-        } else if self.pushed.is_none() && self.still_s > PUSH_STILL_S && world.gyro > PUSH_RAD_S {
-            tracing::info!(rad_s = format_args!("{:.1}", world.gyro), "pushed?");
+        } else if self.pushed.is_none() && self.still_s > PUSH_STILL_S && rate > PUSH_RAD_S {
+            // Pushed at the body, it tips away from the push.
+            let [wx, wy, _] = world.gyro;
+            self.pushed_side = wx.atan2(-wy);
+            tracing::info!(
+                rad_s = format_args!("{rate:.1}"),
+                from = format_args!("{:.1}", self.pushed_side),
+                "pushed?"
+            );
             self.pushed = Some(self.clock);
         }
         if let Some(at) = self.pushed
@@ -4296,7 +4312,16 @@ impl Brain {
             let again = self.clock - self.pushed_before < PUSH_AGAIN_S;
             self.pushed_before = self.clock;
             self.contact_at = self.clock;
-            self.feel(Trigger::Pushed, again.then_some(State::Wander));
+            self.pushed_next = again.then_some(State::Wander);
+            if self.pushed_side.abs() > PUSH_BEHIND_RAD
+                && self.holding.is_none()
+                && self.rng.chance(LOOK_BACK_CHANCE)
+            {
+                tracing::info!("who was that? looking back");
+                self.enter(State::LookBack);
+            } else {
+                self.feel(Trigger::Pushed, self.pushed_next);
+            }
         }
     }
 
@@ -4894,6 +4919,7 @@ impl Brain {
             State::BackOff => BACK_OFF_MAX_S,
             State::Emote => 3.0,
             State::Inspect => INSPECT_S,
+            State::LookBack => LOOK_BACK_S,
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
             State::Sniff => SNIFF_WALK_S,
@@ -5134,7 +5160,7 @@ mod tests {
             bench.tick(|_| {});
         }
         let push = |bench: &mut Bench| {
-            bench.tick(|w| w.gyro = 2.5);
+            bench.tick(|w| w.gyro = [0.0, -2.5, 0.0]);
             (0..60).filter_map(|_| bench.tick(|_| {}).emotion).next()
         };
         let (name, secs) = push(&mut bench).expect("it minds");
@@ -5155,7 +5181,7 @@ mod tests {
             for _ in 0..150 {
                 bench.tick(|_| {});
             }
-            bench.tick(|w| w.gyro = 2.5);
+            bench.tick(|w| w.gyro = [0.0, -2.5, 0.0]);
             if lifted {
                 bench.brain.picked_up();
             }
@@ -5259,21 +5285,33 @@ mod tests {
         assert!(still > 4 * 50, "{still}");
     }
 
-    /// A wall it stopped in front of is not held out to it. A hand in front of that wall is.
+    /// Pushed from behind, it often looks over the shoulder it came from, then says so. From the
+    /// front it never does.
     #[test]
-    fn a_wall_is_not_an_offer() {
-        for (range, offered) in [(0.14, false), (0.05, true)] {
-            let mut mouth = 0.0;
-            let mut bench = quiet_bench(4, 0.9);
-            let [x, y, yaw] = bench.pose;
-            bench.brain.enter(State::LookAround);
-            bench.brain.state_dur = 1e9;
-            offers(&mut bench, &mut mouth, 2.5, None, false);
-            let clock = bench.brain.clock;
-            let wall = [x + 0.26 * yaw.cos(), y + 0.26 * yaw.sin()];
-            bench.brain.stood.push((wall, clock));
-            offers(&mut bench, &mut mouth, 1.0, Some(range), false);
-            assert_eq!(bench.brain.state() == State::Offered, offered, "{range}");
+    fn pushed_from_behind_it_looks_back() {
+        for (gyro, behind) in [([0.5, 2.5, 0.0], true), ([0.5, -2.5, 0.0], false)] {
+            let (mut looked, mut spoke) = (0, 0);
+            for seed in 0..40 {
+                let mut bench = feeling(seed);
+                for _ in 0..150 {
+                    bench.tick(|_| {});
+                }
+                bench.tick(|w| w.gyro = gyro);
+                let (mut yaw, mut said) = (0.0f64, false);
+                for _ in 0..150 {
+                    let out = bench.tick(|_| {});
+                    if bench.brain.state() == State::LookBack {
+                        assert!(!said, "looks first");
+                        yaw = yaw.max(out.head[2]);
+                    }
+                    said |= out.emotion.is_some();
+                }
+                looked += u32::from(yaw > 1.5);
+                spoke += u32::from(said);
+            }
+            assert_eq!(spoke, 40);
+            assert_eq!((15..38).contains(&looked), behind, "{looked} of 40");
+            assert!(behind || looked == 0);
         }
     }
 
@@ -5614,7 +5652,7 @@ mod tests {
             sitting: false,
             obstacle: clear_ahead(),
             ways: Ways::default(),
-            gyro: 0.0,
+            gyro: [0.0; 3],
             footing: Footing {
                 seen: true,
                 ..Footing::default()
@@ -6433,6 +6471,32 @@ mod tests {
         }
         let at = braced_at.expect("braced before the wall");
         assert!(at > 0.1 + 0.2, "with room to spare: stopped at x = {at:.2}");
+    }
+
+    /// The step back a fetch lines up with is its own: braced against, it ended a fetch that was
+    /// going well (robot, 2026-12-16).
+    #[test]
+    fn a_fetch_stepping_back_is_not_braced() {
+        let (mut brain, mut w) = by_the_wall(0.4);
+        brain.enter(State::Fetch);
+        for i in 0..100 {
+            w.pose[0] = 0.4 - 0.08 * 0.02 * f64::from(i);
+            w.can_fetch = true;
+            brain.step(0.02, &w);
+            assert_ne!(brain.state(), State::Brace);
+        }
+    }
+
+    /// A wall on the map right in front of the beak is no offer; the same range with no wall there is.
+    #[test]
+    fn a_wall_on_the_map_is_not_an_offer() {
+        let (mut brain, mut w) = by_the_wall(0.3);
+        w.pose[2] = std::f64::consts::PI;
+        brain.step(0.02, &w);
+        assert!(brain.wall_at_beak(0.12));
+        w.pose[0] = 1.0;
+        brain.step(0.02, &w);
+        assert!(!brain.wall_at_beak(0.12));
     }
 
     /// A seated duck drifting back (sitting shifts the trunk) must not brace: otherwise the Nap

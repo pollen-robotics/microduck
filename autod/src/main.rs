@@ -184,8 +184,8 @@ struct Shared {
 #[derive(Debug, Clone)]
 struct Latest {
     sample: obstacle::Sample,
-    /// How fast the trunk turns, rad/s.
-    gyro: f64,
+    /// How fast the trunk turns, rad/s, in its own frame.
+    gyro: [f64; 3],
     policy: String,
     fallen: bool,
     source: Option<String>,
@@ -399,10 +399,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
             let mouth = proto::JOINT_NAMES.iter().position(|n| *n == "mouth");
             let latest = Latest {
                 sample: obstacle::Sample::of(&state),
-                gyro: state
-                    .imu
-                    .as_ref()
-                    .map_or(0.0, |i| i.gyro.iter().map(|v| v * v).sum::<f64>().sqrt()),
+                gyro: state.imu.as_ref().map_or([0.0; 3], |i| i.gyro),
                 policy: state.policy,
                 fallen: state.safety.fallen,
                 source: state.movement.source,

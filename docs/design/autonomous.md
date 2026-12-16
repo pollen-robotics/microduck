@@ -161,6 +161,7 @@ states come over:
 | Offered | something is held out to the beak: stands still, beak open, takes it (below) |
 | RunOff | runs off with what it was given, now and then |
 | Emote | plays an emotion, standing (below) |
+| LookBack | pushed from behind: looks over its shoulder |
 | Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
@@ -395,7 +396,8 @@ all in one table, `FEELINGS` in `brain.rs`. That table is the duck's temper, and
 **Pushed.** Standing still for 1.5 s with no twist sent, a trunk turning faster than 1.5 rad/s was
 pushed. On the robot, standing about stays under 0.9. The brain waits 0.6 s before it answers: a duck
 being picked up reads `held` by then, and a petting hand has shown. Pushed twice in 40 s, it walks off
-after saying so.
+after saying so. The way the trunk tips says where the push came from: from behind, two times in three, it looks
+over that shoulder first.
 
 **Turning an offer down.** About one offer in seven, at most once in two minutes, gets a no. It then turns
 away and takes nothing for 12 s. This is mood, not taste: nothing tells it what the hand holds.
@@ -424,9 +426,8 @@ has the gesture and its thresholds); here is what the duck does around them.
 - **Only standing about, or surveying.** Not seated, not walking: a hand in front of a walking duck is
   an obstacle. The space in front of the beak must have been clear first. Nothing is taken before the
   beak has been measured shut on nothing for 0.6 s, which is what a grab is judged against.
-- **Not a wall.** What stood within half a metre of the beak while the duck last moved is remembered for a
-  minute, and something in front of the beak that is not at least 8 cm nearer is that, not a hand. A wall first
-  seen in a glance can still pass for one.
+- **Not a wall.** Something in front of the beak within 6 cm of a wall on the map is the wall. Lost in the map,
+  or by a wall not on it yet, a wall can still pass for an offer.
 - **The head keeps still** from the first sight of the hand, because the beak and the sensor are in it.
   Petting and quacks wait.
 - **Three times in ten, it runs off with it.** It turns its back on the giver, for at most 3 s, then runs
@@ -641,7 +642,8 @@ without it nothing knows what is behind, and backing up is only logged:
   backwards is logged once per stretch with what was moving the robot (`walking backwards`, with
   the brain's state, its command, the body pose and the ball). With a wall within 35 cm behind,
   the duck braces: whatever it was doing ends (a chase or a ball game with it), the body pose is
-  let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands.
+  let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands. Not during a fetch,
+  which steps back to line up, nor for a push.
 
 ## 6. The map
 
