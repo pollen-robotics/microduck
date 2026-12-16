@@ -350,6 +350,11 @@ pub struct ApplyOptions {
 }
 
 impl Engine {
+    /// The configuration this engine was built from.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     pub fn new(
         config: Config,
         keys: KeyRing,

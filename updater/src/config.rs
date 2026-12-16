@@ -64,6 +64,12 @@ pub struct Config {
     #[serde(default = "default_policy_library")]
     pub policy_library: PathBuf,
 
+    /// Where `chorale.download` stores pieces, and `robotd` reads them (`[chorale] library` in
+    /// `robotd.toml` — the two must match). Configurable for `policy_library`'s reason: the
+    /// board's default is unwritable on a laptop running twins.
+    #[serde(default = "default_chorale_library")]
+    pub chorale_library: PathBuf,
+
     /// Where `robotd` listens. Used by every `health = { probe = "socket" }` component
     /// and by the pre-restart `safeToRestart` query.
     ///
@@ -376,6 +382,10 @@ fn default_policy_library() -> PathBuf {
     PathBuf::from(crate::policy::LIBRARY_ROOT)
 }
 
+fn default_chorale_library() -> PathBuf {
+    PathBuf::from(sounds::chorale::library::DEFAULT_DIR)
+}
+
 impl Config {
     /// Whether a release that fails — its gate, or its trial across boots — is reverted without
     /// anyone asking. `[update_gate] auto_rollback` in [`Self::robotd_config`], off by default.
@@ -537,6 +547,12 @@ impl Config {
             return bad(format!(
                 "policy_library must be absolute, got {}",
                 self.policy_library.display()
+            ));
+        }
+        if !self.chorale_library.is_absolute() {
+            return bad(format!(
+                "chorale_library must be absolute, got {}",
+                self.chorale_library.display()
             ));
         }
 

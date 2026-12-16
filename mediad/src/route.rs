@@ -81,6 +81,9 @@ fn permits(call: &proto::Call) -> bool {
         // The chorale is between robots, over BLE — a browser is neither in the room nor a duck.
         // Its daemon-to-daemon plumbing has even less business on a WebRTC channel.
         RobotChorale(_) | ChoraleSubscribe | ChoraleBeaconSet(_) | ChoraleHeard(_) => false,
+        // And so is stocking it: a piece is only ever sung through `robot.chorale`, which is
+        // refused above, so a remote client storing one would be preparing something it cannot do.
+        ChoraleDownload(_) | ChoraleRemove(_) | RobotChoralePieces => false,
         RobotHealth | RobotMode => true,
 
         // Telemetry at up to the control rate. BLE called this "a firehose into a 20-byte pipe",
@@ -248,6 +251,8 @@ fn permits(call: &proto::Call) -> bool {
         NfcWrite(_) => false,
         // Reading one too: it needs the same person at the head, holding the same tag.
         NfcRead(_) => false,
+        // Holding them off is for whoever is setting the cards up at the head, which is BLE's.
+        NfcHold(_) => false,
         // The photos are the owner's pictures of their home, and a LAN peer on the legacy direct
         // path is not authenticated (`policy-channel-design.md`): anyone on the wifi could read
         // them. `btd` carries them, after the setup code. A remote gallery is a decision about the
@@ -297,7 +302,7 @@ fn permits(call: &proto::Call) -> bool {
         TelemetryStatus | TelemetrySet(_) => true,
 
         // ── identity and status ─────────────────────────────────────────────
-        SystemInfo | SystemServices | SystemSetName(_) => true,
+        SystemInfo | SystemServices | SystemSetName(_) | SystemSetLooks(_) => true,
         // A daemon's journal tail. Read-only, and the question that follows a unit reported as
         // `failed` — which `SystemServices` above can now say and could not explain. Permitted
         // here for the reason `Show` is: a datachannel has room for a reply BLE has to trim,
@@ -488,6 +493,8 @@ mod tests {
                 // Renaming it. The console shows the name in its header, so the place to change
                 // it is the place it is wrong.
                 proto::method::SYSTEM_SET_NAME,
+                // The colour and stickers it is drawn with; kept beside the name.
+                proto::method::SYSTEM_SET_LOOKS,
                 // Rebooting it, for `robot.shutdown`'s reason.
                 proto::method::SYSTEM_REBOOT,
                 // Forgetting a gamepad. `pad.pair` is refused — it needs a pad in the room in a
@@ -573,6 +580,7 @@ mod tests {
             proto::Call::RobotPolicies,
             proto::Call::RobotDo(proto::DoParams {
                 skill: "polite-bow".to_owned(),
+                command: None,
             }),
             proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
                 slot: Some("walk".to_owned()),
