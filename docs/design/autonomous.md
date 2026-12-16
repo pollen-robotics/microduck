@@ -202,6 +202,13 @@ looks. `attention.rs` keeps one track per thing seen and picks one focus each ti
 - **Two looks make a thing.** A track is not looked at until a second look has found it: one look's
   mistake never takes the gaze.
 
+- **A person is looked at in the face.** Up close the picture holds only their legs, and the middle of
+  that box is their legs: looking there never shows the rest. So while it stands, the duck looks up to
+  where their face should be, up to about 52°. The height is their own once a look had the whole of them,
+  1.4 m above the trunk until then. On a walk it looks at the middle of the box: the walk needs the floor
+  in view. Looking up loses their feet, and with them the distance: a look without the foot (`clipped`, or
+  a foot ray that misses the floor) never moves anybody further away. Not seen for 1.5 s, they are looked
+  for where the last look had them.
 - **What it is.** A person is worth more than a duck. Anything new (under 3 s old) is worth half
   again as much, and so is anything that just moved.
 - **Habituation.** Interest drains while the duck looks (5 s time constant) and comes back while

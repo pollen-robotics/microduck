@@ -537,6 +537,11 @@ const DUCK_FACE_Z_M: f64 = 0.12;
 /// A person's face above the trunk, metres, until one was seen whole, and what is believed.
 const FACE_Z_M: f64 = 1.4;
 const FACE_Z_RANGE_M: (f64, f64) = (0.4, 1.7);
+const FACE_BELOW_TOP_M: f64 = 0.12;
+/// Watching somebody, it looks up no steeper than this, which keeps their body in the picture.
+const WATCH_UP_TAN: f64 = 1.3;
+/// Looking up at somebody and not seeing them for this long, it looks where it last saw them.
+const WATCH_LOST_S: f64 = 1.5;
 
 /// A jaw commanded to or below this is the beak shut (the closed end of its travel is -5°), and
 /// where it settles after `JAW_SETTLE_S` is what a grab is judged against.
@@ -3118,11 +3123,9 @@ impl Brain {
         };
         if f.label == "person" {
             self.last_person = Some((f.xy, self.clock));
-            // The box's top: twice its centre's height, from the floor. A person close by is cut
-            // by the picture and reads short, so far looks count and near ones do not.
-            if f.dist_m > 1.0 {
-                let floor = self.trunk_m;
-                self.face_z = (2.0 * f.z + floor - 0.1).clamp(FACE_Z_RANGE_M.0, FACE_Z_RANGE_M.1);
+            // Only from a look that had the whole of them: cut by the picture, they read short.
+            if let Some(top) = f.top {
+                self.face_z = (top - FACE_BELOW_TOP_M).clamp(FACE_Z_RANGE_M.0, FACE_Z_RANGE_M.1);
             }
         }
         if f.label == "duck" {
@@ -3416,6 +3419,18 @@ impl Brain {
         }
     }
 
+    /// How high to look at it, trunk frame. A person, in the face: the middle of their box is their
+    /// legs when that is all the picture holds, and looking there never shows the rest. Not on a
+    /// walk, which needs the floor in view.
+    fn watch_z(&self, f: &Focus) -> f64 {
+        if f.label != "person" || self.state == State::Wander || f.unseen_s > WATCH_LOST_S {
+            return f.z;
+        }
+        self.face_z
+            .min(DUCK_FACE_Z_M + WATCH_UP_TAN * f.dist_m)
+            .max(f.z)
+    }
+
     /// The head, pulled toward the focus as much as the state allows: all of it while standing
     /// about, some of it on a walk (only ahead — the walk needs its eyes), a little in a dance,
     /// none where the head is a gesture or `robotd`'s.
@@ -3445,7 +3460,10 @@ impl Brain {
         let neck = head[0];
         let g = self
             .fk
-            .look_at(attention::in_trunk(f.xy, f.z, self.last_pose), neck)
+            .look_at(
+                attention::in_trunk(f.xy, self.watch_z(f), self.last_pose),
+                neck,
+            )
             .joints;
         let look = [neck, -g[1], g[2], 0.0];
         // Something moved: the head snaps to it, as an animal's does. Everything else is a calm turn,
@@ -3969,6 +3987,8 @@ mod tests {
             label: "person".into(),
             xy: [x, y],
             z: 0.3,
+            no_foot: false,
+            top: None,
         }]
     }
 
@@ -3991,10 +4011,10 @@ mod tests {
     fn the_head_turns_to_a_person() {
         let mut left = Brain::new(MAX_SPEED, MAX_TURN, 3);
         let yaw = watched(&mut left, 1.5, 0.6, 1.0).last().unwrap().head[2];
-        assert!(yaw > 0.3, "a person on the left: head yaw {yaw}");
+        assert!(yaw > 0.2, "a person on the left: head yaw {yaw}");
         let mut right = Brain::new(MAX_SPEED, MAX_TURN, 3);
         let yaw = watched(&mut right, 1.5, -0.6, 1.0).last().unwrap().head[2];
-        assert!(yaw < -0.3, "a person on the right: head yaw {yaw}");
+        assert!(yaw < -0.2, "a person on the right: head yaw {yaw}");
     }
 
     /// Somebody behind the duck's shoulder gets the whole duck turned toward them, on the spot.
@@ -4204,6 +4224,8 @@ mod tests {
                 label: "duck".into(),
                 xy: [x, y],
                 z: -0.05,
+                no_foot: false,
+                top: None,
             }]
         };
         let friend = [1.8, -0.4];
@@ -5760,6 +5782,30 @@ mod tests {
             }
         }
         assert!(edge[0] - bench.pose[0] > 0.4, "{:?}", bench.pose);
+    }
+
+    /// Only their legs in the picture, it looks up at their face, and back down if that loses them.
+    #[test]
+    fn it_looks_up_at_a_person_not_at_their_legs() {
+        let mut bench = quiet_bench(5, 0.9);
+        bench.brain.enter(State::LookAround);
+        bench.brain.state_dur = 1e9;
+        let mut legs = person_at(0.9, 0.0);
+        legs[0].z = 0.15;
+        let mut pitch = 0.0;
+        for k in 0..150 {
+            if k % 12 == 0 {
+                bench.brain.see(&legs);
+            }
+            bench.brain.state = State::LookAround;
+            pitch = bench.tick(|_| {}).head[1];
+        }
+        assert!(pitch > 0.6, "{pitch:.2}");
+        for _ in 0..100 {
+            bench.brain.state = State::LookAround;
+            pitch = bench.tick(|_| {}).head[1];
+        }
+        assert!(pitch < 0.4, "{pitch:.2}");
     }
 
     /// Most gifts are not run off with.

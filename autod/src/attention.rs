@@ -76,6 +76,8 @@ const SWITCH_FACTOR: f64 = 1.4;
 pub const MIN_HOLD_S: f64 = 2.5;
 /// Where a look's foot ray does not reach the floor, the thing is taken this far away.
 const DEFAULT_DIST_M: f64 = 1.5;
+/// A box whose top is this close to the picture's is cut by it.
+const TOP_CUT_PX: f64 = 4.0;
 /// Nothing is placed farther than this: a box that far is a guess.
 const MAX_DIST_M: f64 = 4.0;
 /// Frame capture to the answer, before inference: the camera and the pipeline.
@@ -88,6 +90,10 @@ pub struct Sighting {
     /// Where it is, odometry frame `[x, y]`, and how high its box centre is, trunk frame.
     pub xy: [f64; 2],
     pub z: f64,
+    /// Its foot was not in the picture, so it is no further than `xy`, and maybe nearer.
+    pub no_foot: bool,
+    /// How high its top is, trunk frame, when the whole of it was in the picture.
+    pub top: Option<f64>,
 }
 
 /// What the brain should look at.
@@ -109,6 +115,10 @@ pub struct Focus {
     /// How many looks have found it.
     pub hits: u32,
     pub id: u32,
+    /// How long since a look found it.
+    pub unseen_s: f64,
+    /// How high its top is, trunk frame, once a look had the whole of it.
+    pub top: Option<f64>,
 }
 
 /// Where the robot was when a look was taken, as [`crate::obstacle::Sample`] has it.
@@ -127,7 +137,13 @@ pub fn place(fk: &HeadFk, seen: &proto::ObjectsSeen, at: &At) -> Vec<Sighting> {
         .iter()
         .filter(|o| o.ray.iter().chain(&o.foot_ray).all(|v| v.is_finite()))
         .map(|o| {
-            let s = place_ray(fk, &o.label, o.ray, Some(o.foot_ray), at);
+            let mut s = place_ray(fk, &o.label, o.ray, Some(o.foot_ray), at);
+            s.no_foot |= o.clipped;
+            let whole = !s.no_foot && o.box_px[1] > TOP_CUT_PX;
+            s.top = o.edge_rays.filter(|_| whole).map(|e| {
+                // The top edge, at the distance the foot gave: the same point, seen higher.
+                place_ray(fk, &o.label, e[1], Some(o.foot_ray), at).z
+            });
             let (dx, dy) = (s.xy[0] - at.pose[0], s.xy[1] - at.pose[1]);
             tracing::debug!(
                 what = %o.label,
@@ -168,14 +184,14 @@ fn place_ray(fk: &HeadFk, label: &str, ray: [f64; 2], foot: Option<[f64; 2]>, at
     };
     // How far: where the foot meets the floor, when it does, ahead of the camera.
     let floor_z = -at.trunk_height_m;
-    let dist = match foot.map(dir) {
+    let (dist, no_foot) = match foot.map(dir) {
         Some(f) if f[2] < -0.02 => {
             let t = (floor_z - cam.pos[2]) / f[2];
-            (t * f[0]).hypot(t * f[1])
+            ((t * f[0]).hypot(t * f[1]), false)
         }
-        _ => DEFAULT_DIST_M,
-    }
-    .clamp(0.15, MAX_DIST_M);
+        _ => (DEFAULT_DIST_M, true),
+    };
+    let dist = dist.clamp(0.15, MAX_DIST_M);
     // The centre ray, out to that horizontal distance.
     let d = dir(ray);
     let planar = d[0].hypot(d[1]).max(1e-3);
@@ -193,6 +209,8 @@ fn place_ray(fk: &HeadFk, label: &str, ray: [f64; 2], foot: Option<[f64; 2]>, at
             at.pose[1] + s * p[0] + c * p[1],
         ],
         z: p[2],
+        no_foot,
+        top: None,
     }
 }
 
@@ -202,6 +220,7 @@ struct Track {
     label: String,
     xy: [f64; 2],
     z: f64,
+    top: Option<f64>,
     born_s: f64,
     seen_s: f64,
     /// Where it was a second or so ago, for "it moved".
@@ -295,7 +314,14 @@ impl Attention {
                 Some((_, _, t)) => {
                     let (tb, td) = (bearing(t.xy), dist(t.xy));
                     let b = tb + SMOOTH_DIR * crate::brain::wrap_angle(sb - tb);
-                    let d = td + SMOOTH * (sd - td);
+                    // Looking up at somebody loses their foot: they are where they were, unless
+                    // even the edge of the picture says nearer.
+                    let d = if s.no_foot && sd > td {
+                        td
+                    } else {
+                        td + SMOOTH * (sd - td)
+                    };
+                    t.top = s.top.or(t.top);
                     t.xy = [pose[0] + d * b.cos(), pose[1] + d * b.sin()];
                     t.z += SMOOTH * (s.z - t.z);
                     if now - t.then.1 >= MOVED_OVER_S {
@@ -319,6 +345,7 @@ impl Attention {
                         label: s.label.clone(),
                         xy: s.xy,
                         z: s.z,
+                        top: s.top,
                         born_s: now,
                         seen_s: now,
                         then: (s.xy, now),
@@ -405,6 +432,8 @@ impl Attention {
             moving: now - t.moved_s < MOVING_S,
             hits: t.hits,
             id: t.id,
+            unseen_s: now - t.seen_s,
+            top: t.top,
         })
     }
 }
@@ -425,6 +454,8 @@ mod tests {
             label: "person".into(),
             xy: [x, y],
             z: 0.3,
+            no_foot: false,
+            top: None,
         }
     }
 
@@ -609,6 +640,8 @@ mod tests {
                     label: "duck".into(),
                     xy: [0.8, 0.0],
                     z: 0.0,
+                    no_foot: false,
+                    top: None,
                 },
                 person(2.0, 1.0),
             ],
@@ -621,6 +654,8 @@ mod tests {
                     label: "duck".into(),
                     xy: [0.8, 0.0],
                     z: 0.0,
+                    no_foot: false,
+                    top: None,
                 },
                 person(2.0, 1.0),
             ],
@@ -665,11 +700,29 @@ mod tests {
         assert!(ahead.abs() < 1e-6);
     }
 
+    /// Looking up at somebody, their foot out of the picture, does not move them away.
+    #[test]
+    fn a_lost_foot_keeps_the_distance() {
+        let mut a = Attention::default();
+        a.observe(&[person(0.5, 0.0)], 0.0, [0.0; 3]);
+        for k in 1..10 {
+            let up = Sighting {
+                no_foot: true,
+                ..person(1.5, 0.0)
+            };
+            a.observe(&[up], 0.2 * f64::from(k), [0.0; 3]);
+        }
+        let f = a.step(0.02, 1.8, [0.0; 3]).unwrap();
+        assert!((f.dist_m - 0.5).abs() < 0.01, "{}", f.dist_m);
+    }
+
     fn motion(x: f64, y: f64) -> Sighting {
         Sighting {
             label: MOTION.into(),
             xy: [x, y],
             z: 0.2,
+            no_foot: false,
+            top: None,
         }
     }
 
