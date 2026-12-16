@@ -53,6 +53,8 @@ mod imu_view;
 mod led;
 mod map;
 mod monitor;
+mod motion_watch;
+mod offer;
 mod path_map;
 mod setup_code;
 mod show;
@@ -296,6 +298,86 @@ enum Namespace {
         /// client that went away.
         #[arg(long)]
         off: bool,
+    },
+
+    /// Hold something out to the duck: it opens its beak, takes it, and closes on it.
+    ///
+    /// A prototype built from the head ToF, the jaw's measured angle and the mouth intent; it runs
+    /// until Ctrl-C (letting go of anything it holds on the way out). Hold an object within
+    /// `--offer-cm` of the beak for a moment and the beak opens; bring it into the beak and hold
+    /// still (or move the hand out of the sensor's view) and the beak closes. The jaw's angle says whether it got
+    /// something — a miss reopens once. To get it back, take your hand away and hold it in front
+    /// of the beak again for a second. The robot must be standing (a policy driving): robotd
+    /// only moves the mouth then.
+    ObjectOffer {
+        /// An offer is something this close to the beak, cm.
+        #[arg(long, default_value_t = 20.0)]
+        offer_cm: f64,
+        /// A hand that came this close and then vanished put something in the beak, cm.
+        #[arg(long, default_value_t = 16.0)]
+        insert_cm: f64,
+        /// A hand past this while the beak is open is leaving, cm.
+        #[arg(long, default_value_t = 40.0)]
+        leave_cm: f64,
+        /// How long an offer must stay before the beak opens, ms.
+        #[arg(long, default_value_t = 500)]
+        dwell_ms: u64,
+        /// How long a near hand must have vanished before the beak closes, ms.
+        #[arg(long, default_value_t = 300)]
+        gone_ms: u64,
+        /// A hand held still within `--insert-cm` this long closes the beak, ms. 0 is off.
+        #[arg(long, default_value_t = 800)]
+        still_ms: u64,
+        /// How much the hand's range may move and still count as still, cm.
+        #[arg(long, default_value_t = 2.0)]
+        still_cm: f64,
+        /// The beak gives up after being open this long, s.
+        #[arg(long, default_value_t = 8.0)]
+        open_timeout_s: f64,
+        /// How far short of fully closed the jaw must stop to count as holding, degrees.
+        #[arg(long, default_value_t = 4.0)]
+        hold_margin_deg: f64,
+        /// How wide the beak opens, 0..1.
+        #[arg(long, default_value_t = 1.0)]
+        open: f64,
+        /// Also close when the open jaw's current rises this far above its baseline (an object
+        /// pushed onto it), mA. 0 is off.
+        #[arg(long, default_value_t = 0.0)]
+        push_ma: f64,
+        /// Reopenings after closing on nothing.
+        #[arg(long, default_value_t = 1)]
+        retries: u32,
+        /// No sounds.
+        #[arg(long)]
+        quiet: bool,
+        /// Leave the head to the idle look-around even while holding something, instead of
+        /// holding it straight ahead. The look-around yawns, which opens the beak.
+        #[arg(long)]
+        free_head: bool,
+    },
+
+    /// The duck sits and turns its head to whatever moves — `media.motion` alone, on the bench.
+    ///
+    /// Subscribes to mediad's motion looks, keeps the ones taken while the head was still, and
+    /// turns the head to the biggest moving region; back to straight ahead after three quiet
+    /// seconds. The console draws the same regions over the picture (cyan boxes). Refused while
+    /// the duck is on its own; Ctrl-C stands it back up if this sat it.
+    MotionWatch {
+        /// Watch standing instead of sitting down first.
+        #[arg(long)]
+        standing: bool,
+        /// How far out along the ray to aim, m.
+        #[arg(long, default_value_t = 1.5)]
+        dist_m: f64,
+        /// Looks per second.
+        #[arg(long, default_value_t = 5.0)]
+        hz: f64,
+        /// A cell changed when its brightness moved this much, 0–255.
+        #[arg(long, default_value_t = 24)]
+        min_change: u8,
+        /// A region is at least this many changed cells.
+        #[arg(long, default_value_t = 6)]
+        min_cells: u32,
     },
 
     /// Follow a laser dot: the head looks at it and the robot walks to it.
@@ -4513,6 +4595,9 @@ fn run_system(socket: &Path, command: SystemCommand) -> Result<(), Failure> {
                 // identity is derived from the hardware rather than assigned.
                 info.serial.as_deref().unwrap_or("unknown on this board")
             );
+            if let Some(looks) = &info.looks {
+                println!("looks   {} / {}", looks.colour, looks.pattern);
+            }
             println!("uptime  {}", format_uptime(info.uptime_seconds));
         }
         SystemCommand::SetName { .. } => {
@@ -7363,6 +7448,64 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Namespace::Theremin { off } => {
             return run_theremin(&cli.robot_socket, off);
+        }
+        Namespace::ObjectOffer {
+            offer_cm,
+            insert_cm,
+            leave_cm,
+            dwell_ms,
+            gone_ms,
+            still_ms,
+            still_cm,
+            open_timeout_s,
+            hold_margin_deg,
+            open,
+            push_ma,
+            retries,
+            quiet,
+            free_head,
+        } => {
+            let config = offer::Config {
+                offer_m: offer_cm / 100.0,
+                insert_m: insert_cm / 100.0,
+                leave_m: leave_cm / 100.0,
+                dwell: Duration::from_millis(dwell_ms),
+                gone_after: Duration::from_millis(gone_ms),
+                still_for: Duration::from_millis(still_ms),
+                still_m: still_cm / 100.0,
+                open_timeout: Duration::from_secs_f64(open_timeout_s.max(0.0)),
+                hold_margin_rad: hold_margin_deg.to_radians(),
+                open: open.clamp(0.0, 1.0),
+                push_ma,
+                retries,
+                ..offer::Config::default()
+            };
+            let options = offer::Options {
+                config,
+                quiet,
+                hold_head: !free_head,
+            };
+            return offer::run(&cli.robot_socket, &cli.tof_socket, options);
+        }
+        Namespace::MotionWatch {
+            standing,
+            dist_m,
+            hz,
+            min_change,
+            min_cells,
+        } => {
+            let options = motion_watch::Options {
+                dist_m,
+                standing,
+                params: proto::MotionDetectParams {
+                    search_hz: hz,
+                    track_hz: hz,
+                    min_change,
+                    min_cells,
+                    ..proto::MotionDetectParams::default()
+                },
+            };
+            return motion_watch::run(&cli.robot_socket, &cli.media_socket, options);
         }
         Namespace::LaserTrack { state } => {
             return run_laser_track(&cli.robot_socket, state.as_deref());

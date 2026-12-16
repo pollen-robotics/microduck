@@ -11,15 +11,19 @@
 //! Like `padd`, it holds no privileged access: it is a socket client in group `robot`, and the
 //! deadman stops the robot within `[safety] deadman_ms` of this process dying.
 //!
-//! Three connections:
+//! Its connections:
 //!
 //! - **commands** to `robotd`, answered requests and notifications, used by the tick loop alone;
 //! - **state** from `robotd`, a `robot.subscribe` stream read by a thread of its own;
 //! - **depth** from `tofd`, a `tof.stream` read by another, retried while `tofd` is down.
 //!   A duck with no depth never advances: the brain only walks a path it has seen.
+//! - **looks** from `mediad`: `media.detect` for people and ducks and `media.motion` for what
+//!   moved, each read by a thread of its own — what the duck looks at (`attention.rs`). Hung up
+//!   while `robotd` has the camera for a dot or the ball.
 //!
 //! A broken connection to `robotd` ends the process and systemd starts it again, as with `padd`.
 
+mod attention;
 mod brain;
 mod getup;
 mod map;
@@ -91,6 +95,8 @@ enum Recovery {
 
 /// A laser or soccer switch `robotd` did not take is asked again after this, not every tick.
 const SWITCH_RETRY: Duration = Duration::from_secs(3);
+/// Switching the laser off is asked again much sooner: it is how the legs come back at an edge.
+const SWITCH_OFF_RETRY: Duration = Duration::from_millis(500);
 
 /// `map.stream` says something four times a second; silence this long is no map.
 const MAP_STALE: Duration = Duration::from_secs(2);
@@ -104,6 +110,13 @@ const GRID_EVERY: Duration = Duration::from_secs(20);
 const GRID_RES_M: f64 = 0.1;
 /// How often the novelty grid is written to the state directory, while it is in the map's frame.
 const VISITS_EVERY: Duration = Duration::from_secs(60);
+
+/// What the duck looks for, and how often: a person or another duck is worth turning the head
+/// for, and twice a second is enough to notice one walk in. Faster while something is in view, so
+/// the gaze keeps up with it.
+const LOOK_FOR: [&str; 2] = ["person", "duck"];
+const LOOK_SEARCH_HZ: f64 = 2.0;
+const LOOK_TRACK_HZ: f64 = 4.0;
 
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
@@ -147,6 +160,10 @@ struct Shared {
     map: Option<(brain::MapFix, Instant)>,
     /// The newest grid, and a counter bumped with each, so the loop hands each one over once.
     grid: Option<(Arc<map::Grid>, u64)>,
+    /// People and ducks seen since the loop last looked, placed in the odometry frame.
+    sightings: Vec<attention::Sighting>,
+    /// The brain wants the camera's looks: not while `robotd` has it for a dot or the ball.
+    looking: bool,
 }
 
 /// The fields of a `robot.state` frame the tick loop reads.
@@ -212,6 +229,16 @@ fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
         tracing::warn!(?abilities, "autonomous — the duck is on its own");
         spawn_depth(args.tof_socket.clone(), Arc::clone(&shared));
         spawn_map(args.map_socket.clone(), Arc::clone(&shared));
+        spawn_camera(
+            params.follow.socket.clone(),
+            Arc::clone(&shared),
+            detect_feed(),
+        );
+        spawn_camera(
+            params.follow.socket.clone(),
+            Arc::clone(&shared),
+            motion_feed(),
+        );
         let result = drive(
             args,
             params,
@@ -434,6 +461,251 @@ fn depth(socket: &Path, shared: &Mutex<Shared>) -> std::io::Result<()> {
             shared.model.observe(&frame, &at);
         }
     }
+}
+
+/// One of `mediad`'s local subscriptions, as `autod` holds it: what to ask, and what to make of
+/// each answer.
+struct CameraFeed {
+    /// For the journal: "looking for {what}", "the duck will not notice {what}".
+    what: &'static str,
+    method: &'static str,
+    params: serde_json::Value,
+    answer: &'static str,
+    /// One answer's params, with the shared state locked: place what it saw.
+    take: fn(serde_json::Value, &mut Shared, &kinematics::head::HeadFk, &mut bool),
+}
+
+/// Read one camera feed into sightings while the brain wants them — reconnecting while `mediad`
+/// is away, and hanging up while `robotd` has the camera.
+fn spawn_camera(socket: PathBuf, shared: Arc<Mutex<Shared>>, feed: CameraFeed) {
+    std::thread::spawn(move || {
+        let fk = kinematics::head::HeadFk::alpha();
+        let mut said = String::new();
+        while !ended(&shared) {
+            let looking = shared.lock().map(|s| s.looking).unwrap_or(false);
+            if !looking {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let why = match camera_feed(&socket, &shared, &fk, &feed) {
+                Ok(()) => continue,
+                Err(e) => e.to_string(),
+            };
+            // Once per reason, not every retry: a robot with no person model says so once.
+            if why != said {
+                tracing::warn!(
+                    socket = %socket.display(),
+                    "the duck will not notice {}: {why}",
+                    feed.what
+                );
+                said = why;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+/// One subscription, until the session ends or the brain stops looking.
+fn camera_feed(
+    socket: &Path,
+    shared: &Mutex<Shared>,
+    fk: &kinematics::head::HeadFk,
+    feed: &CameraFeed,
+) -> std::io::Result<()> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": feed.method,
+        "params": feed.params,
+    });
+    stream.write_all(format!("{request}\n").as_bytes())?;
+    let mut reader = BufReader::new(stream);
+    let mut raw = String::new();
+    let mut answered = false;
+    let mut said = false;
+    loop {
+        {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            if s.ended || !s.looking {
+                return Ok(());
+            }
+        }
+        raw.clear();
+        match reader.read_line(&mut raw) {
+            Ok(0) => return Err(std::io::Error::other("mediad closed the subscription")),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        if !answered {
+            answered = true;
+            if let Ok(response) = serde_json::from_str::<proto::Response>(&raw)
+                && let Some(error) = response.error
+            {
+                // An older mediad does not know the method: the install consequence to name.
+                return Err(std::io::Error::other(
+                    if error.code == proto::code::METHOD_NOT_FOUND {
+                        format!("this mediad has no {} — update the robot", feed.method)
+                    } else {
+                        format!("mediad refused: {}", error.message)
+                    },
+                ));
+            }
+            tracing::info!("looking for {}", feed.what);
+            continue;
+        }
+        let Some(params) = serde_json::from_str::<proto::Request>(&raw)
+            .ok()
+            .filter(|n| n.method == feed.answer)
+            .and_then(|n| n.params)
+        else {
+            continue;
+        };
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (feed.take)(params, &mut s, fk, &mut said);
+    }
+}
+
+/// People and ducks, from `media.detect`.
+fn detect_feed() -> CameraFeed {
+    CameraFeed {
+        what: "people and ducks",
+        method: proto::method::MEDIA_DETECT,
+        params: serde_json::to_value(proto::DetectParams {
+            detectors: LOOK_FOR.iter().map(|d| (*d).to_owned()).collect(),
+            search_hz: LOOK_SEARCH_HZ,
+            track_hz: LOOK_TRACK_HZ,
+        })
+        .unwrap_or_default(),
+        answer: proto::method::MEDIA_DETECTED,
+        take: |params, s, fk, said| {
+            let Ok(seen) = serde_json::from_value::<proto::ObjectsSeen>(params) else {
+                return;
+            };
+            if !seen.missing.is_empty() && !*said {
+                tracing::warn!(
+                    "the camera is not looking for everything: {}",
+                    seen.missing.join("; ")
+                );
+                *said = true;
+            }
+            if seen.objects.is_empty() {
+                return;
+            }
+            if let Some((at, _)) = look_taken(s, seen.took_ms, None) {
+                let placed = attention::place(fk, &seen, &at);
+                s.sightings.extend(placed);
+            }
+        },
+    }
+}
+
+/// What moved, from `media.motion`: only a look the robot was still for counts, since a head that
+/// moved between the two frames compared makes motion of the whole room.
+fn motion_feed() -> CameraFeed {
+    CameraFeed {
+        what: "motion",
+        method: proto::method::MEDIA_MOTION,
+        params: serde_json::to_value(proto::MotionDetectParams::default()).unwrap_or_default(),
+        answer: proto::method::MEDIA_MOVED,
+        take: |params, s, fk, _| {
+            let Ok(seen) = serde_json::from_value::<proto::MotionSeen>(params) else {
+                return;
+            };
+            if seen.moved.is_empty() || seen.hz <= 0.0 {
+                return;
+            }
+            let Some((at, still)) = look_taken(s, seen.took_ms, Some(1.0 / seen.hz)) else {
+                return;
+            };
+            if still {
+                let placed = attention::place_motion(fk, &seen, &at);
+                s.sightings.extend(placed);
+            }
+        },
+    }
+}
+
+/// The head may range this much, radians a joint, across two looks compared for motion, the trunk
+/// tilt this much (projected gravity, so about radians), and the body this much, metres and
+/// radians. `mediad` slides out a shift of one cell, an eightieth of the picture — about 0.015 rad
+/// of camera — and anything more turns the edges of a still room into motion.
+const STILL_HEAD_RAD: f64 = 0.015;
+const STILL_TILT: f64 = 0.012;
+const STILL_BODY_M: f64 = 0.01;
+const STILL_YAW_RAD: f64 = 0.015;
+/// The robot must have been still from this long before the older look to this long after the
+/// newer one: a look's capture time is known to a frame or so, and a head that has just stopped
+/// leaves the body swaying.
+const STILL_BEFORE_S: f64 = 0.15;
+const STILL_AFTER_S: f64 = 0.05;
+
+/// Where the robot was when a look was taken — a look carries no capture time: it was taken
+/// before its inference, and the frame before that — and, given the gap to the look it was
+/// compared with, whether the robot was still across the two.
+fn look_taken(s: &Shared, took_ms: f64, gap_s: Option<f64>) -> Option<(attention::At, bool)> {
+    look_in(&s.history, s.latest.as_ref()?.sample.t_ns, took_ms, gap_s)
+}
+
+/// [`look_taken`], from the robot's history and its newest sample's time.
+fn look_in(
+    history: &obstacle::History,
+    newest: u64,
+    took_ms: f64,
+    gap_s: Option<f64>,
+) -> Option<(attention::At, bool)> {
+    let back_ns = ((took_ms / 1e3 + attention::CAPTURE_LATENCY_S) * 1e9) as u64;
+    let at = history.nearest(newest.saturating_sub(back_ns))?;
+    let still = gap_s.is_some_and(|gap| {
+        let Some(before) = history
+            .nearest(at.t_ns.saturating_sub((gap * 1e9) as u64))
+            // History is a second long: an older partner is not the one compared with.
+            .filter(|b| at.t_ns - b.t_ns >= (gap * 0.5e9) as u64)
+        else {
+            return false;
+        };
+        // Still across the whole stretch, not at its two ends: a head that went and came back,
+        // or one that stopped a moment before the older look, was not still.
+        let from = before.t_ns.saturating_sub((STILL_BEFORE_S * 1e9) as u64);
+        let to = at.t_ns + (STILL_AFTER_S * 1e9) as u64;
+        // Unit vectors, whatever scale the IMU reports gravity in.
+        let unit = |g: [f64; 3]| {
+            let n = g.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
+            g.map(|v| v / n)
+        };
+        let down = unit(at.gravity);
+        history.between(from, to).all(|s| {
+            let head = (0..4)
+                .map(|i| (s.head[i] - at.head[i]).abs())
+                .fold(0.0, f64::max);
+            let g = unit(s.gravity);
+            let tilt = (0..3).map(|i| (g[i] - down[i]).abs()).fold(0.0, f64::max);
+            let moved = (s.pose[0] - at.pose[0]).hypot(s.pose[1] - at.pose[1]);
+            let turned = brain::wrap_angle(s.pose[2] - at.pose[2]).abs();
+            head <= STILL_HEAD_RAD
+                && tilt <= STILL_TILT
+                && moved <= STILL_BODY_M
+                && turned <= STILL_YAW_RAD
+        })
+    });
+    let place = attention::At {
+        head: at.head,
+        pose: at.pose,
+        gravity: at.gravity,
+        trunk_height_m: at
+            .trunk_height_m
+            .unwrap_or_else(|| kinematics::Model::alpha().trunk_height_m()),
+    };
+    Some((place, still))
 }
 
 /// Read `map.stream` into what the brain needs, forever, reconnecting while `mapd` is away; and
@@ -727,6 +999,16 @@ fn laser_switch(active: bool) -> proto::Call {
     proto::Call::RobotLaserTrack(proto::LaserTrackParams { active })
 }
 
+/// Whether to ask `robotd` to switch laser tracking to `want` now. A change of mind goes out at
+/// once; only the same request, not taken, waits to be asked again — [`SWITCH_RETRY`] for on,
+/// [`SWITCH_OFF_RETRY`] for off, which is how the legs come back at an edge. Holding a change back
+/// would leave `robotd` following the dot through a brace or a petting that starts within
+/// [`SWITCH_RETRY`] of the laser coming on.
+fn ask_laser(asked: Option<(bool, Instant)>, want: bool, now: Instant) -> bool {
+    let again = if want { SWITCH_RETRY } else { SWITCH_OFF_RETRY };
+    asked.is_none_or(|(was, at)| was != want || now.duration_since(at) > again)
+}
+
 fn soccer_switch(on: bool) -> proto::Call {
     proto::Call::RobotSoccer(proto::SoccerParams {
         active: on,
@@ -768,9 +1050,13 @@ fn drive(
     // somebody else started (the pad's D-pad down) is theirs, and the brain stands aside for it.
     let mut soccer_mine = false;
     let mut external_soccer = false;
-    // When each switch was last asked for, so a refusal is not asked again fifty times a second.
-    let mut laser_asked: Option<Instant> = None;
+    // When each switch was last asked for (and, for the laser, which way), so a refusal is not
+    // asked again fifty times a second.
+    let mut laser_asked: Option<(bool, Instant)> = None;
     let mut soccer_asked: Option<Instant> = None;
+    // When the brain last switched its own game off: `robot.state` can still say on for a frame
+    // or two, and that is not somebody else's game.
+    let mut soccer_released: Option<Instant> = None;
     // After a fall: watching the get-up, or resetting it. See [`Recovery`].
     let mut recovery = Recovery::Idle;
     // The map: the last grid handed to the brain, and the novelty grid kept across reboots.
@@ -901,8 +1187,14 @@ fn drive(
             yielded = false;
             brain.reset();
         }
-        // Somebody else's ball game — the pad's D-pad down — is theirs until it ends.
-        if state.ball.on && !soccer_mine {
+        // Somebody else's ball game — the pad's D-pad down — is theirs until it ends. The brain's
+        // own switch-off is still landing until robotd first says off, for at most `SWITCH_RETRY`;
+        // a game on after that is somebody else's, however soon.
+        if !state.ball.on {
+            soccer_released = None;
+        }
+        let releasing = soccer_released.is_some_and(|at| tick.duration_since(at) < SWITCH_RETRY);
+        if state.ball.on && !soccer_mine && !releasing {
             if !external_soccer {
                 tracing::warn!("playing soccer by somebody else's say — standing aside");
                 external_soccer = true;
@@ -1037,6 +1329,10 @@ fn drive(
                 save_visits(&visits_path, visits);
             }
         }
+        let seen = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).sightings);
+        if !seen.is_empty() {
+            brain.see(&seen);
+        }
         let world = brain::World {
             busy,
             petting: state.hearing.is_some_and(|h| h.petting),
@@ -1051,6 +1347,7 @@ fn drive(
             map: fix,
         };
         let step = brain.step(dt, &world);
+        shared.lock().unwrap_or_else(|p| p.into_inner()).looking = !step.hands_off;
 
         if busy {
             // Something else owns the robot. A head target now would yank it mid-skill.
@@ -1060,23 +1357,29 @@ fn drive(
 
         // The camera's two jobs, held to what the brain wants. Soccer first: switching it off is
         // what lets the laser come back on (`robotd` runs one at a time).
-        let retry =
-            |asked: Option<Instant>| asked.is_none_or(|at| tick.duration_since(at) > SWITCH_RETRY);
+        let retry_after = |asked: Option<Instant>, after: Duration| {
+            asked.is_none_or(|at| tick.duration_since(at) > after)
+        };
+        let retry = |asked: Option<Instant>| retry_after(asked, SWITCH_RETRY);
         if step.soccer && !state.ball.on && retry(soccer_asked) {
             tracing::info!("looking for the ball (autonomous soccer on)");
             switch(commands, next_id, soccer_switch(true))?;
             soccer_mine = true;
             soccer_asked = Some(tick);
         } else if !step.soccer && soccer_mine {
-            if state.soccer_mode {
+            // A game asked for a tick ago may not show in `robot.state` yet, and it can end that
+            // soon: at an edge.
+            if state.soccer_mode || !retry(soccer_asked) {
                 switch(commands, next_id, soccer_switch(false))?;
             }
             soccer_mine = false;
+            soccer_released = Some(tick);
         }
-        if step.laser != state.laser.on && !step.soccer && retry(laser_asked) {
+        if step.laser != state.laser.on && !step.soccer && ask_laser(laser_asked, step.laser, tick)
+        {
             tracing::info!(on = step.laser, "laser tracking");
             switch(commands, next_id, laser_switch(step.laser))?;
-            laser_asked = Some(tick);
+            laser_asked = Some((step.laser, tick));
         }
 
         // One write for the tick's continuous intents: they describe one instant.
@@ -1213,6 +1516,88 @@ fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second of robot at 50 Hz, the head yaw at `yaw(t)` seconds.
+    fn history(yaw: impl Fn(f64) -> f64) -> obstacle::History {
+        swaying(yaw, |_| 0.0)
+    }
+
+    /// The same, the trunk pitched by `tilt(t)` radians.
+    fn swaying(yaw: impl Fn(f64) -> f64, tilt: impl Fn(f64) -> f64) -> obstacle::History {
+        let mut h = obstacle::History::default();
+        for k in 0..50 {
+            let t = f64::from(k) * 0.02;
+            h.push(obstacle::Sample {
+                t_ns: (t * 1e9) as u64,
+                head: [0.0, 0.0, yaw(t), 0.0],
+                gravity: [9.81 * tilt(t).sin(), 0.0, -9.81 * tilt(t).cos()],
+                trunk_height_m: Some(0.12),
+                pose: [0.0; 3],
+            });
+        }
+        h
+    }
+
+    /// Motion counts only from looks the robot was still for: a calm head's drift is still, a
+    /// glance is not, and a look with nothing to compare with is not.
+    #[test]
+    fn motion_counts_only_when_the_robot_was_still() {
+        let newest = 980_000_000;
+        let calm = history(|t| 0.01 * t);
+        assert!(look_in(&calm, newest, 10.0, Some(0.2)).unwrap().1);
+        let glance = history(|t| 0.8 * t);
+        assert!(!look_in(&glance, newest, 10.0, Some(0.2)).unwrap().1);
+        assert!(
+            !look_in(&calm, newest, 10.0, None).unwrap().1,
+            "no gap, nothing compared"
+        );
+        // Compared with a look older than the history holds: not judged still.
+        assert!(!look_in(&calm, newest, 10.0, Some(5.0)).unwrap().1);
+    }
+
+    /// Still means still all the way across, body included. The newer look here is at 0.93 s and
+    /// the older at 0.73 s.
+    #[test]
+    fn a_head_that_just_stopped_or_a_swaying_trunk_is_not_still() {
+        let newest = 980_000_000;
+        // The head was turning until 0.68 s and has not moved since: both looks see the same
+        // joints, and the older one was taken a frame after the stop.
+        let stopped = history(|t| 0.8 * t.min(0.68));
+        assert!(!look_in(&stopped, newest, 10.0, Some(0.2)).unwrap().1);
+        // The same stop, long enough ago.
+        let settled = history(|t| 0.8 * t.min(0.4));
+        assert!(look_in(&settled, newest, 10.0, Some(0.2)).unwrap().1);
+        // A glance away and back between the two looks.
+        let flick = history(|t| if (0.8..0.86).contains(&t) { 0.1 } else { 0.0 });
+        assert!(!look_in(&flick, newest, 10.0, Some(0.2)).unwrap().1);
+        // The head still on a trunk that sways 2 degrees: the camera moved all the same.
+        let sway = swaying(|_| 0.0, |t| 0.035 * (12.0 * t).sin());
+        assert!(!look_in(&sway, newest, 10.0, Some(0.2)).unwrap().1);
+        // A trunk that barely breathes is still.
+        let calm = swaying(|_| 0.0, |t| 0.003 * (12.0 * t).sin());
+        assert!(look_in(&calm, newest, 10.0, Some(0.2)).unwrap().1);
+    }
+
+    /// Switching the laser off a moment after switching it on goes out at once. Held back by
+    /// [`SWITCH_RETRY`] as every switch was, a brace or a petting just after the laser came on
+    /// was left with `robotd` following the dot. Asking for the same thing again, not taken, still
+    /// waits.
+    #[test]
+    fn a_changed_mind_is_asked_at_once_a_refusal_after_the_wait() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(ask_laser(None, true, t0), "the first ask");
+        let asked = Some((true, t0));
+        assert!(
+            ask_laser(asked, false, t0 + ms(20)),
+            "off at once, just after on"
+        );
+        assert!(!ask_laser(asked, true, t0 + ms(1000)), "on again waits");
+        assert!(
+            ask_laser(asked, true, t0 + SWITCH_RETRY + ms(1)),
+            "and is asked after it"
+        );
+    }
 
     /// The marker is per boot and per `robotd`: the same pair is remembered; a new boot, or a
     /// `robotd` restarted since (an update), stands up again; and a machine that cannot say which

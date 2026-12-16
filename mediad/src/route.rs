@@ -313,7 +313,7 @@ fn permits(call: &proto::Call) -> bool {
         TelemetryStatus | TelemetrySet(_) => true,
 
         // ── identity and status ─────────────────────────────────────────────
-        SystemInfo | SystemServices | SystemSetName(_) => true,
+        SystemInfo | SystemServices | SystemSetName(_) | SystemSetLooks(_) => true,
         // A daemon's journal tail. Read-only, and the question that follows a unit reported as
         // `failed` — which `SystemServices` above can now say and could not explain. Permitted
         // here for the reason `Show` is: a datachannel has room for a reply BLE has to trim,
@@ -504,6 +504,8 @@ mod tests {
                 // Renaming it. The console shows the name in its header, so the place to change
                 // it is the place it is wrong.
                 proto::method::SYSTEM_SET_NAME,
+                // The colour and stickers it is drawn with; kept beside the name.
+                proto::method::SYSTEM_SET_LOOKS,
                 // Rebooting it, for `robot.shutdown`'s reason.
                 proto::method::SYSTEM_REBOOT,
                 // Forgetting a gamepad. `pad.pair` is refused — it needs a pad in the room in a

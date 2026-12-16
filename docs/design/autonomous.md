@@ -10,13 +10,15 @@ page is what exists.
 
 ## 1. Shape
 
-`autod` is an unprivileged socket client, like `padd`. It reads `robot.state` from `robotd` and
-`tof.frame` from `tofd`, and it sends ordinary intents back. It has no access the pad or the app
-does not have, and it is safe to kill: the deadman stops the robot within `[safety] deadman_ms`.
+`autod` is an unprivileged socket client, like `padd`. It reads `robot.state` from `robotd`,
+`tof.frame` from `tofd` and what the camera sees from `mediad` (`media.detect` and `media.motion`,
+§4 "Attention"), and it sends ordinary intents back. It has no access the pad or the app does not
+have, and it is safe to kill: the deadman stops the robot within `[safety] deadman_ms`.
 
 ```text
-  tofd ── tof.frame (15 Hz) ──┐
-                              ▼
+  mediad ── media.detected · media.moved ──┐
+  tofd ── tof.frame (15 Hz) ──┐            │
+                              ▼  ◀─────────┘
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
      ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
      │                        │        robot.laserTrack · robot.soccer
@@ -141,7 +143,7 @@ states come over:
 | LookAround | big glances, head cocks |
 | Wander | walks to a goal point 1–3 m away in the odometry frame (below), brief side glances that snap back so the ToF keeps seeing the path |
 | TurnInPlace | spins toward the least-visited direction, head leading |
-| Zoomies | full speed, jerky turns, the wheee ride; only with fresh, clear ToF ahead |
+| Zoomies | full speed, jerky turns, the wheee ride; only with fresh, clear ToF ahead and no edge there (§5) |
 | Stretch | crane up, yawn, coo, head shake |
 | Ruffle | fast feather shiver |
 | Dance | body-pose groove, the head grooving along |
@@ -151,35 +153,134 @@ states come over:
 | Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap |
 | Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
+| Approach | walks over to a person and stops at their feet, looking up — or to another duck, to say hello (company, below) |
 
 Across all states:
 
 - **Energy, from 0 to 1.** Walking and zoomies burn it; chilling, naps and petting refill it. It
   weights the next state, the walking speed and how chatty the duck is.
+- **Company, from 0 to 1.** Somebody around fills it, time alone drains it. A lonely duck calls
+  out and goes looking; one short of company walks over to people (below).
 - **Novelty grid.** Dwell time is kept per 0.5 m cell of the odometry frame and decays over about
   15 minutes. Wander goals and turn headings lean toward space the duck has not been in.
 - **Quack bursts.** One to four `chirp`s, with the mouth and a head toss.
 - **Head bob while walking.**
-- **Sounds.** A voice gets an attentive perk and a quacked answer after a beat. A sharp noise
+- **Sounds.** A voice gets an attentive perk and a quacked answer after a beat, and turns the duck
+  toward whoever it last saw, if that was within a minute (below). A sharp noise
   stirs a dozing duck without waking it. The duck's own sounds never count: anything heard within
   1.5 s of the brain asking for a sound, or while the wheee plays, is dropped.
+
+**Attention: the duck looks at people and at other ducks.** The states move the head on a
+schedule. On its own that never points the head *at* anything, and looking at you is most of what
+reads as alive. So `autod` subscribes to `mediad`'s `media.detect` for `person` and `duck`, at
+2 Hz searching and 4 Hz while something is in view, for as long as `robotd` does not have the
+camera for a dot or the ball. Each box is placed in the odometry frame from the head pose it was
+seen with, levelled by the trunk's tilt (gravity, as the ToF's floor filter does — seated, the
+trunk leans a lot): its foot ray is met with the floor for the distance, and the centre ray out to
+that distance for the place. The look carries no capture time, so the pose used is from before its
+inference by `took_ms` plus 40 ms. A place in the world stays put while the duck turns, and between
+looks. `attention.rs` keeps one track per thing seen and picks one focus each tick:
+
+- **Tracks are matched by direction.** A look's distance is its weak part — the foot of anyone
+  close is below the picture — and its direction is good to a few degrees. A sighting continues the
+  track of its label within 0.35 rad of it from the duck (widening by 0.3 rad a second unseen, to
+  0.9), at a distance within 2.5× either way — or at any distance within 0.1 rad, where a jumping
+  distance must not make a second person of one (two people in a line stay two all the same: one
+  look's two boxes never continue the same track). Each look pulls the track's distance 40 % of
+  the way, so it steadies rather than jumping, and its direction 70 %, so the head keeps up with
+  somebody walking past rather than trailing them. A track is forgotten 8 s after it was last seen. The first robot
+  run, before this, met the same person anew every few seconds, at 1.1, 3.6, then 0.7 m, and the
+  gaze jumped with every one.
+- **Two looks make a thing.** A track is not looked at until a second look has found it: one look's
+  mistake never takes the gaze.
+
+- **What it is.** A person is worth more than a duck. Anything new (under 3 s old) is worth half
+  again as much, and so is anything that just moved.
+- **Habituation.** Interest drains while the duck looks (5 s time constant) and comes back while
+  it does not (30 s). Under 0.25 the duck looks away, and it does not look back until the interest
+  is above 0.5. So it looks, holds, loses interest, looks elsewhere, and comes back to you later.
+  It does not stare. Something that is moving does not bore: while a track moved in the last 2 s,
+  its interest comes back (3 s) though it is looked at, so somebody walking past is followed for
+  as long as they walk.
+- **One at a time.** A focus is held at least 2.5 s, and another target has to beat it by 1.4×.
+  Two people get looked at in turn.
+- **Something moved.** A person or duck that has moved 0.12 m across the line of sight in half a
+  second, and at least 0.08 rad of direction, is moving, and worth more again — across, not along,
+  because a look's distance wobbles and a wobble is not a walk. And
+  what no detector knows — a cat, a hand, a rolling toy — comes from `media.motion`: `mediad`
+  compares a coarse grid of mean brightness (about 80 cells across) with the previous look, after
+  sliding out the whole picture's own shift and its change of brightness, and reports the regions
+  that still changed, as rays. A cell counts as changed only if no cell near it in the other look,
+  at any half-cell offset, is as bright, so an edge or a grille the head nudged by a few pixels is
+  not motion. One pass over the frame's luma at 5 Hz, half a millisecond a look on a laptop. `autod` keeps a look only if the robot was still across the two frames compared —
+  from 0.15 s before the older to 0.05 s after the newer, every sample of it, not the two ends:
+  head joints within 0.015 rad, trunk tilt within 0.012, body within 1 cm and 0.015 rad. The
+  slide takes out one cell, an eightieth of the picture, about 0.015 rad of camera; a head allowed
+  0.03 rad between the two ends, as it first was, turned the edges of a still room into motion on
+  every glance, and so did a trunk still swaying from a head that had just stopped. That is why the duck notices motion
+  while it stands about and not while it walks or glances, which is when an animal does too.
+  Motion in the direction of a person or duck seen in the last 2 s is that one moving. Anything
+  else is a motion track, worth 0.8, forgotten after 1.5 s. The head snaps to it (a faster head
+  rate than a calm look), and it is never held: a person found there takes the gaze at once.
+  `robotctl motion-watch` runs this detector alone on a seated duck, and the console draws its
+  regions ([cheatsheet](../robot/cheatsheet.md)).
+
+The focus pulls the head through `HeadFk::look_at`. It takes all of the head while the duck stands
+about (Chill, LookAround), 60 % on a walk but only for something ahead (the walk needs its eyes on
+the path), half in a turn, and a little of a dance. It takes none where the head is a gesture
+(Stretch, Ruffle, Sneeze, Petted, Nap) or is `robotd`'s. The head turns to it calmly, settling in
+about a fifth of a second (`robot.head` alpha 0.1); the place it turns to changes a few times a
+second, and a faster head shows each change as a twitch. Somebody moving is followed twice as fast
+(alpha 0.2). A walk stops to watch a person or a duck that turns up or walks past (Wander to
+LookAround, `stopping to watch`, at most every 20 s). A person seen after two minutes with
+nobody is greeted with one chirp — meeting somebody, not finding them again. A person or a duck more than 0.9 rad off the nose, while the duck stands about, gets the whole
+duck turned to face them, on the spot. Standing about is held for as long as either holds the
+duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-look.
+
+**Company, and going over to somebody.** Company is the first drive beside energy, 0 to 1. It fills
+over 20 s while a person within 1.5 m has been seen in the last 2 s — looked at or not, since
+attention looks away on purpose — and drains over 10 min with nobody in sight. Somebody farther
+off does neither: they are not company yet, and are what the approach is for. (It first filled
+for anybody in sight, so two seconds of seeing somebody across the room took a half-content duck
+past the approach threshold, and it never went over.) Below 0.3 the duck is lonely: every 40–90 s, if
+nobody has been seen for 30 s and it is standing about or wandering, it calls out (head up, a burst
+of two or three chirps, `lonely — calling out` in the journal), and its standing pool leans toward
+Wander, which is going looking. Below 0.7 it goes over to people: a person the focus has stayed on
+for 1.5 s, 0.8–3.5 m off, with energy above 0.25 and not past an edge, starts Approach. Approach
+walks toward where the focus puts them, with Wander's pivot-then-walk, its obstacle gate and its
+edge stops, at 80 % of the walking speed and slowing over the last half metre. The head looks
+their way but stays low, because it carries the ToF that has to watch the floor. It arrives 0.5 m
+from their feet, or with their legs within the ToF's reaction distance and them within 0.9 m, or on
+losing sight of them that close (the camera frames only legs there). It then coos and stands
+looking up at them, which is the engaged hold above, and company gains 0.3. It gives up after 3 s
+without a person in any look (attention's memory of a track is not a person there), heading for an
+edge, 8 s without getting 10 cm closer, or 25 s in all. Either way, the next approach waits a
+minute.
+
+**Going to see another duck.** A duck is gone over to out of curiosity, whatever the company: one
+the focus has stayed on for 1.5 s and that at least five looks have found (the duck detector sees
+ducks that are not there, a look or two at a time), 0.6–3.5 m off. It is the same Approach, ending
+0.45 m from the duck with a burst of chirps (`here — saying hello to the duck`), a tenth of
+company, and two minutes before the next approach of either kind.
 
 **The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
 playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
 head only while no client asks for them. So the brain's part is the switches (`robot.laserTrack`,
-`robot.soccer`, held as levels by `main.rs` and asked again at most every 3 s when refused) and
-standing aside while one drives: it then sends a zero twist and a centred head, which `robotd`
-reads as nobody asking, rather than going silent and leaving its last command winning until it
-goes stale. `robotd` runs one of the two at a time, and switching soccer on switches the laser off.
+`robot.soccer`, held as levels by `main.rs` and asked again at most every 3 s when refused, 0.5 s
+for the laser going off) and standing aside while one drives: it then sends a zero twist and a
+centred head, which `robotd` reads as nobody asking, rather than going silent and leaving its last
+command winning until it goes stale. `robotd` runs one of the two at a time, and switching soccer
+on switches the laser off.
 
 - **The laser is on whenever the duck could chase**: not tired, not being petted (a dot would walk
-  it out from under the hand), not playing ball. A dot being followed interrupts any standing or
-  walking state with an excited quack, and **wakes a napping duck**: it stands up at once, no
-  stretch, and goes after the dot (or looks for it, if it went). The nap that follows a chase is
-  the exception: the duck is tired then, the laser is off, and no dot is seen. The chase ends 2 s after the dot goes, into
-  a look around for it. Chasing burns energy at twice a walk's rate (one unit per 50 s). Below 0.2
-  the duck has had enough: the laser goes off and it naps (or chills, with no sit/stand policy).
-  It comes back on only above 0.45, which a nap gets to.
+  it out from under the hand), not playing ball, not braced against a wall. A dot being followed
+  interrupts any standing or walking state, a survey among them, with an excited quack, and
+  **wakes a napping duck**: it stands up at once, no stretch, and goes after the dot (or looks for
+  it, if it went). The nap that follows a chase is the exception: the duck is tired then, the
+  laser is off, and no dot is seen. The chase ends 2 s after the dot goes, into a look around for
+  it. Chasing burns energy at twice a walk's rate (one unit per 50 s). Below 0.2 the duck has had
+  enough: the laser goes off and it naps (or chills, with no sit/stand policy). It comes back on
+  only above 0.45, which a nap gets to.
 - **The ball is something the duck goes looking for**, picked from the standing pool like any other
   state when its energy is above 0.35 and no cooldown is running, with a weight that falls with
   energy and with boredom. It switches autonomous soccer on and stands aside.
@@ -192,8 +293,14 @@ goes stale. `robotd` runs one of the two at a time, and switching soccer on swit
   - **Boredom**, 0 to 1, fills over 5 minutes of play (half as fast while only searching) and
     wears off over 20 minutes of not playing.
 
-There is no obstacle avoidance while `robotd` drives the dot or the ball: the ToF gate is the
-brain's, and the brain is standing aside. Both are games somebody is watching.
+While `robotd` drives the dot or the ball, the brain still stops at an edge the ToF sees. A drop
+ahead (§5) ends the chase or the game, and so does coming back near an edge that stopped the duck,
+since soccer also steps back and sideways where the ToF does not look; the duck then turns away
+from it. Neither starts within 0.45 m of such an edge, the laser comes back only 0.6 m from it,
+and it stays off for 30 s after a dot walked the duck to one. One edge is one stop: `robotd`
+says the laser is on for a few frames after the brain switches it off, and those frames do not stop
+the duck again for 1.5 s. Walls are left alone. A game started from the pad is not the brain's and
+has no edge stop: somebody is watching it.
 
 **Left behind on purpose:**
 
@@ -216,9 +323,10 @@ metre of its start on a robot.
   with a small cost for turning.
 - **Avoiding dead ends.** It avoids paths within 0.4 m of where an obstacle stopped the duck in the
   last five minutes, so the next goal is not behind the same wall.
-- **Walking it.** The duck pivots first when the goal is more than 0.7 rad off its heading, steers
-  as it walks, and slows inside 0.4 m.
-- **Ending a bout.** A bout ends on arrival (0.25 m), or after 8 s without getting 10 cm closer.
+- **Walking it.** The duck pivots first when the goal is more than 0.7 rad off its heading, or
+  when it faces an edge (§5), steers as it walks, and slows inside 0.4 m.
+- **Ending a bout.** A bout ends on arrival (0.25 m), after 8 s without getting 10 cm closer, or
+  when the way to the goal sets off toward an edge (§5).
   A timer computed from distance and speed was wrong, because the gait does not walk as fast as it
   is asked to.
 - **The bout log.** Every bout ends with one `wander bout over` line: distance covered against the
@@ -255,8 +363,20 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    odometry's trunk height. The runtime's floor rule used a fixed 0.12 m trunk height and no IMU,
    so a pitched trunk read the floor as a wall. Hits higher than `MAX_HEIGHT_M` above the floor
    (0.35 m, above the duck) or farther than 1.5 m are dropped: the duck walks under tables.
+   **A drop is in the way too.** A steep beam (at least 15° below the horizon) that comes back from
+   more than 5 cm below the floor, plus 3 cm per metre it landed out, went over an edge: down a
+   step. So did one that saw nothing at all (255) where it should have met the floor within
+   `NO_RETURN_DROP_M` (0.6 m): off a table, the floor is too far below for a return, and within
+   that reach a floor comes back. Past it, 255 is a far floor and stays clear. A drop zone counts
+   only with a neighbouring zone that is one too, in the same frame: an edge crosses several
+   zones, and one glinting zone stops nothing. Seen two frames running, it becomes a hit at floor
+   height, at the furthest floor seen in front of it: a steeper beam of its column on the floor, or
+   floor seen earlier on the same bearing within the last 0.5 m walked. With neither, and no drop
+   already known up to its edge, the edge may be under the beak: in the path, the drop is kept at
+   the sensor, which stops the duck until it has turned well away.
 4. **Confirm before believing.** A hit counts only if a second hit, in the same frame or the one
-   before, lies within 8 cm of it. A single noisy zone stops nothing.
+   before, lies within 8 cm of it. A single noisy zone stops nothing. A drop is confirmed by its
+   neighbour and seen twice instead.
 5. **Remember in the world.** Confirmed hits are stored in the odometry frame and re-expressed in
    the *current* body frame every tick, so a remembered chair leg keeps getting closer as the duck
    walks at it. A hit expires after `STALE_S` (1.5 s). It is not dropped just because a later
@@ -266,7 +386,9 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    the beak (`BEAK_M`), not from the trunk origin. Clear space to the left and to the right picks
    which way to steer.
 7. **Freshness.** Fresh means the forward corridor was observed within `FRESH_S`, either by a
-   trusted range or by a 255 (the head is not glancing away). The gate is the runtime's:
+   trusted range or by a 255 that is not an edge (the head is not glancing away), with at least
+   two of those beams steep enough to see a drop (step 3): a head held up past that stops the walk, a bob does not.
+   The gate is the runtime's:
 
    | data ahead | result |
    |---|---|
@@ -276,6 +398,25 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    | hit under `REACT_M` (0.45 m) | slow down and steer away |
    | hit under `STOP_M` (0.15 m) | spin away |
    | three hard stops within the heat window | a boxed-in break-out spin |
+
+**After a drop stops it, the duck turns away from the edge before it steps.** The ToF only sees
+ahead, and a turn in place drifts a few centimetres. So a duck that stops for a drop, turns, sees
+floor and steps, then stops again, can work its way over the edge sideways. Where a drop stopped
+the duck is remembered for 60 s, in odometry's frame. Within 45 cm of such a spot, and less than
+75° off the way to it:
+
+- **No step.** Not a wander's, not a turn's creep, not a brace's. Zoomies end, and do not start.
+- **No goal.** A path that sets off that way is shut like one past a wall, and a wander whose goal
+  lies that way gives it up. One that faces the spot with its goal elsewhere pivots to the goal
+  first.
+
+With such spots most of the way round the duck, as in a corner, the 75° narrows to as little as
+57° (half the widest gap between them, less 14°), to leave the way straight out open. With less
+than 115° between them anywhere there is no way out, and the duck takes no step until they are
+forgotten; a new stop for a drop there starts its own 60 s. And any stop there, for a drop or a
+wall, turns away from the side the spots are on, whatever the ToF says about the sides, unless
+they lie straight ahead or behind, or as much to one side as the other. The 60 s are the brain's
+clock, which stands still while the pad drives.
 
 **Nothing sees behind, so the duck must not go there.** The brain never asks for a backward twist.
 The robot backs up anyway: the walking policy drifts backwards when it turns in place (to be fixed
@@ -288,10 +429,12 @@ without it nothing knows what is behind, and backing up is only logged:
   forward at the slowest speed the gait walks at instead of pivoting on the spot.
 - **No leaning by a wall.** Stretch and Dance are not picked with a wall within 40 cm behind.
 - **Backing up is stopped.** Odometry's forward speed, smoothed over 0.4 s, below −4 cm/s is
-  walking backwards: logged once per stretch with what was moving the robot (`walking backwards`,
-  with the brain's state, its command, the body pose and the ball). With a wall within 35 cm
-  behind, the duck braces: whatever it was doing ends (a ball game with it), the body pose is let
-  go, and it steps forward for a second if the ToF shows clear floor ahead, or stands.
+  walking backwards. It is not measured while seated or while a skill runs, and starts again from
+  zero after either: sitting down and standing up shift the trunk, which is not walking. Walking
+  backwards is logged once per stretch with what was moving the robot (`walking backwards`, with
+  the brain's state, its command, the body pose and the ball). With a wall within 35 cm behind,
+  the duck braces: whatever it was doing ends (a chase or a ball game with it), the body pose is
+  let go, and it steps forward for a second if the ToF shows clear floor ahead, or stands.
 
 ## 6. The map
 
@@ -306,7 +449,8 @@ where the odometry frame sits in the map. Everything the brain remembers — the
 the way was shut, the current goal — is kept in the **brain's frame**: the map's from the first fix
 of the session, odometry's until then. At the first fix, what was kept in odometry's frame is
 carried into the map's. A goal is converted back through the latest offset every tick, so a
-correction moves the goal, never the duck's footing.
+correction moves the goal, never the duck's footing. Where drops stopped the duck (§5) stays in
+odometry's frame for the same reason: that is footing.
 
 **The duck makes stops worth mapping.** The map grows only where the robot stands still and looks
 (`mapping-design.md` §2), and wider views match better. So with a map:
@@ -340,12 +484,24 @@ at the first fix, when the map's frame is known to be the same one.
 
 ## 7. What is not here yet
 
+- **Drops the sensor cannot see.**
+  - A very dark floor that gives no return within 0.6 m would read as an edge, and the duck
+    would stop in front of it. The floors measured so far come back well inside that reach
+    (`mapping-design.md` §1), and an edge the duck fails to see is worse than a stop it did not
+    need. Not yet tried on a robot: what the long test runs are for.
+  - A polished floor's mirror image of a wall comes back long, and below the floor: on such a floor
+    the duck may stop for edges that are not there. Not yet tried on a robot.
+- **An edge the duck drifts over.** A turn in place close to an edge can still carry the duck
+  over it, and so can backing up: the rule in §5 only keeps it from stepping there. That needs the
+  policy's drift fixed, or edges on the map.
 - **Going somewhere on purpose.** Planning a path on the grid around what the map knows — back to a
   favourite nap spot, to where the ball was last seen. Goals are still straight lines.
 - **A wiped map leaves the saved novelty grid behind**, in a frame that no longer exists. It fades
   like any other memory; nothing yet notices the wipe.
 - **The social and musical ideas.** See the holding pen; they land as inputs and states of this
-  brain, not as modes beside it.
+  brain, not as modes beside it. Attention and company (§4) are the first of them. The duck
+  looks at people and goes over to them; it does not yet remember faces, greet the first person of
+  the day, or read where a sound came from.
 - **A real arbitration layer in `robotd`.** That would let the app or a remote peer preempt as
   well (`architecture.md` §6). §3 is two cooperating clients, which is all that two local clients
   need.

@@ -1482,6 +1482,23 @@ async fn main() -> ExitCode {
         }
     });
 
+    // Until NTP sets the clock, every few seconds: the vet book re-dates what it wrote with an
+    // unset one (`vetbook::Book::settle_clock`). The shorter the gap, the less it has to guess.
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                every.tick().await;
+                let state = Arc::clone(&state);
+                let set = tokio::task::spawn_blocking(move || state.vetbook.settle_clock()).await;
+                if set.unwrap_or(true) {
+                    break;
+                }
+            }
+        }
+    });
+
     let serving = serve(
         Arc::clone(&state),
         Arc::clone(&intents),
@@ -2907,7 +2924,7 @@ async fn control_loop<T: RobotIo>(
         && model.exists()
     {
         match pet_detect::worker::PetHandle::spawn(pet_detect::worker::PetConfig {
-            alsa_device: audio.capture.clone(),
+            source: pet_detect::worker::AudioSource::Alsa(audio.capture.clone()),
             model_path: model.clone(),
             enter_threshold: params.audio.pet_enter_threshold,
             exit_threshold: params.audio.pet_exit_threshold,

@@ -76,10 +76,10 @@ all just numbers in the joints table; every one of them is obvious here. It is o
 appears whenever the terminal is wide enough (about 110 columns — the tables come first, and the
 robot takes what is spare). **`d`** turns it off; **`[`** and **`]`**, or `←`/`→`, orbit it.
 
-Whenever the ToF is delivering frames, what it sees is drawn into the same scene — yellow for a
-hit, green for floor — depth-tested against the robot's own body, so a point behind the beak is
-hidden by it. That is what makes "is it seeing my hand, or is it seeing itself" answerable. It
-needs no key: the points appear when frames arrive and go when they stop.
+Whenever the ToF is delivering frames, what it sees is drawn into the same scene — yellow for a hit,
+green for floor, red where a beam went over an edge — depth-tested against the robot's own body, so
+a point behind the beak is hidden by it. That is what makes "is it seeing my hand, or is it seeing
+itself" answerable. It needs no key: the points appear when frames arrive and go when they stop.
 
 Under it, when the column is tall enough, **a map of where the robot has been**: odometry's track
 from the foot contacts and the IMU, in braille. The panel never grows — the world zooms out as the
@@ -738,7 +738,7 @@ duck back out. On a robot signed in to Hugging Face (`robotctl account login`), 
 publishes the book to a **public** dataset on that account, `<user>/<robot name>-vetbook`, and the
 page shows a link to its card on the `microduck-vetbook` Space, with a QR code to open it on a
 phone. The card is one of eight designs, drawn at random each share, in a palette the duck's name
-picks, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
+picks, on the duck's own shell colour and stickers when its owner chose them in the app, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
 duck's mood (from "Feeling great!" to "Vet time!"), its rarest badges and its most remarkable fun
 facts. A 1080 × 1920 story for Instagram and TikTok sits beside it; the Space's page has the buttons to
 post it, and a pasted link unfurls as the card. Diary notes stay on the robot. Renaming the duck
@@ -746,7 +746,8 @@ shares to a new dataset; the old one stays. The Space's source is `spaces/vetboo
 
 **Life**: hours awake, with torque, walking, standing, sitting, held in hands and on the floor —
 walking is the gait being asked to move, so velstand standing still counts as standing; metres
-walked (contact odometry, only while walking); falls, soft landings, pickups,
+walked (contact odometry, only while walking); falls (from standing, with torque on and out of
+hands, and one per tumble: it has to stand for a second before the next one counts), soft landings, pickups,
 pets, ground picks, sit-downs, stand-ups, songs and every skill by name; boots, updates and
 guessed charges; the hottest servo and board and the battery's range. **Motors**: per joint, the
 torque hours, shaft travel, current carried and heat of the servo in it now; every
@@ -1190,6 +1191,60 @@ a distance that is perfectly good for a pitch. If the reach is short, add codes 
 Note that `robotctl monitor`'s ToF grid is stricter than the theremin — it marks anything
 outside 5/9 as `x`, *could not measure*. A grid full of `x` does not mean the sensor is
 broken; it means it is being pessimistic about numbers it does have.
+
+### Watch for motion (bench test)
+
+```
+robotctl autonomous off
+robotctl motion-watch            # --standing to watch without sitting down
+```
+
+The duck sits and turns its head to whatever moves, using only `media.motion` — the motion
+detector `autod` uses ([autonomous.md §4](../design/autonomous.md)), without the rest of `autod`.
+It keeps a look only if the head was still across it, aims the biggest moving region `--dist-m`
+(1.5) out along its ray, and goes back to straight ahead after 3 s with nothing moving. It steers
+the head the whole run, so the idle look-around stays out of it. The live
+line shows each look (regions, cells, where it aims, how much of the picture changed, rate and
+scan time) and counts of looks, looks that saw motion, looks aimed, and looks skipped because the
+head was moving. `--hz`, `--min-change` and `--min-cells` tune the detector. The console draws the
+same regions over the picture as cyan boxes, for anyone watching the stream. Ctrl-C stands the
+duck back up if the command sat it.
+
+### Give the duck something (prototype)
+
+```
+robotctl object-offer
+```
+
+Hold a small object out in front of the beak. The duck opens its beak, takes the object and
+closes on it. Runs until Ctrl-C, and lets go of anything it holds on the way out. The robot must
+be standing: robotd only moves the mouth while a policy is driving. The command is a client of
+`tofd` and `robotd`, so nothing in the daemons changes for it.
+
+1. **Offer.** Something arrives within `--offer-cm` (20) of the beak and stays `--dwell-ms`
+   (500). The beak opens with a rising quack. The space in front must have been clear first,
+   so a wall the duck is already facing never triggers it.
+2. **Give.** Bring the object into the beak and hold still. The beak closes once the hand has
+   stayed within `--insert-cm` (16), its range moving less than `--still-cm` (2), for
+   `--still-ms` (800). It also closes if the hand came within `--insert-cm` and then vanished
+   from view for `--gone-ms` (300), as when you move your hand out of the beam. The sensor
+   cannot see under about 10 cm. A hand that backs off past `--leave-cm` (40) closes the beak
+   without a grab. With `--push-ma N` set, a push on the open jaw (its current rising N mA above baseline)
+   also closes it.
+3. **Check.** At start the beak closes on nothing and its angle is measured. A jaw that stops
+   more than `--hold-margin-deg` (4) short of that angle is holding something (chirp).
+   Otherwise it missed and reopens `--retries` (1) times.
+4. **Give back.** Take your hand away, then hold it in front of the beak for a second. The beak
+   opens ("bwep") and closes once you have gone. If the object is pulled out or falls, the jaw
+   notices and the duck re-arms.
+
+The live line shows the phase, the nearest return in front of the beak (range and zone
+count), how many zones report a valid range under 10 cm (below the tracker's floor and not used
+for any decision; it shows whether the sensor sees an object sitting in the beak), the jaw angle
+relative to closed, and its current. That line is how the thresholds get tuned. While it holds something the head is held straight ahead, because the idle look-around
+yawns and a yawn would drop the object; `--free-head` turns that off. While it waits for an offer
+it sends nothing, so other features that move the head or the beak (the photo tag) are not
+fought — an offer arriving during one of them still takes the beak.
 
 ### Follow a laser dot
 

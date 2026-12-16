@@ -553,6 +553,8 @@ pub struct Hub {
     pub balls: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::BallSeen>>,
     /// `media.detect`'s looks, and what it may run — set by `main` from the config.
     pub objects: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::ObjectsSeen>>,
+    /// `media.motion`'s looks, for the console's overlay.
+    pub motions: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::MotionSeen>>,
     #[cfg(any(target_os = "linux", feature = "gstreamer"))]
     pub catalog: std::sync::OnceLock<crate::detect::Catalog>,
 }
@@ -565,6 +567,7 @@ impl Default for Hub {
             dots: tokio::sync::broadcast::channel(4).0,
             balls: tokio::sync::broadcast::channel(4).0,
             objects: tokio::sync::broadcast::channel(4).0,
+            motions: tokio::sync::broadcast::channel(4).0,
             #[cfg(any(target_os = "linux", feature = "gstreamer"))]
             catalog: std::sync::OnceLock::new(),
         }
