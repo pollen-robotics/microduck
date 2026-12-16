@@ -188,6 +188,10 @@ const RESET_AFTER_PAUSE: Duration = Duration::from_millis(200);
 /// "up" switches networks, and a switch mid-rise would hand the roller a robot still rising.
 const ROLLER_GETUP_UPRIGHT: Duration = Duration::from_secs(1);
 
+/// Why the duck on its own is refused in roller mode — `robot.autonomous`.
+const ROLLER_NOT_AUTONOMOUS: &str =
+    "the duck on its own does not run in roller mode yet — switch to walk first";
+
 /// Where the limp-fall sequence is (`[safety] limp_fall`).
 ///
 /// The daemon's only answer to a fall, and it runs *during* one rather than after it: the
@@ -1410,8 +1414,13 @@ async fn main() -> ExitCode {
 
     let intents = Arc::new(Intents::new());
     // Where the duck on its own starts; `robot.autonomous` (an NFC tag, `robotctl autonomous`)
-    // changes it until the next boot.
-    intents.set_autonomous(params.autonomous.enabled);
+    // changes it until the next boot. Not on a robot booting on wheels: see
+    // `ROLLER_NOT_AUTONOMOUS`.
+    let on_wheels = params.policy.mode == Mode::Roller;
+    if params.autonomous.enabled && on_wheels {
+        tracing::warn!("[autonomous] enabled, but this robot boots in roller mode — left off");
+    }
+    intents.set_autonomous(params.autonomous.enabled && !on_wheels);
 
     start_head_imu(&state, &params, args.fake || args.sim.is_some());
 
@@ -6542,6 +6551,19 @@ fn dispatch(
         // otherwise leave the camera looking for a dot and the legs following it, on a robot
         // somebody just switched back to being theirs. Soccer by hand is left alone — it is a pad's.
         proto::Call::RobotAutonomous(p) => {
+            // Not on wheels, for now: the duck on its own was built for walking — its get-up
+            // watcher, its moves and its games — and has not been tried on a roller. The mode it
+            // is about to be in counts: the `autonomous_mode` tag switches to walk and then asks,
+            // before the loop has made the switch. A switch to roller turns it off (`games_off`).
+            let mode = intents
+                .pending_mode_switch()
+                .unwrap_or_else(|| state.mode.load(Ordering::Relaxed));
+            if p.active && mode_of(mode) == Mode::Roller {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused(ROLLER_NOT_AUTONOMOUS),
+                );
+            }
             if intents.autonomous() && !p.active {
                 intents.request_laser(false);
                 if intents.soccer().autonomous {
@@ -8191,6 +8213,47 @@ mod tests {
             &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
         );
         assert_eq!(mode(&intents), None, "the laser switches soccer off");
+    }
+
+    /// **No duck on its own on wheels, for now.** Refused in roller mode, in words — but not when
+    /// a switch to walk is already asked for and the loop has not made it yet, which is what the
+    /// `autonomous_mode` tag does; and a switch *to* roller pending refuses it too.
+    #[test]
+    fn a_roller_refuses_the_duck_on_its_own() {
+        let mut params = Params::default();
+        params.policy.mode = Mode::Roller;
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        let ask = |intents: &Intents, active: bool| -> proto::IntentResult {
+            dispatch(
+                &s,
+                intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotAutonomous(proto::AutonomyParams { active }),
+            )
+            .result_as()
+            .unwrap()
+        };
+
+        let refused = ask(&intents, true);
+        assert!(!refused.accepted);
+        assert_eq!(refused.reason.as_deref(), Some(ROLLER_NOT_AUTONOMOUS));
+        assert!(!intents.autonomous());
+        assert!(ask(&intents, false).accepted, "off is always fine");
+
+        intents.request_mode_switch(mode_code(Mode::Walk));
+        assert!(ask(&intents, true).accepted, "the tag's walk-then-on");
+        assert!(intents.autonomous());
+
+        intents.set_autonomous(false);
+        s.mode.store(mode_code(Mode::Walk), Ordering::Relaxed);
+        intents.request_mode_switch(mode_code(Mode::Roller));
+        assert!(!ask(&intents, true).accepted, "about to be a roller");
     }
 
     /// The duck on its own is a level `robot.autonomous` sets and `robot.mode` reads back — the
