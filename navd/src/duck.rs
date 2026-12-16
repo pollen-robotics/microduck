@@ -50,6 +50,12 @@ const WALKING: [&str; 2] = ["walk", "stand"];
 /// Slowest turn on the spot sent to the legs, rad/s: from a settled stand the gait may ignore a slower one
 /// (docs/design/navd-design.md §4).
 const TURN_IN_PLACE_MIN_W: f64 = 1.5;
+/// A turn on the spot that gained less than [`TURN_FROZEN_RAD`] in this long (s) is frozen: the gait sometimes
+/// ignores even that rate. On Ducky every turn that worked gained 8 degrees or more in any 0.8 s (about 50 turns).
+const TURN_WATCH_S: f64 = 0.8;
+const TURN_FROZEN_RAD: f64 = 0.07;
+/// A frozen turn is unstuck by turning the other way this long (s), which gets the feet stepping.
+const TURN_KICK_S: f64 = 0.4;
 /// `robot.head` resent this often (`robotd`'s idle look-around starts after 2 s without one).
 pub const HEAD_HZ: f64 = 20.0;
 /// A move back from a 90° sweep under `robotd`'s head smoothing (`[control] head_alpha` 0.2).
@@ -701,6 +707,48 @@ pub struct DuckBase {
 struct BaseInner {
     session: bool,
     sent_nonzero: bool,
+    turn: TurnWatch,
+}
+
+/// Watches a turn on the spot and answers the rate to send: the asked one, or for [`TURN_KICK_S`] its
+/// opposite when the legs did not follow.
+#[derive(Default)]
+struct TurnWatch {
+    /// The sense asked, and since when (s) and from which yaw its progress is measured.
+    watched: Option<(f64, f64, f64)>,
+    kick_until: Option<f64>,
+}
+
+impl TurnWatch {
+    /// `w` is the rate asked at `t`, where the odometry's yaw is `yaw`.
+    fn rate(&mut self, w: f64, t: f64, yaw: f64) -> f64 {
+        let sense = w.signum();
+        match self.watched {
+            Some((s, t0, yaw0)) if s == sense => {
+                if let Some(end) = self.kick_until {
+                    if t < end {
+                        return -w;
+                    }
+                    self.kick_until = None;
+                    self.watched = Some((sense, t, yaw));
+                } else if t - t0 >= TURN_WATCH_S {
+                    self.watched = Some((sense, t, yaw));
+                    if sense * remainder(yaw - yaw0) < TURN_FROZEN_RAD {
+                        tracing::info!(w, "the turn is frozen: the other way for a moment");
+                        self.kick_until = Some(t + TURN_KICK_S);
+                        return -w;
+                    }
+                }
+            }
+            _ => {
+                *self = Self {
+                    watched: Some((sense, t, yaw)),
+                    kick_until: None,
+                };
+            }
+        }
+        w
+    }
 }
 
 impl DuckBase {
@@ -736,8 +784,15 @@ impl DuckBase {
             return Ok(());
         }
         let w = if v == 0.0 && w != 0.0 {
-            w.signum() * w.abs().max(TURN_IN_PLACE_MIN_W)
+            let w = w.signum() * w.abs().max(TURN_IN_PLACE_MIN_W);
+            match self.states.latest() {
+                Some(p) => inner
+                    .turn
+                    .rate(w, navette_runtime::clock::monotonic(), p.pose[2]),
+                None => w,
+            }
         } else {
+            inner.turn = TurnWatch::default();
             w
         };
         self.commands
@@ -1603,6 +1658,80 @@ pub(crate) mod tests {
         assert!(heads.iter().any(|h| h["head_yaw"] == 0.5));
         assert_eq!(heads.last().unwrap()["head_yaw"], 0.0, "back on close");
         assert_eq!(heads[0]["head_pitch"], 0.1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Yaw gained every 0.1 s in real left turns from a stand (Ducky, 2026-12-16): the frozen one is
+    /// kicked the other way and watched again, the good ones are left alone.
+    #[test]
+    fn only_a_frozen_turn_is_kicked() {
+        let run = |yaws: &[f64], w: f64| -> Vec<f64> {
+            let mut watch = TurnWatch::default();
+            yaws.iter()
+                .enumerate()
+                .map(|(i, y)| {
+                    watch.rate(
+                        w,
+                        10.0 + 0.1 * i as f64 + 1e-6 * i as f64,
+                        3.1 + y * w.signum(),
+                    )
+                })
+                .collect()
+        };
+        let mut frozen = vec![0.0, 0.02, 0.06, 0.10, 0.11, 0.12, 0.12, 0.13];
+        frozen.resize(40, 0.15);
+        for w in [1.5, -1.5] {
+            let sent = run(&frozen, w);
+            let kicked: Vec<_> = (0..40).filter(|&i| sent[i] == -w).collect();
+            assert_eq!(kicked, [16, 17, 18, 19, 28, 29, 30, 31], "{sent:?}");
+            assert!(sent.iter().all(|v| v.abs() == 1.5));
+        }
+        let slow_start = [
+            0.0, 0.0, 0.04, 0.05, 0.09, 0.09, 0.08, 0.2, 0.38, 0.51, 0.55, 0.66, 0.73, 0.95, 1.04,
+            1.05, 1.07, 1.15, 1.27, 1.44, 1.58, 1.61, 1.66, 1.73, 1.87, 2.02, 2.16, 2.14, 2.19,
+            2.28,
+        ];
+        let other = [
+            0.0, 0.01, 0.07, 0.1, 0.15, 0.18, 0.23, 0.25, 0.29, 0.3, 0.36, 0.45, 0.57,
+        ];
+        for good in [&slow_start[..], &other[..]] {
+            assert!(run(good, 1.5).iter().all(|&v| v == 1.5));
+        }
+    }
+
+    /// The same down the wire, on a duck that does not turn; walking or the other sense starts afresh.
+    #[test]
+    fn a_frozen_turn_is_kicked_on_the_wire() {
+        let dir = std::env::temp_dir().join(format!("navd-kick-{}", std::process::id()));
+        let (cfg, policy, t) = duck_turning(&dir, 0.0, 0.0);
+        *lock(&policy) = "walk".to_owned();
+        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let base = robot.base.clone().unwrap();
+        base.start().unwrap();
+        let turn = |n: usize, w: f64| {
+            for _ in 0..n {
+                base.command(0.0, w).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        turn(12, 1.0); // 0.6 s: too soon
+        base.command(0.3, 0.0).unwrap();
+        turn(12, 1.0);
+        turn(12, -1.0);
+        turn(32, 1.0); // 1.6 s: kicked once
+        base.stop().unwrap();
+        robot.hooks.close();
+        std::thread::sleep(Duration::from_millis(100));
+        let sent: Vec<_> = told(&t, "robot.move")
+            .iter()
+            .map(|m| m["vyaw"].as_f64().unwrap())
+            .collect();
+        assert!(sent[..12].iter().chain(&sent[13..25]).all(|&w| w == 1.5));
+        assert!(sent[25..37].iter().all(|&w| w == -1.5));
+        let last = &sent[37..69];
+        let kicked = last.iter().filter(|&&w| w == -1.5).count();
+        assert!((5..=9).contains(&kicked), "0.4 s the other way: {last:?}");
+        assert!(last[0] == 1.5 && last[31] == 1.5, "{last:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

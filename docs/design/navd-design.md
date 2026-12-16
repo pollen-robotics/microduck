@@ -144,6 +144,9 @@ FAULT that says why, when:
   `w_max`: from a settled stand the gait may ignore a slower one. Measured on one duck (2026-12-16):
   0.6 rad/s never turned it, 1.2 only to the right, 1.5 both ways (at about 0.8 rad/s). The run's
   `commands.csv` and `nav.status` show the runtime's `w`, not this one.
+  - **A frozen turn is kicked.** Even 1.5 rad/s is ignored now and then (one left turn in ten from a
+    stand). A turn that gained under 4° in 0.8 s gets 0.4 s the other way, then is asked again, before
+    Navette's own "cannot turn" stop. Turns that work gain 8° or more. Not tried on a duck yet.
 - **On a stop**, the base sends **one** zero `robot.move`, then nothing, so it does not fight the pad
   that just took over.
 - **Leaving `navd`** (SIGTERM) stops the run.
