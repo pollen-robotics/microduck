@@ -267,12 +267,12 @@ footstep_planner = \"$planner\""
         [ -f "$DUCK_SIM_GRASP" ] || die "DUCK_SIM_GRASP=$DUCK_SIM_GRASP is not a file."
         [ -n "$FOOTSTEPS_TOML" ] || die "DUCK_SIM_GRASP needs DUCK_SIM_FOOTSTEPS: the fetch walks on footsteps."
         GRASP_TOML="[[policy.skill]]
-name = \"object-grasp-v3\"
+name = \"object-grasp-v2\"
 path = \"$DUCK_SIM_GRASP\"
 duration = ${DUCK_SIM_GRASP_S:-3.0}
 command = [0.10, 0.0, 0.0]
-command_min = [0.05, -0.05, -1.5708]
-command_max = [0.15, 0.05, 1.5708]"
+command_min = [0.05, -0.06, 0.0]
+command_max = [0.15, 0.05, 0.0]"
         DUCK_SIM_OBJECT="${DUCK_SIM_OBJECT:-$STATE/object}"
         export DUCK_SIM_OBJECT
         : > "$DUCK_SIM_OBJECT"

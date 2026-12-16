@@ -63,7 +63,7 @@ any axis is refused, naming the axis, the value and the range — refused, not c
 aim that is 40 cm off is not an aim at the edge of the policy's reach. **Without a range the
 skill takes no `command` at all**, only its stored constant: every one-shot published before
 this was trained on one twist. So say the trained range in `command.twist` and the README — it
-is what whoever adds the skill types, and without it the skill cannot be aimed. For `object-grasp-v3` that is x 0.05 to 0.15 m, y ±0.05 m and, third,
+is what whoever adds the skill types, and without it the skill cannot be aimed. For `object-grasp-v3` that is x 0.07 to 0.13 m, y ±0.05 m and, third,
 the object's angle, ±π/2. That grasp needs no `policy add`: it is one of the skills a build
 follows from its repo (`policy-channel-design.md` §9.4), with that range compiled in — and for
 such a skill **the manifest may carry the range**, as `command.default`, `command.min` and

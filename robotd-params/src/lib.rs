@@ -270,10 +270,10 @@ pub const FOLLOWED_MODELS: &[FollowedModel] = &[
         superseded: GRASP_SKILL.superseded,
     },
     FollowedModel {
-        name: GRASP_SKILL_V2.name,
-        repo: GRASP_SKILL_V2.repo,
-        files: &[GRASP_SKILL_V2.file],
-        superseded: GRASP_SKILL_V2.superseded,
+        name: GRASP_SKILL_V3.name,
+        repo: GRASP_SKILL_V3.repo,
+        files: &[GRASP_SKILL_V3.file],
+        superseded: GRASP_SKILL_V3.superseded,
     },
 ];
 
@@ -298,23 +298,9 @@ pub struct HubSkill {
     pub superseded: &'static [&'static str],
 }
 
-/// The object grasp `robot.fetch` triggers (`[fetch] skill`): `[x, y, angle]` is where the object
-/// lies, in metres from the trunk origin in the heading frame, and how its long axis lies, radians
-/// from the robot's lateral axis, 0 across the beak. The range is the one it was trained on.
+/// The object grasp `robot.fetch` triggers (`[fetch] skill`): `[x, y, 0]` is where the object lies,
+/// in metres from the trunk origin in the heading frame. The range is the one it was trained on.
 pub const GRASP_SKILL: HubSkill = HubSkill {
-    name: "object-grasp-v3",
-    repo: "pollen-robotics/microduck-object-grasp-v3",
-    file: "policy.onnx",
-    command: [0.10, 0.0, 0.0],
-    command_min: [0.05, -0.05, -FRAC_PI_2],
-    command_max: [0.15, 0.05, FRAC_PI_2],
-    duration: 3.0,
-    superseded: &[],
-};
-
-/// The grasp before [`GRASP_SKILL`], which is told no angle. Still followed, so `[fetch] skill =
-/// "object-grasp-v2"` goes back to it, and a robot whose config names it keeps working.
-pub const GRASP_SKILL_V2: HubSkill = HubSkill {
     name: "object-grasp-v2",
     repo: "pollen-robotics/microduck-object-grasp-v2",
     file: "policy.onnx",
@@ -328,8 +314,23 @@ pub const GRASP_SKILL_V2: HubSkill = HubSkill {
     ],
 };
 
+/// The grasp that is also told how a long object lies: `[x, y, angle]`, the angle of its long axis
+/// in radians from the robot's lateral axis, 0 across the beak. Better than [`GRASP_SKILL`] in
+/// simulation and not on the robot (2026-12-15: 8 held of 26, against 20 of 34), so it is followed
+/// for testing, behind `[fetch] skill = "object-grasp-v3"`, and is not the default.
+pub const GRASP_SKILL_V3: HubSkill = HubSkill {
+    name: "object-grasp-v3",
+    repo: "pollen-robotics/microduck-object-grasp-v3",
+    file: "policy.onnx",
+    command: [0.10, 0.0, 0.0],
+    command_min: [0.07, -0.05, -FRAC_PI_2],
+    command_max: [0.13, 0.05, FRAC_PI_2],
+    duration: 3.0,
+    superseded: &[],
+};
+
 /// Every [`HubSkill`].
-pub const HUB_SKILLS: &[HubSkill] = &[GRASP_SKILL, GRASP_SKILL_V2];
+pub const HUB_SKILLS: &[HubSkill] = &[GRASP_SKILL, GRASP_SKILL_V3];
 
 /// What a followed skill's `manifest.json` may say, beyond what `policy add` reads.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -5291,7 +5292,7 @@ mod tests {
     /// never footsteps. And the footstep policy's scale and filter are its own — 1.0 and none —
     /// not the gait's 0.9 and 0.7, which is what October ran it with.
     fn followed_grasp(library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
-        followed(&GRASP_SKILL, library, manifest)
+        followed(&GRASP_SKILL_V3, library, manifest)
     }
 
     fn followed(hub: &HubSkill, library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
@@ -5318,7 +5319,7 @@ mod tests {
         let grasp = |p: &PolicyParams| {
             p.resolved_skills_in(None, library.path())
                 .into_iter()
-                .find(|s| s.name == GRASP_SKILL.name)
+                .find(|s| s.name == GRASP_SKILL_V3.name)
         };
         assert!(grasp(&p).is_none());
 
@@ -5326,8 +5327,8 @@ mod tests {
         let skill = grasp(&p).expect("installed, so a skill");
         assert_eq!(skill.path.as_deref(), Some(path.as_path()));
         assert_eq!(skill.command, [0.10, 0.0, 0.0]);
-        assert_eq!(skill.command_min, Some([0.05, -0.05, -FRAC_PI_2]));
-        assert_eq!(skill.command_max, Some([0.15, 0.05, FRAC_PI_2]));
+        assert_eq!(skill.command_min, Some([0.07, -0.05, -FRAC_PI_2]));
+        assert_eq!(skill.command_max, Some([0.13, 0.05, FRAC_PI_2]));
         assert_eq!(skill.duration, 3.0);
         assert_eq!(skill.entry_pose, EntryPose::Standing);
         assert!(skill.command_range().is_ok());
@@ -5344,7 +5345,7 @@ mod tests {
         let skill = grasp(&p).unwrap();
         assert_eq!(skill.duration, 2.5);
         assert_eq!(skill.params.action_scale, Some(1.0));
-        assert_eq!(skill.command_min, Some([0.05, -0.05, -FRAC_PI_2]));
+        assert_eq!(skill.command_min, Some([0.07, -0.05, -FRAC_PI_2]));
 
         // A retrain that declares its range moves the robot's with it.
         followed_grasp(
@@ -5355,18 +5356,18 @@ mod tests {
         assert_eq!(skill.command, [0.11, 0.0, 0.0]);
         assert_eq!(skill.command_min, Some([0.08, -0.05, 0.0]));
         assert_eq!(skill.command_max, Some([0.14, 0.05, 0.0]));
-        assert_eq!(skill.duration, GRASP_SKILL.duration);
+        assert_eq!(skill.duration, GRASP_SKILL_V3.duration);
 
         // Half a range is not one.
         followed_grasp(library.path(), Some(r#"{"command":{"min":[0.0,0.0,0.0]}}"#));
         assert_eq!(
             grasp(&p).unwrap().command_min,
-            Some([0.05, -0.05, -FRAC_PI_2])
+            Some([0.07, -0.05, -FRAC_PI_2])
         );
 
         // A manifest that does not parse is no manifest, not no skill.
         followed_grasp(library.path(), Some("{not json"));
-        assert_eq!(grasp(&p).unwrap().duration, GRASP_SKILL.duration);
+        assert_eq!(grasp(&p).unwrap().duration, GRASP_SKILL_V3.duration);
     }
 
     /// **A robot set up by hand moves to the followed grasp with nobody editing its config.** The
@@ -5381,7 +5382,7 @@ mod tests {
             .join("apirrone/microduck-object-grasp-v2/main/policy.onnx");
         let configured = |path: PathBuf| PolicyParams {
             skills: vec![SkillDef {
-                name: GRASP_SKILL_V2.name.to_owned(),
+                name: GRASP_SKILL.name.to_owned(),
                 path: Some(path),
                 duration: 3.0,
                 command: [0.10, 0.0, 0.0],
@@ -5394,7 +5395,7 @@ mod tests {
         let path_of = |p: &PolicyParams| {
             p.resolved_skills_in(None, library.path())
                 .into_iter()
-                .filter(|s| s.name == GRASP_SKILL_V2.name)
+                .filter(|s| s.name == GRASP_SKILL.name)
                 .map(|s| s.path.unwrap())
                 .collect::<Vec<_>>()
         };
@@ -5406,7 +5407,7 @@ mod tests {
             "nothing to give way to yet"
         );
 
-        let followed = followed(&GRASP_SKILL_V2, library.path(), None);
+        let followed = followed(&GRASP_SKILL, library.path(), None);
         assert_eq!(path_of(&by_hand), std::slice::from_ref(&followed));
 
         let own = PathBuf::from("/home/duck/grasp_og9.onnx");
@@ -5453,9 +5454,9 @@ mod tests {
     }
 
     /// **A fresh robot fetches with a grasp it has.** The default `[fetch] skill` is one `updaterd`
-    /// installs, told the object's angle; the one before stays installed, and is told none.
+    /// installs, told no angle; the one that takes the angle is installed too, for `[fetch] skill`.
     #[test]
-    fn the_default_fetch_skill_is_followed_and_the_one_before_stays() {
+    fn the_default_fetch_skill_is_followed_and_so_is_the_one_told_the_angle() {
         let skill = FetchParams::default().skill;
         assert_eq!(skill, GRASP_SKILL.name);
         assert!(HUB_SKILLS.iter().any(|hub| hub.name == skill));
@@ -5468,8 +5469,8 @@ mod tests {
             let skill = skills.iter().find(|s| s.name == name).unwrap();
             [skill.command_min.unwrap()[2], skill.command_max.unwrap()[2]]
         };
-        assert_eq!(third(GRASP_SKILL.name), [-FRAC_PI_2, FRAC_PI_2]);
-        assert_eq!(third(GRASP_SKILL_V2.name), [0.0, 0.0]);
+        assert_eq!(third(GRASP_SKILL_V3.name), [-FRAC_PI_2, FRAC_PI_2]);
+        assert_eq!(third(GRASP_SKILL.name), [0.0, 0.0]);
     }
 
     /// Every followed model is the org's, and moves off every repo it names as replaced.
