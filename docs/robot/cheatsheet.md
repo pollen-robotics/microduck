@@ -440,6 +440,15 @@ A request the robot accepted either runs on the twist it gave or does not run. I
 range changed before the move started, or the skill is a chaining one already running on another
 twist, the start is dropped and `journalctl -u robotd` says `aimed skill refused` with why.
 
+`--dry-run` runs every check `add` does, prints the entry it would write (name, resolved
+`repo@revision:file` and sha, kind, encoding, duration, unwind, commands, command range if set, action_scale, and
+whether it would override a skill this robot already ships), and writes nothing. A Hub fetch is
+still cached; the skill is not registered.
+
+```
+sudo robotctl policy add polite-bow fffiloni/microduck-polite-bow-b1d864 --dry-run
+```
+
 `sudo robotctl policy remove <name>` takes one out. A skill this robot's release ships comes back
 when you do, since removing the entry only removes the override.
 
