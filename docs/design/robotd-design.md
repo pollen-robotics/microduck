@@ -592,6 +592,12 @@ down and the rise were exactly where a bool used to say "queued" for a request t
 dropped. What is left is one queue hop: a `sit_toggle` and a move sent back to back, before the
 loop has ticked in between — 20 ms, not two seconds.
 
+**A roller does not sit when asked.** The seat is the sitstand network's, trained on feet, and on
+wheels the robot cannot take it. `robot.do sit_toggle` on a standing roller is refused at the door
+in those words, and the controller refuses it too, for what does not come through `robot.do` — an
+emotion that sits. A roller that is somehow seated may still stand up. The shutdown and rest sits
+are not asked through `sit_toggle` and are unchanged.
+
 The seat survives a deliberate stop and nothing else. Disabling the policy ends the move in
 flight and, on a seated robot, holds the seat where it is rather than sending the standing home
 pose, which a sitting robot can only reach by going over backwards; `robot.init` on a seated
@@ -741,6 +747,18 @@ the home pose with the policy off — `driving` false (§1.4), as for a pick-up 
 upright and still for `limp_fall_standup_resume_ms` (1 s), which is somebody standing it on its
 feet and letting go, and then the policy takes it back. Start twice also ends the park.
 
+Roller mode gets up with the walking gait. The roller network was never trained to stand up, and
+handing it a robot on the floor is a risk to the robot; velstand gets a robot on wheels up as it
+gets one on feet. So with `[policy] roller_getup` (on by default) the roller's standing slot holds
+`roller_stand_up.onnx` — a frozen copy of `velstand.onnx`, so a walking retrain does not change
+how a roller gets up — reserved: command magnitude never selects it and body pose never reaches it. The
+hand-back after the landing — or an enable on a robot lying down — runs it at a zero command, the
+client's twist, head and body withheld, at the walking mode's action scale and full gain, under the
+same stand-up watch, retries and park as walking. "Up" is held for a second rather than
+`limp_fall_arm_ms`, because on a roller it switches networks: the roller network takes the robot
+back, with the client's command, only once the stand-up has finished. With `roller_getup` off the
+sequence parks straight after the landing, and the watch does not run.
+
 It runs off the policy's path by construction: `driving` is false for the whole sequence
 (§1.4), so the targets come from the sequence rather than the controller, and they reach the
 motors through `apply` like anything else — no exemption, no back door. Nothing in `safety`
@@ -776,7 +794,10 @@ It watches only the walking and standing networks in walk mode. A skill, a sit, 
 disable or the shutdown sit owns the robot outright; any of them ends a pause and empties the
 window, and the next verdict waits for a full second of fresh history — the model was only shown
 complete windows, and one padded at startup paused a simulated robot a tenth of a second after
-boot. Roller mode is not watched at all: the model has never seen wheels.
+boot. Roller mode is watched while `[pickup] roller` is on (the default): the model has never
+seen wheels, so on a roller it is a trial — it may pause a robot rolling normally or miss
+one lifted. A roller pause holds home, the roller's own stance, rather than the walking pause
+pose.
 
 The model is trained entirely in simulation, in `microduck_rl` (`pickup/`, `scripts/pickup_*.py`):
 the deployed velstand walks, stands and falls under the training randomisation while a simulated
@@ -1182,7 +1203,7 @@ intents the loop already arbitrates.
 | `soccer.rs` | soccer mode's two switches (`robot.soccer`, read back in `robot.mode` for the pads); autonomous play: the purple ball from `media.ball`, projected as the laser's dot but a radius above the floor → walk to it, line a foot up, queue the kick | the module header; the detector is `mediad/src/ball.rs`, the pad's half `pad-map/src/mapper.rs` |
 | `follow.rs` | following a duck or a person: boxes from `mediad`'s `media.detect` with the rays of their centre and foot → the foot projected onto the floor as the laser's dot → locked on one target (nearest to where it was, until it is gone) → a head pose on its centre and a twist to `stop_m` from it | the module header; the detectors are `mediad/src/detect.rs`, which ones exist `robotd_params::DETECTORS` |
 | `chorale.rs` | several ducks singing one piece: every singer advertises its performance, the lowest conductor id wins, the conductor owns the seating, `btd` carries the beacons and does no thinking; `chorale/sim.rs` is a room on a bad radio. Pieces downloaded from the Hub (`chorale.download`, served by `updaterd`) are read from `/var/lib/robot/chorale` under ids 128 and up, hashed from the file, and joined only when the beacon's 16-bit `piece_check` (more of the same hash) matches too — `sounds::chorale::library` | the module header |
-| `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends | the module header |
+| `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends; a wav that names the voice it was made in is sung again in this duck's voice at startup (`sounds::revoice`) | the module header |
 | `pet-detect/` | a ~20 KB CNN over a 40-band log-mel window from the onboard mic, in its own worker | the crate header |
 | `vetbook.rs` | the robot's lifetime record: a tally the tick adds to without a lock, handed to the shared book once a second with `try_lock`, saved atomically once a minute; plus a 1-byte read of each servo's latched alerts every 10 s | the module header, and `duck_ipc_proto::vetbook` for the record |
 

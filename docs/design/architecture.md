@@ -101,15 +101,28 @@ Where the state lives, and what survives an update:
 | `/var/lib/robot/robotd.toml` | the keys somebody changed on this robot, over the one above key by key — every writer (`robotctl configure`, `policy`, `pad`, and `robotd` serving the phone) writes here and only here (below) |
 | `/run/padd/pad-battery.json` | the connected pad's battery, written by `padd` (it can open the pad; `configd`'s private `/dev` cannot) and read by `configd` for `pad.status` and by `robotctl monitor`; gone with `padd` and with the boot ([`pair-a-gamepad.md`](../robot/pair-a-gamepad.md#the-pads-battery)) |
 | `/var/lib/robot/hf-token` | the Hugging Face sign-in, written by `updaterd` and read by `mediad` ([`remote-access-design.md`](remote-access-design.md) §2.5) |
-| `/var/lib/robot/config/config.json` | robot name and pairing PIN — a file plus `flock`, owned by `configd` (§3.1) |
+| `/var/lib/robot/config/config.json` | robot name, pairing PIN, and the shell colour and stickers picked in the app — a file plus `flock`, owned by `configd` (§3.1) |
 | `/var/lib/robot/vetbook.json` | the vet book — the robot's lifetime record, owned by `robotd` (`robotd/src/vetbook.rs`) |
 | NetworkManager profiles | wifi credentials; we never store them (§3) |
 | `/opt/robot/daemon/releases/<ver>/` | binaries, policies and shipped defaults — replaced atomically |
 | `/opt/robot/daemon/current` | the symlink that says which release is live |
 | `/run/<service>/identity.json` | what each daemon is actually running, published at startup |
 
-Everything outside `releases/<ver>/` survives both an update and a rollback. That is the
-whole rule, and it is why per-board config is not shipped in the release.
+Everything outside `releases/<ver>/` survives both a daemon update and a rollback, which is why
+per-board config is not shipped in the release.
+
+**Anything a daemon or a tool writes and wants back later goes under `/var/lib/robot`.** It is the
+only tree that survives everything: a reboot, a daemon update, an OS update. On the shipping OS
+image `/` is read-only, and the rest of `/var/lib` is writable but in RAM, so a write beside
+`/var/lib/robot` succeeds, reports nothing and is gone at the next boot. `mapd` lost its map that
+way. The dev image's `/` is writable, so it does not show there. In practice:
+
+- a service that keeps state declares `StateDirectory=robot/<name>`, never `StateDirectory=<name>`,
+  and its default path is `/var/lib/robot/<name>/`;
+- what only matters while the service runs (sockets, `identity.json`) goes in `/run/<name>`, with
+  `RuntimeDirectory=`;
+- nothing writes to `/etc`, `/opt`, `/usr` or a home directory at runtime. Installing a release does,
+  which is why a shipping image takes its daemon from OS updates only.
 
 **An OS update is a second kind of update, and it moves the line.** A robot whose OS updates by
 A/B slots (`microduck_yocto`) has a fresh root filesystem in each slot, so `/etc` is the image's

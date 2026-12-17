@@ -54,7 +54,7 @@ struct Args {
     config: PathBuf,
 
     /// Where "the robot was stood up on this boot" is remembered: the unit's `StateDirectory`.
-    #[arg(long, default_value = "/var/lib/autod")]
+    #[arg(long, default_value = "/var/lib/robot/autod")]
     state_dir: PathBuf,
 
     /// Brain ticks per second. The control rate: a target sent faster is never read.

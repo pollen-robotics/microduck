@@ -1931,6 +1931,11 @@ pub struct PickupParams {
     /// fixed pose, from tipping before the policy has it back — at the price of more false
     /// resumes in the hand.
     pub resume_threshold: f32,
+    /// Watch in roller mode too. **On, and a trial:** the classifier was trained on the walking
+    /// policy only and has never seen wheels; if it pauses a robot rolling normally, this is the
+    /// switch. Paused on wheels, the robot holds its
+    /// roller stance (home) rather than the walking one.
+    pub roller: bool,
 }
 
 impl Default for PickupParams {
@@ -1940,6 +1945,7 @@ impl Default for PickupParams {
             model: None,
             pause_threshold: 0.8,
             resume_threshold: 0.35,
+            roller: true,
         }
     }
 }
@@ -2039,7 +2045,7 @@ impl Default for MapParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            path: PathBuf::from("/var/lib/mapd/map.json"),
+            path: PathBuf::from("/var/lib/robot/mapd/map.json"),
             autosave_s: 60,
             state_hz: 25,
             tof_latency_ms: 60.0,
@@ -2262,8 +2268,17 @@ pub struct PolicyParams {
     /// normal update ships them; point one elsewhere to try a build without cutting a
     /// release. The literal `"none"` disables a slot outright — the prototype's convention.
     pub walk: Option<PathBuf>,
-    /// Standing policy. Without one the walking policy runs at every velocity.
+    /// Standing policy. Without one the walking policy runs at every velocity. In roller mode
+    /// this slot is the get-up network instead: see `roller_getup`.
     pub stand: Option<PathBuf>,
+    /// Roller mode gets up after a fall with the walking gait. The roller network was never
+    /// trained to stand up, and the velstand gait stands a robot on wheels up as it does one on
+    /// feet, so in roller mode `stand` defaults to `roller_stand_up.onnx` — a frozen copy of
+    /// `velstand.onnx` from set v11, so a velstand retrain does not change how a roller gets
+    /// up — and is run only to get up —
+    /// never selected by command magnitude, never by body pose. Off, a fallen roller parks at
+    /// the home pose until somebody stands it on its feet.
+    pub roller_getup: bool,
     /// Commanded sit↔stand (posture flag in the twist `vx` slot). Sit toggle and the shutdown
     /// sit both need it.
     pub sitstand: Option<PathBuf>,
@@ -2973,6 +2988,26 @@ fn builtin_skills(manifest: Option<&SetManifest>) -> Vec<SkillDef> {
     fallback_skills()
 }
 
+/// Is `path` one of the files the installed set itself supplies?
+///
+/// Asked of a configured skill before its file is judged. Retuning a built-in writes an entry that
+/// names the release's own `.onnx` — or no path at all, which resolves to one — and that file not
+/// loading is a broken bundle, not a board whose config points at something gone.
+///
+/// By what the set declares rather than by being under [`POLICY_DIR`]: an entry naming a file there
+/// that no set ships any more is a stale config line like any other.
+pub fn is_release_policy(path: &std::path::Path, manifest: Option<&SetManifest>) -> bool {
+    let listed = manifest.is_some_and(|m| {
+        m.policies
+            .iter()
+            .any(|p| PathBuf::from(POLICY_DIR).join(&p.file) == path)
+    });
+    listed
+        || builtin_skills(manifest)
+            .iter()
+            .any(|s| s.resolved_path().as_deref() == Some(path))
+}
+
 /// The three skills every robot has had since the prototype, for a board whose set says nothing
 /// about itself — and the timing a skill slot borrows when it names one the set left out.
 fn fallback_skills() -> Vec<SkillDef> {
@@ -3111,6 +3146,9 @@ pub struct ResolvedPolicy {
     pub kick_right: Option<PathBuf>,
     pub roulade: Option<PathBuf>,
     pub action_scale: f64,
+    /// The scale the get-up runs at in roller mode: the walking mode's, since it is the walking
+    /// gait getting up as it does walking.
+    pub getup_action_scale: f64,
     pub standing_action_scale: f64,
     pub standing_gain_ratio: f64,
     pub gain: u16,
@@ -3292,9 +3330,13 @@ impl PolicyParams {
             // unloaded, deliberately: the prototype loads the standing network in roller
             // mode and then skips every standing transition while `roller_mode` is set, so
             // it never runs — not loading it is the same robot without the dead session.
+            //
+            // With `roller_getup`, the standing slot holds the walking gait, for the one thing
+            // it does in roller mode: get the robot up after a fall. Its own file, a frozen copy
+            // of velstand, so a walking retrain does not move the roller's get-up with it.
             Mode::Roller => (
                 "roller.onnx",
-                None,
+                self.roller_getup.then_some("roller_stand_up.onnx"),
                 Some("alpha_sitstand.onnx"),
                 Some("roller_crouch.onnx"),
             ),
@@ -3341,6 +3383,7 @@ impl PolicyParams {
                 Mode::Walk => 0.9,
                 Mode::Roller => 0.8,
             }),
+            getup_action_scale: self.action_scale.unwrap_or(0.9),
             standing_action_scale: self.standing_action_scale,
             standing_gain_ratio: self.standing_gain_ratio,
             gain: self.gain,
@@ -3463,6 +3506,7 @@ impl Default for PolicyParams {
             mode: Mode::Walk,
             walk: None,
             stand: None,
+            roller_getup: true,
             sitstand: None,
             ground_pick: None,
             kick_left: None,
@@ -4903,6 +4947,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// What counts as the release's own file is what the set declares, not what sits in its
+    /// directory: an entry still naming a file the set stopped shipping is a stale config line.
+    #[test]
+    fn a_release_policy_is_one_the_set_declares() {
+        let in_set = |file: &str| PathBuf::from(POLICY_DIR).join(file);
+        assert!(is_release_policy(&in_set("ball_kick_left.onnx"), None));
+        assert!(is_release_policy(&in_set("roulade.onnx"), None));
+        assert!(!is_release_policy(&in_set("retired.onnx"), None));
+        assert!(!is_release_policy(
+            std::path::Path::new("/srv/roulade.onnx"),
+            None
+        ));
+
+        let manifest: SetManifest =
+            serde_json::from_str(r#"{"policies": [{"file": "velstand.onnx"}]}"#).unwrap();
+        assert!(is_release_policy(&in_set("velstand.onnx"), Some(&manifest)));
     }
 
     /// The pruner's list of skill keys is every field serde knows, and nothing else — or a key a
@@ -6445,12 +6507,24 @@ mod tests {
         assert_eq!(c.head_alpha, 0.2);
     }
 
+    /// `roller_getup = false` leaves the standing slot empty: a fallen roller parks.
+    #[test]
+    fn roller_getup_off_loads_no_standing_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "[policy]\nmode = \"roller\"\nroller_getup = false\n",
+        );
+        let p = Params::load(&path, true).unwrap().policy.resolved();
+        assert_eq!(p.stand, None);
+    }
+
     /// One line — `mode = "roller"` — must reproduce the prototype's whole roller preset,
     /// which its installer rebased on the alpha defaults: the roller policy and its tuning
     /// (kp 200, scale 0.8, the crouch on the ground-pick trigger at 3 s / 0.8), and
     /// everything else exactly as walking mode has it — sit/stand, kicks, roulade, the
-    /// trained low-pass. Only the standing network stays out (the prototype loads it and
-    /// then skips every standing transition in roller mode, so it never runs).
+    /// trained low-pass. The standing slot holds the walking gait, for getting up after a fall
+    /// (`roller_getup`), at the walking mode's scale.
     #[test]
     fn roller_mode_resolves_to_the_prototype_roller_preset() {
         let dir = tempfile::tempdir().unwrap();
@@ -6460,9 +6534,11 @@ mod tests {
         assert_eq!(p.mode, Mode::Roller);
         assert_eq!(p.walk, PathBuf::from(POLICY_DIR).join("roller.onnx"));
         assert_eq!(
-            p.stand, None,
-            "the prototype never runs standing in roller mode"
+            p.stand,
+            Some(PathBuf::from(POLICY_DIR).join("roller_stand_up.onnx")),
+            "the roller gets up with the walking gait, its own frozen copy"
         );
+        assert_eq!(p.getup_action_scale, 0.9);
         assert!(
             p.sitstand
                 .as_ref()

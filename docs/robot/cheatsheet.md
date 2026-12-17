@@ -538,6 +538,13 @@ A keyframe with `"skill": "sit"` sits the robot down (devastated); it stays seat
 toggle stands it up. The directory is read once at startup, so new files need the restart;
 `[emotions] dir` moves it, and in the simulator it is the checkout's `robotd/emotions/`.
 
+Each duck sings them in its own voice. The shipped sounds were made in one duck's voice, and their
+files say so (`"voice_seed": 4145077059` in the json); at startup robotd sings every such sound
+again in this duck's voice (`/run/robotd/emotion-voice/`), same timing and melody, its own pitch
+and timbre. A file of yours without `voice_seed` plays exactly as it is; with one, it is re-voiced
+the same way. To hear one in another voice on a laptop:
+`sounds revoice sad.wav out.wav --from 4145077059 --seed 21`.
+
 #### Putting it all back
 
 ```
@@ -572,7 +579,8 @@ points elsewhere.
   back to this robot's own policy, `robotctl health` reports *degraded* and names the file, and
   `policy reset <slot>` clears it. An official policy that will not load is still **unhealthy** —
   that is a broken release, and the update reports it stuck (or rolls it back, with
-  `auto_rollback` on).
+  `auto_rollback` on). A skill you added works the same way: it costs that skill, `policy list`
+  says why, and `policy remove <skill>` clears it.
 
 `none` switches a slot off — every slot except `walk`, which is what the others fall back to and
 cannot be empty. Some policies need that: one that does its own standing wants the standing
@@ -658,7 +666,8 @@ A robot picked up mid-walk notices: about 0.2 s after it is lifted the legs sett
 stance and stay there, however you hold it — by the body or the head, upside down, spun round — and
 about 0.2 s after it is set down on its feet the policy takes it back. `[pickup] enabled = false`
 (`sudo robotctl configure`, then let it restart `robotd`) turns it off, and the legs keep walking in
-your hand until you press Start, as they used to.
+your hand until you press Start, as they used to. Roller mode is watched too — a trial,
+since the model was trained on walking alone; `[pickup] roller = false` turns just that off.
 
 ```
 journalctl -u robotd -f | grep -E 'picked up|put down|pickup'
@@ -702,7 +711,7 @@ duck back out. On a robot signed in to Hugging Face (`robotctl account login`), 
 publishes the book to a **public** dataset on that account, `<user>/<robot name>-vetbook`, and the
 page shows a link to its card on the `microduck-vetbook` Space, with a QR code to open it on a
 phone. The card is one of eight designs, drawn at random each share, in a palette the duck's name
-picks, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
+picks, on the duck's own shell colour and stickers when its owner chose them in the app, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
 duck's mood (from "Feeling great!" to "Vet time!"), its rarest badges and its most remarkable fun
 facts. A 1080 × 1920 story for Instagram and TikTok sits beside it; the Space's page has the buttons to
 post it, and a pasted link unfurls as the card. Diary notes stay on the robot. Renaming the duck
@@ -710,7 +719,8 @@ shares to a new dataset; the old one stays. The Space's source is `spaces/vetboo
 
 **Life**: hours awake, with torque, walking, standing, sitting, held in hands and on the floor —
 walking is the gait being asked to move, so velstand standing still counts as standing; metres
-walked (contact odometry, only while walking); falls, soft landings, pickups,
+walked (contact odometry, only while walking); falls (from standing, with torque on and out of
+hands, and one per tumble: it has to stand for a second before the next one counts), soft landings, pickups,
 pets, ground picks, sit-downs, stand-ups, songs and every skill by name; boots, updates and
 guessed charges; the hottest servo and board and the battery's range. **Motors**: per joint, the
 torque hours, shaft travel, current carried and heat of the servo in it now; every
@@ -772,11 +782,11 @@ an idle pad sends zero velocities that cancel these.
 
 At 0% `robotd` sits the robot down and powers off by itself; from 2% on the test stops driving so as
 not to fight that, and only logs. Every row is on disk as it is written, so after the reboot the run
-is in `/var/lib/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
+is in `/var/lib/robot/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
 off and draw it on your machine:
 
 ```
-scp -r microduck@<duck>:/var/lib/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
+scp -r microduck@<duck>:/var/lib/robot/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
 ```
 
 `stop` leaves the robot standing. `--dry-run` logs without moving — the idle-drain baseline — and

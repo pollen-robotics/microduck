@@ -140,7 +140,8 @@ async fn fixture(endpoint: &str, signed_in: bool) -> Fixture {
     fake_daemon(robot_socket.clone(), book());
     fake_daemon(
         config_socket.clone(),
-        serde_json::json!({ "name": "Graphite Bang", "serial": null, "uptime_seconds": 1 }),
+        serde_json::json!({ "name": "Graphite Bang", "serial": null, "uptime_seconds": 1,
+            "looks": { "colour": "graphite", "pattern": "wave" } }),
     );
     Fixture {
         account: updater::account::account_for_test(&token, endpoint.to_owned()),
@@ -217,6 +218,10 @@ async fn a_share_creates_a_public_dataset_and_commits_the_book() {
     assert_eq!(shared["life"]["falls"], 7);
     assert_eq!(shared["share"]["robot"], "Graphite Bang");
     assert_eq!(shared["share"]["owner"], "apirrone");
+    assert_eq!(
+        shared["share"]["looks"],
+        serde_json::json!({ "colour": "graphite", "pattern": "wave" })
+    );
     assert_eq!(shared["share"]["card"], result.card.as_str());
     assert!(
         !files[0].1.contains("spare key"),

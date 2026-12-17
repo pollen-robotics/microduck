@@ -99,6 +99,10 @@ pub fn pose_blocks(seat: Seat, entry: EntryPose) -> Option<&'static str> {
 pub const SITTING: &str = "the robot is sitting — stand it up first";
 pub const STANDING: &str = "this skill starts from the seat — sit the robot down first";
 
+/// Why a roller does not sit: the seat is the sitstand network's, trained on feet, and on wheels
+/// the robot cannot take it. `robot.do sit_toggle` answers this, and the loop refuses it too.
+pub const ROLLER_NO_SIT: &str = "roller mode does not sit — the wheels cannot take the seat";
+
 /// A skill's scale and gain: its own overrides, falling back to the tuning of the pose it runs in.
 ///
 /// Standing, that is the gait's — at standing tuning while the twist is inside the standing
@@ -149,6 +153,8 @@ pub struct Tuning {
     pub head_lowpass: Option<f64>,
     /// Same, for the ten leg joints. Trained with 0.7.
     pub legs_lowpass: Option<f64>,
+    /// The scale a get-up runs at ([`Controller::set_getup`]): the walking gait's own.
+    pub getup_action_scale: f64,
 }
 
 impl Default for Tuning {
@@ -160,6 +166,7 @@ impl Default for Tuning {
             gain: 200,
             head_lowpass: Some(0.5),
             legs_lowpass: Some(0.7),
+            getup_action_scale: 0.9,
         }
     }
 }
@@ -396,6 +403,14 @@ pub struct Controller {
     auto_rise: bool,
     /// The network the last [`Self::step`] ran. `None` before the first.
     last_net: Option<Net>,
+    /// The standing network is here only to get up after a fall — roller mode, where it is the
+    /// walking gait. Body pose does not reach it, and only [`Self::set_getup`] does.
+    stand_for_getup: bool,
+    /// Getting up: the standing network drives at zero command, whatever the client sends.
+    getup: bool,
+    /// Roller mode: asked to sit, a standing robot refuses ([`ROLLER_NO_SIT`]). The shutdown
+    /// and rest sits are not asked through here and are unchanged.
+    no_sit: bool,
 }
 
 impl Controller {
@@ -412,7 +427,35 @@ impl Controller {
             sit_settle: 0.0,
             auto_rise: false,
             last_net: None,
+            stand_for_getup: false,
+            getup: false,
+            no_sit: false,
         }
+    }
+
+    /// Roller mode: refuse to sit when asked ([`ROLLER_NO_SIT`]). A seated robot may still stand.
+    pub fn forbid_sitting(&mut self) {
+        self.no_sit = true;
+    }
+
+    /// Keep the standing network for getting up and nothing else — roller mode, where it is
+    /// the walking gait. Command magnitude does not select it either: that is the policy's
+    /// `standing_disabled`, which the caller sets beside this.
+    pub fn reserve_stand_for_getup(&mut self) {
+        self.stand_for_getup = true;
+    }
+
+    /// Whether [`Self::set_getup`] has a network to run.
+    pub fn can_get_up(&self) -> bool {
+        self.stand_for_getup && self.policy.has_standing()
+    }
+
+    /// Get up, or stop. While on, the standing network drives at a zero command — the client's
+    /// twist, head and body are not passed on, because the walking gait asked to move on wheels
+    /// would try to walk — at the walking gait's scale and full gain. The mouth stays live.
+    /// No-op without [`Self::can_get_up`].
+    pub fn set_getup(&mut self, on: bool) {
+        self.getup = on && self.can_get_up();
     }
 
     /// The network that drove on the last step, or `None` before there was one.
@@ -456,6 +499,7 @@ impl Controller {
         self.sit_settle = from.sit_settle;
         self.auto_rise = from.auto_rise;
         self.last_net = from.last_net;
+        self.getup = from.getup && self.can_get_up();
     }
 
     /// Reset the feedback state.
@@ -659,6 +703,9 @@ impl Controller {
         }
         match self.sit {
             Sit::Up => {
+                if self.no_sit {
+                    return Err(ROLLER_NO_SIT);
+                }
                 if !self.policy.has_sitstand() {
                     return Err("no sitstand policy loaded");
                 }
@@ -784,12 +831,19 @@ impl Controller {
                     c.twist = [0.0; 3];
                     (Net::SitStand, c, "rise".into())
                 }
+                Sit::Up if self.getup => {
+                    let c = Command {
+                        mouth: command.mouth,
+                        ..Command::default()
+                    };
+                    (Net::Stand, c, "stand".into())
+                }
                 Sit::Up => {
                     if body_active {
                         c.twist = [0.0; 3];
                     }
                     let standing = self.policy.will_stand(c.twist_magnitude())
-                        || (body_active && self.policy.has_standing());
+                        || (body_active && self.policy.has_standing() && !self.stand_for_getup);
                     if standing {
                         (Net::Stand, c, "stand".into())
                     } else {
@@ -897,6 +951,8 @@ impl Controller {
                     self.tuning.gain
                 },
             ),
+            // The walking gait getting up, at the tuning it gets up at in walking mode.
+            Net::Stand if self.getup => (self.tuning.getup_action_scale, self.tuning.gain),
             _ if standing_tuned => (
                 self.tuning.standing_action_scale,
                 (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16,
@@ -1170,6 +1226,103 @@ mod tests {
                 ..SkillTuning::default()
             },
         )
+    }
+
+    /// A roller controller as `robotd` builds one with `roller_getup`: a standing network kept
+    /// for getting up, reserved from command magnitude and from body pose.
+    fn roller_controller(with_getup: bool) -> Controller {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/feedforward.onnx");
+        let mut policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                stand: with_getup.then(|| net.clone()),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        policy.set_standing_disabled(true);
+        let mut c = Controller::new(
+            policy,
+            Tuning {
+                action_scale: 0.8,
+                getup_action_scale: 0.9,
+                ..Tuning::default()
+            },
+            SkillTuning::default(),
+        );
+        c.reserve_stand_for_getup();
+        c
+    }
+
+    /// **A roller getting up runs the walking gait at a zero command**, whatever the client
+    /// sends — the gait asked to move on wheels would try to walk — and the roller network has
+    /// the robot back, with the client's command, the moment the get-up ends.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_roller_getting_up_runs_the_standing_network_at_zero_command() {
+        let mut c = roller_controller(true);
+        let client = Command {
+            twist: [0.3, 0.0, 0.2],
+            head: [0.3; 4],
+            mouth: 0.5,
+            ..Command::default()
+        };
+        assert_eq!(c.route(&client, false).0, Net::Walk);
+
+        c.set_getup(true);
+        let (net, command, label) = c.route(&client, false);
+        assert_eq!((net, label.as_ref()), (Net::Stand, "stand"));
+        assert_eq!(command.twist, [0.0; 3]);
+        assert_eq!(command.head, [0.0; 4]);
+        assert_eq!(command.mouth, 0.5, "the mouth stays live");
+
+        c.set_getup(false);
+        let (net, command, _) = c.route(&client, false);
+        assert_eq!((net, command.twist), (Net::Walk, client.twist));
+    }
+
+    /// Body pose on a roller is the roller network at zero twist, as it was before the roller
+    /// carried a standing network: the get-up network is for getting up only.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn body_pose_on_a_roller_does_not_reach_the_getup_network() {
+        let c = roller_controller(true);
+        assert_eq!(c.route(&Command::default(), true).0, Net::Walk);
+        assert_eq!(
+            c.route(
+                &Command {
+                    twist: [0.0; 3],
+                    ..Command::default()
+                },
+                false
+            )
+            .0,
+            Net::Walk,
+            "nor does a zero twist"
+        );
+    }
+
+    /// A roller asked to sit refuses, in the words `robot.do` uses — the loop's own guard, for
+    /// what does not go through `robot.do` (an emotion that sits).
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_roller_controller_refuses_to_sit() {
+        let mut c = roller_controller(true);
+        c.forbid_sitting();
+        assert_eq!(c.sit_toggle(), Err(ROLLER_NO_SIT));
+        assert!(!c.is_sitting());
+    }
+
+    /// Without a network to get up with, asking to get up changes nothing.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn getup_without_a_standing_network_is_a_no_op() {
+        let mut c = roller_controller(false);
+        assert!(!c.can_get_up());
+        c.set_getup(true);
+        assert_eq!(c.route(&Command::default(), false).0, Net::Walk);
     }
 
     fn tick(controller: &mut Controller, seconds: f64) {

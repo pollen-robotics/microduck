@@ -249,8 +249,8 @@ pub struct Policy {
     skills: Vec<Network>,
     standing_threshold: f64,
     active: Option<Net>,
-    /// Roller mode and fall-recovery mode reserve the standing network (roller has none;
-    /// fall recovery keeps it for getting up), so command magnitude must never select it.
+    /// Roller mode and fall-recovery mode reserve the standing network (both keep it for
+    /// getting up — roller mode's is the walking gait), so command magnitude must never select it.
     standing_disabled: bool,
 }
 
@@ -474,8 +474,8 @@ impl Policy {
 ///  - `robot.loadPolicy` answers a client *synchronously*, while the real swap happens seconds
 ///    later at the home pose. Validating here is what turns "accepted" followed by a robot that
 ///    did not change into an immediate refusal naming the shapes this robot runs.
-///  - startup checks each overridden slot before building the controller, so one bad override
-///    costs that slot rather than the whole policy.
+///  - startup and a reload check each overridden slot and configured skill before building the
+///    controller, so one bad entry costs that slot or skill rather than the whole policy.
 ///
 /// **No warm-up inference**, unlike [`Policy::load`] — this is a question about a file, not a
 /// session about to be driven, and the first-inference cost is the loading path's to pay. It
@@ -484,8 +484,8 @@ impl Policy {
 /// still has to keep the controller it had.
 ///
 /// Not from inside a tick. Opening a session is tens of milliseconds and the loop has 20 to
-/// spend — so the IPC caller runs it on its own runtime, and the loop only ever calls it in its
-/// preamble, before the first tick is due.
+/// spend — so the IPC caller runs it on its own runtime, a reload on the thread that loads the
+/// networks, and the loop only ever calls it in its preamble, before the first tick is due.
 pub fn validate(path: &Path) -> Result<(), PolicyError> {
     ensure_runtime()?;
     catching_ort_panics(|| open(path).map(drop))
