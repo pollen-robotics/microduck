@@ -734,11 +734,19 @@ pub struct AutonomousParams {
 /// touch `[chorale] accept`, which a chorale asked for needs as before. On the air, the robot's
 /// other advertisement goes out half as often (a phone finds it a little slower) and the scan takes
 /// some airtime from the gamepad.
+///
+/// `sing`: a chorale this duck's own brain starts or joins now and then, with ducks close by
+/// (`docs/design/autonomous.md`, *Singing together*). Unset follows the autonomy switch: `robot.chorale`
+/// is accepted while the duck is on its own, as `[chorale] accept` would, and dropped when it stops
+/// being. `false` never does; `presence = false` keeps it off the air, so silent too. A chorale
+/// asked for by hand still wants `accept`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SocialParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presence: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sing: Option<bool>,
 }
 
 /// `[personality]` — any of the duck's traits, set by hand, 0 to 1; 0.5 is the duck as

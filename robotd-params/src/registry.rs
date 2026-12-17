@@ -520,6 +520,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::TriBool,
         "On the air for other ducks to know it is around (no singing); unset: while autonomous",
     ),
+    entry(
+        "social.sing",
+        Kind::TriBool,
+        "Now and then sing with ducks close by, on its own; unset: while autonomous",
+    ),
     // ── [idle] ───────────────────────────────────────────────────────────────
     feature(
         "idle.enabled",

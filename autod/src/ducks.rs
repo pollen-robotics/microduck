@@ -54,6 +54,8 @@ impl Known {
 pub struct Heard {
     pub id: u16,
     pub rssi: Option<i16>,
+    /// It would sing: in a chorale, or waiting for one.
+    pub willing: bool,
 }
 
 /// What changed with the ducks around.
@@ -202,6 +204,7 @@ mod tests {
         Heard {
             id,
             rssi: Some(rssi),
+            willing: false,
         }
     }
 
