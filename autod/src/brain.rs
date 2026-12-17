@@ -121,6 +121,13 @@ pub struct OfferInput {
     pub jaw_ma: Option<f64>,
 }
 
+/// What a hand holds out, as the picture shows it: its colour, and how long it is for its width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Held {
+    pub colour: Option<Colour>,
+    pub long: Option<f64>,
+}
+
 /// Everything the brain reads, once a tick.
 #[derive(Debug, Clone)]
 pub struct World {
@@ -155,6 +162,8 @@ pub struct World {
     pub can_fetch: bool,
     pub fetch: Fetch,
     pub object: Option<Thing>,
+    /// What a hand coming to the beak holds, seen lately; looked for while [`Step::eyeing`].
+    pub held: Option<Held>,
     /// The beak is measured shut further than anything held would let it.
     pub jaw_empty: bool,
     pub offer: OfferInput,
@@ -190,6 +199,8 @@ pub struct Step {
     pub fetch: bool,
     /// The camera should look for small objects on the floor, the head left alone.
     pub look_for_objects: bool,
+    /// A hand is coming to the beak: look at what it holds ([`World::held`]).
+    pub eyeing: bool,
     /// Play this emotion, which lasts that many seconds: `robotd` has the head and beak meanwhile.
     pub emotion: Option<(&'static str, f64)>,
     /// The flashlight, this bright (0 to 1), or off.
@@ -533,8 +544,8 @@ const LOOK_BACK_S: f64 = 1.8;
 
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
-/// An object the camera saw this close is what is held out to the beak.
-const HELD_OUT_M: f64 = 0.35;
+/// What the hand held, seen longer ago than this, is not what is at the beak now.
+const HELD_SEEN_S: f64 = 4.0;
 /// One it cannot stand turning up this close gets a "no".
 const DISLIKE_M: f64 = 1.0;
 const REFUSE_EVERY_S: f64 = 120.0;
@@ -1154,6 +1165,12 @@ pub struct Brain {
     smelling: bool,
     /// What it is going to smell is a thing it loves.
     smelling_loved: bool,
+    /// A hand is near the beak and an offer could follow: the camera looks at what it holds.
+    eyeing: bool,
+    /// The open beak waits for a thing it loves.
+    offered_loved: bool,
+    /// What the hand held out holds, when the camera saw it, by the brain's clock.
+    held_seen: Option<(Held, f64)>,
     /// Where the camera pointed while it looked for objects and the duck stood still: clock,
     /// bearing and head pitch. Cleared by a step.
     gazes: VecDeque<(f64, f64, f64)>,
@@ -1379,6 +1396,9 @@ impl Brain {
             sniff_next: FETCH_FIRST_S,
             smelling: false,
             smelling_loved: false,
+            eyeing: false,
+            offered_loved: false,
+            held_seen: None,
             gazes: VecDeque::new(),
             things: Vec::new(),
             appeared: None,
@@ -2160,6 +2180,7 @@ impl Brain {
                 soccer: self.state == State::BallPlay,
                 fetch: self.state == State::Fetch && self.fetch_ran,
                 look_for_objects: false,
+                eyeing: false,
                 emotion: None,
                 light: self.night.dark.then_some(NIGHT_LIGHT),
                 hands_off: self.state == State::Fetch,
@@ -3104,7 +3125,7 @@ impl Brain {
                 self.fetch_ran |= world.fetch.running;
                 if world.fetch.running {
                 } else if self.fetch_ran && world.fetch.held {
-                    self.start_carrying(false);
+                    self.start_carrying(false, false);
                 } else if self.fetch_ran {
                     // Shakes it off.
                     self.enter(State::Ruffle);
@@ -3331,6 +3352,7 @@ impl Brain {
                 && (self.fetch_ran
                     || (self.t_state >= FETCH_SETTLE_S && !world.laser.on && !world.ball.on)),
             look_for_objects,
+            eyeing: self.eyeing,
             emotion: self.emote.take(),
             light: if self.state == State::Inspect
                 && (INSPECT_LIGHT_S..self.state_dur - 0.2).contains(&self.t_state)
@@ -3675,19 +3697,22 @@ impl Brain {
     pub fn fetched_elsewhere(&mut self, held: bool) {
         self.fetch_next = self.fetch_next.max(self.clock + self.fetch_every());
         if held {
-            self.start_carrying(false);
+            self.start_carrying(false, false);
         }
     }
 
-    fn start_carrying(&mut self, gift: bool) {
+    /// `loved`: a gift it loves, which it always runs off with — keep-away is as delighted as a
+    /// full beak can be.
+    fn start_carrying(&mut self, gift: bool, loved: bool) {
         if !gift {
             self.fetch_misses = 0;
         }
         self.fetch_next = self.clock + self.fetch_every();
         let runs = gift
-            && self
-                .rng
-                .chance((RUN_CHANCE * factor(self.persona.playful, 2.0)).min(0.8));
+            && (loved
+                || self
+                    .rng
+                    .chance((RUN_CHANCE * factor(self.persona.playful, 2.0)).min(0.8)));
         // Not run off with, half of them go to somebody, as what it fetched does.
         let gift = runs || gift && self.rng.chance(0.5);
         self.holding = Some(Holding {
@@ -3757,16 +3782,46 @@ impl Brain {
             angle_rad,
             current_ma: o.jaw_ma,
         });
+        // A hand within the tracker's reach, while an offer could be taken: look at what it holds.
+        self.eyeing = accepting && o.hand.is_some() && !self.offer.holding();
+        if let Some(held) = world.held.filter(|_| self.eyeing) {
+            self.held_seen = Some((held, self.clock));
+        }
+        if !self.eyeing && !self.offer.engaged() {
+            self.held_seen = None;
+        }
         let now = self.epoch + Duration::from_secs_f64(self.clock);
         let step = self.offer.step(now, o.hand, jaw, accepting);
+        let taste = match step.event {
+            Some(OfferEvent::Opened) => self.offered_taste(),
+            _ => None,
+        };
+        let hates = taste.is_some_and(|t| t <= -1.0);
+        let loves = taste.is_some_and(|t| t >= 1.0);
+        // Its shape alone tilts the odds: none for one it likes, three times for one it does not.
+        let refuse_chance = match taste {
+            Some(t) if t > 0.0 => 0.0,
+            Some(t) if t < 0.0 => (REFUSE_CHANCE * 3.0).min(0.6),
+            _ => REFUSE_CHANCE,
+        };
         match step.event {
             Some(OfferEvent::Opened)
-                if (self.held_out_hated(world)
-                    || self.clock - self.refused_at > REFUSE_EVERY_S
-                        && self.rng.chance(REFUSE_CHANCE))
-                    && self.feel(Trigger::Refused, Some(State::TurnInPlace)) =>
+                if hates
+                    && (self.feel(Trigger::Disliked, Some(State::TurnInPlace)) || {
+                        // Turned down all the same, without a word.
+                        self.enter(State::TurnInPlace);
+                        true
+                    })
+                    || !loves
+                        && (self.clock - self.refused_at > REFUSE_EVERY_S
+                            && self.rng.chance(refuse_chance))
+                        && self.feel(Trigger::Refused, Some(State::TurnInPlace)) =>
             {
-                tracing::info!("not that one, thank you");
+                tracing::info!(
+                    colour = self.held_seen.and_then(|(h, _)| h.colour).map(Colour::name),
+                    hates,
+                    "not that one, thank you"
+                );
                 self.refused_at = self.clock;
                 self.offer =
                     offer::Machine::new(offer::Config::default(), self.jaw_closed.unwrap_or(0.0));
@@ -3775,10 +3830,13 @@ impl Brain {
             Some(OfferEvent::Opened) => {
                 tracing::info!(
                     range_m = o.hand.map(|h| h.range_m),
+                    colour = self.held_seen.and_then(|(h, _)| h.colour).map(Colour::name),
+                    loves,
                     "something held out — beak open"
                 );
+                self.offered_loved = loves;
                 self.enter(State::Offered);
-                *sound = Some(Sound::Inquire);
+                *sound = Some(if loves { Sound::Chirp } else { Sound::Inquire });
             }
             Some(OfferEvent::Grabbed) => {
                 // From here it is carried like anything else. A fresh machine, so the hand that
@@ -3786,7 +3844,11 @@ impl Brain {
                 self.offer =
                     offer::Machine::new(offer::Config::default(), self.jaw_closed.unwrap_or(0.0));
                 *sound = Some(Sound::Chirp);
-                self.start_carrying(true);
+                let loved = std::mem::take(&mut self.offered_loved);
+                if loved {
+                    tracing::info!("it loves that one");
+                }
+                self.start_carrying(true, loved);
                 return Some(0.0);
             }
             Some(e) => tracing::info!(what = e.describe(), "offer"),
@@ -5200,12 +5262,22 @@ impl Brain {
         colour + form
     }
 
-    /// What is held out to the beak is the thing it cannot stand, as far as the camera saw it.
-    fn held_out_hated(&self, world: &World) -> bool {
-        let [x, y, _] = self.last_pose;
-        world.object.is_some_and(|o| {
-            (o.xy[0] - x).hypot(o.xy[1] - y) < HELD_OUT_M && self.taste(&o) <= -1.0
-        })
+    /// How much it likes what is held out ([`Self::taste`]), from the picture of it while the hand
+    /// came: `None` when the camera saw nothing it could name the colour of.
+    fn offered_taste(&self) -> Option<f64> {
+        let (held, at) = self.held_seen?;
+        if self.clock - at > HELD_SEEN_S {
+            return None;
+        }
+        Some(self.taste(&Thing {
+            xy: [0.0; 2],
+            seen: true,
+            clipped: false,
+            looks: 0,
+            score: 0.0,
+            shape: held.long.map(|long| (long, 0.0)),
+            colour: held.colour,
+        }))
     }
 
     /// Below this much company, it is lonely: higher for a sociable duck.
@@ -5643,6 +5715,76 @@ mod tests {
         assert!((3..20).contains(&refused), "{refused} of 60");
     }
 
+    /// While a hand comes to the beak the camera looks at what it holds, and what it saw decides:
+    /// the colour it hates is turned down every time, mostly with a "no", the one it loves is always taken,
+    /// and run off with. The duck as written loves yellow and hates purple.
+    #[test]
+    fn what_is_held_out_is_judged_by_its_colour() {
+        let offer = |seed: u64, colour: Colour| {
+            let mut mouth = 0.0;
+            let mut bench = feeling(seed);
+            offers(&mut bench, &mut mouth, 2.5, None, false);
+            let held = Held {
+                colour: Some(colour),
+                long: Some(1.2),
+            };
+            let (mut eyed, mut no, mut opened) = (false, false, false);
+            // The hand comes from 30 cm, which the camera sees, to the beak.
+            for k in 0..(5 * 50) {
+                let range = (0.30 - 0.004 * k as f64).max(0.12);
+                let out = bench.tick(|w| {
+                    w.offer = held_out(Some(range), mouth, false);
+                    w.held = Some(held);
+                });
+                mouth = out.mouth;
+                eyed |= out.eyeing;
+                no |= matches!(out.emotion, Some(("no" | "defiant" | "mock", _)));
+                opened |= bench.brain.state() == State::Offered;
+            }
+            assert!(eyed, "seed {seed}: never looked");
+            (no, opened, bench, mouth)
+        };
+        let mut nos = 0;
+        for seed in 0..20 {
+            let (no, opened, ..) = offer(seed, Colour::Purple);
+            assert!(!opened, "seed {seed}: purple taken");
+            nos += usize::from(no);
+            let (no, opened, mut bench, mut mouth) = offer(seed, Colour::Yellow);
+            assert!(!no && opened, "seed {seed}: yellow refused");
+            offers(&mut bench, &mut mouth, 1.5, Some(0.05), true);
+            assert!(bench.brain.holding.is_some(), "seed {seed}");
+            assert_eq!(
+                bench.brain.state(),
+                State::RunOff,
+                "seed {seed}: runs off with it"
+            );
+        }
+        assert!(nos >= 12, "said no {nos} times in 20");
+    }
+
+    /// No hand, no looking: the object detector runs only while somebody holds something out.
+    #[test]
+    fn it_looks_at_a_hand_only_while_one_comes() {
+        let mut mouth = 0.0;
+        let mut bench = feeling(3);
+        for _ in 0..(3 * 50) {
+            assert!(
+                !bench
+                    .tick(|w| w.offer = held_out(None, mouth, false))
+                    .eyeing
+            );
+        }
+        let out = bench.tick(|w| w.offer = held_out(Some(0.3), mouth, false));
+        mouth = out.mouth;
+        assert!(out.eyeing);
+        offers(&mut bench, &mut mouth, 1.0, None, false);
+        assert!(
+            !bench
+                .tick(|w| w.offer = held_out(None, mouth, false))
+                .eyeing
+        );
+    }
+
     /// The head turns to somebody: left for left, right for right, and back to its own drifting
     /// with nobody there.
     #[test]
@@ -5969,6 +6111,7 @@ mod tests {
             can_fetch: true,
             fetch: Fetch::default(),
             object: None,
+            held: None,
             jaw_empty: false,
             offer: OfferInput::default(),
         }

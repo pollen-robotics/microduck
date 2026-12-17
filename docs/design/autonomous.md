@@ -408,7 +408,8 @@ after saying so. The way the trunk tips says where the push came from: from behi
 over that shoulder first.
 
 **Turning an offer down.** About one offer in seven, at most once in two minutes, gets a no. It then turns
-away and takes nothing for 12 s. This is mood, not taste: nothing tells it what the hand holds.
+away and takes nothing for 12 s. That is mood; what the hand holds is taste (*Looking at what is held out*,
+below), which turns some down every time and takes others every time.
 
 **Called.** A voice after 3 s of quiet is a call, unless somebody is already within 0.8 m and being
 looked at. The duck walks over to whoever it sees, whatever its company or the approach cooldown say. Seeing
@@ -451,9 +452,9 @@ read from (`colour` in `robot.state`'s `object` block, [object-position.md](obje
 1 for the loved colour, -1 for the hated one, and half a point for the liked shape or against the other.
 At 1 or more it loves it: it goes back to smell it after 20 s where an ordinary thing waits minutes, is
 delighted when it has (excited, laugh, yes_fast), and fetches it as soon as the 30 s floor allows however
-little it plays. At -1 or less it will not have it: no fetch, no smell, a "no" when one turns up within a
-metre, and held out within 35 cm of its beak, it is turned down. `[personality]` `loves`, `hates` and `likes`
-set them by hand.
+little it plays. At -1 or less it will not have it: no fetch, no smell, and a "no" when one turns up within
+a metre. Held out to it, the same tastes decide (*Looking at what is held out*, below). `[personality]`
+`loves`, `hates` and `likes` set them by hand.
 
 **A light in the dark.** When it is dark the duck lights its way with the flashlight at a tenth. `mediad`
 says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
@@ -484,6 +485,24 @@ has the gesture and its thresholds); here is what the duck does around them.
   the time carries it to somebody, as it does what it fetched.
 - **A thin object counts.** A gift is called lost when the beak reads shut to within half the offer's own
   margin, not at the fetch's wider `held_mouth_deg`.
+
+**Looking at what is held out.** While a hand is within the head ToF's reach of the beak and an offer could
+be taken, `autod` subscribes to `media.detect` with the object detector alone, 8 looks a second, and hangs up
+when the hand goes: the detector costs nothing the rest of the time. It reads the colour and the shape from
+the picture (`SeenObject::colour`, and the shape's two axes across the picture for how long it is for its
+width), not from `robotd`'s object estimate, which places a thing on the floor and drops one held in the air.
+What it saw in the last 4 s is judged as the beak would open, with the same score as a thing on the floor:
+
+| held out | what it does |
+|---|---|
+| the colour it hates (-1 or less) | turned down every time: a no, defiant or mock most times, and it turns away |
+| the colour it loves (1 or more) | always taken, a chirp, and always run off with |
+| a shape it likes, colour neither | never turned down at random |
+| a shape it does not like, colour neither | turned down three times as often as an ordinary offer |
+| nothing the camera could name the colour of | an ordinary offer |
+
+Not yet measured on a robot: whether the detector boxes a thing in a hand at all, and how far the hand
+pulls its colour. The shape finder's own page says a hand holding the object can spoil the shape.
 
 **Smelling an object.** One it does not fetch, too big or too soon after the last, is walked up to
 and smelled: the ground pick, 0.17 m from the trunk, where the beak comes down. It stands still for a second
