@@ -1,7 +1,11 @@
 # NFC tags
 
-A tag touched to the duck's head pairs a gamepad or switches the robot's mode, with nothing typed.
-The robot writes and reads its own tags too. This page owns all of it: which tags there are, what
+A tag touched to the top of the duck's head pairs a gamepad or switches the robot's mode, with
+nothing typed. The robot writes and reads its own tags too.
+
+The reader has two antennas, each under a zone marked NFC: the top of the head, for tags, and the
+beak, for accessories — the first is the e-ink display the photo sequence writes to. Both are
+polled, so a tag works on either; the top of the head is where to tell somebody to touch it. This page owns all of it: which tags there are, what
 each one does, which tags the reader takes, how to write or read one, and how to see what happened.
 
 `nfcd` is the daemon behind it. It is always running, polls the reader five times a second, and
@@ -91,7 +95,7 @@ To know what a tag is, NFC Tools on a phone shows it under *Read*: the tag type,
 
 The reader's range is a centimetre or two. A shell or case between the tag and the head is often
 the difference between a touch that works and one that does nothing: touch the tag flat against
-the head, and hold it still for half a second.
+the NFC mark on top of the head, and hold it still for half a second.
 
 ## Writing a tag
 
