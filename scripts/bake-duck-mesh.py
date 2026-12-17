@@ -10,7 +10,7 @@ a few thousand triangles of compact binary, and the result is committed.
 
 Rerun when the robot's model changes:
 
-    scripts/bake-duck-mesh.py ~/MISC/microduck_app/robot_assets/alpha/robot_walk.xml
+    scripts/bake-duck-mesh.py ~/Pollen/microduck_rl/src/mjlab_microduck/robot/microduck/robot_walk.xml
 
 Needs python3 + numpy, which never runs on the board — this is a dev-machine tool.
 
@@ -28,8 +28,8 @@ import numpy as np
 FORMAT_VERSION = 1
 
 # The wire order of `duck_ipc_proto::JOINT_NAMES`: the runtime indexes measured angles
-# with the numbers stored here, so this list is a copy of that contract. `mouth` is a
-# servo without an MJCF joint (the jaw is a fixed geom), so it never appears in a bake.
+# with the numbers stored here, so this list is a copy of that contract. `mouth` is the
+# DVT model's jaw hinge, so the monitor's duck opens its mouth with the servo.
 JOINT_NAMES = [
     "left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
     "neck_pitch", "head_pitch", "head_yaw", "head_roll", "mouth",

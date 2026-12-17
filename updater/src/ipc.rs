@@ -47,6 +47,33 @@ const MAX_LINE: usize = 1024 * 1024;
 /// as a thundering herd.
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(60);
 
+/// How long [`Server::spawn_detector_refresh`] waits before each attempt, after the first delay.
+const DETECTOR_RETRIES: &[Duration] = &[
+    Duration::ZERO,
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(2 * 60 * 60),
+];
+
+/// Whether `path`, or the nearest directory above it that exists, is on a read-only filesystem.
+fn read_only(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(dir) = path.ancestors().find(|dir| dir.exists()) else {
+        return false;
+    };
+    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a valid NUL-terminated path and a pointer to space for one `statvfs`.
+    if unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `statvfs` returned 0, so it filled the struct.
+    let stats = unsafe { stats.assume_init() };
+    stats.f_flag & libc::ST_RDONLY != 0
+}
+
 /// Who may perform mutating operations.
 ///
 /// Two tiers. Reaching the socket at all requires its group (mode 0660); *mutating*
@@ -130,6 +157,17 @@ pub struct Server {
 
     /// Where `vetbook.share` asks for the book and the robot's name.
     vetbook: crate::vetbook::Sources,
+
+    /// Anonymous usage data: the owner's switch, and the queue the task started by
+    /// [`Self::spawn_telemetry`] sends.
+    telemetry: Arc<crate::telemetry::Telemetry>,
+
+    /// What runs and watches an OS update. A test points it at stubs.
+    os: crate::os::Tools,
+
+    /// Where `chorale.download` stores pieces — [`crate::config::Config::chorale_library`], copied out so the
+    /// chorale calls need no engine lock.
+    chorale_library: PathBuf,
 }
 
 impl Server {
@@ -158,7 +196,9 @@ impl Server {
         token_path: PathBuf,
     ) -> Self {
         let (progress_tx, _) = broadcast::channel(PROGRESS_BUFFER);
+        let chorale_library = engine.config().chorale_library.clone();
         Self {
+            chorale_library,
             engine: Arc::new(Mutex::new(engine)),
             cached_status: Arc::new(Mutex::new(Vec::new())),
             latest: Arc::new(Mutex::new(Vec::new())),
@@ -169,7 +209,18 @@ impl Server {
             forced_owner_uid: None,
             account: Arc::new(crate::account::account_at(token_path)),
             vetbook: crate::vetbook::Sources::default(),
+            telemetry: Arc::new(crate::telemetry::Telemetry::new(PathBuf::from(
+                crate::telemetry::DEFAULT_PATH,
+            ))),
+            os: crate::os::Tools::system(),
         }
+    }
+
+    /// Keep the telemetry state somewhere other than a robot's: `updaterd` passes its
+    /// `state_dir`, and a test a temporary directory.
+    pub fn with_telemetry_at(mut self, path: PathBuf) -> Self {
+        self.telemetry = Arc::new(crate::telemetry::Telemetry::new(path));
+        self
     }
 
     /// Where `vetbook.share` finds `robotd` and `configd`, when not at their default sockets.
@@ -186,6 +237,13 @@ impl Server {
     #[doc(hidden)]
     pub fn with_account_for_test(mut self, token_path: PathBuf, endpoint: String) -> Self {
         self.account = Arc::new(crate::account::account_for_test(token_path, endpoint));
+        self
+    }
+
+    /// Run and watch OS updates with these programs instead of the robot's.
+    #[doc(hidden)]
+    pub fn with_os_tools_for_test(mut self, tools: crate::os::Tools) -> Self {
+        self.os = tools;
         self
     }
 
@@ -313,6 +371,48 @@ impl Server {
         tokio::spawn(crate::account::maintain(Arc::clone(&self.account)))
     }
 
+    /// Report this start and send usage data until the process ends. Nothing leaves the robot
+    /// while the owner's switch is off; see [`crate::telemetry`].
+    pub fn spawn_telemetry(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(Arc::clone(&self.telemetry).run(self.vetbook.robot_socket.clone()))
+    }
+
+    /// Bring every detector to the newest version on the Hub, once per start of this process.
+    ///
+    /// A start of `updaterd` is every boot and every install of a release, which is when a robot
+    /// should pick up a retrained detector — and a person detector it has never had. See
+    /// [`Engine::refresh_detectors`] for which sets move. Unconditional, like the account
+    /// maintenance: it is not an update of the release and `auto_apply` does not govern it.
+    ///
+    /// **Not on a read-only root.** The shipping image seeds its detectors with the OS and
+    /// updates them through RAUC, by decision (microduck_yocto, `docs/agents/rauc.md`), so a board
+    /// whose `/opt/robot/detector` cannot be written is one where this has nothing to do.
+    pub fn spawn_detector_refresh(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            if read_only(std::path::Path::new(robotd_params::DETECTOR_ROOT)) {
+                tracing::info!("detectors are read-only here; they come with the OS");
+                return;
+            }
+            tokio::time::sleep(INITIAL_CHECK_DELAY).await;
+            // A boot whose network is not up yet, or a Hub that is briefly down, is retried a few
+            // times; past that, the next start tries again.
+            for wait in DETECTOR_RETRIES {
+                tokio::time::sleep(*wait).await;
+                let result = server.engine.lock().await.refresh_detectors().await;
+                match result {
+                    Ok(true) => {
+                        Engine::restart_mediad_when_idle().await;
+                        return;
+                    }
+                    Ok(false) => return,
+                    Err(_) => continue,
+                }
+            }
+            tracing::warn!("detectors not refreshed; the next start of updaterd tries again");
+        })
+    }
+
     /// One pass of the scheduler. Exposed so tests can drive it without waiting for
     /// a timer.
     #[doc(hidden)]
@@ -389,6 +489,14 @@ impl Server {
                         continue;
                     }
 
+                    if crate::os::running(&self.os).await {
+                        tracing::info!(
+                            %component,
+                            %candidate,
+                            "an OS update is running; holding this one until the next check"
+                        );
+                        continue;
+                    }
                     if mandatory {
                         tracing::warn!(
                             %component,
@@ -427,6 +535,9 @@ impl Server {
     /// unattended update in progress rather than an unexplained restart.
     async fn apply_unattended(&self, component: &str) -> Result<proto::ApplyResult, crate::Error> {
         let mut engine = self.engine.try_lock().map_err(|_| crate::Error::Busy)?;
+        if crate::os::running(&self.os).await {
+            return Err(crate::Error::Busy);
+        }
 
         let (tx, rx) = mpsc::unbounded_channel::<Progress>();
         let pump = self.spawn_progress_pump(rx);
@@ -661,12 +772,16 @@ impl Server {
             // The detector's set: the same two questions against the other root, and the same
             // locking — a read that takes no lock, an install that must not run beside a release
             // install because both would be restarting daemons at once.
-            Call::DetectorCheck => {
-                Response::ok(Some(id), &crate::policy::check(
-                    std::path::Path::new(crate::policy::DETECTOR_ROOT),
-                ).await)
+            Call::DetectorCheck(params) => {
+                let Some(kind) = robotd_params::detector_kind(params.detector.as_deref()) else {
+                    return Response::err(Some(id), unknown_detector(params.detector.as_deref()));
+                };
+                Response::ok(Some(id), &crate::policy::check_or(&kind.root(), Some(kind.repo)).await)
             }
             Call::DetectorInstall(params) => {
+                let Some(kind) = robotd_params::detector_kind(params.detector.as_deref()) else {
+                    return Response::err(Some(id), unknown_detector(params.detector.as_deref()));
+                };
                 let engine = match self.engine.try_lock() {
                     Ok(engine) => engine,
                     Err(_) => {
@@ -679,9 +794,25 @@ impl Server {
                         );
                     }
                 };
-                match engine.install_detector(params.version.as_deref()).await {
+                match engine.install_detector(kind, params.version.as_deref()).await {
                     Ok(result) => Response::ok(Some(id), &result),
                     Err(e) => Response::err(Some(id), e.to_rpc_error()),
+                }
+            }
+            // ── chorale.* ───────────────────────────────────────────────────────
+            //
+            // No engine lock: one small file in a directory outside every release, and nothing an
+            // update touches. `robotd` notices the directory changed on its own.
+            Call::ChoraleDownload(params) => {
+                match crate::chorale::download(&self.chorale_library, &params).await {
+                    Ok(piece) => Response::ok(Some(id), &piece),
+                    Err(e) => Response::err(Some(id), e),
+                }
+            }
+            Call::ChoraleRemove(params) => {
+                match crate::chorale::remove(&self.chorale_library, params.piece) {
+                    Ok(piece) => Response::ok(Some(id), &piece),
+                    Err(e) => Response::err(Some(id), e),
                 }
             }
             // ── account.* ───────────────────────────────────────────────────────
@@ -703,12 +834,71 @@ impl Server {
                 Ok(was) => Response::ok(Some(id), &crate::account::logout_result(was)),
                 Err(e) => Response::err(Some(id), crate::Error::from(e).to_rpc_error()),
             },
-            // No engine lock, like the account: it reads two daemons and talks to the Hub, and
-            // touches nothing an update owns.
-            Call::VetbookShare => match crate::vetbook::share(&self.account, &self.vetbook).await {
+            // ── telemetry.* ─────────────────────────────────────────────────────
+            //
+            // No engine lock: a flag and a small file, outside every release directory.
+            Call::TelemetryStatus => Response::ok(Some(id), &self.telemetry.status()),
+            Call::TelemetrySet(params) => match self.telemetry.set(params.enabled) {
                 Ok(result) => Response::ok(Some(id), &result),
                 Err(e) => Response::err(Some(id), e.to_rpc_error()),
             },
+            // No engine lock, like the account: it reads two daemons and talks to the Hub, and
+            // touches nothing an update owns.
+            Call::VetbookShare(params) => {
+                match crate::vetbook::share(&self.account, &self.vetbook, &params).await {
+                    Ok(result) => Response::ok(Some(id), &result),
+                    Err(e) => Response::err(Some(id), e.to_rpc_error()),
+                }
+            }
+
+            // ── os.* ────────────────────────────────────────────────────────────
+            //
+            // The reads take no engine lock: the OS's state is the script's, not the engine's, and
+            // `os.status` is what a client polls while an OS update downloads.
+            Call::OsStatus => match crate::os::status(&self.os).await {
+                Ok(status) => Response::ok(Some(id), &status),
+                Err(e) => Response::err(Some(id), e),
+            },
+            Call::OsCheck => match crate::os::check(&self.os).await {
+                Ok(status) => Response::ok(Some(id), &status),
+                Err(e) => Response::err(Some(id), e),
+            },
+            // No engine lock: two small files the script owns, and a refusal of its own while an
+            // OS update runs.
+            Call::OsSet(params) => match crate::os::set(&self.os, &params).await {
+                Ok(status) => Response::ok(Some(id), &status),
+                Err(e) => Response::err(Some(id), e),
+            },
+            // `try_lock` and `BUSY`, like every other mutation: an OS update started under a
+            // daemon release being installed would reboot the board in the middle of its swap.
+            // Held until the answer, so neither can start while the other is getting going.
+            Call::OsApply(_) | Call::OsSwitch(_) => {
+                let (action, interrupt_sessions) = match call {
+                    Call::OsApply(p) => (crate::os::Action::Apply(p.build), p.interrupt_sessions),
+                    Call::OsSwitch(p) => (crate::os::Action::Switch, p.interrupt_sessions),
+                    _ => unreachable!("matched above"),
+                };
+                let engine = match self.engine.try_lock() {
+                    Ok(engine) => engine,
+                    Err(_) => {
+                        return Response::err(
+                            Some(id),
+                            proto::Error::new(
+                                proto::code::BUSY,
+                                "an update is in progress; retry shortly",
+                            ),
+                        );
+                    }
+                };
+                let network = matches!(action, crate::os::Action::Apply(_));
+                if let Err(e) = engine.os_preflight(interrupt_sessions, network).await {
+                    return Response::err(Some(id), e.to_rpc_error());
+                }
+                match crate::os::start(&self.os, &action).await {
+                    Ok(status) => Response::ok(Some(id), &status),
+                    Err(e) => Response::err(Some(id), e),
+                }
+            }
 
             // Read-only and no engine lock: asking the Hub what exists changes nothing here.
             Call::PolicySearch(params) => match crate::policy::search(&params.query).await {
@@ -795,7 +985,6 @@ impl Server {
             Call::RobotSafeToRestart
             | Call::RobotHealth
             | Call::RobotModelApi
-            | Call::RobotRemoteSessionActive
             | Call::RobotMove(_)
             | Call::RobotHead(_)
             | Call::RobotLook(_)
@@ -811,7 +1000,11 @@ impl Server {
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
             | Call::RobotTheremin(_)
+            | Call::RobotLaserTrack(_)
+            | Call::RobotSoccer(_)
+            | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
+            | Call::RobotChoralePieces
             | Call::ChoraleSubscribe
             | Call::ChoraleBeaconSet(_)
             | Call::ChoraleHeard(_)
@@ -823,6 +1016,8 @@ impl Server {
             | Call::RobotVetbook
             | Call::RobotVetbookNote(_)
             | Call::RobotVetbookTally(_)
+            | Call::RobotVolume
+            | Call::RobotSetVolume(_)
             | Call::RobotLoadPolicy(_)
             | Call::RobotReloadPolicies
             | Call::RobotSubscribe(_) => Response::err(
@@ -844,6 +1039,7 @@ impl Server {
             | Call::SystemServices
             | Call::SystemLogs(_)
             | Call::SystemSetName(_)
+            | Call::SystemSetLooks(_)
             | Call::SystemReboot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)
@@ -880,12 +1076,36 @@ impl Server {
                 ),
             ),
 
+            // And again for the map: `mapd` owns it.
+            Call::MapStatus | Call::MapStream | Call::MapGrid(_) | Call::MapWipe => Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    "map.* is served by mapd, on /run/mapd/map.sock",
+                ),
+            ),
+
             // Same story one namespace over: `tofd` owns the sensor and answers for it.
             Call::TofStream | Call::HeadImuStream => Response::err(
                 Some(id),
                 proto::Error::new(
                     proto::code::METHOD_NOT_FOUND,
                     "tof.stream is served by tofd, on /run/tofd/tof.sock; head_imu.stream by tofd on a zero3 and by robotd (/run/robotd.sock) on a beta",
+                ),
+            ),
+
+            Call::NfcWrite(_) | Call::NfcRead(_) | Call::NfcHold(_) => Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    "nfc.write, nfc.read and nfc.hold are served by nfcd, on /run/nfcd/nfc.sock",
+                ),
+            ),
+            Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) | Call::PhotoTake => Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    "photo.* is served by nfcd, on /run/nfcd/nfc.sock",
                 ),
             ),
 
@@ -975,6 +1195,18 @@ impl Server {
                 );
             }
         };
+        // `os.apply` gives the engine back once its update is under way, and that update ends
+        // in a reboot that must not land in the middle of a swap. Asked under the lock, so no
+        // `os.apply` can start between this and the swap; the 8090 page does not take it.
+        if crate::os::running(&self.os).await {
+            return Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::BUSY,
+                    "an OS update is running; retry once it has finished",
+                ),
+            );
+        }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Progress>();
 
@@ -1151,4 +1383,18 @@ async fn write_line<T: serde::Serialize>(
     line.push(b'\n');
     out.write_all(&line).await?;
     out.flush().await
+}
+
+/// A `detector.*` naming a detector this build does not have: an unknown parameter value, which is
+/// the one thing allowed to refuse — and the answer lists what it does have.
+fn unknown_detector(name: Option<&str>) -> proto::Error {
+    let known: Vec<&str> = robotd_params::DETECTORS.iter().map(|k| k.name).collect();
+    proto::Error::new(
+        proto::code::INVALID_PARAMS,
+        format!(
+            "no detector called {:?} — this build has {}",
+            name.unwrap_or_default(),
+            known.join(", ")
+        ),
+    )
 }

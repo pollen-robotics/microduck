@@ -28,8 +28,9 @@ activates on `cd`, or `nix develop` without direnv. No `rustup`, no distro packa
 where a Mac does not. (`flake.nix` adds them under `stdenv.isLinux`; the apt names, should anyone
 need them outside Nix, are the ones in `.github/workflows/ci.yml`.)
 
-**On macOS** `cargo test --workspace` is the whole of it — **942 tests passing**, nothing excluded.
-Two of the ToF driver's own tests do not run there, because there is no driver to run them against:
+**On macOS** `cargo test --workspace` is the whole of it, nothing excluded, and CI's `macos` job
+holds it to that. Two of the ToF driver's own tests do not run there, because there is no driver
+to run them against:
 `vendor/platform.c` reaches the bus through `linux/i2c.h`, so `build.rs` compiles it on Linux
 targets only and `sensor.rs` offers a `Sensor` that cannot be opened. `tofd` still builds and
 `tofd --fake` still serves frames, which is the only way it runs off a board anyway.
@@ -77,15 +78,18 @@ the daemons — one crate each, one unit each, all in the same release artifact
   configd/        wifi · robot name · pairing PIN · reboot · gamepad pairing
   btd/            the BLE front door
   padd/           gamepad → intents — an ordinary socket client, no privileged access
+  autod/          the autonomous brain — another such client, idle unless switched on
   mediad/         camera, mic, WebRTC, the remote gateway, and the console it serves
   tof/            tofd: the head's 8×8 depth sensor. Publishes frames, reads nothing
-  nfc/            nfcd: the NFC reader. A touched tag names a gamepad, and configd pairs it
+  mapd/           the onboard map: a client of robotd and tofd, keeps the map, answers map.*
+  nfc/            nfcd: the NFC reader. A touched pairing tag has configd pair the pad in pairing mode
 
 the libraries they drive — no sockets, no systemd, nothing starts them
   duck-ipc-proto/ the wire contract
   duck-control/   the control core: model · bus · IMU · observations · policy · safety
   kinematics/     the MJCF model and forward kinematics; head and hand chains
   odometry/       where the robot has been, from foot contacts and the IMU
+  maploc/         mapping and localization from the ToF and odometry — mapd's algorithm
   sounds/         synthesis, per-robot voice personality, the chorale's score
   pet-detect/     a small CNN that hears head scratches on the onboard mic
   robotd-params/  robotd's startup parameters: schema, defaults, validation
@@ -108,7 +112,8 @@ scripts/        provision-board.sh · dev-push.sh + dev-build.Dockerfile (from y
                 robot-boot-check · robot-rescue (recovery, installed to /usr/local/sbin) ·
                 pad-link-test.sh · pad-stack-report.sh (gamepad radio, on the board) ·
                 board-test.sh · systemd-test.sh (CI) · cross-sysroot.sh (cross-builds) ·
-                bake-duck-mesh.py (the monitor's 3D model, run by hand)
+                bake-duck-mesh.py (the monitor's 3D model, run by hand) ·
+                check-frame-dating.py (frame dating, from a laptop over an ssh tunnel)
 docs/           robot/ (using one) · design/ (how it works) · project/ (roadmap, records) ·
                 ideas/ (not designed yet)
 ```

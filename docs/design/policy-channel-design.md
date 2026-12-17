@@ -68,7 +68,8 @@ Origin drives behaviour and not only a label:
 artifact the engine installs is verified against a trusted key, and this is the first exception.
 The argument for it is that a policy is not a binary: `robotd` holds the only write handle to
 the bus behind joint clamps, a fall→limp reflex and an intent deadman
-([`robotd-design.md`](robotd-design.md) §2.4), and the `obs[1,61] → actions[1,14]` gate refuses
+([`robotd-design.md`](robotd-design.md) §2.4), and the shape gate (`obs[1,61] → actions[1,14]` or
+`obs[1,65] → actions[1,15]`, §2.2 there) refuses
 a wrong-shaped graph while the robot is standing still. That sandbox is the boundary, not the
 signature. A daemon binary has no such sandbox, which is why the component path's rule does not
 move.
@@ -172,6 +173,18 @@ The rule that fixes it:
   default and reports **degraded**, naming the file;
 - an **official** policy that fails to load stays **unhealthy**.
 
+A configured **skill** (`[[policy.skill]]`, §10) follows the same rule. One whose file is missing
+or is not a policy is left out, and everything else on the robot loads: a one-shot nobody has
+pressed must not cost the gait. If the entry had replaced a skill the release ships, the shipped one
+runs instead, with its own timing. The exception is the same too. An entry that only retunes a
+shipped skill runs the release's own file, so it is never left out, and that file failing is
+unhealthy. "The release's own" means a file the installed set declares, not any file in its
+directory: an entry naming one the set no longer ships is a stale config line.
+
+The check runs at startup and on every reload, where it runs on the thread that loads the networks
+(§4). It stops without dropping anything when the fault names no file, because a missing ONNX
+Runtime fails every file alike and is evidence against none of them.
+
 This is the distinction `HealthResult::degraded` exists for. A missing override is a property of
 the board, not of the release being gated — reverting the daemon cannot fix it, and would only
 churn the boot counter. A broken official policy genuinely is a broken bundle, and rolling it
@@ -181,6 +194,11 @@ Note this does **not** silently repair the config. The override stays written an
 `robotctl health` says which file could not be loaded, so the state is visible and `policy
 reset <slot>` is the fix. A daemon that quietly rewrote config on a bad boot would be a worse
 surprise than a degraded robot that says why.
+
+For a skill, the reason is also on its entry in `robot.skills` (`error`), which `robotctl policy
+list` prints, and it is the refusal `robot.do`, `pad.bind` and `pad.bindings` give for that name.
+`policy remove <skill>` drops the entry. It works again at the next start or reload once its file
+is back.
 
 ## 6. Versions, and checking for a newer one
 
@@ -276,9 +294,12 @@ updater design).
 Fetching rather than copying is the point: it is the arrangement `setup-board.sh` already uses
 for ONNX Runtime and `setup-gstreamer.sh` for the plugins, which are the other two things a board
 needs and a release has no business carrying. The duck detector followed the same road out of the
-release — `scripts/seed-detector.sh`, `/opt/robot/detector/current`, `robotctl duck-detector
+release — `scripts/seed-detector.sh`, `/opt/robot/detector/<name>/current`, `robotctl detector
 check/update`, a pin in `[workspace.metadata.detector]` — with a fixed file list in place of the
-manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). The pin lives in `[workspace.metadata.policies]`
+manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). Only the duck's is
+seeded, as a floor for a board that has never been online; `updaterd` then moves every detector
+(`robotd_params::DETECTORS`) to the newest version on the Hub at each start, unless it is a fork or
+a hand-loaded model (`Engine::refresh_detectors`). The pin lives in `[workspace.metadata.policies]`
 and as literals in the script, with a test asserting they agree — `setup-gstreamer.sh`'s trap,
 because a script that runs from inside a release cannot read the manifest.
 
@@ -422,6 +443,25 @@ org that published a policy is a component of where it lives, so `robot.policies
 who can edit `robotd.toml` can name a directory whatever they like, and anyone who can do that
 can run whatever they like anyway. What stands between a bad policy and a broken robot is §2's
 sandbox.
+
+**Community policies are off until somebody turns them on.** `[policy] allow_community`, `false`
+by default, decides whether `policy.fetch` will download from a repo outside `pollen-robotics`;
+refused, it answers `PERMISSION_DENIED` naming the key, before any request is made. The check is
+in `updaterd`'s fetch, the one place every transport and client reaches, and it reads the key
+from `robotd.toml` before each fetch, so `robotctl configure` applies it with no restart. Where
+the path is only a label, the org is a real check here: only members of `pollen-robotics` can
+publish under it on the Hub.
+
+It gates the **download and nothing else**. A slot that already points at a community policy
+keeps running when the key is turned off, and `robot.loadPolicy` still takes a path into the
+library. Gating the run as well was considered and rejected: turning the key off, or a release
+shipping it off, would then change what a robot runs at its next start, and the sandbox, not the
+org, is still what keeps a robot safe from a policy.
+
+**The vet book records it.** When a load or skill change goes live and a slot or skill starts or
+stops running a community policy, `robotd` writes a dated `policy` event naming
+`org/name@revision`. Official changes are not logged, because the events list is capped. A shared
+book is public, so the repos a duck ran are visible to anyone holding the link.
 
 **A repo carries one `policy.onnx`.** That convention already existed on the Hub before this was
 built — every published microduck policy has exactly one `.onnx` beside a README and a manifest —
@@ -572,12 +612,9 @@ globally when it was squatting in the walk slot.
 `walk` and `stand` are the fallback pair, chosen by command magnitude, and there is nothing below
 them to hand back to. `sitstand` is latched and driven internally by the shutdown sit, not only
 by a button — `scripted`, in the manifest's word. `ground_pick`
-writes a phase rather than a constant. `bow` is that same arm run partway and back: the pick's
-network, driven by a phase that turns around at `[bow] depth` instead of reaching the floor
-(`Controller::start_bow`), which is why it needs the pick's network and nothing else — and why a
-set entry *may* take its name: a trained bow in the table replaces the trick. None of the others
-is a generic one-shot, and a set entry may not answer to `ground_pick` or `sit_toggle` — a second
-network behind either name would be fed an all-zero command it never trained on. The guard is on the encoding as well as the name: a
+writes a phase rather than a constant. None of the four is a generic one-shot, and a set entry
+may not answer to `ground_pick` or `sit_toggle` — a second network behind either name would be
+fed an all-zero command it never trained on. The guard is on the encoding as well as the name: a
 `phase` or `posture_flag` entry is never loaded as a skill however it is called. What the set
 *does* get to say about these arms is their timing (§9.3) — the pick's cycle and cutoff, the
 rise and the seat's settle — since those are properties of the trained network, not of the build.
@@ -682,7 +719,7 @@ dereferencing the symlinks that repository uses to give stable names to particul
 | `alpha_ground_pick.onnx` | `alpha_ground_pick.onnx` | ground pick (phase command) |
 | `ball_kick_left.onnx` | `ball_kick_left.onnx` | left-leg kick |
 | `ball_kick_right.onnx` | `ball_kick_right.onnx` | right-leg kick |
-| `roller.onnx` | `BEST_roller.onnx` | roller-mode locomotion |
+| `roller.onnx` | `BEST_roller.onnx` until set v9; from v10, `pollen-robotics/microduck_rl` `Mjlab-Velocity-Swizzle-MicroDuck` (swizzle skating) | roller-mode locomotion |
 | `roller_crouch.onnx` | `BEST_roller_crounch.onnx` | roller-mode crouch (ground-pick slot) |
 | `roulade.onnx` | `roulade.onnx` | forward roll (Mjlab-Roulade-MicroDuck) |
 
@@ -692,7 +729,8 @@ dereferencing the symlinks that repository uses to give stable names to particul
 bump rather than a config change on every robot: swapping which run is "the walking policy" must
 not mean editing `robotd.toml`.
 
-**Only the 61-D family.** The prototype also ships a 51-D one — `3 gyro + 3 gravity + 42 joints +
+**Only the 61-D family and the 65-D mouth family** ([`robotd-design.md`](robotd-design.md) §2.2).
+The prototype also ships a 51-D one — `3 gyro + 3 gravity + 42 joints +
 3 command`, the legacy `[vx, vy, vtheta]` — and `robotd` refuses it at load naming both widths.
 That check turned a wrong-policy mistake into a diagnosis rather than a robot moving in ways
 nobody could explain, and it is now also what catches a truncated download (§9).
@@ -741,6 +779,9 @@ its meaning for the things that genuinely are models and not control policies, s
 | …but never one the robot is using, and nothing at all if it did not answer | Silence is a `robotd` that is down, not one using none of them (§8) |
 | The seeder never replaces an installed set | Otherwise a daemon update silently reverts a gait chosen with `policy update` (§9) |
 | Origin is the org in the path | Honest without a lookup, and a label rather than a boundary (§9.2) |
+| Community fetches are opt-in, `[policy] allow_community` | A robot out of the box only downloads what we published (§9.2) |
+| The vet book dates community policies coming and going | Which stranger's network a duck ran is the question; official changes would crowd the capped list (§9.2) |
+| …and the key gates the download, not the run | Turning it off must not change what a robot runs at its next start (§9.2) |
 | The manifest can refuse but never bless | It is a stranger's claim; the shape gate is the check (§9.2) |
 | A repo with two policies is a refusal | Guessing means running the wrong network on a real robot (§9.2) |
 | Seeds are pruned to the current and previous | Unbounded 7 MB-per-release growth; the previous one is the hand-recovery after a rollback (§9) |

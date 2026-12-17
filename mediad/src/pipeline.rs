@@ -25,18 +25,21 @@
 //! NV12 because that is what the rkisp capture path emits and what `mpph264enc` takes, so nothing
 //! *converts* anywhere: no `videoconvert`, and no RGA pass, between capture and either consumer.
 //!
-//! **Nothing converts and nothing rotates.** The head camera is mounted a quarter turn off, and for
+//! **Nothing converts and nothing rotates.** The Zero 3W's head camera is mounted a quarter turn
+//! off (the beta boards' is upright — `robotd_params::board` owns the mount), and for
 //! one afternoon this pipeline fixed that with a `videoflip` before the tee — which broke
 //! `mpph264enc`'s zero-copy path to the 2D engine and had MPP converting every frame in software:
 //! 97 °C, the CPU throttled to 408 MHz, 8 fps out of a 30 fps camera. Rotation is now the
 //! consumer's business, because for both consumers it is free — a CSS transform in the browser, and
 //! a resample the detector was doing anyway. [`Rotation`] has the numbers.
 //!
-//! **Each branch has its own `queue`, and the raw one is leaky.** A `tee` without queues runs its
+//! **Each branch has its own `queue`, and every one is leaky.** A `tee` without queues runs its
 //! branches on one thread, so a slow consumer stalls the others — here that would mean a
 //! perception consumer pausing the video track. The raw branch drops old frames rather than
 //! applying backpressure, which is the semantics `architecture.md` §2 asks for: the *latest*
-//! snapshot, never a queue of stale ones. A stalled reader costs frames, never the encoder.
+//! snapshot, never a queue of stale ones. A stalled reader costs frames, never the encoder. The
+//! video branch drops frames too: a deadlocked `webrtcsink` once stopped the camera through a
+//! blocking video queue ([`crate::wedge`]).
 //!
 //! **And the raw branch only copies a frame somebody asked for.** Every buffer reaches the appsink
 //! and nearly all of them are dropped there unread — see [`crate::pipeline::Frames`] for what that saves and why the
@@ -100,6 +103,8 @@ use duck_ipc_proto as proto;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_rtp as gst_rtp;
+use gstreamer_rtp::prelude::RTPHeaderExtensionExt;
 use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use tokio::sync::mpsc;
@@ -114,8 +119,8 @@ use tokio::sync::mpsc;
 /// lost by `v4l2src` in one session, and 8 fps out of a 30 fps camera. The boot before that change
 /// had zero RGA failures and zero lost frames.
 ///
-/// So the pipeline no longer rotates pixels. The camera is still mounted a quarter turn off, and the
-/// consumer that has to care rotates for itself, for free: the console does it with a CSS transform
+/// So the pipeline no longer rotates pixels. Where the camera is mounted off upright — a quarter
+/// turn on the Zero 3W — the consumer that has to care rotates for itself, for free: the console does it with a CSS transform
 /// on the GPU, and a perception consumer folds the turn into the resampling it already does.
 /// [`Settings::rotation`] stays for a consumer that genuinely needs an upright *encoded* stream —
 /// `--flip-in-pipeline` — and now that its cost is written down, that is a choice rather than a
@@ -124,7 +129,7 @@ use tokio::sync::mpsc;
 pub enum Rotation {
     /// Leave the frame as the sensor delivered it.
     None,
-    /// A quarter turn clockwise: what this robot's mount needs.
+    /// A quarter turn clockwise: what the Zero 3W's mount needs. The beta boards' is `None`.
     Cw90,
     Cw180,
     /// A quarter turn anticlockwise, for a head assembled the other way round.
@@ -431,6 +436,7 @@ pub fn start(
 
     // `GST_DEBUG` has to be in the environment before `init`, which is when GStreamer parses it.
     set_gstreamer_log_threshold();
+    cap_mpp_encoder_pending_frames();
 
     gst::init().context("gstreamer would not initialise")?;
 
@@ -538,7 +544,22 @@ pub fn start(
     //
     // Its own queue, so this branch runs on its own thread. Without one, `tee` pushes to both
     // branches from a single thread and whichever is slower holds up the other.
-    let video_queue = make("queue")?;
+    //
+    // **Leaky, and two frames deep, like the other branches.** It was a default queue — it blocks
+    // when full — and that made `webrtcsink` the camera's master: when the plugin deadlocks (see
+    // [`crate::wedge`]) its sink pad never returns, this queue fills, the tee blocks, and capture
+    // stops for everyone — the detectors, `media.frame`, the streaming branch. Leaky, a stuck or
+    // slow sink costs frames on this branch only. Two rather than the raw branch's one: the
+    // encoder is fed in real time, and one frame of slack keeps an ordinary hiccup from dropping
+    // a frame.
+    let video_queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 2u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .property_from_str("leaky", "downstream")
+        .build()
+        .map_err(|_| anyhow!("no queue element; gstreamer core is incomplete"))?;
+    watch_for_a_wedged_sink(&video_queue)?;
 
     // **Raw video in, and `webrtcsink` owns the encoder.** This used to be
     // `mpph264enc ! h264parse ! webrtcsink`, which worked and gave up two things quietly: with
@@ -616,6 +637,13 @@ pub fn start(
     sink.set_property("start-bitrate", bitrate);
 
     set_congestion_control(&sink, congestion_control);
+    cap_send_rate(&sink, bitrate);
+
+    // A weak link drops the frame rate, never the resolution. Lowering the resolution puts a
+    // software `videoscale` in front of `mpph264enc`, and a system-memory frame into
+    // `mpph264enc` is what oopsed the board kernel twice; `videorate` only drops frames, so the
+    // camera's buffers still reach the encoder untouched.
+    sink.set_property_from_str("enable-mitigation-modes", "downsampled");
 
     // The encoder settings, applied through the hook that exists for it.
     //
@@ -623,6 +651,8 @@ pub fn start(
     // regression rather than an improvement: `profile` defaults to High and `header-mode` to
     // first-frame, and both matter — see `wire_encoder_setup`.
     wire_encoder_setup(&sink)?;
+    keyframe_every(&sink, fps)?;
+    wire_payloader_setup(&sink)?;
 
     let consumers: Consumers = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (channels_tx, channels_rx) = mpsc::channel::<Channel>(4);
@@ -1169,6 +1199,41 @@ fn set_gstreamer_log_threshold() {
         // SAFETY: single-threaded here — this runs before `gst::init` and before any task is
         // spawned, which is the only point at which setting an env var is sound.
         unsafe { std::env::set_var("GST_DEBUG", "*:WARNING") };
+    }
+}
+
+/// How many frames an `mpph264enc` may hold before it must hand one back. Upstream's default is
+/// sixteen.
+///
+/// **Sixteen starves the camera.** The capture pool is eight deep — `CAPTURE_BUFFERS` plus the
+/// four `v4l2src` adds on top (`raise_capture_buffers` has the arithmetic), and `bufcnt:8` in
+/// `/proc/rkisp-vir0` on an idle board — and since gstreamer-rockchip took DMABuf input on its
+/// encoders (JeffyCN/mirrors 048e72f) an encoder holds the capture buffers themselves rather than
+/// RGA copies of them. One allowed sixteen can hold all eight, `v4l2src` has nothing to queue, and
+/// capture stops for good — no error, no EOS, just
+/// `frameloss` climbing in `/proc/rkisp-vir0` with `bufcnt:0`. On microduck OS 1.1.0 that happened
+/// three seconds after start, on every boot and before anyone had connected: `webrtcsink`'s codec
+/// discovery pipeline encodes from the same buffers.
+///
+/// Two keeps the encoder pipelined, and an encoder then holds at most three — two in MPP and the
+/// one waiting in `handle_frame` for a slot. Two encoders at once, discovery and a viewer's
+/// session, hold six and leave the pool two. Measured on the beta board: capture held 30 fps where
+/// it had stopped dead, and a 30 s WebRTC session kept it there with `bufcnt` at 7–8.
+const MPP_ENC_MAX_PENDING: &str = "2";
+
+/// Cap every `mpph264enc` this process will create, before any exists. See
+/// [`MPP_ENC_MAX_PENDING`].
+///
+/// The environment rather than the `max-pending` property, because one of those encoders is not
+/// ours to configure: `webrtcsink` builds its discovery pipeline itself, and that is the one that
+/// stalled the camera. The plugin reads `GST_MPP_ENC_MAX_PENDING` once, when the element class is
+/// first initialised, so it reaches every instance including that one. Honoured if already set,
+/// so a board can still be tuned by hand.
+fn cap_mpp_encoder_pending_frames() {
+    if std::env::var_os("GST_MPP_ENC_MAX_PENDING").is_none() {
+        // SAFETY: as in `set_gstreamer_log_threshold`, which runs at the same point and for the
+        // same reason — before `gst::init`, and before any task is spawned.
+        unsafe { std::env::set_var("GST_MPP_ENC_MAX_PENDING", MPP_ENC_MAX_PENDING) };
     }
 }
 
@@ -1888,6 +1953,76 @@ fn wire_encoder_setup(sink: &gst::Element) -> Result<()> {
     Ok(())
 }
 
+/// How often each consumer's encoder sends a keyframe whether or not anyone asked, in seconds.
+///
+/// **A stream that loses a frame stays frozen until the next keyframe, and on the robot nothing
+/// else brings one.** `webrtcsink`'s default configuration (our `mpph264enc` patch, like its own
+/// `x264enc` arm) sets a GOP of 2560 frames — 85 s at 30 fps — on the reasoning that a peer that
+/// lost a frame asks for a keyframe with a PLI. Measured on Prod-Surfphit (2026-12-14), the asking
+/// does not work: across five frozen sessions the browser sent up to six PLIs each and decoded no
+/// keyframe after the first. So every loss froze the picture until the console's watchdog tore
+/// the session down for a fresh encoder, which is the "freeze, disconnect, reconnect" every
+/// 20–30 s that made the console unusable.
+///
+/// Two seconds bounds a frozen picture by the stream itself, below the console's freeze watchdog
+/// (`FREEZE_MS` in `webclient/index.html`, 3 s), at the price of one I-frame every 60 P-frames.
+/// The PLI path is still worth fixing; this does not depend on it.
+const KEYFRAME_EVERY_S: u32 = 2;
+
+/// Give every consumer's encoder a keyframe every [`KEYFRAME_EVERY_S`].
+///
+/// **Connected `after`, which is the whole trick.** `encoder-setup`'s class handler is
+/// `webrtcsink`'s own default configuration, and it is what sets the 2560-frame GOP. Handlers
+/// connected normally (like [`wire_encoder_setup`]) run *before* it and would be overwritten;
+/// connected after, this runs once the defaults are in. Discovery encoders included: they never
+/// send a frame, so their GOP is irrelevant and setting it is harmless.
+fn keyframe_every(sink: &gst::Element, fps: u32) -> Result<()> {
+    if glib::subclass::signal::SignalId::lookup("encoder-setup", sink.type_()).is_none() {
+        return Err(anyhow!("webrtcsink has no encoder-setup signal"));
+    }
+    let frames = fps.max(1).saturating_mul(KEYFRAME_EVERY_S);
+    sink.connect("encoder-setup", true, move |values| {
+        let Some(encoder) = values.get(3).and_then(|v| v.get::<gst::Element>().ok()) else {
+            return Some(false.to_value());
+        };
+        let name = encoder
+            .factory()
+            .map(|f| f.name().to_string())
+            .unwrap_or_default();
+        // Keyed on the factory, for the panic reason `wire_encoder_setup` gives: a property the
+        // element lacks panics, and here that is an abort.
+        match name.as_str() {
+            "mpph264enc" => encoder.set_property("gop", i32::try_from(frames).unwrap_or(60)),
+            "x264enc" => encoder.set_property("key-int-max", frames),
+            _ => {}
+        }
+        Some(false.to_value())
+    });
+    Ok(())
+}
+
+/// The most congestion control may raise the send rate to: twice the starting rate.
+///
+/// **`webrtcsink`'s own ceiling is 8.192 Mbps, and on the robot the link breaks before it.**
+/// Measured on Prod-Surfphit (2026-12-14, 720p30, `start-bitrate` 2 Mbps, the robot 1 m from its
+/// access point at −54 dBm): every session's rate climbed steadily, about 0.2 Mbps a second, from
+/// 2 Mbps to 7–9 Mbps, and that is where packets started to go missing and the picture froze —
+/// five sessions out of five. A 720p30 picture is good at 2–4 Mbps; the climb past that bought
+/// nothing a person could see and cost the stream.
+///
+/// Twice the start leaves congestion control room to use a good link (4 Mbps at 720p30, 8 Mbps —
+/// the plugin's own ceiling — at 1080p30) while keeping it out of the range that broke. Ignored
+/// when congestion control is off: then `bitrate` is the rate.
+fn cap_send_rate(sink: &gst::Element, start_bitrate: u32) {
+    if sink.find_property("max-bitrate").is_none() {
+        tracing::warn!("webrtcsink has no max-bitrate property; the send rate is uncapped");
+        return;
+    }
+    let max = start_bitrate.saturating_mul(2);
+    sink.set_property("max-bitrate", max);
+    tracing::info!(max_bitrate = max, "send rate ceiling");
+}
+
 /// Live count of what the consumers see, so [`meter_capture_rate`] can report it and the camera
 /// LED can follow it.
 ///
@@ -2001,6 +2136,169 @@ fn meter_capture_rate(
     Ok(())
 }
 
+/// Exit when `webrtcsink` stops taking frames for good, so systemd starts a `mediad` that works.
+///
+/// See [`crate::wedge`] for the deadlock this is for and why exiting is the only way out of it.
+/// Counts frames on both sides of the video branch's queue: what reaches the queue (its sink pad)
+/// and what it hands to `webrtcsink` (its src pad — the probe runs before the push, so a push that
+/// never returns stops this count).
+///
+/// **`process::exit`, not a return through `main`.** An orderly shutdown sets the pipeline to NULL,
+/// which waits on the very locks the deadlock holds: it would hang, and systemd would wait its stop
+/// timeout out before killing it.
+fn watch_for_a_wedged_sink(queue: &gst::Element) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let fed = Arc::new(AtomicU64::new(0));
+    let taken = Arc::new(AtomicU64::new(0));
+    for (name, counter) in [("sink", fed.clone()), ("src", taken.clone())] {
+        queue
+            .static_pad(name)
+            .with_context(|| format!("queue has no {name} pad, which cannot happen"))?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .with_context(|| format!("could not add the wedge probe on the queue's {name} pad"))?;
+    }
+
+    std::thread::Builder::new()
+        .name("webrtcsink-watch".into())
+        .spawn(move || {
+            let mut watch = crate::wedge::Watch::default();
+            loop {
+                std::thread::sleep(crate::wedge::CHECK_EVERY);
+                let now = std::time::Instant::now();
+                if let Some(stuck) = watch.check(fed.load(Relaxed), taken.load(Relaxed), now) {
+                    tracing::error!(
+                        stuck_s = stuck.as_secs(),
+                        "webrtcsink has taken no frame while the camera kept delivering: it is \
+                         deadlocked (a console left while its session was being set up), no \
+                         session can start and none can end. Exiting so systemd restarts mediad"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        })
+        .context("could not start the webrtcsink watch thread")?;
+    Ok(())
+}
+
+/// Give every consumer's payloader the RFC 6051 `ntp-64` extension, so each frame states its own
+/// capture time from the first packet rather than from the first sender report.
+fn wire_payloader_setup(sink: &gst::Element) -> Result<()> {
+    if glib::subclass::signal::SignalId::lookup("payloader-setup", sink.type_()).is_none() {
+        return Err(anyhow!(
+            "webrtcsink has no payloader-setup signal; without it no frame states its capture time"
+        ));
+    }
+
+    sink.connect("payloader-setup", false, move |values| {
+        // (webrtcsink, consumer_id, stream_name, payloader).
+        let Some(payloader) = values.get(3).and_then(|v| v.get::<gst::Element>().ok()) else {
+            tracing::warn!(
+                arity = values.len(),
+                "payloader-setup did not carry a payloader; its frames carry no capture time"
+            );
+            return Some(false.to_value());
+        };
+
+        let Some(extension) = gst_rtp::RTPHeaderExtension::create_from_uri(NTP64_URI) else {
+            tracing::warn!("no RTP header extension for {NTP64_URI}; frames carry no capture time");
+            return Some(false.to_value());
+        };
+
+        extension.set_id(NTP64_EXT_ID);
+
+        if let Some(taken) = extension_at_id(&payloader, NTP64_EXT_ID) {
+            tracing::warn!(
+                id = NTP64_EXT_ID,
+                existing = %taken,
+                "the payloader already has an extension at this id; leaving capture time out \
+                 rather than replacing it"
+            );
+            return Some(false.to_value());
+        }
+
+        payloader.emit_by_name::<()>("add-extension", &[&extension]);
+        // `false`, so `webrtcsink`'s own handler still runs: it owns the payload type, the SSRC
+        // and the TWCC extension.
+        Some(false.to_value())
+    });
+
+    Ok(())
+}
+
+const NTP64_URI: &str = "urn:ietf:params:rtp-hdrext:ntp-64";
+
+/// Not 1: `webrtcsink` gives TWCC the smallest free id, and an id it has to move around is one
+/// whose feedback a peer can negotiate away.
+const NTP64_EXT_ID: u32 = 4;
+
+/// The URI already registered at `id`, if one is: `add-extension` replaces rather than refuses,
+/// and the extension it would replace is TWCC.
+fn extension_at_id(payloader: &gst::Element, id: u32) -> Option<glib::GString> {
+    let extensions = payloader.find_property("extensions")?;
+    if extensions.value_type() != gst::Array::static_type() {
+        return None;
+    }
+
+    payloader
+        .property::<gst::Array>("extensions")
+        .as_slice()
+        .iter()
+        .filter_map(|value| value.get::<gst_rtp::RTPHeaderExtension>().ok())
+        .find(|extension| extension.id() == id)
+        .and_then(|extension| extension.uri())
+}
+
+/// State one consumer's RTCP sender reports on the robot's clock, at capture time.
+///
+/// Every value is checked first: `set_property_from_str` panics on a name this build lacks, and a
+/// panic in a signal handler aborts the daemon.
+fn configure_sender_reports(webrtcbin: &gst::Element, peer: &str) {
+    let Some(rtpbin) = webrtcbin
+        .downcast_ref::<gst::Bin>()
+        .and_then(|bin| bin.by_name("rtpbin"))
+    else {
+        tracing::warn!(
+            peer,
+            "webrtcbin has no rtpbin on these plugins; sender reports stay on the wall clock"
+        );
+        return;
+    };
+
+    match rtpbin.find_property("ntp-time-source") {
+        Some(pspec)
+            if glib::EnumClass::with_type(pspec.value_type())
+                .and_then(|class| class.to_value_by_nick("clock-time"))
+                .is_some() =>
+        {
+            rtpbin.set_property_from_str("ntp-time-source", "clock-time");
+        }
+        Some(_) => tracing::warn!(
+            peer,
+            "rtpbin's ntp-time-source has no `clock-time` value on these plugins; sender reports \
+             stay on the wall clock"
+        ),
+        None => tracing::warn!(
+            peer,
+            "rtpbin has no ntp-time-source property on these plugins; sender reports stay on the \
+             wall clock"
+        ),
+    }
+
+    if rtpbin.find_property("rtcp-sync-send-time").is_some() {
+        rtpbin.set_property("rtcp-sync-send-time", false);
+    } else {
+        tracing::warn!(
+            peer,
+            "rtpbin has no rtcp-sync-send-time property on these plugins; sender reports state \
+             the send time rather than the capture time"
+        );
+    }
+}
+
 /// Give every consumer a `control` datachannel, and hand its ends to the caller.
 ///
 /// The robot creates the channel rather than waiting for the peer to, which is what
@@ -2062,6 +2360,7 @@ fn wire_consumers(
 
         // Before the datachannel, because this is what the *offer* needs and the offer is
         // generated as soon as this handler returns. §6 of `remote-access-design.md`.
+        configure_sender_reports(&webrtcbin, &peer);
         let turn_servers = offer_relay_candidates(&webrtcbin, &peer, &relays);
         // And before the offer too, for the same reason: gathering starts when the offer is
         // built, so a listener attached after this handler returns can miss the early candidates.

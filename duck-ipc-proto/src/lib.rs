@@ -470,20 +470,352 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// laser sweep, nearest object — merged into the vet book by `robotd`, which owns it. The book
 /// gains three maps for them ([`vetbook::Life::tallies`], `highs`, `lows`), additive: an older
 /// book loads with them empty. A new route: a `robotd` predating it answers METHOD_NOT_FOUND.
-pub const API_VERSION: u32 = 44;
+///
+/// # v45 — the vet book gallery
+///
+/// [`VetbookShareParams::listed`]: a share can ask to be listed in the `microduck-vetbook` Space's
+/// gallery, where anybody can browse, search and sort the ducks whose owners said yes. Additive:
+/// absent, or sent to an `updaterd` predating it, the book is shared unlisted — the card's link
+/// works as before and the duck stays out of the gallery.
+///
+/// # v46 — updating the OS
+///
+/// [`method::OS_STATUS`], [`method::OS_CHECK`], [`method::OS_APPLY`] and [`method::OS_SWITCH`]:
+/// the A/B root filesystem, installed by RAUC, as distinct from the daemon release `update.*`
+/// installs. Served by `updaterd`, which hands the work to the image's `microduck-osupdate`
+/// ([`OsStatus`]). New routes: an `updaterd` predating them answers METHOD_NOT_FOUND, and a board
+/// whose image has no A/B slots answers [`code::NOT_SUPPORTED`].
+///
+/// # v47 — anonymous usage data
+///
+/// [`method::TELEMETRY_STATUS`] and [`method::TELEMETRY_SET`]: whether the robot shares anonymous
+/// usage data, and the owner's switch for it ([`TelemetryResult`]). New routes: an `updaterd`
+/// predating them answers METHOD_NOT_FOUND — and sends nothing, so a client may read that as off.
+///
+/// # v48 — hardware that goes quiet on a running robot
+///
+/// [`BusHealth::missing`] and [`ImuHealth::missing`] are no longer only about the bus coming up.
+/// During a run of failed reads `robotd` pings every servo and the IMU board and fills them the
+/// same way, and `robot.health` reports **degraded** naming what went silent — the verdict the
+/// same robot got on its next boot — rather than unhealthy, which is the verdict that blames the
+/// release. A run in which every device still answers its ping stays unhealthy. Same fields, same
+/// shapes: an older reader prints the read failures and does not see the names.
+///
+/// # v49 — a release left live after it failed
+///
+/// [`Outcome::Stuck`]: the update log's entry for a release that failed its gate and stayed live —
+/// automatic rollback off, or a revert that itself failed. These were filed as `Aborted`, which
+/// means nothing changed, and `robotctl update log` printed them as "refused". An older client
+/// cannot parse a log holding one; an older `updaterd` skips the line.
+///
+/// # v50 — the remote-session check sees WebRTC peers
+///
+/// `os.apply` and `os.switch` are permitted over WebRTC. The preflight's remote-session check,
+/// which `robotd` used to answer with a constant `false`, now counts `mediad`'s WebRTC peers
+/// ([`read_webrtc_peers`]): `update.apply`, `os.apply` and `os.switch` are refused with the new
+/// [`code::SESSIONS_CONNECTED`] while one is connected, unless `interrupt_sessions` is set. A request made
+/// over WebRTC by the only peer connected is exempt. `robot.remoteSessionActive` is gone; it was
+/// `updaterd`'s question, refused to every client.
+///
+/// # v51 — which pads were in pairing mode
+///
+/// `candidates` on [`PadPairResult::Failed`]: an `ambiguous` refusal lists the pads it saw, so a
+/// client can offer them and pair one by `mac`. Additive: an older `configd` omits it, which
+/// reads as an empty list, and a client that does not know it ignores it.
+///
+/// # v52 — laser tracking
+///
+/// [`method::ROBOT_LASER_TRACK`] switches laser tracking on or off, and [`RobotState::laser`]
+/// carries what it sees while it is on — absent otherwise, so an older client reads the frame it
+/// always did. Underneath, `robotd` subscribes to `mediad`'s local [`method::MEDIA_LASER`] on
+/// [`socket::MEDIA`]: a `mediad` older than this refuses that method, and the answer to
+/// `robot.laserTrack` says so rather than tracking nothing.
+///
+/// # v53 — the impact guard
+///
+/// [`RobotState::impact_guard`]: what ROBOTIS's impact guard firmware is doing on each servo, for
+/// recording a robot that runs it. Additive: absent from an older `robotd`, and from a robot whose
+/// servos have no guard.
+///
+/// # v54 — ssh on wifi over BLE (daemon 0.20.0 only)
+///
+/// `system.openWifiSsh`: configd opened ssh on wifi until reboot when asked over the secure BLE
+/// session. Shipped in daemon 0.20.0 and withdrawn in the next release (v55 below).
+///
+/// # v55 — `system.openWifiSsh` withdrawn
+///
+/// ssh on wifi stays a decision made with the robot open: over the head's USB-C link
+/// (`sudo touch /run/microduck-ssh-wifi`, microduck_yocto#110) or by flashing the dev image. Once
+/// opened, the login is the shared operator password, so an opening from a phone in Bluetooth range
+/// put a root-capable account on the network for anyone on it. A v54 client asking a v55 configd is
+/// refused by name; nothing else on the wire changed.
+///
+/// Since daemon 0.22, a 5 s hold of the face button (behind a hole, so it takes a pin) opens it
+/// for 30 minutes too: hands on the robot, which is the line BLE crossed. `configd::wifi_ssh` owns
+/// it; it is not on the wire, so the API version is unchanged.
+///
+/// # v56 — writing a tag
+///
+/// [`method::NFC_WRITE`]: `nfcd` writes a text onto the next NTAG touched to the reader, on its
+/// own socket [`socket::NFC`] — the first call `nfcd` answers rather than makes. An older `nfcd`
+/// has no socket, so the call fails to connect rather than being refused by name.
+///
+/// # v57 — a join's progress
+///
+/// [`NetStatusResult::joining`]: while a `net.connect` is in flight, `net.status` says which
+/// network it is joining and how far it has got, so a client can show progress instead of a 45s
+/// spinner. Additive: absent from an older `configd`, and whenever no join is in flight.
+///
+/// # v58 — soccer mode
+///
+/// [`method::ROBOT_SOCCER`] switches soccer mode — the pad's bumpers kick — and, on top of it,
+/// autonomous soccer, where the robot finds a purple ball, walks to it and kicks it.
+/// [`RobotState::soccer`] carries what it is doing while soccer mode is on, and
+/// [`ModeResult::soccer`] says whether it is, so a pad daemon that already polls `robot.mode`
+/// learns of a switch made from elsewhere — an NFC tag. Underneath, `robotd` subscribes to
+/// `mediad`'s local [`method::MEDIA_BALL`]; a `mediad` older than this refuses it, and the soccer
+/// block's `camera` line says so. All additive.
+///
+/// # v59 — `map.*`, the onboard map
+///
+/// A new service, `mapd`, on [`socket::MAP`]: [`method::MAP_STATUS`], [`method::MAP_STREAM`],
+/// [`method::MAP_GRID`] and [`method::MAP_WIPE`] — where the robot is in its own map, and the map.
+/// New routes: a release predating `mapd` has no socket to answer them, and a transport that
+/// forwards them says so by name.
+///
+/// # v60 — the autonomous brain: who is driving, what the duck hears, a head that moves fast
+///
+/// Five additions, all for `autod` (`docs/design/autonomous.md`), all optional on the wire:
+///
+/// - [`HelloParams::client`]: a client may name itself. `robotd` remembers the name for that
+///   connection.
+/// - [`MoveState::source`]: the name of the client whose `robot.move` is in the twist slot. It is
+///   how the brain sees a pad that has taken over, since `robotd` arbitrates nothing.
+/// - [`RobotState::hearing`]: petting, and counters of the noises and voices the microphone heard.
+///   These never left `robotd` before.
+/// - [`HeadParams::alpha`]: a per-intent head smoothing rate, for motion faster than
+///   `[control] head_alpha` lets through.
+/// - [`method::ROBOT_AUTONOMOUS`]: the switch the brain obeys, held by `robotd` and read back in
+///   [`ModeResult::autonomous`] and [`RobotState::autonomous`]. `[autonomous] enabled` is only
+///   its value at boot, so an NFC tag can switch the duck on without writing the config. A v59
+///   `robotd` answers it METHOD_NOT_FOUND, by name.
+///
+/// Install consequences, both directions:
+///
+/// - **A v59 `robotd` refuses** a `hello` carrying `client`, and a `robot.head` carrying `alpha`,
+///   with `INVALID_PARAMS`. `padd` logs the refused hello and drives on, and `autod` sends `alpha`
+///   only to a robot that answered its hello with 60 or later. On such a robot, a brain cannot see
+///   a pad take over, so it would fight the pad. That is the consequence of a half-updated robot:
+///   updating moves every daemon together.
+/// - **A v59 client reading a v60 robot** ignores the new fields; nothing it reads changed.
+///
+/// # v61 — reading a tag
+///
+/// [`method::NFC_READ`]: `nfcd` reads the next tag touched and says what is on it, on the same
+/// socket as [`method::NFC_WRITE`]. A v60 `nfcd` answers it METHOD_NOT_FOUND, by name; nothing
+/// else on the wire changed.
+///
+/// # v62 — the flashlight's brightness, and the battery's PWM cap
+///
+/// [`FlashlightParams::brightness`]: how bright, 0 to 1 of the LED's full brightness, so the light
+/// can be on without dazzling the person it points at. Absent is full, as before, and is not sent:
+/// a client that does not set it still works against an older `robotd`, which refuses the field by
+/// name when one does. A board whose LEDs are on/off only (the beta's GPIO expander) lights any
+/// brightness above zero fully.
+///
+/// [`HealthResult::goal_pwm`]: the Goal PWM `robotd` writes when
+/// `bus.battery_voltage_based_pwm_limit` is on. Optional and absent when off, so a v61 client
+/// reading a v62 robot ignores it and a v62 client reading a v61 robot shows nothing. (Numbered
+/// v62 on `main` and on the photo branch both; merged here under one heading.)
+///
+/// # v63 — `bwep`
+///
+/// [`SoundTag::Bwep`]: a tiny cute retch, which the photo sequence plays as the robot lets go of
+/// the e-ink display in its beak. An older `robotd` refuses the tag as unknown; its voice bank is
+/// re-rendered on install (bank v6) so the robot has the sound in its own voice.
+///
+/// # v64 — `photo.list`, `photo.get`, `photo.delete`
+///
+/// [`method::PHOTO_LIST`], [`method::PHOTO_GET`] and [`method::PHOTO_DELETE`]: the photos the photo
+/// sequence keeps in `/var/lib/robot/photos`, listed, read a chunk at a time — the picture or a
+/// small preview of it — and deleted, so a phone can show and keep them. Answered by `nfcd`,
+/// which takes them. An older `nfcd` answers METHOD_NOT_FOUND, by name.
+///
+/// # v65 — the pad's battery
+///
+/// [`Pad::battery`]: how full the connected pad's battery is, and whether it is charging, on
+/// `pad.status`. `padd` asks the pad and writes [`pad_battery::FILE`]; `configd` reads it. Optional
+/// and absent when unknown — a pad that is not a Nintendo one, a `padd` too old to ask, a reading
+/// gone stale — so a v64 client reading a v65 robot ignores it, and a v65 client reading a v64
+/// robot shows nothing.
+///
+/// # v66 — the speaker volume
+///
+/// `robot.volume` reads the speaker level and `robot.setVolume` sets it ([`VolumeParams`],
+/// [`VolumeResult`]): a percentage, written to `[audio] volume` and to the codec's mixer at once,
+/// so it is heard as it is set and kept across a restart. An older `robotd` answers
+/// METHOD_NOT_FOUND, by name.
+///
+/// # v67 — every switch in `robot.mode`, and the play modes over Bluetooth
+///
+/// [`ModeResult::laser`], [`ModeResult::theremin`] and [`ModeResult::flashlight`]: `robot.mode`
+/// says which of the robot's switches are on, so a phone on Bluetooth — which has no
+/// `robot.state` stream — can show the one game the duck is playing. Absent while off, so a v66
+/// client reading a v67 robot ignores them, and a v67 client reading a v66 robot reads them off.
+///
+/// `btd` now routes `robot.mode`, `robot.laserTrack`, `robot.soccer` and `robot.autonomous`, as
+/// well as `robot.theremin` and `robot.flashlight`. A route opening, not a wire change: an older
+/// `btd` refuses them with PERMISSION_DENIED, by name, which is how the app tells.
+///
+/// # v68 — `photo.take`
+///
+/// [`method::PHOTO_TAKE`]: the photo sequence asked for from a phone — the pose, the flashlight
+/// countdown and the picture, kept with the others in `/var/lib/robot/photos`, without the e-ink
+/// display the tag's sequence ends with. No params; [`IntentResult`] once it has started, so a
+/// client watches [`method::PHOTO_LIST`] for the picture. Answered by `nfcd`; an older one answers
+/// METHOD_NOT_FOUND, by name, which is how a client tells a robot that cannot.
+///
+/// # v69 — seated skills
+///
+/// [`SkillParams::entry_pose`] and [`PolicyFetchResult::entry_pose`]: the pose a skill starts
+/// from, `"standing"` or `"seated"`, and the only one the robot will start it in. A seated skill
+/// runs from the seat and hands the seat back; a standing one is refused from the seat as every
+/// skill was. Absent means standing on both, so a v68 client reading a v69 robot sees every skill
+/// as before, and a v69 client writing to a v68 robot is refused for the unknown field — by
+/// `deny_unknown_fields` on `SkillParams`, which names it — rather than seeing a seated skill
+/// silently stored as standing.
+///
+/// # v70 — the chorale beacon carries its performance
+///
+/// [`ChoraleBeacon`] grew [`ChoraleBeacon::conductor`], [`ChoraleBeacon::round`] and
+/// [`ChoraleBeacon::timed`], and every singing duck — not only the conductor — now advertises one.
+/// The over-the-air layout changed with it, under a new tag (`0xC1`): **a duck on v69 or older does
+/// not hear a v70 duck, nor the reverse,** so every duck that should sing together needs this
+/// release. On the socket the new fields default when absent, so `btd` and `robotd` — which ship
+/// together — tolerate each other either way.
+///
+/// # v71 — more than one detector, and following what they see
+///
+/// The detector stops being only the duck's. `robotd_params::DETECTORS` names each one (`duck`,
+/// `person`) and the Hub repo it comes from, and every place that said "the duck detector" now
+/// takes a name:
+///
+/// - [`DetectorSelect`] on [`method::DETECTOR_CHECK`] and [`DetectorInstallParams::detector`] on
+///   [`method::DETECTOR_INSTALL`]: which detector. Absent is `duck`, so a v70 client asks what it
+///   always asked. A v71 client naming one to a v70 `updaterd` is refused for the unknown field.
+/// - [`method::MEDIA_DETECT`]: the laser's local subscription, for the neural detectors — one
+///   [`ObjectsSeen`] per look, each object labelled and carrying the camera rays of its box's
+///   centre and foot. Its client is `robotd`'s follower; an older `mediad` refuses the method.
+/// - `label` on each box of `media.detections`, the console's overlay: additive.
+/// - [`RobotState::follow`]: what the follower sees and does while it is on (`[follow]`). Absent
+///   otherwise.
+///
+/// # v72 — the laser dot is a core with a red halo
+///
+/// [`LaserDetectParams`] judges a dot by its saturated core and the red ring around it, not by
+/// its brightest red pixel (#633): `y_min`, `min_pixels`, `max_pixels` and `radius_px` are gone,
+/// and `core_y`, `core_min`, `core_max`, `min_red` and `min_contrast` are new. Local to the robot
+/// — `robotd` asks, `mediad` answers, and they ship together — so a mismatched pair can only be a
+/// half-installed update: an older `mediad` refuses the new keys by name, and `robotctl
+/// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
+/// `mediad`, and `peak_yuv` is now the halo's colour.
+///
+/// # v73 — the owner's say over automatic OS updates
+///
+/// [`method::OS_SET`]: whether the robot installs the OS updates Pollen's fleet server sends it,
+/// and which early ring of those rollouts it joins ([`OsSetParams`]). [`OsStatus::auto_updates`]
+/// and [`OsStatus::ring`] read them back. New route: an `updaterd` predating it answers
+/// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
+/// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
+/// as "this robot has no switch", not as off.
+///
+/// # v74 — walk or roller from the phone
+///
+/// `btd` now routes [`method::ROBOT_SET_MODE`], so the app's home screen can switch the drive mode
+/// over Bluetooth the way the `roller_skating_mode` tag already does. A route
+/// opening, not a wire change, as v67 was: an older `btd` refuses it with PERMISSION_DENIED, by
+/// name, which is how the app tells — the robot then needs this release for the switch to work.
+/// WebRTC still refuses it.
+///
+/// # v75 — `nfc.hold`
+///
+/// [`method::NFC_HOLD`]: `nfcd` acts on none of the tags touched, for a while, so an
+/// app setting up a stack of cards does not switch the mode or start a pairing with each one it
+/// handles ([`NfcHoldParams`], answered with an [`IntentResult`]). `nfc.read` and `nfc.write` work
+/// as ever meanwhile. New route on `nfcd` and on `btd`: an older `nfcd` answers METHOD_NOT_FOUND,
+/// an older `btd` PERMISSION_DENIED, both by name — the robot then needs this release, and the
+/// cards it is shown act as they always did.
+///
+/// # v76 — chorale pieces from the Hub
+///
+/// [`method::CHORALE_DOWNLOAD`] fetches a MIDI score from a Hugging Face dataset, checks that a
+/// duck can sing it, and stores it where `robotd` finds it; [`method::CHORALE_REMOVE`] takes one
+/// away. Both served by `updaterd`, the daemon with a network stack: an older one answers
+/// METHOD_NOT_FOUND. A downloaded piece's beacon id is 128 and up, from a hash of the file
+/// (`sounds::chorale::library`), and its beacon carries sixteen more bits of that hash after the
+/// roster ([`ChoraleBeacon::piece_check`]). Every other beacon is the layout before, byte for
+/// byte. A duck on v75 or older reads a downloaded piece's beacon as somebody else's
+/// advertisement and keeps listening; it could not have sung the piece anyway.
+///
+/// [`method::ROBOT_CHORALE_PIECES`], on `robotd`: every piece this robot can sing, built in and
+/// downloaded, with the id `--piece` takes. An older `robotd` answers METHOD_NOT_FOUND.
+///
+/// # v77 — a skill's twist, given when it is asked for
+///
+/// [`DoParams::command`]: the twist a configured skill is fed for this one run, in place of the
+/// constant in its `[[policy.skill]]` entry — how a policy whose command is *where* (an object on
+/// the floor, say) is aimed without re-adding the skill for each place. Absent is the stored
+/// constant, and is not serialised, so an older client asks what it always asked and a v77 client
+/// that names no twist is understood by an older `robotd`. A v77 client naming one to an older
+/// `robotd` is refused for the unknown field, by name — the robot then needs this release.
+///
+/// A twist is taken only inside the range the skill's config entry declares, and a skill that
+/// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
+/// not on the wire.
+///
+/// # v78 — the duck's looks, kept on the robot
+///
+/// [`method::SYSTEM_SET_LOOKS`] stores the shell colour and sticker pattern its owner picked in the
+/// app, and [`SystemInfoResult::looks`] says them back, so a second phone draws the same duck and
+/// `vetbook.share` can put them in the published book ([`Looks`]). New route on `configd` and on
+/// `btd`: an older `configd` answers METHOD_NOT_FOUND, an older `btd` PERMISSION_DENIED, both by
+/// name — the robot then needs this release, and the looks stay on the phone as they did.
+///
+/// # v79 — a configured skill that would not load
+///
+/// [`SkillParams::error`]: why a `[[policy.skill]]` entry was left out of what the robot is running.
+/// Such an entry used to take every policy down with it; now it costs its own skill, and this is
+/// where `robot.skills` says so. Absent when the skill is fine. A v78 client reading a robot with
+/// such an entry refuses the unknown field, and needs this release to list that robot's skills.
+pub const API_VERSION: u32 = 79;
 
-/// The observation width every policy this robot family runs is built against.
+/// The observation width of the original policy family, which leaves the mouth out.
 ///
 /// Here rather than only in `duck_control` because it is a **contract with whoever publishes a
 /// policy**, not an implementation detail: it is what a repo's manifest declares, what
 /// `updaterd` refuses a mismatched policy on before downloading it, and what `robotd` refuses it
 /// on at load. `duck_control::obs` is still where the observation is built, and a test there
-/// asserts the two agree.
+/// asserts the two agree. [`POLICY_SHAPES`] is the full list a robot accepts.
 pub const POLICY_OBS_LEN: usize = 61;
 
 /// The action count, on the same footing as [`POLICY_OBS_LEN`]: fifteen servos, fourteen of them
-/// driven by a policy.
+/// driven by a policy of the original family.
 pub const POLICY_ACTION_LEN: usize = 14;
+
+/// The observation width of the family that drives the mouth (2026-12): the joint blocks are 15
+/// wide, and a mouth command follows the 13-wide command block.
+pub const POLICY_MOUTH_OBS_LEN: usize = 65;
+
+/// The action count of that family: every servo, the mouth included.
+pub const POLICY_MOUTH_ACTION_LEN: usize = 15;
+
+/// Every `(obs_len, action_len)` a robot runs. The two go together: a 65-wide observation with 14
+/// actions is no family, and is refused like any other wrong shape. `robotd` tells the families
+/// apart by the network's own shape, so a robot can run one of each at once.
+pub const POLICY_SHAPES: [(usize, usize); 2] = [
+    (POLICY_OBS_LEN, POLICY_ACTION_LEN),
+    (POLICY_MOUTH_OBS_LEN, POLICY_MOUTH_ACTION_LEN),
+];
 
 /// The robot this daemon drives, as a policy manifest spells it. Refusing a policy published for
 /// something else is cheaper than discovering it in the way the robot moves.
@@ -504,6 +836,16 @@ pub const ROBOT_MODEL: &str = "microduck";
 pub const UPDATE_MAX_SILENCE_SECONDS: u64 = 600;
 
 pub const DEFAULT_SOCKET: &str = "/run/updaterd.sock";
+
+/// The file in `updaterd`'s `state_dir` whose presence makes this robot a dev board: it trusts
+/// the team dev key `updaterd` carries built in, so `robotctl update apply --ref <branch>`
+/// installs what CI built for that branch.
+///
+/// `robotctl configure --allow-dev-daemon on|off` writes and removes it; `updaterd` reads it at
+/// startup. A file in `state_dir` rather than a key in `updater.toml` because `/etc` is the
+/// image's on an A/B robot and an OS update replaces it, while `state_dir` is under
+/// `/var/lib/robot`, which survives. `docs/design/updater-design.md` §5.4 owns the mechanism.
+pub const DEV_BUILDS_MARKER: &str = "allow-dev-builds";
 
 pub mod led;
 pub mod vetbook;
@@ -532,9 +874,25 @@ pub mod socket {
     /// `RuntimeDirectory=`, so systemd removes the socket when the daemon stops.
     pub const TOF: &str = "/run/tofd/tof.sock";
 
+    /// `mapd`'s map and pose — every [`super::method`] in the `map.*` namespace. Under `/run/mapd/`
+    /// for the same reason as the depth stream's.
+    pub const MAP: &str = "/run/mapd/map.sock";
+
     /// `mediad`'s on-demand raw-frame endpoint. It is local-only: a raw camera frame is for a
     /// recorder or perception process on the robot, not a multi-megabyte WebRTC control reply.
     pub const MEDIA: &str = "/run/mediad/media.sock";
+
+    /// `nfcd`'s — [`super::method::NFC_WRITE`] and [`super::method::NFC_READ`], and the photos it
+    /// takes: [`super::method::PHOTO_LIST`], [`super::method::PHOTO_GET`],
+    /// [`super::method::PHOTO_DELETE`]. Under `/run/nfcd/`, its
+    /// `RuntimeDirectory=`, for the same reason as the pad's.
+    pub const NFC: &str = "/run/nfcd/nfc.sock";
+
+    /// `btd`'s wifi lane: a `btd` session — Bluetooth's routing table, word for word — for a phone
+    /// on the robot's network. Not for clients on the robot: `duck-gateway` is the only one, and
+    /// it connects only after the phone has proved the setup code. Under `/run/btd/`, `btd`'s
+    /// `RuntimeDirectory=`, mode 0600, owned by `btd`, which `duck-gateway` also runs as.
+    pub const BTD_LANE: &str = "/run/btd/lane.sock";
 }
 
 /// Where each daemon publishes what it is running: `/run/<service>/identity.json`.
@@ -618,6 +976,35 @@ pub mod method {
     /// or the WebRTC control datachannel. Local clients dial `socket::MEDIA` explicitly.
     pub const MEDIA_FRAME: &str = "media.frame";
 
+    /// Look for a laser dot in the camera frames, on `mediad`'s local socket. Answered with
+    /// `null`, then a stream of [`MEDIA_LASER_DOT`] notifications for as long as the connection
+    /// stays open — closing it is how a subscriber stops the detector.
+    ///
+    /// Local-only, like [`MEDIA_FRAME`], and not a `Call`: its only client is `robotd`, which
+    /// turns a direction into a place on the floor. Params are [`super::LaserDetectParams`].
+    pub const MEDIA_LASER: &str = "media.laser";
+    /// `mediad` → subscriber: one look's answer, [`super::LaserDot`]. Sent whether or not a dot
+    /// was found, because "nothing" is what lets a tracker let go.
+    pub const MEDIA_LASER_DOT: &str = "media.laserDot";
+
+    /// Look for the purple ball in the camera frames, on `mediad`'s local socket — the laser's
+    /// subscription, for a ball: answered with `null`, then one [`MEDIA_BALL_SEEN`] per look until
+    /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s autonomous
+    /// soccer. Params are [`super::BallDetectParams`].
+    pub const MEDIA_BALL: &str = "media.ball";
+    /// `mediad` → subscriber: one look's answer, [`super::BallSeen`], sent whether or not a ball
+    /// was found.
+    pub const MEDIA_BALL_SEEN: &str = "media.ballSeen";
+
+    /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
+    /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
+    /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s follower.
+    /// Params are [`super::DetectParams`]. (v71)
+    pub const MEDIA_DETECT: &str = "media.detect";
+    /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
+    /// anything was found.
+    pub const MEDIA_DETECTED: &str = "media.detected";
+
     pub const CHECK: &str = "update.check";
     pub const APPLY: &str = "update.apply";
     pub const ROLLBACK: &str = "update.rollback";
@@ -644,8 +1031,6 @@ pub mod method {
     pub const ROBOT_HEALTH: &str = "robot.health";
     /// Which model API version does this build implement?
     pub const ROBOT_MODEL_API: &str = "robot.modelApi";
-    /// Is a telepresence session live?
-    pub const ROBOT_SESSION_ACTIVE: &str = "robot.remoteSessionActive";
 
     // ── intents ──────────────────────────────────────────────────────────────
     //
@@ -726,8 +1111,9 @@ pub mod method {
     /// `active: false` snaps the pose back to nominal — that is the prototype's B-button
     /// exit, which zeroes instantly rather than gliding.
     pub const ROBOT_POSE: &str = "robot.pose";
-    /// Mouth opening, 0 (closed) to 1 (open). Continuous; send as a notification. The mouth
-    /// is not part of any policy — this is the only thing that moves it.
+    /// Mouth opening, 0 (closed) to 1 (open). Continuous; send as a notification. Under a
+    /// policy of the original family the robot moves the mouth to it directly; under one that
+    /// drives the mouth it is that policy's mouth command (`docs/design/robotd-design.md` §2.2).
     pub const ROBOT_MOUTH: &str = "robot.mouth";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,
@@ -757,6 +1143,76 @@ pub mod method {
     /// what the sensor said about the frame — which is the field diagnostic for this whole
     /// feature.
     pub const ROBOT_THEREMIN: &str = "robot.theremin";
+    /// Switch laser tracking on or off: a laser dot on the floor in front of the camera is
+    /// followed with the head and walked to. Discrete; send as a request, idempotent both ways.
+    ///
+    /// It shares the robot with every other driver rather than taking it: a client stick that is
+    /// deflected wins over the dot, and with no dot in sight the robot does what it was asked
+    /// to. [`ROBOT_STATE`]'s `laser` block carries what the camera sees — including the colour
+    /// of the reddest bright pixel when nothing passed the thresholds, which is what tuning
+    /// `[laser]` needs.
+    pub const ROBOT_LASER_TRACK: &str = "robot.laserTrack";
+    /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
+    /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
+    /// The answer comes when a tag has been written and read back, or when none was touched in
+    /// time; see [`super::NfcWriteResult`]. Answered by `nfcd`.
+    ///
+    /// An NTAG (NFC Forum Type 2) is written, and on the beta board's reader an ISO 15693 tag
+    /// (Type 5) too, formatted first if blank. A MIFARE Classic, a locked tag or a text too long
+    /// for the tag is refused with why, and nothing on it changes.
+    pub const NFC_WRITE: &str = "nfc.write";
+    /// Read the next tag touched to the reader, or one already lying on it, and say what it
+    /// holds: its UID and its NDEF text and URI records. The answer comes when a tag has been
+    /// read or when none was touched in time; see [`super::NfcReadResult`]. Answered by `nfcd`.
+    ///
+    /// While a read waits, the tag touched is read rather than acted on: reading a pairing tag
+    /// does not pair, reading a mode tag does not switch the mode.
+    pub const NFC_READ: &str = "nfc.read";
+    /// Stop acting on tags for a while, or start again; see [`super::NfcHoldParams`]. Answered by
+    /// `nfcd` with an [`super::IntentResult`].
+    ///
+    /// While held, a tag touched starts nothing — no mode, no pairing, no photo —
+    /// and one still on the reader when the hold ends starts nothing either until it is lifted.
+    /// `nfc.read` and `nfc.write` are served as ever. The hold ends on its own after its time-to-
+    /// live, so an app that went away does not leave the robot's cards dead.
+    pub const NFC_HOLD: &str = "nfc.hold";
+    /// The photos the photo sequence has kept, newest first: a name, a size and when each was
+    /// taken; see [`super::PhotoListResult`]. Answered by `nfcd`, from its photo directory, while
+    /// a sequence runs too. No params.
+    pub const PHOTO_LIST: &str = "photo.list";
+    /// A chunk of one photo, base64, at an offset: the picture as kept, or with `preview` a small
+    /// JPEG of it made on first asking. At most [`super::PhotoGetParams::MAX_LEN`] bytes a call, so
+    /// a reply fits a BLE line; see [`super::PhotoChunk`]. Answered by `nfcd`.
+    pub const PHOTO_GET: &str = "photo.get";
+    /// Delete one photo, and its preview. Answered by `nfcd`; see [`super::PhotoDeleteResult`].
+    pub const PHOTO_DELETE: &str = "photo.delete";
+    /// Take a photo: the photo tag's pose, flashlight countdown and picture, without the e-ink
+    /// display — the head back to the centre after, the robot left standing or seated as it was.
+    /// No params; the answer is [`super::IntentResult`], given once the sequence has started, not
+    /// once the picture is kept: the picture shows up in [`PHOTO_LIST`] about seven seconds later.
+    ///
+    /// Refused while a photo is being taken (asked, or a tag's), when `robotd` cannot be asked,
+    /// and when the robot is busy with something it would be wrong to interrupt — a skill, a
+    /// ground pick, a rest — the tag's own rule. A robot that is not driving is started first,
+    /// as for the tag. Answered by `nfcd`, which takes them. (v68)
+    pub const PHOTO_TAKE: &str = "photo.take";
+    /// Soccer mode, and autonomous soccer on top of it. Discrete; send as a request, idempotent;
+    /// the answer is [`super::IntentResult`]. Params are [`super::SoccerParams`].
+    ///
+    /// Soccer mode itself moves nothing: it is what a pad daemon reads (in [`ROBOT_MODE`]'s
+    /// answer) to put the kicks on the bumpers and autonomous soccer on D-pad down. Autonomous
+    /// soccer finds the purple ball with the camera, walks to it and kicks it with the nearer
+    /// foot, then looks for it again — sharing the robot the way laser tracking does: a deflected
+    /// client stick wins. Switching soccer on switches laser tracking off, and the other way round.
+    pub const ROBOT_SOCCER: &str = "robot.soccer";
+    /// The duck on its own (`autod`), on or off. Discrete; send as a request, idempotent; the
+    /// answer is [`super::IntentResult`]. Params are [`super::AutonomyParams`].
+    ///
+    /// A switch `robotd` holds and `autod` obeys, read back in [`ROBOT_MODE`]'s answer and in
+    /// [`ROBOT_STATE`]'s `autonomous`. It starts at boot from `[autonomous] enabled`; this changes
+    /// it until the next boot. An NFC `autonomous_mode` tag sends it, and every other mode tag
+    /// switches it off. `docs/design/autonomous.md` owns what the duck then does.
+    pub const ROBOT_AUTONOMOUS: &str = "robot.autonomous";
     /// Start or stop looking for other ducks to sing with. Discrete; the answer is
     /// [`super::ChoraleResult`].
     ///
@@ -769,6 +1225,10 @@ pub mod method {
     /// false by default: a chorale moves the mouth and the head, and a robot that began animating
     /// because another robot walked into the room would be doing unrequested motion.
     pub const ROBOT_CHORALE: &str = "robot.chorale";
+    /// Every piece this robot can sing — built in, then downloaded (`chorale.download`) — with
+    /// the id [`super::ChoraleParams::piece`] takes. No params; answer
+    /// [`super::ChoralePieces`]. Re-reads the library first, so a download a moment ago is in it.
+    pub const ROBOT_CHORALE_PIECES: &str = "robot.chorale_pieces";
     /// Sit down gracefully, then power the machine off. The prototype's Select long-press.
     pub const ROBOT_SHUTDOWN: &str = "robot.shutdown";
     /// Which drive mode this `robotd` is in: `walk` or `roller`.
@@ -780,8 +1240,10 @@ pub mod method {
 
     /// Switch drive mode: `walk` or `roller`.
     ///
-    /// Held on the gamepad's D-pad up, as the prototype held it — putting wheels on a duck is a
-    /// thing you do in the room with it, not from a laptop. The robot returns to its home pose,
+    /// Sent by the mode tags and by the app over Bluetooth — putting wheels on a duck is a thing
+    /// you do in the room with it. Laser tracking, soccer and the duck on its own go off first,
+    /// so the new mode does not start by chasing an old dot or ball; asked for the mode it is
+    /// already in, nothing changes and nothing goes off. The robot returns to its home pose,
     /// loads the other mode's policies, and drives again; the config is untouched, so a reboot
     /// comes back in the configured mode.
     pub const ROBOT_SET_MODE: &str = "robot.setMode";
@@ -803,6 +1265,11 @@ pub mod method {
     /// Another daemon's counts and records since its last report, for the vet book — see
     /// [`crate::vetbook::VetbookTallyParams`]. Local daemons only.
     pub const ROBOT_VETBOOK_TALLY: &str = "robot.vetbookTally";
+
+    /// The speaker level, percent — see [`VolumeResult`]. A read.
+    pub const ROBOT_VOLUME: &str = "robot.volume";
+    /// Set the speaker level: heard at once, and kept in `[audio] volume`.
+    pub const ROBOT_SET_VOLUME: &str = "robot.setVolume";
 
     /// Put a different `.onnx` in one slot, or drop an override and go back to the default.
     ///
@@ -841,10 +1308,24 @@ pub mod method {
     // The duck detector's set, served by `updaterd` for `policy.*`'s reason. The answers are
     // `policy.*`'s types: a set is a set, whatever is in it.
 
-    /// Is there a newer duck detector than the one installed?
+    /// Is there a newer detector than the one installed? Params [`super::DetectorSelect`].
     pub const DETECTOR_CHECK: &str = "detector.check";
-    /// Install a duck detector from the Hub, and restart `mediad` onto it.
+    /// Install a detector from the Hub, and restart `mediad` onto it. Params
+    /// [`super::DetectorInstallParams`].
     pub const DETECTOR_INSTALL: &str = "detector.install";
+
+    // ── chorale.* (updaterd) ─────────────────────────────────────────────────
+    //
+    // Pieces for the duck chorale that did not ship in the binary. Served by `updaterd` for
+    // `policy.*`'s reason — it is the daemon with a network stack — and read by `robotd` from the
+    // directory they land in.
+
+    /// Fetch a MIDI score from a Hugging Face dataset, check a duck can sing it, and store it.
+    /// Params [`super::ChoraleDownloadParams`], answer [`super::ChoralePiece`].
+    pub const CHORALE_DOWNLOAD: &str = "chorale.download";
+    /// Take a downloaded piece off the robot. Params [`super::ChoraleRemoveParams`], answer
+    /// [`super::ChoralePiece`] — what was removed.
+    pub const CHORALE_REMOVE: &str = "chorale.remove";
 
     // ── account.* ────────────────────────────────────────────────────────────
     //
@@ -869,6 +1350,52 @@ pub mod method {
     /// link to its card — see [`crate::VetbookShareResult`]. Served by `updaterd`, which holds the
     /// account and the network stack; the book itself comes from `robotd`.
     pub const VETBOOK_SHARE: &str = "vetbook.share";
+
+    // ── os.* ─────────────────────────────────────────────────────────────────
+    //
+    // The operating system: the root filesystem, kernel and bootloader environment, written to
+    // the inactive A/B slot by RAUC and booted on the next restart. Not a component of `update.*`
+    // — that is the daemon release, swapped by a symlink with no reboot — because the two share
+    // nothing but the word: no store, no `golden`, no units restarted, and a rollback that is a
+    // reboot into the other slot.
+    //
+    // Served by `updaterd` for `policy.*`'s reason, and the work itself is the image's
+    // `microduck-osupdate`, which also serves the LAN page on port 8090. One implementation, so
+    // the phone, `duckctl`, the page and a shell on the robot cannot disagree about what an update
+    // did. A board without that script — anything not built from `microduck_yocto` — answers
+    // [`crate::code::NOT_SUPPORTED`].
+
+    /// Which build each slot holds, what the channel offers, and how an update is going.
+    pub const OS_STATUS: &str = "os.status";
+    /// Ask the channel what is newest. Answers with the same [`crate::OsStatus`].
+    pub const OS_CHECK: &str = "os.check";
+    /// Download a build, install it to the other slot and reboot into it.
+    ///
+    /// Answers once the update is under way, not when it is done: it ends in a reboot, which
+    /// takes the connection with it. Poll [`OS_STATUS`]; after the reboot, `last_result` says
+    /// whether the new slot came up or the board rolled back.
+    pub const OS_APPLY: &str = "os.apply";
+    /// Reboot into the other slot as it is, with no download: the way back from an OS update.
+    pub const OS_SWITCH: &str = "os.switch";
+    /// The owner's switch for automatic OS updates, and the early ring of rollouts the robot
+    /// joins. Answers with the [`crate::OsStatus`] that reads them back.
+    ///
+    /// Automatic updates come from Pollen's fleet server: installed in the background, started
+    /// at the next boot. Off is for a demo that must not change over several boots, or an owner
+    /// who updates by hand only ([`OS_APPLY`] still works); turning it off also puts back an
+    /// update already waiting for the next boot. Both take effect at the robot's next check.
+    pub const OS_SET: &str = "os.set";
+
+    // ── telemetry.* ──────────────────────────────────────────────────────────
+    //
+    // Anonymous usage data, sent to PostHog: on by default, and this is the owner's switch.
+    // Served by `updaterd`, which has the network stack and is up whenever the board is. What is
+    // sent and what never is: `docs/robot/telemetry.md`.
+
+    /// Whether this robot shares anonymous usage data.
+    pub const TELEMETRY_STATUS: &str = "telemetry.status";
+    /// Turn sharing on or off, at once and across reboots. Off also forgets the random robot id.
+    pub const TELEMETRY_SET: &str = "telemetry.set";
 
     /// Turn the connection into a stream of [`ROBOT_STATE`] notifications.
     pub const ROBOT_SUBSCRIBE: &str = "robot.subscribe";
@@ -906,6 +1433,8 @@ pub mod method {
     pub const SYSTEM_LOGS: &str = "system.logs";
     /// Rename the robot. This is the name a phone sees.
     pub const SYSTEM_SET_NAME: &str = "system.setName";
+    /// Store the shell colour and sticker pattern the owner says the robot has.
+    pub const SYSTEM_SET_LOOKS: &str = "system.setLooks";
     /// Reboot, cleanly, through systemd.
     pub const SYSTEM_REBOOT: &str = "system.reboot";
     /// The Bluetooth pairing PIN. Never reachable over Bluetooth itself.
@@ -993,6 +1522,23 @@ pub mod method {
 
     /// One head-IMU sample, pushed after [`HEAD_IMU_STREAM`].
     pub const HEAD_IMU_FRAME: &str = "head_imu.frame";
+
+    // ── map.* ────────────────────────────────────────────────────────────────
+    //
+    // `mapd`'s, on [`super::socket::MAP`]. It builds the map from `robot.state` and `tof.frame`,
+    // the way any client could, and owns nothing else: the robot does not need it to walk.
+
+    /// Where the robot is in its map, whether it knows, and how big the map is.
+    pub const MAP_STATUS: &str = "map.status";
+    /// Subscribe to the pose: answered with the status, then [`MAP_STATE`] notifications at a few
+    /// hertz until the connection closes.
+    pub const MAP_STREAM: &str = "map.stream";
+    /// One pose update, pushed after [`MAP_STREAM`].
+    pub const MAP_STATE: &str = "map.state";
+    /// The map itself, as an occupancy grid.
+    pub const MAP_GRID: &str = "map.grid";
+    /// Forget the map and start a new one from where the robot stands.
+    pub const MAP_WIPE: &str = "map.wipe";
 }
 
 /// JSON-RPC error codes.
@@ -1037,6 +1583,15 @@ pub mod code {
     /// The caller may connect but may not perform this operation — "ask an
     /// administrator", not "something broke".
     pub const PERMISSION_DENIED: i32 = 14;
+    /// This board cannot do what was asked at all, whatever the arguments — an `os.*` call on a
+    /// board whose image has no A/B slots. Not [`METHOD_NOT_FOUND`]: the daemon has the route,
+    /// and upgrading the app would not change the answer.
+    pub const NOT_SUPPORTED: i32 = 15;
+    /// An update refused only because a WebRTC peer is connected and it would drop them. Its own
+    /// code, not [`PREFLIGHT_FAILED`], because a client answers it differently from every other
+    /// refusal: it asks its user whether to drop them, and on yes sends the same call again with
+    /// `interrupt_sessions`. Matching a message would break the first time it was reworded.
+    pub const SESSIONS_CONNECTED: i32 = 16;
 }
 
 /// Request identifier. `None` on a [`Request`] makes it a notification.
@@ -1077,7 +1632,6 @@ pub enum Call {
     RobotSafeToRestart,
     RobotHealth,
     RobotModelApi,
-    RobotRemoteSessionActive,
 
     // ── intents ──────────────────────────────────────────────────────────────
     /// Continuous. Send as a notification.
@@ -1108,9 +1662,17 @@ pub enum Call {
     RobotFlashlight(FlashlightParams),
     /// Pick the ToF theremin up or put it down. Discrete; the answer is [`ThereminResult`].
     RobotTheremin(ThereminParams),
+    /// Switch laser tracking on or off. Discrete; the answer is [`LaserTrackResult`].
+    RobotLaserTrack(LaserTrackParams),
+    /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
+    RobotSoccer(SoccerParams),
+    /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
+    RobotAutonomous(AutonomyParams),
     /// Start or stop looking for other ducks to sing with. Discrete; the answer is
     /// [`ChoraleResult`].
     RobotChorale(ChoraleParams),
+    /// What it can sing; see [`method::ROBOT_CHORALE_PIECES`].
+    RobotChoralePieces,
     /// `btd` subscribing to what it should advertise. Answered, then a stream of
     /// [`method::CHORALE_BEACON`] notifications.
     ChoraleSubscribe,
@@ -1134,6 +1696,10 @@ pub enum Call {
     RobotVetbookNote(vetbook::VetbookNoteParams),
     /// Add another daemon's counts to it; see [`method::ROBOT_VETBOOK_TALLY`].
     RobotVetbookTally(vetbook::VetbookTallyParams),
+    /// The speaker level; see [`method::ROBOT_VOLUME`].
+    RobotVolume,
+    /// Set it; see [`method::ROBOT_SET_VOLUME`].
+    RobotSetVolume(VolumeParams),
     /// Load one slot, or reset it; see [`method::ROBOT_LOAD_POLICY`].
     RobotLoadPolicy(LoadPolicyParams),
     /// Re-read every slot from disk; see [`method::ROBOT_RELOAD_POLICIES`].
@@ -1151,9 +1717,15 @@ pub enum Call {
 
     // ── detector.* ───────────────────────────────────────────────────────────
     /// What detector is installed and what the Hub offers; see [`method::DETECTOR_CHECK`].
-    DetectorCheck,
+    DetectorCheck(DetectorSelect),
     /// Install a detector and restart `mediad` onto it; see [`method::DETECTOR_INSTALL`].
-    DetectorInstall(PolicyInstallParams),
+    DetectorInstall(DetectorInstallParams),
+
+    // ── chorale.* (updaterd) ─────────────────────────────────────────────────
+    /// Download a piece; see [`method::CHORALE_DOWNLOAD`].
+    ChoraleDownload(ChoraleDownloadParams),
+    /// Remove one; see [`method::CHORALE_REMOVE`].
+    ChoraleRemove(ChoraleRemoveParams),
 
     // ── account.* ────────────────────────────────────────────────────────────
     /// Start a device-code login; see [`method::ACCOUNT_LOGIN`].
@@ -1163,7 +1735,25 @@ pub enum Call {
     /// Forget the account; see [`method::ACCOUNT_LOGOUT`].
     AccountLogout,
     /// Publish the vet book; see [`method::VETBOOK_SHARE`].
-    VetbookShare,
+    VetbookShare(VetbookShareParams),
+
+    // ── os.* ─────────────────────────────────────────────────────────────────
+    /// The slots and the channel; see [`method::OS_STATUS`].
+    OsStatus,
+    /// Ask the channel; see [`method::OS_CHECK`].
+    OsCheck,
+    /// Install a build and reboot into it; see [`method::OS_APPLY`].
+    OsApply(OsApplyParams),
+    /// Reboot into the other slot; see [`method::OS_SWITCH`].
+    OsSwitch(OsSwitchParams),
+    /// Automatic updates on or off, and the early ring; see [`method::OS_SET`].
+    OsSet(OsSetParams),
+
+    // ── telemetry.* ──────────────────────────────────────────────────────────
+    /// Whether usage data is shared; see [`method::TELEMETRY_STATUS`].
+    TelemetryStatus,
+    /// Turn sharing on or off; see [`method::TELEMETRY_SET`].
+    TelemetrySet(TelemetrySetParams),
     RobotSubscribe(SubscribeParams),
     // ── net.* ────────────────────────────────────────────────────────────────
     NetStatus,
@@ -1177,6 +1767,7 @@ pub enum Call {
     /// The tail of one unit's journal; see [`method::SYSTEM_LOGS`].
     SystemLogs(LogsParams),
     SystemSetName(SetNameParams),
+    SystemSetLooks(SetLooksParams),
     SystemReboot,
     /// Read the pairing PIN.
     ///
@@ -1210,13 +1801,32 @@ pub enum Call {
     /// Subscribe to the head IMU (`tofd` on zero3, `robotd` on beta); see
     /// [`method::HEAD_IMU_STREAM`].
     HeadImuStream,
+    /// Write a text onto the next tag touched; see [`method::NFC_WRITE`]. Answered by `nfcd`.
+    NfcWrite(NfcWriteParams),
+    /// Read the next tag touched; see [`method::NFC_READ`]. Answered by `nfcd`.
+    NfcRead(NfcReadParams),
+    /// Act on no tag for a while; see [`method::NFC_HOLD`]. Answered by `nfcd`.
+    NfcHold(NfcHoldParams),
+    /// The photos kept; see [`method::PHOTO_LIST`]. Answered by `nfcd`.
+    PhotoList,
+    /// A chunk of one photo; see [`method::PHOTO_GET`]. Answered by `nfcd`.
+    PhotoGet(PhotoGetParams),
+    /// Delete one photo; see [`method::PHOTO_DELETE`]. Answered by `nfcd`.
+    PhotoDelete(PhotoDeleteParams),
+    /// Take a photo; see [`method::PHOTO_TAKE`]. Answered by `nfcd`.
+    PhotoTake,
+    /// Answered by `mapd`; see [`method::MAP_STATUS`].
+    MapStatus,
+    MapStream,
+    MapGrid(MapGridParams),
+    MapWipe,
 }
 
 /// The service that owns the answer to a call.
 ///
 /// One socket per service, connected directly — there is no broker (`architecture.md` §2.2). A
 /// transport adapter holds connections to the services whose calls it carries, and to no others:
-/// `btd` holds three, and `padd` being absent from them is deliberate rather than incidental —
+/// `btd` holds four, and `padd` being absent from them is deliberate rather than incidental —
 /// `padd` is the unprivileged client whose whole value is having no special access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Service {
@@ -1230,6 +1840,10 @@ pub enum Service {
     Pad,
     /// `tofd` — the depth stream.
     Tof,
+    /// `nfcd` — writing and reading a tag.
+    Nfc,
+    /// `mapd` — the map and the pose in it.
+    Map,
 }
 
 /// How long answering a call holds a connection, and therefore which connection carries it.
@@ -1280,7 +1894,6 @@ impl Call {
             Call::RobotSafeToRestart => method::ROBOT_SAFE_TO_RESTART,
             Call::RobotHealth => method::ROBOT_HEALTH,
             Call::RobotModelApi => method::ROBOT_MODEL_API,
-            Call::RobotRemoteSessionActive => method::ROBOT_SESSION_ACTIVE,
             Call::RobotMove(_) => method::ROBOT_MOVE,
             Call::RobotHead(_) => method::ROBOT_HEAD,
             Call::RobotLook(_) => method::ROBOT_LOOK,
@@ -1296,7 +1909,18 @@ impl Call {
             Call::RobotSound(_) => method::ROBOT_SOUND,
             Call::RobotFlashlight(_) => method::ROBOT_FLASHLIGHT,
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
+            Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
+            Call::NfcWrite(_) => method::NFC_WRITE,
+            Call::NfcRead(_) => method::NFC_READ,
+            Call::NfcHold(_) => method::NFC_HOLD,
+            Call::PhotoList => method::PHOTO_LIST,
+            Call::PhotoGet(_) => method::PHOTO_GET,
+            Call::PhotoDelete(_) => method::PHOTO_DELETE,
+            Call::PhotoTake => method::PHOTO_TAKE,
+            Call::RobotSoccer(_) => method::ROBOT_SOCCER,
+            Call::RobotAutonomous(_) => method::ROBOT_AUTONOMOUS,
             Call::RobotChorale(_) => method::ROBOT_CHORALE,
+            Call::RobotChoralePieces => method::ROBOT_CHORALE_PIECES,
             Call::ChoraleSubscribe => method::CHORALE_SUBSCRIBE,
             Call::ChoraleBeaconSet(_) => method::CHORALE_BEACON,
             Call::ChoraleHeard(_) => method::CHORALE_HEARD,
@@ -1308,18 +1932,29 @@ impl Call {
             Call::RobotVetbook => method::ROBOT_VETBOOK,
             Call::RobotVetbookNote(_) => method::ROBOT_VETBOOK_NOTE,
             Call::RobotVetbookTally(_) => method::ROBOT_VETBOOK_TALLY,
+            Call::RobotVolume => method::ROBOT_VOLUME,
+            Call::RobotSetVolume(_) => method::ROBOT_SET_VOLUME,
             Call::RobotLoadPolicy(_) => method::ROBOT_LOAD_POLICY,
             Call::RobotReloadPolicies => method::ROBOT_RELOAD_POLICIES,
             Call::PolicyCheck => method::POLICY_CHECK,
             Call::PolicyInstall(_) => method::POLICY_INSTALL,
             Call::PolicyFetch(_) => method::POLICY_FETCH,
             Call::PolicySearch(_) => method::POLICY_SEARCH,
-            Call::DetectorCheck => method::DETECTOR_CHECK,
+            Call::DetectorCheck(_) => method::DETECTOR_CHECK,
             Call::DetectorInstall(_) => method::DETECTOR_INSTALL,
+            Call::ChoraleDownload(_) => method::CHORALE_DOWNLOAD,
+            Call::ChoraleRemove(_) => method::CHORALE_REMOVE,
             Call::AccountLogin(_) => method::ACCOUNT_LOGIN,
             Call::AccountStatus => method::ACCOUNT_STATUS,
             Call::AccountLogout => method::ACCOUNT_LOGOUT,
-            Call::VetbookShare => method::VETBOOK_SHARE,
+            Call::VetbookShare(_) => method::VETBOOK_SHARE,
+            Call::OsStatus => method::OS_STATUS,
+            Call::OsCheck => method::OS_CHECK,
+            Call::OsApply(_) => method::OS_APPLY,
+            Call::OsSwitch(_) => method::OS_SWITCH,
+            Call::OsSet(_) => method::OS_SET,
+            Call::TelemetryStatus => method::TELEMETRY_STATUS,
+            Call::TelemetrySet(_) => method::TELEMETRY_SET,
             Call::RobotSubscribe(_) => method::ROBOT_SUBSCRIBE,
             Call::NetStatus => method::NET_STATUS,
             Call::NetScan => method::NET_SCAN,
@@ -1329,6 +1964,7 @@ impl Call {
             Call::SystemServices => method::SYSTEM_SERVICES,
             Call::SystemLogs(_) => method::SYSTEM_LOGS,
             Call::SystemSetName(_) => method::SYSTEM_SET_NAME,
+            Call::SystemSetLooks(_) => method::SYSTEM_SET_LOOKS,
             Call::SystemReboot => method::SYSTEM_REBOOT,
             Call::SystemPairingPin => method::SYSTEM_PAIRING_PIN,
             Call::SystemSetPairingPin(_) => method::SYSTEM_SET_PAIRING_PIN,
@@ -1344,6 +1980,10 @@ impl Call {
             Call::PadInput => method::PAD_INPUT,
             Call::TofStream => method::TOF_STREAM,
             Call::HeadImuStream => method::HEAD_IMU_STREAM,
+            Call::MapStatus => method::MAP_STATUS,
+            Call::MapStream => method::MAP_STREAM,
+            Call::MapGrid(_) => method::MAP_GRID,
+            Call::MapWipe => method::MAP_WIPE,
         }
     }
 
@@ -1364,6 +2004,7 @@ impl Call {
                 | Call::NetConnect(_)
                 | Call::NetForget(_)
                 | Call::SystemSetName(_)
+                | Call::SystemSetLooks(_)
                 | Call::SystemReboot
                 | Call::SystemSetPairingPin(_)
                 // Powering the machine off is at least as disruptive as rebooting it.
@@ -1384,6 +2025,15 @@ impl Call {
                 // Replacing the detector writes to the eMMC and restarts `mediad`, which drops
                 // every video session. `detector.check` is a read and stays ungated.
                 | Call::DetectorInstall(_)
+                // Replacing the operating system, and booting the other one. The most
+                // consequential pair in this list by the measure this gate exists for: both end
+                // in a reboot, and what comes back is a different root filesystem. `os.status`
+                // and `os.check` are reads and stay ungated, like `update.check`.
+                | Call::OsApply(_)
+                | Call::OsSwitch(_)
+                // Whether the OS updates itself, which is `update.pin`'s kind of decision: it
+                // settles what software the robot runs for every boot after it.
+                | Call::OsSet(_)
                 // Signing the robot in binds it to a Hugging Face account, and signing it out
                 // takes it away again. That is the most consequential pair here by one measure
                 // nothing else in this list shares: it decides who can reach the robot *from
@@ -1395,6 +2045,9 @@ impl Call {
                                       // account root already signed in — with a token the `robot` group can read, so
                                       // this gate would protect nothing and only put `sudo` in front of a share button.
                                       // Which transports may carry it is the route tables' decision, not this one.
+                // Forgetting the map throws away what the robot learned of its home over hours,
+                // and nothing brings it back. Asking where it is stays ungated.
+                | Call::MapWipe
         )
     }
 
@@ -1446,7 +2099,9 @@ impl Call {
             Call::PolicyCheck | Call::PolicyInstall(_) => (Updater, Prompt),
             // The same two, for the detector: one round trip, or a fourteen-megabyte download
             // and a `mediad` restart.
-            Call::DetectorCheck | Call::DetectorInstall(_) => (Updater, Prompt),
+            Call::DetectorCheck(_) | Call::DetectorInstall(_) => (Updater, Prompt),
+            // One small file, or one unlink.
+            Call::ChoraleDownload(_) | Call::ChoraleRemove(_) => (Updater, Prompt),
             // `fetch` downloads one file and `search` is a single query; both are bounded and
             // neither streams.
             Call::PolicyFetch(_) | Call::PolicySearch(_) => (Updater, Prompt),
@@ -1462,7 +2117,21 @@ impl Call {
             Call::AccountStatus | Call::AccountLogout => (Updater, Prompt),
             // Three or four round trips to Hugging Face: a repo create and a commit, plus a read
             // of the book from `robotd` and of the name from `configd`.
-            Call::VetbookShare => (Updater, Slow),
+            Call::VetbookShare(_) => (Updater, Slow),
+            // `status` reads `rauc status` and two small files. It must answer while an OS update
+            // is downloading, which is when a client asks it every few seconds.
+            Call::OsStatus => (Updater, Prompt),
+            // Two small downloads from the channel.
+            Call::OsCheck => (Updater, Slow),
+            // Both start the work and answer once it is under way — up to the first download's
+            // worth of waiting, so a refusal the script makes at once comes back as an error
+            // rather than as a phase. Long enough to want its own lane, and they change the robot.
+            Call::OsApply(_) | Call::OsSwitch(_) => (Updater, Operation),
+            // Writes a file or two, puts back at most one waiting update (`rauc status
+            // mark-active`), then reads the status.
+            Call::OsSet(_) => (Updater, Prompt),
+            // A small file and a flag; the sending happens in a task `updaterd` owns.
+            Call::TelemetryStatus | Call::TelemetrySet(_) => (Updater, Prompt),
             // Owns its connection until the peer goes away and never reads another request.
             Call::Subscribe => (Updater, Stream),
 
@@ -1470,7 +2139,6 @@ impl Call {
             Call::RobotSafeToRestart
             | Call::RobotHealth
             | Call::RobotModelApi
-            | Call::RobotRemoteSessionActive
             | Call::RobotPolicies
             | Call::RobotModel
             | Call::RobotVetbook
@@ -1479,6 +2147,8 @@ impl Call {
             Call::RobotVetbookNote(_) => (Robot, Prompt),
             // A merge into the book under its lock, and nothing else.
             Call::RobotVetbookTally(_) => (Robot, Prompt),
+            // A read of the config, and a small write to it plus two `amixer` calls.
+            Call::RobotVolume | Call::RobotSetVolume(_) => (Robot, Prompt),
             // Intents and one-shot skills. All fast: they store a value the control loop reads on
             // its next tick, and none of them waits for the robot to finish anything.
             Call::RobotMove(_)
@@ -1496,7 +2166,11 @@ impl Call {
             | Call::RobotSound(_)
             | Call::RobotFlashlight(_)
             | Call::RobotTheremin(_)
+            | Call::RobotLaserTrack(_)
+            | Call::RobotSoccer(_)
+            | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
+            | Call::RobotChoralePieces
             | Call::RobotSetMode(_)
             | Call::RobotLoadPolicy(_)
             | Call::RobotReloadPolicies
@@ -1513,6 +2187,7 @@ impl Call {
             | Call::SystemServices
             | Call::SystemLogs(_)
             | Call::SystemSetName(_)
+            | Call::SystemSetLooks(_)
             | Call::SystemReboot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)
@@ -1549,6 +2224,26 @@ impl Call {
             Call::PadInput => (Pad, Stream),
             Call::TofStream => (Tof, Stream),
             Call::HeadImuStream => (Tof, Stream),
+
+            // ── nfcd ────────────────────────────────────────────────────────
+            //
+            // Waits for somebody to touch a tag, up to the timeout it was given: seconds, so its
+            // own lane.
+            Call::NfcWrite(_) | Call::NfcRead(_) => (Nfc, Operation),
+            // A flag and a deadline; nothing waits for a tag.
+            Call::NfcHold(_) => (Nfc, Prompt),
+            // A directory listing and a file read: milliseconds, and a preview's first making is
+            // one JPEG decoded and shrunk, well under a second.
+            Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) => (Nfc, Prompt),
+            // Answered once the sequence has started — one `robot.state` read to see the robot is
+            // free — not once the picture is kept.
+            Call::PhotoTake => (Nfc, Prompt),
+            // ── mapd ────────────────────────────────────────────────────────
+            //
+            // Status and grid are lookups of what the mapper already holds; the grid is rendered
+            // on demand, a few milliseconds for a house. A wipe deletes a file.
+            Call::MapStatus | Call::MapGrid(_) | Call::MapWipe => (Map, Prompt),
+            Call::MapStream => (Map, Stream),
 
             // ── answered by no service ──────────────────────────────────────
             //
@@ -1606,15 +2301,32 @@ impl Call {
             Call::RobotSetMode(p) => encode(p),
             Call::RobotLoadPolicy(p) => encode(p),
             Call::PolicyInstall(p) => encode(p),
+            Call::DetectorCheck(p) => encode(p),
             Call::DetectorInstall(p) => encode(p),
+            Call::ChoraleDownload(p) => encode(p),
+            Call::ChoraleRemove(p) => encode(p),
             Call::PolicyFetch(p) => encode(p),
             Call::PolicySearch(p) => encode(p),
             Call::AccountLogin(p) => encode(p),
+            Call::VetbookShare(p) => encode(p),
+            Call::OsApply(p) => encode(p),
+            Call::OsSwitch(p) => encode(p),
+            Call::OsSet(p) => encode(p),
+            Call::TelemetrySet(p) => encode(p),
             Call::RobotSound(p) => encode(p),
             Call::RobotFlashlight(p) => encode(p),
             Call::RobotVetbookNote(p) => encode(p),
             Call::RobotVetbookTally(p) => encode(p),
+            Call::RobotSetVolume(p) => encode(p),
             Call::RobotTheremin(p) => encode(p),
+            Call::RobotLaserTrack(p) => encode(p),
+            Call::NfcWrite(p) => encode(p),
+            Call::NfcRead(p) => encode(p),
+            Call::NfcHold(p) => encode(p),
+            Call::PhotoGet(p) => encode(p),
+            Call::PhotoDelete(p) => encode(p),
+            Call::RobotSoccer(p) => encode(p),
+            Call::RobotAutonomous(p) => encode(p),
             Call::RobotChorale(p) => encode(p),
             Call::ChoraleBeaconSet(p) => encode(p),
             Call::ChoraleHeard(p) => encode(p),
@@ -1623,6 +2335,7 @@ impl Call {
             Call::NetForget(p) => encode(p),
             Call::SystemLogs(p) => encode(p),
             Call::SystemSetName(p) => encode(p),
+            Call::SystemSetLooks(p) => encode(p),
             Call::SystemSetPairingPin(p) => encode(p),
             Call::SystemAuthenticate(p) => encode(p),
             Call::PadPair(p) => encode(p),
@@ -1635,7 +2348,6 @@ impl Call {
             | Call::RobotSafeToRestart
             | Call::RobotHealth
             | Call::RobotModelApi
-            | Call::RobotRemoteSessionActive
             | Call::RobotStop
             | Call::RobotInit
             | Call::RobotRelax
@@ -1644,12 +2356,15 @@ impl Call {
             | Call::RobotPolicies
             | Call::RobotModel
             | Call::RobotVetbook
+            | Call::RobotVolume
+            | Call::RobotChoralePieces
             | Call::RobotReloadPolicies
             | Call::PolicyCheck
-            | Call::DetectorCheck
             | Call::AccountStatus
             | Call::AccountLogout
-            | Call::VetbookShare
+            | Call::OsStatus
+            | Call::OsCheck
+            | Call::TelemetryStatus
             | Call::RobotMode => Value::Object(serde_json::Map::new()),
             Call::NetStatus
             | Call::NetScan
@@ -1663,7 +2378,13 @@ impl Call {
             | Call::PadInput
             | Call::TofStream
             | Call::HeadImuStream
+            | Call::MapStatus
+            | Call::MapStream
+            | Call::MapWipe
+            | Call::PhotoList
+            | Call::PhotoTake
             | Call::ChoraleSubscribe => Value::Object(serde_json::Map::new()),
+            Call::MapGrid(p) => encode(p),
         }
     }
 
@@ -1694,7 +2415,6 @@ impl Call {
             method::ROBOT_SAFE_TO_RESTART => Call::RobotSafeToRestart,
             method::ROBOT_HEALTH => Call::RobotHealth,
             method::ROBOT_MODEL_API => Call::RobotModelApi,
-            method::ROBOT_SESSION_ACTIVE => Call::RobotRemoteSessionActive,
             method::ROBOT_MOVE => Call::RobotMove(decode(params)?),
             method::ROBOT_HEAD => Call::RobotHead(decode(params)?),
             method::ROBOT_LOOK => Call::RobotLook(decode(params)?),
@@ -1710,7 +2430,21 @@ impl Call {
             method::ROBOT_SOUND => Call::RobotSound(decode(params)?),
             method::ROBOT_FLASHLIGHT => Call::RobotFlashlight(decode(params)?),
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
+            method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
+            method::NFC_WRITE => Call::NfcWrite(decode(params)?),
+            method::NFC_READ => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::NfcRead(decode(params.or(Some(&empty)))?)
+            }
+            method::NFC_HOLD => Call::NfcHold(decode(params)?),
+            method::PHOTO_LIST => Call::PhotoList,
+            method::PHOTO_TAKE => Call::PhotoTake,
+            method::PHOTO_GET => Call::PhotoGet(decode(params)?),
+            method::PHOTO_DELETE => Call::PhotoDelete(decode(params)?),
+            method::ROBOT_SOCCER => Call::RobotSoccer(decode(params)?),
+            method::ROBOT_AUTONOMOUS => Call::RobotAutonomous(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
+            method::ROBOT_CHORALE_PIECES => Call::RobotChoralePieces,
             method::CHORALE_SUBSCRIBE => Call::ChoraleSubscribe,
             method::CHORALE_BEACON => Call::ChoraleBeaconSet(decode(params)?),
             method::CHORALE_HEARD => Call::ChoraleHeard(decode(params)?),
@@ -1722,18 +2456,49 @@ impl Call {
             method::ROBOT_VETBOOK => Call::RobotVetbook,
             method::ROBOT_VETBOOK_NOTE => Call::RobotVetbookNote(decode(params)?),
             method::ROBOT_VETBOOK_TALLY => Call::RobotVetbookTally(decode(params)?),
+            method::ROBOT_VOLUME => Call::RobotVolume,
+            method::ROBOT_SET_VOLUME => Call::RobotSetVolume(decode(params)?),
             method::ROBOT_LOAD_POLICY => Call::RobotLoadPolicy(decode(params)?),
             method::ROBOT_RELOAD_POLICIES => Call::RobotReloadPolicies,
             method::POLICY_CHECK => Call::PolicyCheck,
             method::POLICY_INSTALL => Call::PolicyInstall(decode(params)?),
             method::POLICY_FETCH => Call::PolicyFetch(decode(params)?),
             method::POLICY_SEARCH => Call::PolicySearch(decode(params)?),
-            method::DETECTOR_CHECK => Call::DetectorCheck,
-            method::DETECTOR_INSTALL => Call::DetectorInstall(decode(params)?),
+            // Both optional throughout, so an absent `params` is the v70 call: the duck.
+            method::DETECTOR_CHECK => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::DetectorCheck(decode(params.or(Some(&empty)))?)
+            }
+            method::DETECTOR_INSTALL => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::DetectorInstall(decode(params.or(Some(&empty)))?)
+            }
+            method::CHORALE_DOWNLOAD => Call::ChoraleDownload(decode(params)?),
+            method::CHORALE_REMOVE => Call::ChoraleRemove(decode(params)?),
             method::ACCOUNT_LOGIN => Call::AccountLogin(decode(params)?),
             method::ACCOUNT_STATUS => Call::AccountStatus,
             method::ACCOUNT_LOGOUT => Call::AccountLogout,
-            method::VETBOOK_SHARE => Call::VetbookShare,
+            // Took no parameters before v45, so `null` and an absent member still mean the
+            // default share — unlisted — rather than a refusal.
+            method::VETBOOK_SHARE => Call::VetbookShare(match params {
+                None | Some(Value::Null) => VetbookShareParams::default(),
+                params => decode(params)?,
+            }),
+            method::OS_STATUS => Call::OsStatus,
+            method::OS_CHECK => Call::OsCheck,
+            // Every parameter is optional — `{"method":"os.apply"}` is "the channel's newest" — so
+            // an absent `params` means the defaults, as for `pad.pair`.
+            method::OS_APPLY => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::OsApply(decode(params.or(Some(&empty)))?)
+            }
+            method::OS_SWITCH => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::OsSwitch(decode(params.or(Some(&empty)))?)
+            }
+            method::OS_SET => Call::OsSet(decode(params)?),
+            method::TELEMETRY_STATUS => Call::TelemetryStatus,
+            method::TELEMETRY_SET => Call::TelemetrySet(decode(params)?),
             method::ROBOT_SUBSCRIBE => Call::RobotSubscribe(decode(params)?),
             method::NET_STATUS => Call::NetStatus,
             method::NET_SCAN => Call::NetScan,
@@ -1743,6 +2508,7 @@ impl Call {
             method::SYSTEM_SERVICES => Call::SystemServices,
             method::SYSTEM_LOGS => Call::SystemLogs(decode(params)?),
             method::SYSTEM_SET_NAME => Call::SystemSetName(decode(params)?),
+            method::SYSTEM_SET_LOOKS => Call::SystemSetLooks(decode(params)?),
             method::SYSTEM_REBOOT => Call::SystemReboot,
             method::SYSTEM_PAIRING_PIN => Call::SystemPairingPin,
             method::SYSTEM_SET_PAIRING_PIN => Call::SystemSetPairingPin(decode(params)?),
@@ -1766,6 +2532,13 @@ impl Call {
             method::PAD_INPUT => Call::PadInput,
             method::TOF_STREAM => Call::TofStream,
             method::HEAD_IMU_STREAM => Call::HeadImuStream,
+            method::MAP_STATUS => Call::MapStatus,
+            method::MAP_STREAM => Call::MapStream,
+            method::MAP_GRID => {
+                let empty = Value::Object(serde_json::Map::new());
+                Call::MapGrid(decode(params.or(Some(&empty)))?)
+            }
+            method::MAP_WIPE => Call::MapWipe,
             other => {
                 return Err(Error::new(
                     code::METHOD_NOT_FOUND,
@@ -1801,6 +2574,7 @@ pub mod test_support {
         vec![
             Call::Hello(HelloParams {
                 api_version: API_VERSION,
+                client: Some("autod".into()),
             }),
             Call::Check(ComponentParams {
                 component: component.clone(),
@@ -1836,7 +2610,6 @@ pub mod test_support {
             Call::RobotSafeToRestart,
             Call::RobotHealth,
             Call::RobotModelApi,
-            Call::RobotRemoteSessionActive,
             Call::RobotMove(MoveParams {
                 vx: 0.2,
                 vy: -0.1,
@@ -1847,6 +2620,7 @@ pub mod test_support {
                 head_pitch: -0.1,
                 head_yaw: 0.2,
                 head_roll: 0.0,
+                alpha: Some(0.8),
             }),
             Call::RobotLook(LookParams {
                 x: 1.0,
@@ -1865,6 +2639,7 @@ pub mod test_support {
             Call::RobotRest,
             Call::RobotDo(DoParams {
                 skill: "ground_pick".into(),
+                command: None,
             }),
             Call::RobotPose(PoseParams {
                 z: -0.01,
@@ -1881,8 +2656,10 @@ pub mod test_support {
                 on: true,
                 toggle: false,
                 color: FlashlightColor::Cyan,
+                brightness: Some(0.25),
             }),
             Call::RobotShutdown,
+            Call::RobotAutonomous(AutonomyParams { active: true }),
             Call::RobotMode,
             Call::RobotPolicies,
             Call::RobotModel,
@@ -1890,6 +2667,9 @@ pub mod test_support {
             Call::RobotVetbookNote(vetbook::VetbookNoteParams {
                 text: "reglued the beak".into(),
             }),
+            Call::RobotVolume,
+            Call::RobotChoralePieces,
+            Call::RobotSetVolume(VolumeParams { volume: 40 }),
             Call::RobotVetbookTally(vetbook::VetbookTallyParams {
                 tallies: [(vetbook::key::PHOTOS.to_owned(), 1.0)].into(),
                 ..Default::default()
@@ -1907,14 +2687,38 @@ pub mod test_support {
             Call::PolicySearch(PolicySearchParams {
                 query: "microduck".into(),
             }),
-            Call::DetectorCheck,
-            Call::DetectorInstall(PolicyInstallParams {
-                version: Some("v2".into()),
+            Call::DetectorCheck(DetectorSelect {
+                detector: Some("person".into()),
             }),
+            Call::DetectorInstall(DetectorInstallParams {
+                version: Some("v2".into()),
+                detector: Some("person".into()),
+            }),
+            Call::ChoraleDownload(ChoraleDownloadParams {
+                repo: "pollen-robotics/duck-strut".into(),
+                revision: None,
+                file: None,
+            }),
+            Call::ChoraleRemove(ChoraleRemoveParams { piece: 131 }),
             Call::AccountLogin(AccountLoginParams { force: false }),
             Call::AccountStatus,
             Call::AccountLogout,
-            Call::VetbookShare,
+            Call::VetbookShare(VetbookShareParams { listed: true }),
+            Call::OsStatus,
+            Call::OsCheck,
+            Call::OsApply(OsApplyParams {
+                build: Some("20261028093000".into()),
+                interrupt_sessions: false,
+            }),
+            Call::OsSwitch(OsSwitchParams {
+                interrupt_sessions: true,
+            }),
+            Call::OsSet(OsSetParams {
+                auto_updates: Some(false),
+                ring: Some(OsRing::BetaTester),
+            }),
+            Call::TelemetryStatus,
+            Call::TelemetrySet(TelemetrySetParams { enabled: false }),
             Call::RobotLoadPolicy(LoadPolicyParams {
                 slot: Some("walk".into()),
                 path: Some("/var/lib/robot/policies/bouncy.onnx".into()),
@@ -1938,6 +2742,10 @@ pub mod test_support {
             }),
             Call::SystemSetName(SetNameParams {
                 name: "duck-01".into(),
+            }),
+            Call::SystemSetLooks(SetLooksParams {
+                colour: "graphite".into(),
+                pattern: "wave".into(),
             }),
             Call::SystemReboot,
             Call::SystemPairingPin,
@@ -1968,6 +2776,32 @@ pub mod test_support {
             Call::PadInput,
             Call::TofStream,
             Call::HeadImuStream,
+            Call::NfcWrite(NfcWriteParams {
+                text: "walk_mode".into(),
+                timeout_s: Some(30),
+            }),
+            Call::NfcRead(NfcReadParams {
+                timeout_s: Some(30),
+            }),
+            Call::NfcHold(NfcHoldParams {
+                on: true,
+                ttl_s: Some(30),
+            }),
+            Call::PhotoList,
+            Call::PhotoGet(PhotoGetParams {
+                name: "2026-11-11_14-03-27".into(),
+                preview: true,
+                offset: 16384,
+                len: Some(4096),
+            }),
+            Call::PhotoDelete(PhotoDeleteParams {
+                name: "2026-11-11_14-03-27-2".into(),
+            }),
+            Call::PhotoTake,
+            Call::MapStatus,
+            Call::MapStream,
+            Call::MapGrid(MapGridParams { res_m: Some(0.05) }),
+            Call::MapWipe,
         ]
     }
 }
@@ -2060,6 +2894,24 @@ impl Request {
             method: method::TOF_FRAME.to_owned(),
             params: Some(serde_json::to_value(frame).unwrap_or(Value::Null)),
         }
+    }
+
+    /// A map pose notification: no `id`.
+    pub fn notify_map_state(state: &MapState) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: None,
+            method: method::MAP_STATE.to_owned(),
+            params: Some(serde_json::to_value(state).unwrap_or(Value::Null)),
+        }
+    }
+
+    /// Read a map pose notification back.
+    pub fn as_map_state(&self) -> Option<MapState> {
+        if self.method != method::MAP_STATE {
+            return None;
+        }
+        serde_json::from_value(self.params.clone()?).ok()
     }
 
     /// Read a depth-frame notification back.
@@ -2237,6 +3089,9 @@ impl From<&str> for ComponentId {
 #[serde(deny_unknown_fields)]
 pub struct HelloParams {
     pub api_version: u32,
+    /// Who is calling, for [`MoveState::source`]. A short stable name, `padd` or `autod`. (v60)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2281,6 +3136,15 @@ pub struct HeadParams {
     pub head_pitch: f64,
     pub head_yaw: f64,
     pub head_roll: f64,
+    /// How fast the head glides to this target: the per-tick EMA rate, 0..1, where 1 means
+    /// "arrive at once". Absent means `[control] head_alpha`, the shared feel every other client
+    /// gets.
+    ///
+    /// It exists for motion faster than that rate lets through. At 0.2 and 50 Hz, a 4.5 Hz feather
+    /// shake arrives at about a third of its amplitude. It applies to this target only: the next
+    /// `robot.head` without it goes back to the shared rate. Clamped to 0..1. (v60)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
 }
 
 /// A point to look at, trunk frame, metres — see [`method::ROBOT_LOOK`]. The gaze form
@@ -2329,6 +3193,8 @@ pub enum SoundTag {
     Coo,
     /// The held joy ride: start → loop while held → end.
     Wheee,
+    /// A tiny cute retch and a bubble — letting go of what the beak held. (v63)
+    Bwep,
 }
 
 impl SoundTag {
@@ -2342,6 +3208,7 @@ impl SoundTag {
             SoundTag::Chirp => "chirp",
             SoundTag::Coo => "coo",
             SoundTag::Wheee => "wheee",
+            SoundTag::Bwep => "bwep",
         }
     }
 }
@@ -2389,13 +3256,17 @@ impl FlashlightColor {
 
 /// See [`method::ROBOT_FLASHLIGHT`]. Shaped like [`EnableParams`]: `toggle` wins over `on`, so a
 /// button that does not know the light's state can still flip it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlashlightParams {
     pub on: bool,
     pub toggle: bool,
     /// The colour it lights in. Ignored when the call switches it off.
     pub color: FlashlightColor,
+    /// How bright, 0 to 1 of the LED's full brightness, clamped by the robot. Absent is full.
+    /// Ignored when the call switches it off. (v62)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
 }
 
 /// See [`method::ROBOT_THEREMIN`].
@@ -2468,6 +3339,627 @@ pub struct ThereminState {
     pub sensor: Option<String>,
 }
 
+/// See [`method::ROBOT_LASER_TRACK`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaserTrackParams {
+    /// True switches tracking on, false off. Idempotent both ways.
+    pub active: bool,
+}
+
+/// Answer to [`Call::RobotLaserTrack`].
+///
+/// Refused only for what the robot knows at the door — `[laser]` will not parse, say. Whether
+/// `mediad` is answering is *not* a refusal: it may be restarting, and the tracker reconnects by
+/// itself; [`LaserTrackState::camera`] says what it is waiting for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaserTrackResult {
+    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Default for LaserTrackResult {
+    fn default() -> Self {
+        Self {
+            accepted: true,
+            reason: None,
+        }
+    }
+}
+
+/// See [`method::NFC_WRITE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NfcWriteParams {
+    /// What the tag will read: `walk_mode`, `microduck_gamepad_pairing`, any text.
+    pub text: String,
+    /// How long to wait for a tag, in seconds. Absent: [`NfcWriteParams::DEFAULT_TIMEOUT_S`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u32>,
+}
+
+impl NfcWriteParams {
+    pub const DEFAULT_TIMEOUT_S: u32 = 20;
+    /// The longest wait asked for that is honoured; more is cut to this.
+    pub const MAX_TIMEOUT_S: u32 = 120;
+
+    /// The wait this asks for, defaulted and capped.
+    pub fn timeout(&self) -> std::time::Duration {
+        let s = self
+            .timeout_s
+            .unwrap_or(Self::DEFAULT_TIMEOUT_S)
+            .clamp(1, Self::MAX_TIMEOUT_S);
+        std::time::Duration::from_secs(u64::from(s))
+    }
+}
+
+/// See [`method::NFC_READ`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NfcReadParams {
+    /// How long to wait for a tag, in seconds. Absent: [`NfcWriteParams::DEFAULT_TIMEOUT_S`],
+    /// capped as a write's is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u32>,
+}
+
+impl NfcReadParams {
+    /// The wait this asks for, defaulted and capped as [`NfcWriteParams::timeout`] is.
+    pub fn timeout(&self) -> std::time::Duration {
+        NfcWriteParams {
+            text: String::new(),
+            timeout_s: self.timeout_s,
+        }
+        .timeout()
+    }
+}
+
+/// See [`method::NFC_HOLD`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NfcHoldParams {
+    /// True holds, or pushes the end of a hold already running out to `ttl_s` from now; false
+    /// ends it at once.
+    pub on: bool,
+    /// How long the hold lasts, in seconds. Absent: [`NfcHoldParams::DEFAULT_TTL_S`]; more than
+    /// [`NfcHoldParams::MAX_TTL_S`] is cut to it. Ignored with `on: false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u32>,
+}
+
+impl NfcHoldParams {
+    pub const DEFAULT_TTL_S: u32 = 30;
+    /// The longest hold honoured: a client that wants longer says `on: true` again.
+    pub const MAX_TTL_S: u32 = 60;
+
+    /// How long this hold lasts, defaulted and capped.
+    pub fn ttl(&self) -> std::time::Duration {
+        let s = self
+            .ttl_s
+            .unwrap_or(Self::DEFAULT_TTL_S)
+            .clamp(1, Self::MAX_TTL_S);
+        std::time::Duration::from_secs(u64::from(s))
+    }
+}
+
+/// Answer to [`Call::NfcRead`]: what the tag touched holds, or why nothing was read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NfcReadResult {
+    /// A tag was touched and its memory read. True for a blank tag too, with no records.
+    pub read: bool,
+    /// The tag's UID, `04:a1:…`, when one was touched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// The NDEF message's text and URI records, in order. Records of any other type are left out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<NfcRecord>,
+    /// Why nothing was read — no tag in time, a MIFARE Classic — or, with `read`, why the memory
+    /// holds no NDEF message: a blank tag, one lifted during a write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Answer to [`Call::PhotoList`]: every photo kept, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhotoListResult {
+    pub photos: Vec<Photo>,
+}
+
+/// One photo the photo sequence kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Photo {
+    /// The file's name without `.jpg`: the robot's local time it was taken at,
+    /// `2026-11-11_14-03-27`, with `-2`, `-3`, … for a second one in the same second. What
+    /// [`Call::PhotoGet`] and [`Call::PhotoDelete`] name it by, and what a phone keeps it under.
+    pub name: String,
+    /// The picture's size in bytes, which is what reading it to the end takes.
+    pub bytes: u64,
+    /// When it was written, in seconds since the epoch: the file's modification time. A robot
+    /// that had no clock yet when it took the photo says so with a time in 1970, and the name has
+    /// the same wrong time in it.
+    pub taken_s: u64,
+}
+
+/// See [`method::PHOTO_GET`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotoGetParams {
+    /// A [`Photo::name`] from [`Call::PhotoList`]. Anything that is not one — a path, a `..` — is
+    /// refused rather than looked for.
+    pub name: String,
+    /// The small preview rather than the picture: a JPEG [`PhotoGetParams::PREVIEW_SIDE`] pixels
+    /// on its longer side, about a single chunk. Made on first asking and kept beside the photo.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// Where to start, in bytes.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub offset: u64,
+    /// How many bytes, at most. Absent, or more than [`PhotoGetParams::MAX_LEN`], is that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u32>,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+impl PhotoGetParams {
+    /// The most one call answers with. 16 KiB is about 22 KB of base64, well inside a BLE reply
+    /// line (`duck_ble::framing::MAX_REPLY_LINE`, 64 KiB) and a second or so on the air at a
+    /// phone's MTU, so a long download stays a series of short answers that each say how far it
+    /// got.
+    pub const MAX_LEN: u32 = 16 * 1024;
+    /// The preview's longer side, in pixels: a grid tile on a phone at 3x.
+    pub const PREVIEW_SIDE: u32 = 360;
+
+    /// The length this asks for, defaulted and capped.
+    pub fn chunk_len(&self) -> u32 {
+        self.len.unwrap_or(Self::MAX_LEN).clamp(1, Self::MAX_LEN)
+    }
+}
+
+/// Answer to [`Call::PhotoGet`]: one chunk of the file, and how big the whole of it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhotoChunk {
+    pub name: String,
+    /// The whole file's size — the picture's, or the preview's — so a reader knows when it is
+    /// done and how far along it is.
+    pub total: u64,
+    /// Where this chunk starts, as asked.
+    pub offset: u64,
+    /// The bytes, base64 (standard alphabet, padded). Empty at or past the end.
+    pub data: String,
+}
+
+/// See [`method::PHOTO_DELETE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotoDeleteParams {
+    /// A [`Photo::name`]; refused as [`PhotoGetParams::name`] is.
+    pub name: String,
+}
+
+/// Answer to [`Call::PhotoDelete`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhotoDeleteResult {
+    /// False when there was no such photo — already deleted, say — which is not an error.
+    pub deleted: bool,
+}
+
+/// One NDEF record on a tag, as a person wrote it: `{"type": "text", "value": "walk_mode"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "lowercase")]
+pub enum NfcRecord {
+    Text(String),
+    Uri(String),
+}
+
+/// Answer to [`Call::NfcWrite`]: the tag was written and read back, or why not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NfcWriteResult {
+    pub written: bool,
+    /// The tag's UID, `04:a1:…`, when one was touched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Why nothing was written: no tag in time, a tag that is not an NTAG, a text too long.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What laser tracking is doing, in [`RobotState`]. Absent while tracking is off.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaserTrackState {
+    /// The camera side, as a line: `looking at 1–15 Hz`, or why it is not — `mediad` not answering,
+    /// no camera geometry. The first thing to read when nothing happens.
+    pub camera: String,
+    /// The newest look's answer from `mediad`, if there has been one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dot: Option<LaserDot>,
+    /// Where the dot is on the floor, in the robot's own heading frame (+x ahead, +y left),
+    /// metres — the last sighting, carried by odometry while it is remembered. `None` when there
+    /// is nothing to follow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// How long since the dot was last seen, milliseconds. `None` before the first sighting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// The head is following the dot this tick.
+    #[serde(default, skip_serializing_if = "not")]
+    pub head: bool,
+    /// The legs are following the dot this tick — false while a client stick is deflected, the
+    /// policy is not driving, or the robot has parked on the dot.
+    #[serde(default, skip_serializing_if = "not")]
+    pub walk: bool,
+    /// The velocity tracking asked for this tick, `[vx, vy, vyaw]` — before the loop's own
+    /// smoothing and limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+}
+
+/// [`method::MEDIA_LASER`]'s params: what counts as a laser dot, and how often to look.
+///
+/// Thresholds are in the camera's own YUV (BT.601, 0–255; chroma 128 is grey). The stream runs
+/// at its normal auto-exposure — nothing here touches the sensor — so a dot is a **saturated core
+/// with a red halo**: the core clips to white, and the red is in a ring a few pixels wide around
+/// it, often darker than the floor. A dot is a small core whose halo is red on every side and
+/// redder than what surrounds it; `mediad/src/laser.rs` says why each of those is there.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LaserDetectParams {
+    /// Luma a core pixel must reach — saturated, or nearly.
+    pub core_y: u8,
+    /// Fewest sampled pixels in a core: fewer is a glint, not a dot.
+    pub core_min: u32,
+    /// Most sampled pixels in a core: more is a lamp, a window or a white wall.
+    pub core_max: u32,
+    /// Red chroma (Cr / V) a halo pixel must reach to count as red.
+    pub v_min: u8,
+    /// Blue chroma (Cb / U) a halo pixel must stay at or under to count as red — not pink.
+    pub u_max: u8,
+    /// Share of the halo that must be red, 0–1.
+    pub min_red: f64,
+    /// How much redder the halo must be than the ring beyond it: median V against median V. A
+    /// glint on something red is red all round; a dot is red only near itself.
+    pub min_contrast: u8,
+    /// Looks per second with no dot in sight.
+    pub search_hz: f64,
+    /// Looks per second while a dot is being seen, and for a second after.
+    pub track_hz: f64,
+}
+
+impl Default for LaserDetectParams {
+    fn default() -> Self {
+        // Set from 125 frames on a face-board-v1 (#633): dots from 0.3 to about 1 m on a wood
+        // floor, the room without one, and decoys — red packaging, red and pink print, colour
+        // fringes on a white shelf edge. No decoy had red on all four sides of a core of three or
+        // more; every dot that was not a motion streak did, with a red share of at least 0.26 and
+        // a contrast of at least 13.
+        Self {
+            core_y: 245,
+            core_min: 3,
+            core_max: 400,
+            v_min: 160,
+            u_max: 135,
+            min_red: 0.2,
+            min_contrast: 8,
+            // Measured on a face-board-v1: 3 Hz cost 3.4% of a core in mediad, and each look costs
+            // the same, so 1 Hz is about a third of that — for half a second's wait, on average,
+            // before a dot is first noticed. Tracking itself is unaffected.
+            search_hz: 1.0,
+            track_hz: 15.0,
+        }
+    }
+}
+
+/// One look's answer, the params of [`method::MEDIA_LASER_DOT`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaserDot {
+    /// A dot passed every test. False is still a message: the tracker needs to hear it.
+    pub seen: bool,
+    /// The dot's direction as a cv2 camera ray `[x, y, 1]` (+x right, +y down, +z out of the
+    /// lens) of the camera **upright** — the board's mount turn and the lens's intrinsics already
+    /// undone, so a consumer needs nothing but the head FK. Present when `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ray: Option<[f64; 2]>,
+    /// Where the dot is in the upright picture, pixels, for a readout. Present when `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px: Option<[f64; 2]>,
+    /// The upright picture's size, `[width, height]` — what `px` and `candidate_px` are in, so a
+    /// display can scale them without knowing the camera or its mount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[u32; 2]>,
+    /// Where the best rejected candidate sat, in the upright picture's pixels — what an overlay
+    /// draws to show a near miss. Absent when a dot passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_px: Option<[f64; 2]>,
+    /// Sampled pixels in the dot's core (or the candidate's), or 0.
+    pub pixels: u32,
+    /// The halo's median colour, `[Y, U, V]`, of the dot or of the best candidate — reported
+    /// **whether or not it passed**, because it is what `v_min` and `u_max` are set against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_yuv: Option<[u8; 3]>,
+    /// Share of the halo that was red, 0–1, of the dot or of the best candidate. Since v72.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub red: Option<f64>,
+    /// Median V of the halo minus median V of the ring beyond it. Since v72.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<i32>,
+    /// Why the best candidate was rejected, when there was one and it was: `"not red enough"`,
+    /// `"no contrast"`, `"red on n sides"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Scan time for this look, milliseconds.
+    pub took_ms: f64,
+}
+
+/// See [`method::ROBOT_SOCCER`].
+///
+/// | `active` | `autonomous` | |
+/// |---|---|---|
+/// | `false` | either | soccer mode off, and autonomous with it |
+/// | `true` | `false` | soccer mode, driven by hand: the bumpers kick |
+/// | `true` | `true` | autonomous soccer: find the ball, walk to it, kick it |
+///
+/// `autonomous` defaults to false, so `{"active": true}` is what an NFC tag sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoccerParams {
+    pub active: bool,
+    #[serde(default)]
+    pub autonomous: bool,
+}
+
+/// See [`method::ROBOT_AUTONOMOUS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutonomyParams {
+    pub active: bool,
+}
+
+/// What soccer mode is doing, in [`RobotState`]. Absent while soccer mode is off.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoccerState {
+    /// Autonomous soccer is on. False is soccer mode driven by hand, and then nothing below is
+    /// filled in: the camera is not being looked at.
+    pub autonomous: bool,
+    /// What autonomous soccer is doing, as a word: `manual`, `searching`, `approaching`,
+    /// `lining up`, `kicking`, `waiting for the policy`.
+    pub phase: String,
+    /// The camera side, as a line — `looking at 3 Hz`, or why it is not. The first thing to read
+    /// when nothing happens.
+    pub camera: String,
+    /// The newest look's answer from `mediad`, if there has been one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ball: Option<BallSeen>,
+    /// Where the ball is on the floor in the robot's own heading frame (+x ahead, +y left),
+    /// metres — the last sighting, carried by odometry while it is remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// The ball's distance from its apparent size alone, metres — a cross-check on `target_m`,
+    /// which comes from the floor. Two numbers that disagree say `[soccer] floor_offset_m` or the
+    /// camera calibration is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_range_m: Option<f64>,
+    /// How long since the ball was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// How far the ball is from the kick spot, `[x, y]` metres (+x: still ahead of it, +y: to
+    /// the left of it), while lining up. What to read when the robot stands at the ball and does
+    /// not kick.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spot_m: Option<[f64; 2]>,
+    /// The foot the robot is lining up to kick with, `left` or `right`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foot: Option<String>,
+    /// Kicks started since autonomous soccer was switched on.
+    pub kicks: u32,
+    /// The head is following the ball this tick.
+    #[serde(default, skip_serializing_if = "not")]
+    pub head: bool,
+    /// The legs are autonomous soccer's this tick — false while a client stick is deflected.
+    #[serde(default, skip_serializing_if = "not")]
+    pub walk: bool,
+    /// The velocity asked for this tick, `[vx, vy, vyaw]`, before the loop's smoothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+}
+
+/// [`method::MEDIA_BALL`]'s params: what counts as the ball, and how often to look.
+///
+/// Colour is in the camera's own YUV (BT.601, 0–255; chroma 128 is grey). Purple is the one
+/// colour with **both** chromas above grey — blue has V below, red and skin have U below — so a
+/// ball pixel is one whose U and V both reach their minimums. The shape gates reject a purple
+/// thing that is not round.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BallDetectParams {
+    /// Blue chroma (Cb / U) a ball pixel must reach.
+    pub u_min: u8,
+    /// Red chroma (Cr / V) a ball pixel must reach.
+    pub v_min: u8,
+    /// Luma a ball pixel must reach — below it, chroma is sensor noise.
+    pub y_min: u8,
+    /// Fewest grid cells (one per 4×4 pixels) that make a ball.
+    pub min_cells: u32,
+    /// How much of its bounding box the blob must fill. A disc fills π/4 ≈ 0.79.
+    pub min_fill: f64,
+    /// Longest side over shortest side of the blob's box, for a blob clear of the frame's edge.
+    pub max_aspect: f64,
+    /// Looks per second with no ball in sight.
+    pub search_hz: f64,
+    /// Looks per second while the ball is seen, and for a second after.
+    pub track_hz: f64,
+}
+
+impl Default for BallDetectParams {
+    fn default() -> Self {
+        Self {
+            u_min: 145,
+            v_min: 134,
+            y_min: 20,
+            min_cells: 6,
+            min_fill: 0.45,
+            max_aspect: 1.8,
+            search_hz: 5.0,
+            track_hz: 15.0,
+        }
+    }
+}
+
+/// One look's answer, the params of [`method::MEDIA_BALL_SEEN`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BallSeen {
+    /// A ball passed every gate. False is still a message: the tracker needs to hear it.
+    pub seen: bool,
+    /// The ball centre's direction as a cv2 ray `[x, y, 1]` of the camera **upright** — mount and
+    /// intrinsics undone, as [`LaserDot::ray`]. Present when `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ray: Option<[f64; 2]>,
+    /// The ball's apparent diameter in the same normalised units as `ray` — so its distance is
+    /// about the ball's diameter over this. Present when `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    /// The ball's centre in the upright picture, pixels. Present when `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px: Option<[f64; 2]>,
+    /// The ball's radius in pixels, for an overlay. Present when `seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_px: Option<f64>,
+    /// The upright picture's size, `[width, height]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[u32; 2]>,
+    /// Where the biggest purple blob sat when it was rejected, upright pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_px: Option<[f64; 2]>,
+    /// Grid cells in the ball, or in the rejected blob.
+    pub cells: u32,
+    /// The most purple sample in the frame, `[Y, U, V]`, **whether or not it passed** — hold the
+    /// ball up, read this, set the thresholds a little below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_yuv: Option<[u8; 3]>,
+    /// Why the biggest blob was rejected: `"too small"`, `"not round"`, `"not filled"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Scan time for this look, milliseconds.
+    pub took_ms: f64,
+}
+
+/// [`method::MEDIA_DETECT`]'s params: which detectors, and how often to look. (v71)
+///
+/// What counts as a detection — each model's confidence threshold — is not here: it belongs to
+/// the model, and `mediad` reads it from that detector's own section (`[duck_detector]`,
+/// `[person_detector]`), the one place it is tuned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectParams {
+    /// Detector names, as `robotd_params::DETECTORS` has them. Every one runs on every look.
+    pub detectors: Vec<String>,
+    /// Looks per second with nothing in sight.
+    pub search_hz: f64,
+    /// Looks per second while something is seen, and for a second after.
+    pub track_hz: f64,
+}
+
+impl Default for DetectParams {
+    fn default() -> Self {
+        Self {
+            detectors: vec!["duck".to_owned()],
+            search_hz: 2.0,
+            track_hz: 8.0,
+        }
+    }
+}
+
+/// One thing a detector found, in [`ObjectsSeen`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenObject {
+    /// Which detector found it: `duck`, `person`.
+    pub label: String,
+    /// The model's confidence, against that detector's own threshold.
+    pub score: f32,
+    /// The box in the upright picture, pixels: `[x0, y0, x1, y1]`.
+    pub box_px: [f64; 4],
+    /// The box centre's direction as a cv2 ray `[x, y, 1]` of the camera upright — mount and
+    /// intrinsics undone, as [`LaserDot::ray`].
+    pub ray: [f64; 2],
+    /// The middle of the box's bottom edge, the same way: where a thing standing on the floor
+    /// touches it, so the ray a follower projects onto the floor for a distance.
+    pub foot_ray: [f64; 2],
+    /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
+    /// it is *nearer* than `foot_ray` lands, never farther.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+}
+
+/// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectsSeen {
+    /// Everything every requested detector found this look, best first within each.
+    pub objects: Vec<SeenObject>,
+    /// The upright picture's size, `[width, height]`.
+    pub frame: [u32; 2],
+    /// Requested detectors that are not running, each with why — a model not installed, a
+    /// name this `mediad` does not know. The first line to read when nothing is ever seen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Inference for this look, every detector together, milliseconds.
+    pub took_ms: f64,
+}
+
+/// What the follower sees and does, in [`RobotState::follow`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FollowState {
+    /// The camera side, as a line — `looking at 8 Hz`, or why it is not.
+    pub camera: String,
+    /// What is being followed: `duck` or `person`. Absent with nothing in sight or remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Where it is on the floor in the robot's heading frame (+x ahead, +y left), metres — the
+    /// last sighting, carried by odometry while it is remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// The distance to keep from it, metres — `[follow] duck_stop_m` or `person_stop_m`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_m: Option<f64>,
+    /// Its foot is below the picture, so `target_m` is an upper bound and the legs do not close in.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+    /// How long since it was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// How many of each label the newest look found, e.g. `{"duck": 1, "person": 0}`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub seen: std::collections::BTreeMap<String, u32>,
+    /// The twist asked for this tick, `[vx, vy, vyaw]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+    /// The head is following the target this tick.
+    #[serde(default, skip_serializing_if = "not")]
+    pub head: bool,
+    /// The legs are the follower's this tick — false while a client stick is deflected.
+    #[serde(default, skip_serializing_if = "not")]
+    pub walk: bool,
+}
+
 /// The one-shot skills, plus the sit↔stand toggle. See [`method::ROBOT_DO`].
 ///
 /// An enum rather than a free string so a typo is [`code::INVALID_PARAMS`] at the door,
@@ -2491,10 +3983,33 @@ pub struct RebootMotorsParams {
     pub ids: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoParams {
     pub skill: Skill,
+    /// The twist this run's network is fed while it holds, in place of the constant in the
+    /// skill's `[[policy.skill]]` entry. Absent — the common case — is that constant.
+    ///
+    /// For a policy whose command says *where* or *which* rather than "go": the object grasp reads
+    /// `[x, y, 0]`, the object's place on the floor in metres from the trunk, x ahead and y left.
+    /// What the three slots mean is the policy's own business.
+    ///
+    /// **Refused unless the skill declares a range, and outside it.** The skill's config entry
+    /// says the least and the most each slot may be (`command_min`, `command_max`, written by
+    /// `robotctl policy add --command-min … --command-max …`). A twist outside that on any axis
+    /// is refused with the axis, the value and the range — never clamped to the nearest allowed
+    /// value — and a skill with no range takes no `command` at all: a kick was trained on one
+    /// constant. Numbers that are not finite are refused too.
+    ///
+    /// **One run, and that run or none.** The next request without it is back on the stored
+    /// constant, and the unwind twist is never touched. An accepted request either starts on
+    /// this twist or does not start: the loop asks the range again when the skill starts, and a
+    /// chaining skill already running refuses a different twist rather than replaying its own.
+    /// Only a configured skill takes one: `ground_pick` and `sit_toggle` write their own
+    /// encoding into the same slots, and an emotion has no network to feed, so all three refuse
+    /// it rather than ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<[f64; 3]>,
 }
 
 /// Standing body pose offsets. Continuous intent — see [`method::ROBOT_POSE`].
@@ -2550,6 +4065,26 @@ pub struct ModeResult {
     /// `"walk"` or `"roller"`. A string rather than an enum so a client older than a new
     /// mode reports it instead of failing to parse the answer.
     pub mode: String,
+    /// Soccer mode's two switches, while soccer mode is on; absent while it is off. Here because
+    /// `padd` and `netpadd` already ask `robot.mode` once a second, and soccer mode changes what
+    /// the pad's buttons do. (v58)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soccer: Option<SoccerParams>,
+    /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]): a pad daemon then keeps
+    /// quiet until its pad is touched. Absent while off. (v60)
+    #[serde(default, skip_serializing_if = "not")]
+    pub autonomous: bool,
+    /// Laser tracking is switched on ([`method::ROBOT_LASER_TRACK`]), whether or not a dot is in
+    /// sight. Absent while off. (v67)
+    #[serde(default, skip_serializing_if = "not")]
+    pub laser: bool,
+    /// A theremin is up ([`method::ROBOT_THEREMIN`]): armed or playing. Absent while down — the
+    /// loop puts it down by itself when the robot walks or goes over. (v67)
+    #[serde(default, skip_serializing_if = "not")]
+    pub theremin: bool,
+    /// The flashlight is lit ([`method::ROBOT_FLASHLIGHT`]). Absent while off. (v67)
+    #[serde(default, skip_serializing_if = "not")]
+    pub flashlight: bool,
 }
 
 /// Which slot to change, and to what, for [`Call::RobotLoadPolicy`].
@@ -2663,7 +4198,7 @@ pub struct PolicySlot {
     pub error: Option<String>,
 }
 
-/// Which set to install, for [`Call::PolicyInstall`] and [`Call::DetectorInstall`].
+/// Which set to install, for [`Call::PolicyInstall`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyInstallParams {
@@ -2671,6 +4206,78 @@ pub struct PolicyInstallParams {
     /// [`Call::PolicyCheck`] calls the newest, which is the ordinary case and saves a client
     /// having to make two calls to do the obvious thing.
     pub version: Option<String>,
+}
+
+/// Which detector, for [`Call::DetectorCheck`]. (v71)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectorSelect {
+    /// A name from `robotd_params::DETECTORS` — `duck`, `person`. Absent is `duck`, which is
+    /// what the call meant before there was more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
+}
+
+/// Which score to download, for [`Call::ChoraleDownload`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChoraleDownloadParams {
+    /// A Hugging Face **dataset** repo, `org/name`.
+    pub repo: String,
+    /// A branch, tag or commit. Absent means `main`.
+    pub revision: Option<String>,
+    /// Which file in the dataset. Absent means "the only `.mid` in it"; a dataset with several is
+    /// a refusal naming them, not a guess.
+    pub file: Option<String>,
+}
+
+/// Which downloaded piece to remove, for [`Call::ChoraleRemove`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChoraleRemoveParams {
+    /// Its beacon id, as `robotctl chorale download` printed it. 128 and up — the built-in
+    /// pieces cannot be removed.
+    pub piece: u8,
+}
+
+/// A downloaded chorale piece: the answer to [`Call::ChoraleDownload`] and [`Call::ChoraleRemove`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoralePiece {
+    /// The beacon id it is sung under — what `robotctl chorale --piece` takes. The same on every
+    /// duck that downloaded the same file.
+    pub piece: u8,
+    /// Its name on this robot, `<org>--<name>`.
+    pub name: String,
+    /// Where it is stored.
+    pub path: String,
+    /// The dataset and revision it came from. Empty on a removal.
+    pub repo: String,
+    pub revision: String,
+    pub file: String,
+    /// The parts it has, low to high: `bass`, `tenor`, `alto`, `soprano`.
+    pub parts: Vec<String>,
+    pub bpm: f64,
+    pub duration_s: f64,
+    /// The piece this download replaced — the same dataset downloaded before, at another
+    /// revision, and so under another id. Ducks still holding the old one will not join the new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<u8>,
+    /// Parts that leave the range a duck sings well in, one line each. Stored and sung anyway: a
+    /// warning, so a deliberate low bass or high squeal is not refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Which detector set to install, for [`Call::DetectorInstall`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectorInstallParams {
+    /// A revision in the detector's repo — a tag like `v2`. Absent means the newest version tag.
+    pub version: Option<String>,
+    /// Which detector, as [`DetectorSelect::detector`]. Absent is `duck`. (v71)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
 }
 
 /// Answer to [`Call::PolicyCheck`].
@@ -2700,8 +4307,12 @@ pub struct PolicyCheckResult {
 pub struct PolicyInstallResult {
     /// What is now live.
     pub installed: String,
-    /// What was live before, when it was something else. Absent on a first install.
+    /// What was live before, when it was something else. Absent when nothing changed — and on a
+    /// first install, which `first` says.
     pub previous: Option<String>,
+    /// Nothing was installed before this: a detector fetched for the first time. (v71)
+    #[serde(default, skip_serializing_if = "not")]
+    pub first: bool,
     /// Whether `robotd` picked the new set up. False means the files are in place and the robot
     /// is still running the old ones — a restart away from correct, and worth saying so rather
     /// than reporting a success the robot has not acted on.
@@ -2767,6 +4378,11 @@ pub struct PolicyFetchResult {
     pub chain: bool,
     /// The manifest's `schema_version`, so a client can say which convention it read.
     pub schema_version: Option<u32>,
+    /// The manifest's `entry_pose`, verbatim: `"standing"` or `"seated"` is the vocabulary, and
+    /// what decides which pose the robot will start the skill in. Verbatim rather than parsed, so
+    /// a client can tell "said nothing" from "said something this build does not understand" and
+    /// ask the publisher for the word. Absent from an older `updaterd`.
+    pub entry_pose: Option<String>,
 }
 
 /// What to search the Hub for, for [`Call::PolicySearch`].
@@ -2861,6 +4477,17 @@ pub struct Account {
     pub refreshable: bool,
 }
 
+/// What to pass [`Call::VetbookShare`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VetbookShareParams {
+    /// List the duck in the Space's gallery, where anybody can find it by name and sort it by its
+    /// stats. The book is public either way — the card's link needs it to be — but unlisted, only
+    /// somebody given the link finds it. Each share decides again: sharing unlisted takes a listed
+    /// duck back out.
+    pub listed: bool,
+}
+
 /// Answer to [`Call::VetbookShare`]: where the book went, and the link to show people.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2875,6 +4502,166 @@ pub struct VetbookShareResult {
     /// Which of the cards this share drew, as the Space names it: `notebook`, `purikura`,
     /// `profile`, `receipt`, `passport`, `gameboy`, `polaroid` or `fifa`.
     pub card: String,
+    /// Whether the duck is in the gallery after this share. `false` from an `updaterd` predating
+    /// v45, which never lists.
+    pub listed: bool,
+    /// The book was sent, but Hugging Face had not said it was saved when `updaterd` stopped
+    /// waiting. It almost always lands a minute or so later, so this is a share, not a failure; the
+    /// card's link shows "no vet book here yet" until it does. Additive: `false` from an `updaterd`
+    /// that predates it, which reported the same case as a network error.
+    pub pending: bool,
+}
+
+// ── os.* ─────────────────────────────────────────────────────────────────────
+
+/// Parameters of [`Call::OsApply`]. Both optional: `{}` installs the channel's newest build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsApplyParams {
+    /// A build from [`OsStatus::builds`], by its id — the 14-digit build time, e.g.
+    /// `20261028093000`. Omit it for the channel's newest. Naming one is an explicit choice, so an
+    /// older build is allowed: it is how a robot goes back to a given OS without a slot switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// Skip *only* the "no active remote session" preflight check, as for `update.apply`.
+    #[serde(default)]
+    pub interrupt_sessions: bool,
+}
+
+/// Parameters of [`Call::OsSwitch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsSwitchParams {
+    /// Skip *only* the "no active remote session" preflight check, as for `update.apply`.
+    #[serde(default)]
+    pub interrupt_sessions: bool,
+}
+
+/// Parameters of [`Call::OsSet`]. Each is optional; what is absent stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsSetParams {
+    /// Whether the robot installs the OS updates Pollen's fleet server sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring of the fleet's rollouts this robot joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
+}
+
+/// An early ring of the fleet's OS rollouts: its robots get a release before everyone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OsRing {
+    /// No early ring: updates arrive with everyone's.
+    None,
+    /// Volunteers, second.
+    BetaTester,
+    /// Pollen's own robots, first.
+    AlphaTester,
+}
+
+impl OsRing {
+    /// The name on the wire, which is also what `microduck-osupdate rings` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OsRing::None => "none",
+            OsRing::BetaTester => "beta-tester",
+            OsRing::AlphaTester => "alpha-tester",
+        }
+    }
+}
+
+/// Parameters of [`Call::TelemetrySet`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySetParams {
+    pub enabled: bool,
+}
+
+/// Answer to both `telemetry.*` calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryResult {
+    /// The owner's choice, as stored.
+    pub enabled: bool,
+    /// Whether anything is actually sent: `enabled`, and no `MICRODUCK_TELEMETRY=0` or
+    /// `DO_NOT_TRACK=1` in `updaterd`'s environment.
+    pub active: bool,
+}
+
+/// Answer to every `os.*` call: the board's two slots, what its channel offers, and where an
+/// update has got to.
+///
+/// What `microduck-osupdate status` prints, with its empty strings read as absent. Absent is
+/// always "not known", never zero: a slot that was flashed rather than installed has no build, and
+/// a board that has never checked has nothing `available`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsStatus {
+    /// What RAUC calls this board, e.g. `microduck-beta`. Bundles for anything else are refused.
+    pub machine: Option<String>,
+    /// The channel the board follows, e.g. `dev`. Set on the robot, in
+    /// `/etc/microduck-osupdate.conf`.
+    pub channel: Option<String>,
+    /// The slot booted now, `A` or `B`.
+    pub slot: Option<String>,
+    /// The build booted now. Absent on a slot written by flashing a card rather than by an update.
+    pub installed_build: Option<String>,
+    /// The channel's newest build, as of the last check.
+    pub available: Option<OsAvailable>,
+    /// The slot not booted — what [`Call::OsSwitch`] would boot.
+    pub other: Option<OsSlot>,
+    /// Every build published for this machine, oldest first, each one installable by id.
+    pub builds: Vec<OsBuild>,
+    /// `idle`, `checking`, `downloading`, `installing` or `rebooting`.
+    pub phase: String,
+    /// Percent downloaded, while `phase` is `downloading`.
+    pub progress: u8,
+    /// The last thing the updater said: what it is doing, or why it stopped.
+    pub message: Option<String>,
+    /// How the last update ended, written on the boot after it: `updated to …`, `switched to …`,
+    /// or `rolled back: … did not come up`.
+    pub last_result: Option<String>,
+    /// Whether the robot installs the fleet server's updates by itself; see [`Call::OsSet`].
+    /// Absent from an image that predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring the robot joined, [`OsRing::None`] for none. Absent from an image that
+    /// predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
+}
+
+/// A build the channel offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsAvailable {
+    pub version: String,
+    pub build: String,
+    /// The bundle's size in bytes, which is what is downloaded.
+    pub size: u64,
+}
+
+/// The slot that is not booted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsSlot {
+    pub slot: Option<String>,
+    /// Absent when the slot was flashed, or has never been written.
+    pub build: Option<String>,
+    /// Whether RAUC last saw it boot healthy. Only a good slot can be switched to.
+    pub good: bool,
+    /// When it was installed, as RAUC records it.
+    pub installed: Option<String>,
+}
+
+/// One published build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsBuild {
+    pub channel: String,
+    pub build: String,
+    pub version: String,
 }
 
 /// Answer to [`Call::AccountLogout`].
@@ -2990,7 +4777,8 @@ pub struct SubscribeResult {
     pub ground_pick: Option<String>,
     /// The configurable one-shot skills this robot has, in priority order, and the names
     /// `robot.do` answers to. A list rather than a field per skill, because which skills a robot
-    /// has is now config: a client learns them here instead of assuming five.
+    /// has is now config: a client learns them here instead of assuming five. The emotions in
+    /// `[emotions] dir` come last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 }
@@ -3167,6 +4955,14 @@ pub struct NetForgetParams {
 #[serde(deny_unknown_fields)]
 pub struct SetNameParams {
     pub name: String,
+}
+
+/// What to pass [`Call::SystemSetLooks`]: see [`Looks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLooksParams {
+    pub colour: String,
+    pub pattern: String,
 }
 
 /// Prove knowledge of the pairing PIN.
@@ -3499,6 +5295,11 @@ pub enum Outcome {
     Aborted {
         reason: String,
     },
+    /// Changed, failed its check, and left live: nothing reverted it. The release the entry's `to`
+    /// names is what runs now.
+    Stuck {
+        reason: String,
+    },
 }
 
 /// One line of an update's transcript.
@@ -3668,6 +5469,12 @@ pub struct HealthResult {
     /// it as an empty battery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery: Option<Battery>,
+    /// The Goal PWM `robotd` last wrote to every servo, out of 885 (100 % duty), when
+    /// `bus.battery_voltage_based_pwm_limit` is on: it follows the battery so the motors see
+    /// ~6 V. Absent when the switch is off, before the first write, and from an older `robotd`.
+    /// Reported, never judged — same rule as the battery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_pwm: Option<u16>,
     /// Hottest servo, when temperatures have been read. Same rule as the battery: reported,
     /// never judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3743,10 +5550,11 @@ pub struct BusHealth {
     /// commanded anything and is still waiting for a robot to answer — the signature of
     /// servo power being off.
     pub startup_failures: u32,
-    /// While waiting: the expected servo IDs ([`JOINT_IDS`]) that did not answer the last ping
-    /// round, in that table's order. Empty once the bus is up, before the first round, and when
-    /// the port itself would not open. All fifteen is servo power off; some of them is servos
-    /// unplugged, and naming them is the point.
+    /// The expected servo IDs ([`JOINT_IDS`]) that did not answer the last ping round, in that
+    /// table's order. Rounds run while `robotd` waits for the bus, and on a running loop during a
+    /// run of failed reads (non-zero `consecutive_errors`). Empty on a working bus, before the
+    /// first round, and when the port would not open or the ping itself failed. All fifteen is
+    /// servo power off; some of them is servos unplugged, and naming them is the point.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<u8>,
 }
@@ -3806,10 +5614,10 @@ pub struct ImuHealth {
     /// `sync_read` — so the bus reports no error and `ready` stays true — and repeats itself on
     /// every tick, which makes the run climb without bound. See [`ImuHealth::frozen`].
     pub consecutive_stale_blocks: u64,
-    /// While the bus is coming up: every servo answered its ping and the IMU board did not.
-    /// `robotd` waits rather than run without orientation, so this is also why it is not
-    /// ticking. Cleared once the bus is up; never set at runtime, where a board that stops
-    /// answering shows as consecutive bus read failures instead.
+    /// Every servo answered its ping and the IMU board did not — the same rounds as
+    /// [`BusHealth::missing`]. While the bus is coming up `robotd` waits rather than run without
+    /// orientation, so this is also why it is not ticking; on a running loop it is why the reads
+    /// are failing. Cleared once a read succeeds.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,
 }
@@ -3906,6 +5714,12 @@ impl Battery {
     /// so `robotctl monitor` and `duckctl udp-pad` cannot disagree about the same pack.
     pub const LOW_PCT: f64 = 30.0;
     pub const CRITICAL_PCT: f64 = 15.0;
+}
+
+impl HealthResult {
+    /// [`Self::goal_pwm`] at 100 % duty: the XL330's factory PWM Limit, which
+    /// `duck_control::model::GOAL_PWM_MAX` also names — that crate does not depend on this one.
+    pub const GOAL_PWM_FULL: u16 = 885;
 }
 
 /// Answer to a discrete intent — [`Call::RobotStop`], [`Call::RobotEnable`].
@@ -4015,6 +5829,15 @@ pub struct RobotState {
     /// empty is *not reported*, never zero load. (v36)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub currents_ma: Vec<f64>,
+    /// Each joint's impact guard, indexed as [`JOINT_NAMES`]: 0 armed, 1 braking after an
+    /// impact, 2 holding softly until the goal comes back past the position. `null` for a servo
+    /// whose firmware has no guard — anything but ROBOTIS's V3 and V4.
+    ///
+    /// Read after the tick's goal positions are written, and only on ticks with a subscriber, so
+    /// a robot nobody is recording runs the bus it always did. Empty when no servo has the guard,
+    /// or the read failed. (v53)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact_guard: Vec<Option<u8>>,
     /// Where contact odometry believes the robot is. `default` so a frame from
     /// a `robotd` predating the estimator still parses — zeros, like a robot
     /// that has not moved.
@@ -4024,6 +5847,21 @@ pub struct RobotState {
     /// instrument is down — see [`ThereminState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theremin: Option<ThereminState>,
+    /// What laser tracking sees and does, while it is switched on. Absent otherwise — see
+    /// [`LaserTrackState`]. (v52)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laser: Option<LaserTrackState>,
+    /// What soccer mode is doing, while it is on. Absent otherwise — see [`SoccerState`]. (v58)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soccer: Option<SoccerState>,
+    /// What the follower sees and does, while `[follow]` is on. Absent otherwise — see
+    /// [`FollowState`]. (v71)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FollowState>,
+    /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
+    /// Absent while off. (v60)
+    #[serde(default, skip_serializing_if = "not")]
+    pub autonomous: bool,
     /// What the chorale is doing, when one is running. Absent otherwise, which is the ordinary
     /// state of a duck — see [`ChoraleState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4047,6 +5885,30 @@ pub struct RobotState {
     /// for real. `frames` is a few leaves of this. Empty from a daemon predating it. (v25)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skeleton: Vec<PoseState>,
+    /// What the microphone makes of the room. Absent while nothing is listening:
+    /// `[audio] pet_detect` off, no microphone, or a daemon predating v60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing: Option<HearingState>,
+}
+
+/// What the microphone hears, in [`RobotState::hearing`]. (v60)
+///
+/// Petting is a level: someone is scratching the head now. Noises and voices are events, so they
+/// are **counters** rather than flags. A subscriber decimated to 5 Hz, or one that missed a frame,
+/// still sees that something happened, by the counter having moved. Both start at zero when
+/// `robotd` starts.
+///
+/// They count everything the microphone heard, including the duck's own voice. Telling the duck
+/// apart from the room is the consumer's job, because only the consumer knows what it asked the
+/// duck to say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HearingState {
+    pub petting: bool,
+    /// Sharp transients: a clap, a bang, a dropped object.
+    pub noises: u32,
+    /// Sustained utterances: someone talking to the duck, or quacking at it.
+    pub voices: u32,
 }
 
 /// The trunk IMU, in [`RobotState::imu`]. Trunk frame: x forward, y left, z up.
@@ -4079,13 +5941,10 @@ pub struct PoseState {
 pub struct FramesState {
     pub camera: PoseState,
     pub tof: PoseState,
-    /// The head IMU in the trunk frame. The `head_imu.stream` samples are in the IMU's own
-    /// tilted axes; this pose (sensor→trunk, from the same head FK) is how a consumer rotates
-    /// them into the trunk/camera frame. Absent from a daemon predating it. (v24)
-    ///
-    /// **The mount is the `zero3` HAT's BMI088.** The kinematic model has no `beta` face board
-    /// yet, so on a `beta` this pose does not describe its LSM6DSV16X until the model gains that
-    /// mount.
+    /// The head IMU in the trunk frame: the face board's LSM6DSV16X, from the same head FK.
+    /// Rotating a `head_imu.stream` vector by it puts the sample in the trunk frame. Its axes are
+    /// the head's — x forward, y left, z up with the head level — the axes `robotd` gives the
+    /// samples in, and parallel to the camera's site. Absent from a daemon predating it. (v24)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_imu: Option<PoseState>,
 }
@@ -4169,6 +6028,11 @@ pub struct OdomState {
 pub struct MoveState {
     pub requested: [f64; 3],
     pub applied: [f64; 3],
+    /// The [`HelloParams::client`] name of the connection whose `robot.move` filled the twist
+    /// slot. Absent if that client never named itself, if nothing has driven yet, or if the
+    /// daemon predates v60. With `limited_by` free of `deadman`, it says who is driving now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Empty when the command went through untouched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limited_by: Vec<String>,
@@ -4220,12 +6084,6 @@ pub struct ModelApiResult {
     pub model_api: u32,
 }
 
-/// Answer to [`Call::RobotRemoteSessionActive`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionActiveResult {
-    pub active: bool,
-}
-
 // ── net.* results ────────────────────────────────────────────────────────────
 
 /// What the wifi link is doing.
@@ -4257,6 +6115,45 @@ pub struct NetStatusResult {
     /// provisioning gives us a real serial (`updater-design.md` §5.7).
     pub mac: Option<String>,
     pub iface: Option<String>,
+    /// The `net.connect` in flight, if there is one. (v57)
+    ///
+    /// Present from the moment `configd` accepts the call until it answers, and only then: an
+    /// autoconnect NetworkManager starts on its own shows as `connecting` with no `joining`. While
+    /// it is present, the other fields still describe the link as it is — which, early in a join,
+    /// can be the network the robot is about to leave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joining: Option<Joining>,
+}
+
+/// How far a `net.connect` has got. See [`NetStatusResult::joining`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Joining {
+    /// The network asked for.
+    pub ssid: String,
+    pub step: JoinStep,
+    /// Since `configd` accepted the call.
+    pub elapsed_seconds: u32,
+    /// The longest `configd` will take before answering `timeout`, counted from the same instant.
+    /// An upper bound for a progress bar, not an estimate: most joins finish well inside it.
+    pub timeout_seconds: u32,
+}
+
+/// One stage of a join, in the order a successful one passes through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinStep {
+    /// Looking for the network before touching any profile — a few seconds.
+    Scanning,
+    /// NetworkManager is preparing the radio and associating with the access point.
+    Associating,
+    /// The WPA handshake: this is where a passphrase is checked.
+    Authenticating,
+    /// The access point rejected the handshake and NetworkManager is asking for a key, which
+    /// nothing on the robot will supply. Almost always a wrong passphrase; the call answers
+    /// `bad_key` shortly after.
+    KeyRejected,
+    /// Associated; waiting for an address, which on a busy network is where the time goes.
+    Addressing,
 }
 
 /// How a network is secured. What a client needs in order to know whether to ask for a
@@ -4369,6 +6266,21 @@ pub struct SystemInfoResult {
     /// and absent means a real robot — which is right for every robot built so far.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub simulated: bool,
+    /// What its owner says it looks like. Absent: nobody has said, or an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks: Option<Looks>,
+}
+
+/// The shell colour and sticker pattern the owner picked in the app; the robot cannot see its own
+/// shell. Answer to [`Call::SystemSetLooks`], and part of [`SystemInfoResult`].
+///
+/// **Words, not enums.** The app owns the catalogue (`graphite`, `wave`; `none` for a plain shell),
+/// so a new sticker there needs no robot release, and whoever draws one it does not know falls back
+/// to the default head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looks {
+    pub colour: String,
+    pub pattern: String,
 }
 
 /// Answer to [`Call::SystemSetName`].
@@ -4420,6 +6332,126 @@ pub struct Pad {
     pub trusted: bool,
     /// Connected right now. This is the one that answers "why is the robot not moving".
     pub connected: bool,
+    /// How full its battery is, when the robot knows: a connected pad `padd` could ask, read
+    /// recently. Absent otherwise — which is most pads, and says nothing about the battery. (v65)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<PadBattery>,
+}
+
+/// A pad's battery, as the pad reports it: a level, not a percentage.
+///
+/// A Switch pad says one of five levels in every subcommand reply, and a clone answers nothing
+/// finer — the voltage query that a genuine one answers comes back empty. So the steps are the
+/// pad's own and nothing here pretends to more precision than it gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadBattery {
+    pub level: PadBatteryLevel,
+    /// On a cable and charging.
+    pub charging: bool,
+}
+
+/// See [`PadBattery`]. The names are the levels the pad reports, from the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadBatteryLevel {
+    Full,
+    Medium,
+    Low,
+    Critical,
+    Empty,
+}
+
+impl PadBatteryLevel {
+    /// From the high nibble of a Switch report's battery byte with its charging bit (the lowest)
+    /// cleared: 8, 6, 4, 2, 0. An odd step a pad never sends is read as the one below it.
+    pub fn from_switch(step: u8) -> Self {
+        match step & 0x0e {
+            8.. => Self::Full,
+            6 => Self::Medium,
+            4 => Self::Low,
+            2 => Self::Critical,
+            _ => Self::Empty,
+        }
+    }
+
+    /// Worth telling someone about before the pad dies mid-drive.
+    pub fn is_low(self) -> bool {
+        matches!(self, Self::Low | Self::Critical | Self::Empty)
+    }
+
+    /// As a person would say it: "full", "low".
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::Critical => "critical",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+impl PadBattery {
+    /// From a Switch report's battery byte (byte 2 of a `0x21` or `0x30` input report): the high
+    /// nibble is the level, its lowest bit charging; the low nibble is connection info, ignored.
+    pub fn from_switch_byte(byte: u8) -> Self {
+        let high = byte >> 4;
+        Self {
+            level: PadBatteryLevel::from_switch(high),
+            charging: high & 1 == 1,
+        }
+    }
+}
+
+/// How a pad's battery gets from `padd`, which can ask the pad, to `configd`, which answers
+/// `pad.status` — and to `robotctl monitor`, on the robot.
+///
+/// **A file, because `configd` cannot ask the pad itself.** It runs with `PrivateDevices=yes`: its
+/// `/dev` is made once when it starts, and a pad's hidraw node appears when the pad connects. `padd`
+/// is already following the pad from connect to disconnect, so it asks, and writes what it heard
+/// here; a reader takes it only while it is fresh ([`read_fresh`]).
+pub mod pad_battery {
+    use super::PadBattery;
+    use serde::{Deserialize, Serialize};
+
+    /// Under `padd`'s `RuntimeDirectory=`, so it is gone with the daemon and with the boot.
+    pub const FILE: &str = "/run/padd/pad-battery.json";
+
+    /// How old a reading may be and still be shown. `padd` asks every minute; five missed answers
+    /// is a `padd` that stopped, or a pad that stopped answering, and a level from then is a guess.
+    pub const STALE_S: u64 = 300;
+
+    /// What [`FILE`] holds.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Reading {
+        /// The pad's address, as BlueZ writes it: `98:B6:E9:5E:BB:DB`. What a reader matches the
+        /// reading to its pad by.
+        pub mac: String,
+        #[serde(flatten)]
+        pub battery: PadBattery,
+        /// When the pad said it, in seconds since the epoch.
+        pub read_s: u64,
+    }
+
+    /// The reading in `path`, if there is one, it parses, and it is no older than [`STALE_S`] at
+    /// `now_s`. A reading from the future — a clock that stepped back — is taken: refusing it would
+    /// hide the battery until the clock caught up, for no better answer.
+    pub fn read_fresh(path: &std::path::Path, now_s: u64) -> Option<Reading> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let reading: Reading = serde_json::from_str(&text).ok()?;
+        (now_s.saturating_sub(reading.read_s) <= STALE_S).then_some(reading)
+    }
+
+    /// `pads` with the reading put on the connected pad it is about, if any.
+    pub fn attach(pads: &mut [super::Pad], reading: Option<&Reading>) {
+        let Some(reading) = reading else { return };
+        if let Some(pad) = pads
+            .iter_mut()
+            .find(|p| p.connected && p.mac.eq_ignore_ascii_case(&reading.mac))
+        {
+            pad.battery = Some(reading.battery);
+        }
+    }
 }
 
 /// Whether one of the robot's units is running, as systemd sees it.
@@ -4582,6 +6614,15 @@ pub enum PadPairResult {
         reason: PadPairFailure,
         /// BlueZ's own words, for a support ticket. `reason` is what a client acts on.
         detail: Option<String>,
+        /// For [`PadPairFailure::Ambiguous`]: the pads that were in pairing mode, so a client can
+        /// show them and retry with [`PadPairParams::mac`] set to the one meant. Empty for every
+        /// other reason.
+        ///
+        /// A list rather than `detail`'s prose because the next step needs the addresses: a
+        /// refusal that only said "two pads" left a phone with nothing to offer but "switch one
+        /// off", which is not an option when the other belongs to somebody across the room.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<Pad>,
     },
 }
 
@@ -4623,10 +6664,19 @@ pub struct SkillParams {
     /// Servo gain relative to the gait's, when this skill wants its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain_ratio: Option<f64>,
+    /// The pose it starts from, and the only one the robot starts it in: `"standing"` or
+    /// `"seated"`. Absent is standing on the way in and is what a standing skill answers; on a
+    /// `robot.setSkill` for a skill that exists, absent keeps what it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_pose: Option<String>,
     /// Read-only: whether config has an opinion about this skill, or it is one the release ships.
     /// Ignored on the way in — a client cannot make a built-in an override by saying so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
+    /// Read-only: why this entry is configured and not running — its file is gone, or is not a
+    /// policy. Ignored on the way in, so a client can still edit an entry and send it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Parameters for [`Call::RobotRemoveSkill`].
@@ -4646,6 +6696,25 @@ pub struct SkillsResult {
     /// listing what a robot can do needs both, and neither can be edited here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub built_in: Vec<String>,
+}
+
+/// Parameters for [`Call::RobotSetVolume`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeParams {
+    /// Percent: 100 is the codec's full level, 0 mutes the speaker. Over 100 is refused.
+    pub volume: u8,
+}
+
+/// Answer to [`Call::RobotVolume`] and [`Call::RobotSetVolume`]: the level as stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeResult {
+    /// Percent, 0–100.
+    pub volume: u8,
+    /// Whether this board has a speaker mixer the level is written to — the Zero 3W HAT's
+    /// AIC3104, or the beta and face boards' RK809. False on any other codec: the level is kept,
+    /// and changes nothing it can hear.
+    pub applies: bool,
 }
 
 /// Parameters for [`Call::PadBind`].
@@ -4989,6 +7058,96 @@ pub struct PadInputResult {
     pub reason: Option<String>,
 }
 
+/// A pose in the map: metres, metres, radians. The map's frame is wherever its first stop was,
+/// facing the way the robot faced then — a map has no north.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapPose {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+}
+
+/// Where the robot is in its map — [`method::MAP_STATE`], and the heart of [`MapStatusResult`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapState {
+    /// `CLOCK_MONOTONIC` of the robot state this pose was computed from — the clock
+    /// [`RobotState::t_ns`] uses.
+    pub t_ns: u64,
+    /// The pose, while the robot knows it. Absent while it is lost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<MapPose>,
+    /// Why it does not know where it is: `boot` (it has not recognised anything since it started),
+    /// `carried`, `bumped` (picked up for a moment — a stumble, the start of a fall — and looking
+    /// nearby), `sat` (stood up, and checking it was not carried while seated), `fell`, or
+    /// `contradiction` (what it sees stopped matching the map). Absent while it knows. A client
+    /// should treat a word it does not know as "lost": the list grows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
+    /// A stop is being collected: the robot is standing still and its views are going into the
+    /// map. What makes the map grow — it maps only where it stops and looks.
+    pub collecting: bool,
+    /// Stops in the map proper.
+    pub keyframes: u32,
+}
+
+/// Answer to [`Call::MapStatus`], and the first answer to [`Call::MapStream`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapStatusResult {
+    pub state: MapState,
+    /// Why it is not mapping at all: a `robotd` or `tofd` it cannot reach, a robot predating the
+    /// telemetry the map needs. Absent while the inputs flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// Loop closures and relocalizations since `mapd` started.
+    pub loops: u32,
+    pub relocalizations: u32,
+    /// Stops kept apart from the map: made while lost and not yet recognised in it.
+    pub island_keyframes: u32,
+    /// Where the map is kept, and when it was last written there (seconds since the epoch).
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_at: Option<u64>,
+}
+
+/// Parameters of [`Call::MapGrid`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MapGridParams {
+    /// Cell size, metres. Absent is `mapd`'s default; it is clamped to what the map can carry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub res_m: Option<f64>,
+}
+
+/// Answer to [`Call::MapGrid`]: the occupancy grid, as `mapd` renders it from its keyframes now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapGridResult {
+    pub res_m: f64,
+    /// Map coordinates of the low corner of cell (0, 0).
+    pub origin: [f64; 2],
+    pub width: u32,
+    pub height: u32,
+    /// One character per cell, row-major from the lowest y: `?` unknown, `.` free, `#` occupied.
+    /// Text rather than numbers because it is what a grid of three states is — a third of the
+    /// bytes of a JSON array, and readable in a terminal.
+    pub cells: String,
+    /// Where each stop of the map was made.
+    pub keyframes: Vec<MapPose>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<MapPose>,
+}
+
+/// Answer to [`Call::MapWipe`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapWipeResult {
+    /// Stops forgotten.
+    pub keyframes: u32,
+}
+
 /// Answer to [`Call::TofStream`].
 ///
 /// Describes the sensor rather than merely accepting, for the same reason
@@ -5068,10 +7227,9 @@ pub struct HeadImuStreamResult {
 ///
 /// Which chip and which daemon is the board's: on `zero3` the BMI088 on the HAT, read by `tofd`
 /// (it owns that I²C bus) with a Madgwick fusion; on `beta` the face board's LSM6DSV16X, read by
-/// `robotd`, its quaternion fused on the chip (SFLP game vector). All values are in the IMU's own
-/// axes, which are tilted relative to the head/camera — the mount is not axis-aligned. To place a
-/// sample in the trunk/camera frame, rotate it by [`FramesState::head_imu`] (the sensor→trunk
-/// pose the kinematics compute for this tick). This is the head IMU, distinct from the body IMU
+/// `robotd`, its quaternion fused on the chip (SFLP game vector). On `beta` the values are in the
+/// head's axes (x forward, y left, z up with the head level; `robotd` applies the chip's mount);
+/// to place a sample in the trunk frame, rotate it by [`FramesState::head_imu`]. This is the head IMU, distinct from the body IMU
 /// that [`RobotState::imu`] carries on the motor bus. Units: rad/s, m/s², unitless quaternion.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -5106,6 +7264,30 @@ pub struct ChoraleParams {
     /// on their own song is not one — so to guarantee a piece, set it on every duck.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub piece: Option<u8>,
+}
+
+/// Answer to [`Call::RobotChoralePieces`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoralePieces {
+    /// Built in first, then downloaded; each by id.
+    pub pieces: Vec<ChoraleListed>,
+}
+
+/// One piece in [`ChoralePieces`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoraleListed {
+    /// What [`ChoraleParams::piece`] takes. 128 and up for a downloaded piece, the same on every
+    /// duck holding the same file.
+    pub piece: u8,
+    pub name: String,
+    /// Whether it came from `chorale.download` rather than the build.
+    pub downloaded: bool,
+    /// The parts it has, low to high.
+    pub parts: Vec<String>,
+    pub bpm: f64,
+    pub duration_s: f64,
 }
 
 /// Answer to [`Call::RobotChorale`].
@@ -5196,8 +7378,29 @@ pub struct ChoraleBeacon {
     /// conductor's byte, everyone merged the two into one duck, and it dropped the conductor's
     /// beacons as its own reflection and could never join.
     pub id: u16,
+    /// Whose performance this is: the conducting duck's [`ChoraleBeacon::id`]. Equal to `id` on the
+    /// conductor's own beacon; meaningless on an idle one.
+    ///
+    /// **Every singing duck says which performance it is in**, not just the conductor. That is what
+    /// makes a chorale converge on a radio where discovery is slow and one-sided: a duck that has
+    /// not yet found the conductor still finds *somebody* singing, and learns from them what is
+    /// being sung, by whom, and where the beat is. Two performances in one room meet as soon as any
+    /// duck of one hears any duck of the other, and the lower conductor id is the one that stays.
+    #[serde(default)]
+    pub conductor: u16,
+    /// Which of the conductor's performances: bumped every time it starts a piece, wrapping.
+    ///
+    /// What tells "the conductor has moved on to the next piece" (or was restarted) from a duck still
+    /// relaying the last one — the beat counter going backwards could not, once followers relay it.
+    #[serde(default)]
+    pub round: u8,
+    /// Whether [`ChoraleBeacon::beat`] is a beat. Always on the conductor's beacon; on a follower's
+    /// only once its phase lock has settled, because a relayed beat is only as good as the lock
+    /// that produced it.
+    #[serde(default)]
+    pub timed: bool,
     /// Who is singing, in seating order — `(register, id)` per duck. Empty from a duck that is only
-    /// listening.
+    /// listening. A follower relays the roster it last had from its performance.
     ///
     /// **This is what stops two ducks singing each other's part.** Seating depends on join order
     /// (`sounds::chorale::seat`), so a duck that seats itself from whatever it happened to hear
@@ -5205,9 +7408,21 @@ pub struct ChoraleBeacon {
     /// keeps the roster and broadcasts it; everyone else replays `seat_all` over it. One source of
     /// truth, which is what a conductor is for.
     ///
-    /// There is room: the controller reports a 251-byte advertising budget and a full quartet's
-    /// roster is eight bytes.
+    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 24 at
+    /// most — or BlueZ switches the instance to extended PDUs, which a legacy scanner cannot see.
     pub roster: Vec<(u8, u16)>,
+    /// For a downloaded piece ([`ChoraleBeacon::FIRST_DOWNLOADED`] and up), sixteen more bits of
+    /// the file's hash, after the seven in [`ChoraleBeacon::piece`]. Zero, and not on the air, for
+    /// anything else.
+    ///
+    /// **This is what stops two ducks singing two different songs together.** A downloaded
+    /// piece's id is seven bits of a hash, so two different files from the Hub share an id one
+    /// time in 128 — and a duck holding the other one would join and sing it in time with the
+    /// conductor. With these, a follower joins only a file whose 23 bits match one it holds: one
+    /// in eight million. Sent after the roster, so every beacon that is not a downloaded piece is
+    /// byte for byte the layout before it (v76).
+    #[serde(default)]
+    pub piece_check: u16,
 }
 
 impl ChoraleBeacon {
@@ -5231,7 +7446,18 @@ impl ChoraleBeacon {
     /// The advertisement's service UUID already says "this is a duck", so this only has to separate
     /// *this* payload from the address field the other advertising instance carries — a scanner
     /// reading four bytes of IPv4 as a beacon would hear a beat in `192.168.1.42`.
-    pub const TAG: u8 = 0xC0;
+    ///
+    /// `0xC1` since the beacon grew a conductor, a round and the `timed` flag. The first layout was
+    /// `0xC0`; a duck running it reads this as somebody else's advertisement and ignores it, which
+    /// is the right failure for two ducks that cannot sing together.
+    pub const TAG: u8 = 0xC1;
+
+    /// The first piece id that is a download rather than built in — and so carries a
+    /// [`ChoraleBeacon::piece_check`]. `sounds::chorale::library::FIRST_DOWNLOADED`.
+    pub const FIRST_DOWNLOADED: u8 = 128;
+
+    /// The flag in the roster-count byte that carries [`ChoraleBeacon::timed`].
+    const TIMED: u8 = 0x80;
 
     /// Quantise a pitch centre into [`ChoraleBeacon::register`].
     pub fn quantise_register(pitch_center_hz: f64) -> u8 {
@@ -5258,16 +7484,28 @@ impl ChoraleBeacon {
     /// hardware, this and the roster guard in `robotd`'s chorale are the two places that cap it.
     pub const MAX_ROSTER: usize = 4;
 
-    /// The manufacturer-data payload: tag, the fixed fields, then the roster length and its
-    /// entries. Ids are big-endian u16 — see [`ChoraleBeacon::id`] for why they grew.
+    /// Whether this beacon's piece is a download, and so carries a [`ChoraleBeacon::piece_check`].
+    pub fn downloaded(&self) -> bool {
+        self.piece >= Self::FIRST_DOWNLOADED
+    }
+
+    /// The manufacturer-data payload: tag, the fixed fields, then the roster length (with the
+    /// `timed` flag in its top bit) and its entries, then — for a downloaded piece only — the
+    /// piece check. Ids and the check are big-endian u16 — see [`ChoraleBeacon::id`] for why ids
+    /// grew.
     pub fn to_bytes(&self) -> Vec<u8> {
         let roster = &self.roster[..self.roster.len().min(Self::MAX_ROSTER)];
         let mut bytes = vec![Self::TAG, self.piece, self.beat, self.register];
         bytes.extend(self.id.to_be_bytes());
-        bytes.push(roster.len() as u8);
+        bytes.extend(self.conductor.to_be_bytes());
+        bytes.push(self.round);
+        bytes.push(roster.len() as u8 | if self.timed { Self::TIMED } else { 0 });
         for (register, id) in roster {
             bytes.push(*register);
             bytes.extend(id.to_be_bytes());
+        }
+        if self.downloaded() {
+            bytes.extend(self.piece_check.to_be_bytes());
         }
         bytes
     }
@@ -5287,27 +7525,47 @@ impl ChoraleBeacon {
             register,
             id_hi,
             id_lo,
+            conductor_hi,
+            conductor_lo,
+            round,
             count,
             rest @ ..,
         ] = bytes
         else {
             return None;
         };
-        let count = usize::from(*count);
-        if count > Self::MAX_ROSTER || rest.len() != count * 3 {
+        let timed = count & Self::TIMED != 0;
+        let count = usize::from(count & !Self::TIMED);
+        // A downloaded piece always carries its check, and nothing else does: the length is exact
+        // either way.
+        let check_len = if *piece >= Self::FIRST_DOWNLOADED {
+            2
+        } else {
+            0
+        };
+        if count > Self::MAX_ROSTER || rest.len() != count * 3 + check_len {
             return None;
         }
+        let (rest, check) = rest.split_at(count * 3);
+        let piece_check = match check {
+            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
+            _ => 0,
+        };
         Some(Self {
             piece: *piece,
             beat: *beat,
             register: *register,
             id: u16::from_be_bytes([*id_hi, *id_lo]),
+            conductor: u16::from_be_bytes([*conductor_hi, *conductor_lo]),
+            round: *round,
+            timed,
             roster: rest
                 .as_chunks::<3>()
                 .0
                 .iter()
                 .map(|entry| (entry[0], u16::from_be_bytes([entry[1], entry[2]])))
                 .collect(),
+            piece_check,
         })
     }
 
@@ -5524,18 +7782,74 @@ fn camera_stats_path() -> std::path::PathBuf {
 
 /// Publish [`CameraStats`]. Never fatal: a robot that cannot describe its camera still has one.
 pub fn publish_camera_stats(stats: &CameraStats) -> Result<(), String> {
-    let path = camera_stats_path();
+    publish_camera_stats_at(&camera_stats_path(), stats)
+}
+
+/// [`publish_camera_stats`] at `path`.
+///
+/// Written aside and renamed into place, because [`read_webrtc_peers`] gates an OS update on this
+/// file and a reader catching it half-written would read "nobody is connected".
+fn publish_camera_stats_at(path: &std::path::Path, stats: &CameraStats) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut json = serde_json::to_vec(stats).map_err(|e| e.to_string())?;
     json.push(b'\n');
-    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))
+    let aside = path.with_extension("json.new");
+    std::fs::write(&aside, json).map_err(|e| format!("{}: {e}", aside.display()))?;
+    std::fs::rename(&aside, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// What `mediad` published about its camera, or `None` — not running, no camera, or too old.
+/// How old [`CameraStats`] may be and still count as `mediad`'s answer. It is rewritten every
+/// second while the camera delivers frames, so this is several missed rewrites.
+pub const CAMERA_STATS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many WebRTC peers `mediad` is serving right now, or `None` when it is not saying.
+///
+/// The one answer to "is someone on a call with this robot?". `updaterd`'s preflight asks it
+/// before an update that would drop the call, and `mediad` asks it to tell a session that is
+/// alone from one with company (`updater-design.md` §7.2).
+///
+/// `None` — `mediad` stopped, no camera, a file older than [`CAMERA_STATS_MAX_AGE`] — is for the
+/// caller to read, and the updater reads it as nobody: its check is a courtesy and must never be
+/// the reason a recovery update is refused.
+pub fn read_webrtc_peers() -> Option<u32> {
+    webrtc_peers_at(&camera_stats_path(), std::time::SystemTime::now())
+}
+
+fn webrtc_peers_at(path: &std::path::Path, now: std::time::SystemTime) -> Option<u32> {
+    if camera_stats_age_at(path, now)? > CAMERA_STATS_MAX_AGE {
+        return None;
+    }
+    let stats: CameraStats = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    Some(stats.consumers)
+}
+
+/// What `mediad` published about its camera, or `None` — not running, or no camera.
+///
+/// Not aged: the file is only rewritten while frames arrive, so a camera that has stopped leaves
+/// its last rate behind. [`camera_stats_age`] is how a reader tells the two apart.
 pub fn read_camera_stats() -> Option<CameraStats> {
     serde_json::from_slice(&std::fs::read(camera_stats_path()).ok()?).ok()
+}
+
+/// How long ago `mediad` last rewrote [`CameraStats`], or `None` when there is no file.
+///
+/// Past [`CAMERA_STATS_MAX_AGE`] the camera has stopped delivering frames, whatever the file's
+/// `fps` says. A file from the future — a clock that stepped — reads as fresh.
+pub fn camera_stats_age() -> Option<std::time::Duration> {
+    camera_stats_age_at(&camera_stats_path(), std::time::SystemTime::now())
+}
+
+/// [`camera_stats_age`] for the file at `path`, as of `now`. The one place the clock-step rule
+/// lives: a file from the future is a clock that stepped, not a fresh answer, and either way it is
+/// not old — so it reads as age zero.
+fn camera_stats_age_at(
+    path: &std::path::Path,
+    now: std::time::SystemTime,
+) -> Option<std::time::Duration> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(now.duration_since(modified).unwrap_or_default())
 }
 
 /// What `mediad`'s relay is doing with the rendezvous service, published for `robotctl` to read.
@@ -5697,6 +8011,91 @@ mod tests {
     use super::test_support::every_call;
     use super::*;
 
+    /// `candidates` is v51's, so both directions of a mixed install must still parse: a refusal
+    /// from an older `configd` has no such key, and one that has nothing to list must not grow
+    /// one — an older client parses the same bytes it always did.
+    #[test]
+    fn a_pad_refusal_without_candidates_reads_and_writes_as_before() {
+        let old =
+            r#"{"outcome":"failed","reason":"ambiguous","detail":"2 pads are in pairing mode"}"#;
+        let parsed: PadPairResult = serde_json::from_str(old).expect("an older configd's refusal");
+        assert!(matches!(
+            &parsed,
+            PadPairResult::Failed { reason: PadPairFailure::Ambiguous, candidates, .. }
+                if candidates.is_empty()
+        ));
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
+    }
+
+    fn camera_stats(consumers: u32) -> CameraStats {
+        CameraStats {
+            fps: 30.0,
+            target_fps: 30,
+            width: 1280,
+            height: 720,
+            format: "UYVY".into(),
+            frames: 1,
+            dropped: 0,
+            consumers,
+        }
+    }
+
+    /// How old the camera file is: nothing without one, measured from its mtime, and zero rather
+    /// than an error when the clock has stepped back past it.
+    #[test]
+    fn camera_stats_age_is_measured_from_the_file() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("camera.json");
+        let now = std::time::SystemTime::now();
+        assert_eq!(camera_stats_age_at(&path, now), None, "no file, no age");
+
+        publish_camera_stats_at(&path, &camera_stats(0)).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let later = modified + CAMERA_STATS_MAX_AGE + std::time::Duration::from_secs(1);
+        assert_eq!(
+            camera_stats_age_at(&path, later),
+            Some(CAMERA_STATS_MAX_AGE + std::time::Duration::from_secs(1)),
+        );
+
+        let earlier = modified - std::time::Duration::from_secs(60);
+        assert_eq!(
+            camera_stats_age_at(&path, earlier),
+            Some(std::time::Duration::ZERO),
+            "a clock that stepped back reads as fresh"
+        );
+    }
+
+    /// The count an OS update is gated on: read back as written, and only while it is fresh.
+    #[test]
+    fn webrtc_peers_are_read_only_while_fresh() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("camera.json");
+        let now = std::time::SystemTime::now();
+        assert_eq!(webrtc_peers_at(&path, now), None, "no file is no answer");
+
+        publish_camera_stats_at(&path, &camera_stats(2)).unwrap();
+        assert_eq!(webrtc_peers_at(&path, now), Some(2));
+        assert!(
+            !path.with_extension("json.new").exists(),
+            "renamed into place"
+        );
+
+        let later = now + CAMERA_STATS_MAX_AGE + std::time::Duration::from_secs(1);
+        assert_eq!(
+            webrtc_peers_at(&path, later),
+            None,
+            "a stopped writer is no answer"
+        );
+
+        std::fs::write(&path, b"{\"fps\":").unwrap();
+        assert_eq!(
+            webrtc_peers_at(&path, now),
+            None,
+            "a torn file is no answer"
+        );
+    }
+
     /// The path a release actually installs to, which is what makes "which version is running"
     /// answerable at all.
     #[test]
@@ -5815,6 +8214,7 @@ mod tests {
                             | Call::PadInput
                             | Call::TofStream
                             | Call::HeadImuStream
+                            | Call::MapStream
                     ),
                     "{} is on the Stream lane but is not a subscription",
                     call.method()
@@ -5823,11 +8223,129 @@ mod tests {
         }
     }
 
+    /// What a client of `nfc.read` parses: each record a type and a value, a blank tag no
+    /// `records` member at all.
+    #[test]
+    fn a_read_tag_is_records_of_a_type_and_a_value() {
+        let read = NfcReadResult {
+            read: true,
+            uid: Some("04:a1".into()),
+            records: vec![
+                NfcRecord::Text("walk_mode".into()),
+                NfcRecord::Uri("https://pollen.ai".into()),
+            ],
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::json!({
+                "read": true,
+                "uid": "04:a1",
+                "records": [
+                    {"type": "text", "value": "walk_mode"},
+                    {"type": "uri", "value": "https://pollen.ai"},
+                ],
+            })
+        );
+        let blank: NfcReadResult =
+            serde_json::from_value(serde_json::json!({"read": true, "reason": "blank"})).unwrap();
+        assert!(blank.records.is_empty());
+    }
+
+    /// The byte the Pro Controller on duck-d556 answered with, and the others it can send.
+    #[test]
+    fn a_switch_battery_byte_is_a_level_and_a_charging_bit() {
+        let read = PadBattery::from_switch_byte;
+        assert_eq!(
+            read(0x80),
+            PadBattery {
+                level: PadBatteryLevel::Full,
+                charging: false
+            }
+        );
+        assert_eq!(
+            read(0x91),
+            PadBattery {
+                level: PadBatteryLevel::Full,
+                charging: true
+            }
+        );
+        assert_eq!(read(0x6e).level, PadBatteryLevel::Medium);
+        assert_eq!(read(0x40).level, PadBatteryLevel::Low);
+        assert_eq!(read(0x20).level, PadBatteryLevel::Critical);
+        assert_eq!(read(0x0e).level, PadBatteryLevel::Empty);
+        assert!(read(0x40).level.is_low() && !read(0x60).level.is_low());
+    }
+
+    #[test]
+    fn a_pad_without_a_battery_says_nothing_about_one() {
+        let pad = Pad {
+            mac: "98:B6:E9:5E:BB:DB".into(),
+            name: "Pro Controller".into(),
+            paired: true,
+            trusted: true,
+            connected: true,
+            battery: None,
+        };
+        let wire = serde_json::to_value(&pad).unwrap();
+        assert!(wire.get("battery").is_none());
+        // And a v64 robot's answer reads as no battery.
+        let old: Pad = serde_json::from_value(serde_json::json!({
+            "mac": "98:B6:E9:5E:BB:DB", "name": "Pro Controller",
+            "paired": true, "trusted": true, "connected": true
+        }))
+        .unwrap();
+        assert_eq!(old, pad);
+    }
+
+    #[test]
+    fn a_battery_reading_is_taken_while_fresh_and_for_its_own_pad() {
+        let dir = std::env::temp_dir().join(format!("pad-battery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pad-battery.json");
+        std::fs::write(
+            &file,
+            r#"{"mac":"98:b6:e9:5e:bb:db","level":"low","charging":false,"read_s":1000}"#,
+        )
+        .unwrap();
+
+        assert!(pad_battery::read_fresh(&file, 1000 + pad_battery::STALE_S).is_some());
+        assert!(pad_battery::read_fresh(&file, 1001 + pad_battery::STALE_S).is_none());
+        assert!(
+            pad_battery::read_fresh(&file, 10).is_some(),
+            "a clock stepped back"
+        );
+        assert!(pad_battery::read_fresh(&dir.join("absent.json"), 1000).is_none());
+
+        let reading = pad_battery::read_fresh(&file, 1000).unwrap();
+        let pad = |mac: &str, connected| Pad {
+            mac: mac.into(),
+            name: String::new(),
+            paired: true,
+            trusted: true,
+            connected,
+            battery: None,
+        };
+        let mut pads = vec![
+            pad("78:86:2E:BB:13:28", true),
+            pad("98:B6:E9:5E:BB:DB", true),
+        ];
+        pad_battery::attach(&mut pads, Some(&reading));
+        assert_eq!(pads[0].battery, None);
+        assert_eq!(pads[1].battery.unwrap().level, PadBatteryLevel::Low);
+
+        // The pad it is about, switched off: a reading from before is not shown on it.
+        let mut off = vec![pad("98:B6:E9:5E:BB:DB", false)];
+        pad_battery::attach(&mut off, Some(&reading));
+        assert_eq!(off[0].battery, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            73,
+            97,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -5929,6 +8447,54 @@ mod tests {
 
         let back: Request = serde_json::from_str(&line).unwrap();
         assert_eq!(back.as_call().unwrap(), call);
+    }
+
+    /// **`robot.do`'s twist is on the wire only when somebody gave one.** A pad, a tag and every
+    /// client that predates the field send `{"skill": ...}` and nothing else, which is also what
+    /// an older `robotd` — `deny_unknown_fields`, and no `command` — still accepts from a newer
+    /// client that names no twist.
+    #[test]
+    fn a_skill_command_round_trips_and_is_omitted_when_unset() {
+        let aimed = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: Some([0.11, -0.02, 0.0]),
+        });
+        let line = serde_json::to_string(&Request::call(Id::Number(1), &aimed)).unwrap();
+        assert!(line.contains(r#""command":[0.11,-0.02,0.0]"#), "{line}");
+        let back: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.as_call().unwrap(), aimed);
+
+        let plain = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: None,
+        });
+        assert_eq!(
+            plain.params(),
+            serde_json::json!({ "skill": "object-grasp" }),
+            "absent, not null: an older robotd refuses a member it does not know"
+        );
+        // What an older client sends is what it always meant.
+        let old = Call::parse(
+            method::ROBOT_DO,
+            Some(&serde_json::json!({ "skill": "object-grasp" })),
+        )
+        .unwrap();
+        assert_eq!(old, plain);
+
+        // Three numbers, or it is not a twist.
+        for bad in [
+            serde_json::json!([0.1, 0.0]),
+            serde_json::json!([0.1, 0.0, 0.0, 0.0]),
+            serde_json::json!([0.1, null, 0.0]),
+            serde_json::json!("0.1,0,0"),
+        ] {
+            let error = Call::parse(
+                method::ROBOT_DO,
+                Some(&serde_json::json!({ "skill": "object-grasp", "command": bad })),
+            )
+            .expect_err("a malformed twist was accepted");
+            assert_eq!(error.code, code::INVALID_PARAMS);
+        }
     }
 
     /// An unknown method and unparseable parameters are different failures, and a client
@@ -6050,9 +8616,17 @@ mod tests {
                 // which account a robot thinks it belongs to is the first thing support asks.
                 method::ACCOUNT_LOGIN,
                 method::ACCOUNT_LOGOUT,
+                // Replacing the operating system and booting the other slot both end in a reboot
+                // into a different root filesystem. `os.status` and `os.check` must stay off this
+                // list, like `update.check`.
+                method::OS_APPLY,
+                method::OS_SWITCH,
+                // Whether the OS updates itself from now on, `update.pin`'s kind of decision.
+                method::OS_SET,
                 method::NET_CONNECT,
                 method::NET_FORGET,
                 method::SYSTEM_SET_NAME,
+                method::SYSTEM_SET_LOOKS,
                 method::SYSTEM_REBOOT,
                 method::SYSTEM_SET_PAIRING_PIN,
                 // Bonding a pad decides what may drive this robot. `pad.status` must stay off this
@@ -6060,6 +8634,9 @@ mod tests {
                 // needs on a robot it is not allowed to reconfigure.
                 method::PAD_PAIR,
                 method::PAD_FORGET,
+                // Forgetting the map is not recoverable. `map.status` and `map.grid` must stay off
+                // this list: where a robot thinks it is is the first question about a lost one.
+                method::MAP_WIPE,
             ]
         );
     }
@@ -6283,13 +8860,41 @@ mod tests {
             beat: 217,
             register: 56,
             id: 0x9F,
+            conductor: 0x02,
+            round: 201,
+            timed: true,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71)],
+            piece_check: 0,
         };
         let bytes = beacon.to_bytes();
         assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(beacon.clone()));
         assert!(beacon.singing());
-        // A trio's beacon is a dozen bytes — nowhere near even a legacy advertisement's budget.
-        assert!(bytes.len() <= 20, "{} bytes: {bytes:?}", bytes.len());
+        // A full quartet singing a *downloaded* piece — the longest beacon, 24 bytes with the
+        // piece check — stays a legacy advertisement: the payload, plus the AD header (length,
+        // type, company id) and room for BlueZ's flags field, inside 31.
+        let quartet = ChoraleBeacon {
+            piece: 247,
+            piece_check: 0xF3A2,
+            roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71), (90, 0xFFFF)],
+            ..beacon.clone()
+        };
+        let quartet_bytes = quartet.to_bytes();
+        assert_eq!(quartet_bytes.len(), 24);
+        assert_eq!(ChoraleBeacon::from_bytes(&quartet_bytes), Some(quartet));
+        assert!(
+            quartet_bytes.len() + 4 + 3 <= 31,
+            "{} bytes: {quartet_bytes:?}",
+            quartet_bytes.len()
+        );
+        // The flag is not the count: an untimed relay round-trips as untimed.
+        let untimed = ChoraleBeacon {
+            timed: false,
+            ..beacon.clone()
+        };
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&untimed.to_bytes()),
+            Some(untimed)
+        );
 
         // Idle: willing, but nothing under way, and nobody seated. What a duck waiting for company
         // advertises.
@@ -6328,7 +8933,11 @@ mod tests {
             beat: 0,
             register: 56,
             id: 1,
+            conductor: 1,
+            round: 0,
+            timed: true,
             roster: vec![(56, 1), (140, 2)],
+            piece_check: 0,
         };
         let bytes = good.to_bytes();
         assert!(ChoraleBeacon::from_bytes(&bytes).is_some());
@@ -6338,8 +8947,9 @@ mod tests {
         long.push(0);
         assert_eq!(ChoraleBeacon::from_bytes(&long), None);
         let mut lying = bytes.clone();
-        // The count byte sits after tag, piece, beat, register and the two id bytes.
-        lying[6] = 4;
+        // The count byte sits after tag, piece, beat, register, the two id bytes, the two
+        // conductor bytes and the round.
+        lying[9] = 4;
         assert_eq!(ChoraleBeacon::from_bytes(&lying), None);
         // More ducks than there are parts is not a chorale.
         let crowd = ChoraleBeacon {
@@ -6349,6 +8959,48 @@ mod tests {
         let bytes = crowd.to_bytes();
         let back = ChoraleBeacon::from_bytes(&bytes).expect("truncated to four, not refused");
         assert_eq!(back.roster.len(), ChoraleBeacon::MAX_ROSTER);
+    }
+
+    /// The piece check rides only with a downloaded piece, after the roster: a built-in piece's
+    /// beacon is the layout before v76 to the byte, and a downloaded one without its check (or a built-in
+    /// one with a stray pair of bytes) is not a beacon.
+    #[test]
+    fn only_a_downloaded_piece_carries_its_check() {
+        let built_in = ChoraleBeacon {
+            piece: 2,
+            beat: 9,
+            register: 56,
+            id: 7,
+            conductor: 7,
+            round: 1,
+            timed: true,
+            roster: vec![(56, 7), (140, 8)],
+            piece_check: 0,
+        };
+        let plain = built_in.to_bytes();
+        assert_eq!(plain.len(), 10 + 2 * 3, "no check on a built-in piece");
+        assert_eq!(ChoraleBeacon::from_bytes(&plain), Some(built_in.clone()));
+        let mut stray = plain.clone();
+        stray.extend([0xF3, 0xA2]);
+        assert_eq!(ChoraleBeacon::from_bytes(&stray), None);
+
+        let downloaded = ChoraleBeacon {
+            piece: 175,
+            piece_check: 0x2F50,
+            ..built_in
+        };
+        let bytes = downloaded.to_bytes();
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0x2F, 0x50],
+            "the check, big-endian, last"
+        );
+        assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(downloaded));
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&bytes[..bytes.len() - 2]),
+            None,
+            "a downloaded piece without its check"
+        );
     }
 
     /// The tag is what stops a scanner reading the *other* advertising instance's IPv4 address as a
@@ -6366,6 +9018,12 @@ mod tests {
             );
         }
         assert_eq!(ChoraleBeacon::from_bytes(&[0x00, 1, 2, 3, 4, 0]), None);
+        // The first layout — tag `0xC0`, no conductor or round — is not this beacon. A duck on an
+        // older release is somebody else's advertisement, not a performance to join.
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&[0xC0, 1, 5, 56, 0x12, 0x34, 1, 56, 0x12, 0x34]),
+            None
+        );
     }
 
     /// The register byte has to be fine enough to cast from and wide enough for every duck, or two
@@ -6378,7 +9036,11 @@ mod tests {
                 beat: 0,
                 register: ChoraleBeacon::quantise_register(hz),
                 id: 0,
+                conductor: 0,
+                round: 0,
+                timed: false,
                 roster: Vec::new(),
+                piece_check: 0,
             }
             .pitch_center_hz()
         };
@@ -6406,6 +9068,114 @@ mod tests {
     /// The theremin block is absent while the instrument is down, and named when it is up:
     /// a v12 client must see byte-for-byte the frame it saw before, and a v13 one must find
     /// the field where the docs say it is.
+    #[test]
+    fn the_laser_block_is_absent_until_tracking_is_on() {
+        let mut state = a_state();
+        let off = serde_json::to_string(&state).unwrap();
+        assert!(!off.contains("laser"), "{off}");
+
+        state.laser = Some(LaserTrackState {
+            camera: "looking at 1–15 Hz".into(),
+            dot: Some(LaserDot {
+                seen: true,
+                ray: Some([0.1, 0.3]),
+                px: Some([400.0, 900.0]),
+                pixels: 12,
+                peak_yuv: Some([210, 110, 190]),
+                ..Default::default()
+            }),
+            target_m: Some([0.8, -0.1]),
+            walk: true,
+            ..Default::default()
+        });
+        let on = serde_json::to_string(&state).unwrap();
+        let back: RobotState = serde_json::from_str(&on).unwrap();
+        assert_eq!(back.laser, state.laser);
+        // Tracking that is not driving the head says nothing about it, rather than `false`.
+        let block = serde_json::to_value(&state.laser).unwrap();
+        assert!(block.get("head").is_none(), "{block}");
+    }
+
+    /// Soccer mode is absent from `robot.mode` and `robot.state` while it is off, so an older
+    /// client reads the frames it always did, and `{"active": true}` is manual soccer.
+    /// A v70 client's `detector.*` — no params at all, or only a version — still decodes, and
+    /// means the duck: naming a detector is the only new thing on the wire.
+    #[test]
+    fn detector_calls_without_a_name_are_the_duck() {
+        let check: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"detector.check"}"#).unwrap();
+        assert_eq!(
+            check.as_call().unwrap(),
+            Call::DetectorCheck(DetectorSelect::default())
+        );
+        let install: Request = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"detector.install","params":{"version":"v3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install.as_call().unwrap(),
+            Call::DetectorInstall(DetectorInstallParams {
+                version: Some("v3".into()),
+                detector: None,
+            })
+        );
+    }
+
+    #[test]
+    fn soccer_is_absent_until_switched_on() {
+        let off = serde_json::to_string(&ModeResult {
+            mode: "walk".into(),
+            soccer: None,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(off, r#"{"mode":"walk"}"#);
+        let manual: SoccerParams = serde_json::from_str(r#"{"active": true}"#).unwrap();
+        assert_eq!(
+            manual,
+            SoccerParams {
+                active: true,
+                autonomous: false
+            }
+        );
+        let call = Call::parse(
+            method::ROBOT_SOCCER,
+            Some(&serde_json::json!({"active": true, "autonomous": true})),
+        )
+        .unwrap();
+        assert_eq!(
+            call,
+            Call::RobotSoccer(SoccerParams {
+                active: true,
+                autonomous: true
+            })
+        );
+
+        let mut state = a_state();
+        assert!(!serde_json::to_string(&state).unwrap().contains("soccer"));
+        state.soccer = Some(SoccerState {
+            autonomous: true,
+            phase: "approaching".into(),
+            target_m: Some([0.6, 0.1]),
+            ..Default::default()
+        });
+        let back: RobotState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back.soccer, state.soccer);
+        let empty: BallDetectParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, BallDetectParams::default());
+        assert!(serde_json::from_str::<BallDetectParams>(r#"{"u_mn": 10}"#).is_err());
+    }
+
+    /// `media.laser` with no params is the defaults, and a misspelt threshold is refused rather
+    /// than silently ignored — the thresholds are the whole of tuning this.
+    #[test]
+    fn laser_detect_params_default_and_refuse_unknown_keys() {
+        let empty: LaserDetectParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, LaserDetectParams::default());
+        assert!(serde_json::from_str::<LaserDetectParams>(r#"{"core_mn": 10}"#).is_err());
+    }
+
     #[test]
     fn the_theremin_block_is_absent_until_there_is_a_theremin() {
         let mut state = a_state();
@@ -6437,6 +9207,38 @@ mod tests {
         assert_eq!(back.theremin, None);
     }
 
+    /// The brain reads petting and noises off the state stream, and a frame from a v37 daemon has
+    /// no `hearing` at all. It must parse as "nothing is listening", not fail, or `autod` against
+    /// a half-updated robot would drop every frame.
+    #[test]
+    fn hearing_is_absent_until_something_listens_and_counts_when_it_does() {
+        let quiet = serde_json::to_string(&a_state()).unwrap();
+        assert!(!quiet.contains("hearing"), "{quiet}");
+        assert!(!quiet.contains("source"), "{quiet}");
+        let back: RobotState = serde_json::from_str(&quiet).unwrap();
+        assert_eq!(back.hearing, None);
+        assert_eq!(back.movement.source, None);
+
+        let mut state = a_state();
+        state.hearing = Some(HearingState {
+            petting: true,
+            noises: 3,
+            voices: 1,
+        });
+        let line = serde_json::to_string(&state).unwrap();
+        let back: RobotState = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.hearing, state.hearing);
+    }
+
+    /// A v37 client's hello carries no name, and must keep being served.
+    #[test]
+    fn a_hello_without_a_name_still_parses() {
+        let hello: HelloParams = serde_json::from_str(r#"{"api_version":37}"#).unwrap();
+        assert_eq!(hello.client, None);
+        let head: HeadParams = serde_json::from_str(r#"{"head_yaw":0.3}"#).unwrap();
+        assert_eq!(head.alpha, None, "absent means the shared rate");
+    }
+
     /// `move` and `loop` are Rust keywords, so the fields are renamed on the wire. A typo
     /// in either rename is invisible in Rust and breaks every consumer, so pin the JSON.
     #[test]
@@ -6447,6 +9249,7 @@ mod tests {
             movement: MoveState {
                 requested: [0.4, 0.0, 0.0],
                 applied: [0.15, 0.0, 0.0],
+                source: Some("padd".into()),
                 limited_by: vec!["deadman".into()],
             },
             policy: "walk".into(),
@@ -6533,6 +9336,7 @@ mod tests {
             movement: MoveState {
                 requested: [0.0; 3],
                 applied: [0.0; 3],
+                source: None,
                 limited_by: Vec::new(),
             },
             head: [0.0; 4],
@@ -6552,13 +9356,19 @@ mod tests {
             targets: vec![0.0; 15],
             velocities: Vec::new(),
             currents_ma: Vec::new(),
+            impact_guard: Vec::new(),
             odom: OdomState::default(),
             theremin: None,
+            laser: None,
+            soccer: None,
+            follow: None,
+            autonomous: false,
             chorale: None,
             t_ns: 0,
             imu: None,
             frames: None,
             skeleton: Vec::new(),
+            hearing: None,
         }
     }
 
@@ -6569,6 +9379,7 @@ mod tests {
         let movement = MoveState {
             requested: [0.0; 3],
             applied: [0.0; 3],
+            source: None,
             limited_by: Vec::new(),
         };
         let line = serde_json::to_string(&movement).unwrap();

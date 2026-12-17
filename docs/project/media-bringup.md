@@ -355,6 +355,25 @@ puts the old behaviour back for a consumer that cannot rotate for itself and can
 
 The proper fix, if an upright stream is ever genuinely needed, is an RGA element in the plugin set:
 the 2D engine rotates for nothing, which is why the encoder can afford to use it.
+
+### The encoder that kept the camera's buffers
+
+On microduck OS 1.1.0 the camera stopped three seconds after `mediad` started, on every boot,
+before anyone had connected. `/proc/rkisp-vir0` read `frame:95 … frameloss:11182 bufcnt:0` while
+the ISP kept counting frames in: the sensor and the ISP were fine, and `mediad` had stopped
+returning capture buffers to the driver.
+
+That release pins gstreamer-rockchip at a tip where `mpph264enc` takes DMABuf input (JeffyCN/mirrors
+048e72f), so it holds the capture buffers themselves rather than RGA copies of them, and it may hold
+up to `max-pending` of them — sixteen by default. The capture pool is eight deep. `webrtcsink`'s
+codec-discovery pipeline encodes from those buffers, and an encoder allowed sixteen can hold all
+eight, which empties the pool for good.
+
+`mediad` sets `GST_MPP_ENC_MAX_PENDING=2` before `gst::init` (`cap_mpp_encoder_pending_frames`), which
+reaches every `mpph264enc` in the process, `webrtcsink`'s own included. Measured on the beta board:
+capture back at 30 fps, `bufcnt:7`, seven frames lost since start, and the same through a 30 s
+WebRTC session.
+
 ### The 3A engine has to be waiting before the stream starts
 
 `rkaiq_3A_server` attaches to the ISP and then waits for a **stream start** event — and it misses one
@@ -434,6 +453,10 @@ exposure, which is indistinguishable from the bug it fixes.
 because what it does lands at stream start — exactly when mediad's loop is converging from its own
 starting values, which is two writers racing for one control.
 
+The beta board is the other way round: Seeed's GC2093 tuning ships rkaiq's AE on, and it keeps
+converging, so there `mediad` does not start its loop. `mediad::sensor::Metering` says which sensor
+is steered by whom, and has what the two loops did to each other when both ran.
+
 **One thing `v4l2-ctl` will do to you while measuring any of this:** a single unknown control name
 fails the whole `--set-ctrl` or `--get-ctrl`. `--get-ctrl=exposure,analogue_gain,digital_gain`
 returns `unknown control 'digital_gain'` and no exposure, which reads as a node that carries neither.
@@ -479,9 +502,12 @@ Two things that turn out to need no decision:
 - **The sink pad accepts `NV12`**, which is exactly what the rkisp capture path emits. No
   `videoconvert`, and no RGA colour conversion, between capture and encode.
 
-Keyframes should come from `min-force-key-unit-interval` rather than a periodic `gop`: WebRTC
-drives them from the peer's PLI, and `gop` defaults to one IDR per second whether anybody needed
-one or not.
+**Keyframes come from a periodic `gop`, one every two seconds.** The plan was to leave them to the
+peer's PLI, and `webrtcsink`'s default configuration assumes exactly that, with a 2560-frame GOP.
+On the robot a PLI brings no keyframe: measured on 2026-12-14, a browser sent up to six per frozen
+session and decoded none after the first, so every lost packet froze the picture until the console
+reconnected. `KEYFRAME_EVERY_S` in `mediad::pipeline` has the numbers. Where the PLI is lost
+between `webrtcsink` and `mpph264enc` is still open.
 
 ### The constraint flags were worth reading, and the template was worse than the flags
 
@@ -524,9 +550,9 @@ This page used to close by noting that `webrtcsink` accepts pre-encoded H.264 on
 `appsrc ! mpph264enc ! h264parse ! webrtcsink` keeps the encoder out of negotiation entirely. True,
 and it worked first — but it costs two things that are hard to add back. `webrtcsink` cannot reach
 an encoder it does not own, so congestion control cannot adapt the bitrate to the link, and a
-peer's PLI cannot produce a keyframe: a viewer that loses one stays broken until the next periodic
-GOP.
+peer's PLI cannot produce a keyframe. (With the encoder inside, the PLI turned out not to produce
+one either, which is why the GOP is periodic: see the encoder table above.)
 
-So `mediad` hands it raw NV12 and lets it build the encoder, configuring each one through the
+So `mediad` hands it raw video and lets it build the encoder, configuring each one through the
 `encoder-setup` signal — which is where the table above now applies. The cost is that the encoder
 *does* reach negotiation, which is how the template gap above was found.

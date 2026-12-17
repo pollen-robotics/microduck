@@ -1,9 +1,10 @@
 # Checks on every push and pull request.
 #
-# Split into three parallel jobs deliberately, so the wait is the slowest one rather than the
+# Split into parallel jobs deliberately, so the wait is the slowest one rather than the
 # total: `check` is fast and catches most things, `board` catches the class of problem that only
 # appears off the dev machine (cross-linking, glibc floors, unix-socket and permission
-# semantics), and `coverage` needs its own instrumented build.
+# semantics), `coverage` needs its own instrumented build, and `macos` keeps the workspace
+# building on the other host `CONTRIBUTING.md` supports.
 name: ci
 
 # Documentation is excluded from all of it. Editing a markdown file used to cross-compile for
@@ -60,8 +61,23 @@ jobs:
       # before it checks anything.
       # And GStreamer, because `mediad`'s pipeline is gated on `target_os = "linux"` and these
       # runners are Linux — so the host build compiles it, unlike a developer's Mac. plugins-bad
-      # is the one carrying `gstreamer-webrtc-1.0.pc`, which is what the data channel needs.
-      - run: sudo apt-get update && sudo apt-get install -y libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      # is the one carrying `gstreamer-webrtc-1.0.pc`, which is what the data channel needs, and
+      # plugins-base carries `gstreamer-rtp-1.0.pc` for `wire_payloader_setup`.
+      #
+      # The downloaded .debs are kept in the Actions cache: plugins-bad drags in OpenCV, VTK and
+      # ffmpeg, ~250 MB, and a slow mirror has turned that download into 20+ minutes. apt still
+      # runs as normal — it only fetches what the cache lacks, so a package updated since the
+      # cache was saved is downloaded rather than missed. The cache is never rewritten once saved;
+      # bump the key's `-vN` when the runner image moves and the mirror traffic creeps back.
+      - uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-debs-${{ runner.os }}-${{ runner.arch }}-ubuntu-26.04-v1
+      - run: |
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update
+          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+          sudo chown -R "$USER" ~/apt-archives
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
@@ -163,6 +179,23 @@ jobs:
           test -f /tmp/dist/manifest.json
           test -f "/tmp/dist/${version}.manifest.json"
 
+  # A Linux-only call outside a `cfg(target_os = "linux")` gate compiles here and nowhere else, so
+  # nothing caught it until someone ran `cargo test` on a Mac (#660). The suite runs too, because
+  # `CONTRIBUTING.md` promises the whole of it passes there.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
+
   board:
     # The target is aarch64; this is the only job that proves the binaries run there.
     #
@@ -236,6 +269,17 @@ jobs:
 
       - run: ./scripts/board-test.sh
 
+      # Hardware pairing still needs a real phone. Keep the tested board binary
+      # available briefly so a PR can be exercised on a bench robot without
+      # cutting a signed daemon release.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: btd-board-pr-${{ github.run_id }}
+          path: target/aarch64-unknown-linux-gnu/release/btd
+          retention-days: 1
+          if-no-files-found: error
+
   coverage:
     # Its own job rather than another step in `check`: coverage needs a full
     # instrumented rebuild, which shares no artifacts with the ordinary one, so bolting it
@@ -260,7 +304,16 @@ jobs:
       # And GStreamer, because `mediad`'s pipeline is gated on `target_os = "linux"` and these
       # runners are Linux — so the host build compiles it, unlike a developer's Mac. plugins-bad
       # is the one carrying `gstreamer-webrtc-1.0.pc`, which is what the data channel needs.
-      - run: sudo apt-get update && sudo apt-get install -y libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      # Same packages and cache entry as `check`.
+      - uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-debs-${{ runner.os }}-${{ runner.arch }}-ubuntu-26.04-v1
+      - run: |
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update
+          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+          sudo chown -R "$USER" ~/apt-archives
 
       # `xtask` is excluded because it is build tooling that never ships. It is exercised
       # by CI actually packaging a release — the `check` job runs `xtask package` — not by

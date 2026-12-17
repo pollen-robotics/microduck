@@ -29,7 +29,7 @@ fn obs() -> Observation {
 fn feedforward_outputs_are_unchanged_by_selection_and_reset() {
     let mut p = load("feedforward", None);
     for net in [Net::Walk, Net::Stand, Net::Skill(999), Net::Walk] {
-        assert_eq!(p.infer(&obs(), net).unwrap(), [0.2; 14]);
+        assert_eq!(p.infer(&obs(), net).unwrap().as_slice(), &[0.2; 14]);
         p.reset();
     }
 }
@@ -63,7 +63,10 @@ fn switching_networks_does_not_leak_or_resume_old_state() {
     assert_eq!(first, p.infer(&obs(), Net::Walk).unwrap());
     let mut mixed = load("lstm", Some("feedforward"));
     assert_eq!(first, mixed.infer(&obs(), Net::Walk).unwrap());
-    assert_eq!([0.2; 14], mixed.infer(&obs(), Net::Stand).unwrap());
+    assert_eq!(
+        &[0.2; 14],
+        mixed.infer(&obs(), Net::Stand).unwrap().as_slice()
+    );
     assert_eq!(first, mixed.infer(&obs(), Net::Walk).unwrap());
 }
 
@@ -131,7 +134,10 @@ fn replacing_another_slot_preserves_only_the_unchanged_active_network() {
     );
     let mut changed = load("feedforward", None);
     changed.carry_over(&old);
-    assert_eq!([0.2; 14], changed.infer(&obs(), Net::Walk).unwrap());
+    assert_eq!(
+        &[0.2; 14],
+        changed.infer(&obs(), Net::Walk).unwrap().as_slice()
+    );
     // The inactive standing slot must still start a new episode.
     let mut fresh = load("lstm", None);
     assert_eq!(

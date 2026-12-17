@@ -1,8 +1,9 @@
 # Recurrent ONNX policies
 
 The runtime accepts feed-forward policies and the explicit-state LSTM export produced by
-mjlab/rsl_rl. Both consume the existing 61D observation and produce the same 14 raw joint
-actions at 50 Hz. Observation normalization must be baked into the exported model.
+mjlab/rsl_rl. Both consume the 61D observation and produce 14 raw joint actions at 50 Hz — or,
+for the mouth family, 65 and 15 ([`robotd-design.md`](design/robotd-design.md) §2.2); every
+`61`/`14` below reads `65`/`15` for it. Observation normalization must be baked into the exported model.
 The training critic is not deployed. This adds no sensors or action filtering.
 
 ## Model contract
@@ -21,7 +22,8 @@ extra tensors fail at load. Warm-up also rejects invalid or non-finite outputs.
 GRU and other recurrent export signatures are not implemented.
 
 Publish recurrent policies with **`model_api: 2`** so older daemons refuse them before
-installation. This daemon also accepts existing API 1 feed-forward models. The manifest
+installation. This daemon also accepts existing API 1 feed-forward models (and API 3, the
+mouth family: a recurrent mouth-family export declares 3). The manifest
 schema, observation width and action width are unchanged.
 
 ## Memory lifetime
@@ -63,7 +65,7 @@ For deterministic multi-step comparison against PyTorch or Python ONNX Runtime, 
 JSON array of records as the second argument:
 
 ```json
-[{"obs": ["replace with exactly 61 numbers"], "reset": true}]
+[{"obs": ["replace with exactly 61 numbers (65 for a mouth-family policy)"], "reset": true}]
 ```
 
 Each record supplies the complete observation, including previous actions. Set `reset` at

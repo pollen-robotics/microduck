@@ -30,10 +30,17 @@ const POWER_NONE: u8 = 0;
 /// level slot still reading "up" would pick it straight back up with a background of
 /// somewhere the duck no longer is.
 const THEREMIN_NONE: u8 = 0;
+
+/// [`Intents::soccer`]'s bits: soccer mode is on, and autonomous soccer on top of it.
+const SOCCER_ACTIVE: u8 = 1;
+const SOCCER_AUTONOMOUS: u8 = 2;
 const THEREMIN_UP: u8 = 1;
 const THEREMIN_DOWN: u8 = 2;
 const POWER_INIT: u8 = 1;
 const POWER_RELAX: u8 = 2;
+
+/// "No emotion pending" in [`Intents::emotion`].
+const EMOTION_NONE: u32 = u32::MAX;
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -71,27 +78,41 @@ impl Default for PoseIntent {
 /// Booleans rather than a queue: within one 20 ms tick a second press of the same button
 /// means nothing extra, and two *different* requests both deserve to be seen — which a
 /// single last-writer slot would lose.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SkillRequests {
     /// Phase-scripted, and still its own thing until the descriptor grows a command generator.
     pub ground_pick: bool,
     /// Latched, and driven internally by the shutdown sit as well as by a button, which is why it
     /// is not one of the configurable one-shots either.
     pub sit_toggle: bool,
-    /// Choreographed on the gait's own commands rather than a network, which is why it is not a
-    /// configurable one-shot either — there is no file to configure.
-    pub bow: bool,
     /// The configurable one-shots, as a mask over the resolved skill list.
     ///
     /// A mask and not a queue for the same reason the whole set was one before: two buttons in
     /// one tick should both arrive, and the priority order decides which wins. A chaining skill
     /// is a *level* in practice — a client holds the button by re-sending every tick.
     pub skills: u32,
+    /// The twist each of those was asked to run on, in place of its stored constant, by its
+    /// index — see [`Intents::request_skill_with`]. `None` for every request a button sends.
+    ///
+    /// One slot per skill, so two aimed requests for different skills in one tick both keep
+    /// their twist: with a single slot the first would have started on its stored constant.
+    pub commands: [Option<[f64; 3]>; MAX_SKILLS],
 }
 
 impl SkillRequests {
+    /// The twist skill `index` was asked to run on this tick, if its request carried one.
+    pub fn command_for(&self, index: usize) -> Option<[f64; 3]> {
+        self.commands.get(index).copied().flatten()
+    }
+
+    /// Whether any request this tick carried a twist.
+    #[cfg(test)]
+    pub fn aimed(&self) -> bool {
+        self.commands.iter().any(Option::is_some)
+    }
+
     pub fn any(&self) -> bool {
-        self.ground_pick || self.sit_toggle || self.bow || self.skills != 0
+        self.ground_pick || self.sit_toggle || self.skills != 0
     }
 
     /// The indices requested, lowest first — which is priority order, since the skill list is
@@ -101,22 +122,20 @@ impl SkillRequests {
     }
 }
 
-// Bit positions for the three skills that are not in the configurable list.
+// Bit positions for the two skills that are not in the configurable list.
 const SKILL_GROUND_PICK: u32 = 1 << 0;
 const SKILL_SIT_TOGGLE: u32 = 1 << 1;
-const SKILL_BOW: u32 = 1 << 2;
 
-/// How many configurable one-shots a robot may have, bounded by the mask being a `u32` with
-/// three bits taken by the built-ins.
+/// How many configurable one-shots a robot may have, bounded by the mask being a `u32`.
 ///
 /// Not a number anybody should reach: every skill's network is loaded and warmed at startup, so
 /// thirty of them is thirty ONNX sessions and thirty warm-up inferences before the first tick.
 /// The ceiling is here so that exceeding it is a refusal with a reason rather than a silently
 /// ignored button.
-pub const MAX_SKILLS: usize = 29;
+pub const MAX_SKILLS: usize = 30;
 
-/// Bits the three non-configurable skills occupy at the bottom of the mask.
-const SKILL_BITS: usize = 3;
+/// Bits the two non-configurable skills occupy at the bottom of the mask.
+const SKILL_BITS: usize = 2;
 
 /// How fresh a wheee hold must be to still count as held. `padd` re-notifies every tick
 /// (20 ms) while the trigger is down, so anything much older means the client stopped
@@ -143,7 +162,15 @@ pub struct Intents {
     /// Epoch for every stamp. `Instant` so the clock cannot run backwards under us.
     epoch: Instant,
     twist: ArcSwap<Stamped<[f64; 3]>>,
+    /// Who filled the twist slot, by their `hello` name. Its own slot rather than part of the
+    /// twist's, because only the connection handler knows the name and every other writer
+    /// (`robot.stop`, the loop's own stops) would otherwise have to invent one. Set in the same
+    /// call as the twist, so the two disagree for at most one interleaving.
+    twist_source: ArcSwapOption<String>,
     head: ArcSwap<Stamped<[f64; 4]>>,
+    /// The head smoothing rate the latest `robot.head` asked for, as `f64::to_bits`; NaN for
+    /// "the shared rate".
+    head_alpha: std::sync::atomic::AtomicU64,
     /// Standing body pose. Unstamped: `active: false` is its own "nobody is posing".
     pose: ArcSwap<PoseIntent>,
     /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
@@ -162,6 +189,16 @@ pub struct Intents {
     power: AtomicU8,
     /// A pending pick-up or put-down for the ToF theremin. See [`THEREMIN_NONE`].
     theremin: AtomicU8,
+    /// A pending laser-tracking switch, with the theremin's encoding: an edge, so the loop's own
+    /// `[laser] enabled` at boot is not overridden by a level nobody wrote.
+    laser: AtomicU8,
+    /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
+    /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
+    /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
+    soccer: AtomicU8,
+    /// The duck on its own (`robot.autonomous`): a level `autod` obeys. Set at boot from
+    /// `[autonomous] enabled`, so the file is only where it starts.
+    autonomous: AtomicBool,
     /// The same, for the chorale.
     chorale: AtomicU8,
     /// The piece pinned by the pending chorale request, 0 for none. Written before the
@@ -177,6 +214,17 @@ pub struct Intents {
     /// Pending skill requests, a bitmask taken (swapped to zero) once per tick. A mask
     /// rather than one slot so two different buttons in the same tick both arrive.
     skills: std::sync::atomic::AtomicU32,
+    /// The twist each pending skill request carries, by skill index. Per skill, last writer
+    /// wins: a second aim for the same skill before the loop ticks is the same request re-aimed.
+    ///
+    /// Behind a mutex that [`Self::request_skill_with`] holds across setting the request bit and
+    /// [`Self::take_skills`] across taking it, so the pair travels together. Without that, a tick
+    /// landing between the two writes would start the skill a tick later on its stored
+    /// constant — a grasp aimed at where the object is not.
+    skill_command: std::sync::Mutex<[Option<[f64; 3]>; MAX_SKILLS]>,
+    /// A pending emotion, by its index in the loaded library, or [`EMOTION_NONE`]. The last
+    /// request wins, as with the mode switch.
+    emotion: std::sync::atomic::AtomicU32,
     /// A shutdown was requested. A level, not an edge: once asked, the sequence runs.
     shutdown: AtomicBool,
     /// A rest was requested: the shutdown's sit and rest pose, ending limp instead of powered off.
@@ -252,6 +300,8 @@ pub struct Snapshot {
     /// How long since the head was last commanded — by anyone. The idle sweep waits on it, so a
     /// client steering the head is never fought.
     pub head_age: Duration,
+    /// The head smoothing rate the latest `robot.head` asked for; `None` is the shared one.
+    pub head_alpha: Option<f64>,
     pub enabled: bool,
     /// The body-pose intent. The loop smooths `body` into `command.body` itself, because
     /// smoothing is per-tick state the intent slots must not own.
@@ -278,19 +328,26 @@ impl Intents {
                 value: [0.0; 3],
                 at_us: 0,
             }),
+            twist_source: ArcSwapOption::empty(),
             head: ArcSwap::from_pointee(Stamped {
                 value: [0.0; 4],
                 at_us: 0,
             }),
+            head_alpha: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
             pose: ArcSwap::from_pointee(PoseIntent::default()),
             mouth: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             enabled: AtomicBool::new(false),
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
+            laser: AtomicU8::new(THEREMIN_NONE),
+            soccer: AtomicU8::new(0),
+            autonomous: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
             chorale_piece: AtomicU8::new(0),
             chorale_heard: std::sync::Mutex::new(Vec::new()),
             skills: std::sync::atomic::AtomicU32::new(0),
+            skill_command: std::sync::Mutex::new([None; MAX_SKILLS]),
+            emotion: std::sync::atomic::AtomicU32::new(EMOTION_NONE),
             shutdown: AtomicBool::new(false),
             rest: AtomicBool::new(false),
             mode_switch: AtomicU8::new(MODE_NONE),
@@ -315,7 +372,31 @@ impl Intents {
         }));
     }
 
+    /// The twist, and the name of the client that sent it.
+    pub fn set_twist_from(&self, twist: [f64; 3], source: Option<Arc<str>>) {
+        self.twist_source
+            .store(source.map(|name| Arc::new(name.to_string())));
+        self.set_twist(twist);
+    }
+
+    /// Who sent the twist now in the slot, by `hello` name — published as `move.source`. Read
+    /// apart from [`Self::snapshot`], which is `Copy` and read every tick, while this is only
+    /// wanted when a state frame is being assembled for a subscriber.
+    pub fn twist_source(&self) -> Option<String> {
+        self.twist_source.load_full().map(|name| (*name).clone())
+    }
+
     pub fn set_head(&self, head: [f64; 4]) {
+        self.set_head_at(head, None);
+    }
+
+    /// A head target with its own smoothing rate — `None` is the shared `[control] head_alpha`.
+    pub fn set_head_at(&self, head: [f64; 4], alpha: Option<f64>) {
+        let alpha = alpha.filter(|a| a.is_finite()).map(|a| a.clamp(0.0, 1.0));
+        self.head_alpha.store(
+            alpha.unwrap_or(f64::NAN).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.head.store(Arc::new(Stamped {
             value: head,
             at_us: self.now_us(),
@@ -348,12 +429,6 @@ impl Intents {
             .fetch_or(SKILL_SIT_TOGGLE, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Queue the polite bow, likewise.
-    pub fn request_bow(&self) {
-        self.skills
-            .fetch_or(SKILL_BOW, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Queue a configurable one-shot by its index in the resolved skill list.
     pub fn request_skill(&self, index: usize) {
         if index >= MAX_SKILLS {
@@ -365,14 +440,46 @@ impl Intents {
         );
     }
 
+    /// Queue a configurable one-shot with the twist to feed it for this one run, in place of the
+    /// constant in its definition — `robot.do`'s `command`.
+    ///
+    /// The caller has checked the twist against the skill's range. A second one for the same
+    /// skill before the loop ticks replaces the first; one for another skill sits beside it.
+    pub fn request_skill_with(&self, index: usize, command: [f64; 3]) {
+        if index >= MAX_SKILLS {
+            return;
+        }
+        let mut slots = self.skill_command.lock().expect("skill command lock");
+        slots[index] = Some(command);
+        self.request_skill(index);
+    }
+
+    /// Queue an emotion by its index in the loaded library — see `emotion`.
+    pub fn request_emotion(&self, index: usize) {
+        self.emotion
+            .store(index as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Take the pending emotion, if any.
+    pub fn take_emotion(&self) -> Option<usize> {
+        match self
+            .emotion
+            .swap(EMOTION_NONE, std::sync::atomic::Ordering::Relaxed)
+        {
+            EMOTION_NONE => None,
+            index => Some(index as usize),
+        }
+    }
+
     /// Take the pending skill requests, leaving none. Once per tick, like the power request.
     pub fn take_skills(&self) -> SkillRequests {
+        let mut slots = self.skill_command.lock().expect("skill command lock");
         let bits = self.skills.swap(0, std::sync::atomic::Ordering::Relaxed);
         SkillRequests {
             ground_pick: bits & SKILL_GROUND_PICK != 0,
             sit_toggle: bits & SKILL_SIT_TOGGLE != 0,
-            bow: bits & SKILL_BOW != 0,
             skills: bits >> SKILL_BITS,
+            commands: std::mem::take(&mut *slots),
         }
     }
 
@@ -405,6 +512,7 @@ impl Intents {
             SoundTag::Peck,
             SoundTag::Chirp,
             SoundTag::Coo,
+            SoundTag::Bwep,
         ]
         .into_iter()
         .filter(|tag| bits & (1u32 << (*tag as u32)) != 0)
@@ -586,6 +694,51 @@ impl Intents {
         }
     }
 
+    pub fn request_laser(&self, active: bool) {
+        self.laser.store(
+            if active { THEREMIN_UP } else { THEREMIN_DOWN },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The pending laser-tracking switch, cleared by the read.
+    pub fn take_laser_request(&self) -> Option<bool> {
+        match self.laser.swap(THEREMIN_NONE, Ordering::Relaxed) {
+            THEREMIN_UP => Some(true),
+            THEREMIN_DOWN => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.
+    pub fn set_soccer(&self, active: bool, autonomous: bool) {
+        let bits = match (active, autonomous) {
+            (false, _) => 0,
+            (true, false) => SOCCER_ACTIVE,
+            (true, true) => SOCCER_ACTIVE | SOCCER_AUTONOMOUS,
+        };
+        self.soccer.store(bits, Ordering::Relaxed);
+    }
+
+    /// Soccer mode's switches as they stand.
+    pub fn soccer(&self) -> duck_ipc_proto::SoccerParams {
+        let bits = self.soccer.load(Ordering::Relaxed);
+        duck_ipc_proto::SoccerParams {
+            active: bits & SOCCER_ACTIVE != 0,
+            autonomous: bits & SOCCER_AUTONOMOUS != 0,
+        }
+    }
+
+    /// Switch the duck on its own on or off — `docs/design/autonomous.md`.
+    pub fn set_autonomous(&self, on: bool) {
+        self.autonomous.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the duck on its own is switched on.
+    pub fn autonomous(&self) -> bool {
+        self.autonomous.load(Ordering::Relaxed)
+    }
+
     pub fn take_power_request(&self) -> Option<PowerRequest> {
         match self.power.swap(POWER_NONE, Ordering::Relaxed) {
             POWER_INIT => Some(PowerRequest::Init),
@@ -607,9 +760,16 @@ impl Intents {
                 // the raw target travels in `pose` below. Nominal zero is the trained
                 // encoding, not a placeholder.
                 body: BodyPose::default(),
+                // The loop makes the mouth command from every source that moves the mouth, the
+                // intent in `mouth` below among them — see `mouth_command` there.
+                mouth: 0.0,
             },
             twist_age: Duration::from_micros(now.saturating_sub(twist.at_us)),
             head_age: Duration::from_micros(now.saturating_sub(head.at_us)),
+            head_alpha: Some(f64::from_bits(
+                self.head_alpha.load(std::sync::atomic::Ordering::Relaxed),
+            ))
+            .filter(|a| !a.is_nan()),
             enabled: self.enabled.load(Ordering::Relaxed),
             pose,
             mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
@@ -620,6 +780,57 @@ impl Intents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A skill's twist is taken with the request it came with, once, and a plain request carries
+    /// none — so the tick after an aimed run cannot inherit where the last one was aimed.
+    #[test]
+    fn a_skill_command_is_taken_once_with_its_request() {
+        let intents = Intents::new();
+        intents.request_skill(1);
+        let plain = intents.take_skills();
+        assert_eq!(plain.requested().collect::<Vec<_>>(), [1]);
+        assert_eq!(plain.command_for(1), None);
+        assert!(!plain.aimed());
+
+        intents.request_skill_with(1, [0.11, -0.02, 0.0]);
+        intents.request_skill(0);
+        let aimed = intents.take_skills();
+        assert_eq!(aimed.requested().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(aimed.command_for(1), Some([0.11, -0.02, 0.0]));
+        assert_eq!(aimed.command_for(0), None, "the other skill is not aimed");
+
+        intents.request_skill(1);
+        assert!(!intents.take_skills().aimed(), "taken, not kept");
+
+        // Past the mask there is no request, so there is no twist left behind for one either.
+        intents.request_skill_with(MAX_SKILLS, [1.0; 3]);
+        assert_eq!(intents.take_skills(), SkillRequests::default());
+    }
+
+    /// **Two aimed requests in one tick both keep their aim**, each for its own skill — a single
+    /// shared slot would start the first on its stored constant, somewhere nobody asked for. For
+    /// the same skill the later one is the request re-aimed, and a plain request beside an aimed
+    /// one does not strip it.
+    #[test]
+    fn two_aimed_skills_in_one_tick_each_keep_their_own_command() {
+        let intents = Intents::new();
+        intents.request_skill_with(0, [0.10, 0.0, 0.0]);
+        intents.request_skill_with(2, [0.12, 0.03, 0.0]);
+        let both = intents.take_skills();
+        assert_eq!(both.requested().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(both.command_for(0), Some([0.10, 0.0, 0.0]));
+        assert_eq!(both.command_for(2), Some([0.12, 0.03, 0.0]));
+        assert_eq!(both.command_for(1), None);
+
+        intents.request_skill_with(0, [0.10, 0.0, 0.0]);
+        intents.request_skill_with(0, [0.07, -0.01, 0.0]);
+        intents.request_skill(0);
+        let again = intents.take_skills();
+        assert_eq!(again.requested().collect::<Vec<_>>(), [0]);
+        assert_eq!(again.command_for(0), Some([0.07, -0.01, 0.0]));
+
+        assert!(!intents.take_skills().any(), "and nothing is left behind");
+    }
 
     /// The hold's three states, which the ride's two different exits depend on. A `false`
     /// from a live client and a `true` that went stale must not read the same: one cuts the

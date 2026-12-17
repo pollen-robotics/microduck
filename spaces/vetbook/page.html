@@ -36,6 +36,8 @@
 body { margin: 0; background: var(--bg); color: var(--ink); font: 500 17px/1.6 var(--body);
   background-image: radial-gradient(color-mix(in srgb, var(--pink) 18%, transparent) 2px, transparent 2.5px); background-size: 28px 28px; }
 main { max-width: 1040px; margin: 0 auto; padding-inline: 16px; padding-block: 36px 64px; display: grid; gap: 26px; }
+.back { font: 400 15px var(--display); color: var(--pink); text-decoration: none; justify-self: start; }
+.back:hover { text-decoration: underline; }
 h1 { font: 400 clamp(28px, 5vw, 44px)/1.15 var(--display); margin: 0; text-wrap: balance; }
 h1 span { color: var(--pink); }
 .lede { margin: 6px 0 0; color: var(--soft); }
@@ -59,6 +61,7 @@ code { font-size: .95em; background: var(--card); padding: 1px 6px; border-radiu
 </head>
 <body>
 <main>
+  <a class="back" href="/">← all the ducks</a>
   {% if card %}
   <header>
     <h1><span>{{ robot }}</span>'s vet book ♡</h1>
@@ -75,13 +78,13 @@ code { font-size: .95em; background: var(--card); padding: 1px 6px; border-radiu
     <button class="btn" style="--c:var(--pink);--d:var(--pink-d)" id="native" type="button" hidden>Share…</button>
   </div>
   <p class="hint" id="hint" aria-live="polite"></p>
-  <footer>The book behind this card is public: <a href="https://huggingface.co/datasets/{{ dataset }}">{{ dataset }}</a>. On a microduck, <code>robotctl vetbook</code> and <kbd>s</kbd> shares yours.</footer>
+  <footer>The book behind this card is public: <a href="https://huggingface.co/datasets/{{ dataset }}">{{ dataset }}</a>. <a href="/">More ducks on DuckStagram</a>. Share yours from the Microduck app's vet book.</footer>
   {% else %}
   <header>
     <h1>{{ heading[0] }} <span>{{ heading[1] }}</span></h1>
     <p class="lede">{{ message }}</p>
   </header>
-  <div class="empty"><img src="/sticker.webp" alt="A microduck head"><p>On a microduck signed in to Hugging Face, open <code>robotctl vetbook</code> and press <kbd>s</kbd> to share its book.</p></div>
+  <div class="empty"><img src="/sticker.webp" alt="A microduck head"><p>With a microduck signed in to Hugging Face, open its vet book in the Microduck app and tap <b>Share on DuckStagram</b>. <a href="/">See the ducks on DuckStagram</a>.</p></div>
   {% endif %}
 </main>
 {% if card %}

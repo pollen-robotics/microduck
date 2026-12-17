@@ -20,14 +20,18 @@
 
 mod chorale;
 mod control;
+mod emotion;
+mod follow;
 mod head_imu;
 mod idle_head;
 mod intents;
+mod laser;
 mod leds;
 mod params;
 mod pickup;
 mod posture;
 mod soc;
+mod soccer;
 mod sound;
 mod theremin;
 mod vetbook;
@@ -60,8 +64,9 @@ type PowerOff = Arc<dyn Fn() + Send + Sync>;
 
 /// Model API version this build implements (`updater-design.md` §5.5). Bump when the
 /// sensor-input / actuator-output contract a model sees changes.
-// API 2 adds explicit recurrent state; API 1 feed-forward models remain supported.
-const MODEL_API: u32 = 2;
+// API 2 adds explicit recurrent state; API 3 the mouth family (obs[1,65] -> actions[1,15], the
+// mouth a policy joint). API 1 and 2 models remain supported.
+const MODEL_API: u32 = 3;
 
 /// Socket mode. Same reasoning as `updaterd`'s: the group decides who may ask.
 const SOCKET_MODE: u32 = 0o660;
@@ -90,11 +95,28 @@ const LOOP_SUMMARY_INTERVAL: Duration = Duration::from_secs(300);
 /// rate-limited: that is the spasm, and it stays as loud as it was.
 const BUS_DROP_QUIET: Duration = Duration::from_secs(60);
 
+/// How often a running loop whose reads keep failing pings the bus to find out what went quiet.
+///
+/// A run of failed reads is a fault either way, but whose: a servo unplugged mid-run fails every
+/// read exactly as a release with a broken read path does, and only the second one is something
+/// a rollback fixes. Fifteen servo pings and one IMU ping tell them apart, at up to half a second
+/// when nothing answers — so once when the run reaches `max_consecutive_errors`, then at this
+/// interval for as long as it lasts, which is what keeps the answer current while somebody
+/// replugs servos one at a time.
+const CENSUS_INTERVAL: Duration = Duration::from_secs(5);
+
 /// How fast the beak follows the vowel being sung, as a time constant.
 ///
 /// A vowel is a step — `ah` opens the mouth to 0.90 and `mm` to 0.02 — and a servo asked to jump
 /// between them on a 20 ms tick twitches rather than sings. This is roughly how fast a jaw moves.
 const CHORALE_MOUTH_TAU_S: f64 = 0.09;
+
+/// How recently a client must have sent a non-zero head pose for it to win over laser tracking.
+///
+/// The head slot is not a stream: `robot.look` sets it once and it stays. A client that set one a
+/// minute ago is not steering the head now, and the dot should have it; one whose stick is pushed
+/// re-sends every tick, well inside this.
+const LASER_CLIENT_HEAD: Duration = Duration::from_secs(1);
 
 /// How far a subscriber may fall behind before it starts losing frames.
 ///
@@ -120,6 +142,11 @@ const HOME_RAMP: Duration = Duration::from_secs(2);
 /// reading swings while the pack is doing nothing unusual. Borrowed, with the figure, from
 /// `microduck_runtime`.
 const BATTERY_EMA_ALPHA: f64 = 0.1;
+
+/// How often Goal PWM follows the battery ([`duck_control::goal_pwm_for`]). The EMA it reads
+/// already moves over ~10 s, and a pack drains over an hour: anything faster rewrites fifteen
+/// servos to learn nothing, anything much slower leaves a fresh pack's first minutes uncapped.
+const GOAL_PWM_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long the policy holds the shutdown sit before the rest ramp, when no controller is there
 /// to say. The sitstand descent is a deliberate ~2 s glide and the robot then sits still for a
@@ -203,6 +230,108 @@ impl Landing {
             _ => Duration::ZERO,
         };
         self.still_for >= held
+    }
+}
+
+/// Watching the policy stand a robot up, for a stand-up that stalls.
+///
+/// From the back, the stand-up sometimes gets half-way and stays there: the policy holds a
+/// pose it never gets out of, and nothing else moves it. A human cures that with Start twice —
+/// policy off, which returns to the home pose, and on again. This is the same cure without
+/// the human: if the robot is not up `limp_fall_standup_ms` after the policy took it, the
+/// limp-fall sequence's pose ramp puts it back into the standing pose and hands it over again.
+///
+/// "Up" is the predictor's arming test — inside `limp_fall_tilt_z` for `limp_fall_arm_ms` —
+/// so a robot rocking through vertical on its way up is not called standing. The clock only
+/// runs while the policy is actually driving: a retry's pose ramp, a pick-up pause or a blind
+/// bus restart it rather than eat into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StandUp {
+    since: Instant,
+    upright_for: Duration,
+    /// Retries already spent on this stand-up.
+    retries: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StandUpVerdict {
+    Waiting,
+    Up,
+    Stuck,
+}
+
+impl StandUp {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            upright_for: Duration::ZERO,
+            retries: 0,
+        }
+    }
+
+    /// The policy is not driving this tick: hold the clock at zero.
+    fn restart(&mut self, now: Instant) {
+        self.since = now;
+        self.upright_for = Duration::ZERO;
+    }
+
+    /// One driving tick. `gravity_z` is `None` on a tick with no fresh sample, which neither
+    /// counts as upright nor stops the timeout: a robot nobody can read is not standing.
+    fn observe(
+        &mut self,
+        gravity_z: Option<f64>,
+        now: Instant,
+        period: Duration,
+        upright_z: f64,
+        held: Duration,
+        timeout: Duration,
+    ) -> StandUpVerdict {
+        self.upright_for = match gravity_z {
+            Some(z) if z <= upright_z => self.upright_for.saturating_add(period),
+            _ => Duration::ZERO,
+        };
+        if self.upright_for >= held {
+            StandUpVerdict::Up
+        } else if now.duration_since(self.since) >= timeout {
+            StandUpVerdict::Stuck
+        } else {
+            StandUpVerdict::Waiting
+        }
+    }
+}
+
+/// A robot whose stand-up retries ran out, parked at the home pose with the policy off.
+///
+/// Not limp and not driving: stiff at home, as Start-off leaves it, so nothing grinds against
+/// whatever it is stuck on. It goes back to the policy by itself once somebody has stood it on
+/// its feet — upright inside `limp_fall_tilt_z` *and* still (gyro under `limp_fall_still_rate`)
+/// for `limp_fall_standup_resume_ms`. Still as well as upright, so a robot being carried the
+/// right way up is not handed over mid-air; and if it is, `[pickup]` is what catches that, as
+/// it would any other time.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Parked {
+    on_feet_for: Duration,
+}
+
+impl Parked {
+    /// One tick: `imu` is this tick's (gravity z, gyro magnitude), or `None` when blind —
+    /// which restarts the count, as for [`Landing`]. `true` once it has been on its feet long
+    /// enough to hand back.
+    fn observe(
+        &mut self,
+        imu: Option<(f64, f64)>,
+        period: Duration,
+        upright_z: f64,
+        still_rate: f64,
+        held: Duration,
+    ) -> bool {
+        self.on_feet_for = match imu {
+            Some((z, rate)) if z <= upright_z && rate < still_rate => {
+                self.on_feet_for.saturating_add(period)
+            }
+            _ => Duration::ZERO,
+        };
+        self.on_feet_for >= held
     }
 }
 
@@ -342,6 +471,20 @@ fn mode_of(code: u8) -> Mode {
     }
 }
 
+/// Laser tracking, soccer and the duck on its own, all off: what a drive-mode switch does first.
+/// The laser is asked off whether or not it was on, as `robot.soccer` asks it; it is a request
+/// the loop takes, and off when off changes nothing.
+fn games_off(intents: &Intents) {
+    let soccer = intents.soccer().active;
+    let autonomous = intents.autonomous();
+    if soccer || autonomous {
+        tracing::warn!(soccer, autonomous, "mode switch: the games go off first");
+    }
+    intents.request_laser(false);
+    intents.set_soccer(false, false);
+    intents.set_autonomous(false);
+}
+
 /// The policy file names for one mode, as a set.
 ///
 /// `None` in a skill slot doubles as "this robot cannot do that", which is what lets `dispatch`
@@ -357,6 +500,13 @@ struct PolicyNames {
     /// The configurable one-shots this robot has, in priority order — the names a client may
     /// ask for, and the answer to "what can this robot do".
     skills: Vec<String>,
+    /// The ones of those that start seated — the only skills a seated robot will start, and the
+    /// ones a standing robot will not. See [`params::EntryPose`].
+    seated: Vec<String>,
+    /// The range each of `skills` allows a `robot.do` `command` to be in, in the same order:
+    /// `Ok(None)` for none, and `Err` with why for an entry whose range is malformed, which
+    /// refuses every command for that skill. See [`params::SkillDef::command_range`].
+    command_ranges: Vec<Result<Option<params::CommandRange>, String>>,
 }
 
 impl PolicyNames {
@@ -372,20 +522,43 @@ impl PolicyNames {
             sitstand: name(&policy.sitstand),
             ground_pick: name(&policy.ground_pick),
             skills: policy.skills.iter().map(|s| s.name.clone()).collect(),
+            seated: policy
+                .skills
+                .iter()
+                .filter(|s| s.entry_pose == params::EntryPose::Seated)
+                .map(|s| s.name.clone())
+                .collect(),
+            command_ranges: policy
+                .skills
+                .iter()
+                .map(|skill| {
+                    // Said here because this is where a config becomes what the robot answers
+                    // to: at startup, and again on each reload that could have changed it.
+                    if let Some(problem) = skill.command_range_problem() {
+                        tracing::warn!(skill = %skill.name, "{problem}");
+                    }
+                    skill.command_range()
+                })
+                .collect(),
         }
     }
 }
 
-/// Why a slot is not running what was asked of it, for as long as that stays true.
+/// Why a slot, or a configured skill, is not running what was asked of it, for as long as that
+/// stays true.
 ///
 /// A `Vec` rather than seven fields or a map: it is empty on nearly every robot, at most seven
 /// long, and the linear scan is over a list shorter than the branch predictor's memory.
 #[derive(Debug, Default, Clone)]
-struct SlotErrors(Vec<(Slot, String)>);
+struct OverrideErrors {
+    slots: Vec<(Slot, String)>,
+    /// `[[policy.skill]]` entries left out because their file would not load, by name.
+    skills: Vec<(String, String)>,
+}
 
-impl SlotErrors {
+impl OverrideErrors {
     fn get(&self, slot: Slot) -> Option<&str> {
-        self.0
+        self.slots
             .iter()
             .find(|(s, _)| *s == slot)
             .map(|(_, reason)| reason.as_str())
@@ -393,11 +566,27 @@ impl SlotErrors {
 
     fn set(&mut self, slot: Slot, reason: String) {
         self.clear(slot);
-        self.0.push((slot, reason));
+        self.slots.push((slot, reason));
     }
 
     fn clear(&mut self, slot: Slot) {
-        self.0.retain(|(s, _)| *s != slot);
+        self.slots.retain(|(s, _)| *s != slot);
+    }
+
+    /// What is still wrong once `change` has loaded.
+    ///
+    /// A slot that loaded, or went back to its default, has nothing against it any more. The
+    /// skills dropped earlier are untouched by either: the config still names them and the robot
+    /// still runs without them. A reload starts clean, because it re-reads and re-checks every
+    /// entry.
+    fn after(&self, change: &intents::PolicyChange) -> Self {
+        let mut errors = self.clone();
+        match change {
+            intents::PolicyChange::Slot { slot, .. } => errors.clear(*slot),
+            intents::PolicyChange::ResetAll => errors.slots.clear(),
+            intents::PolicyChange::Reload => errors = Self::default(),
+        }
+        errors
     }
 }
 
@@ -434,6 +623,75 @@ fn origin_of(path: &std::path::Path) -> &'static str {
 /// a robot that can be *told* which org to trust has a badge that means nothing.
 const OFFICIAL_ORG: &str = "pollen-robotics";
 
+/// The vet book's `policy` events for a change the loop has just made live: one per slot or skill
+/// that starts or stops running a community policy, oldest-first in slot then skill order.
+///
+/// Only community, because that is the question the book answers — "did this duck run somebody
+/// else's network, and which" — and the events list is capped: logging every official reset
+/// would push out the updates and notes it exists to keep. Stopping is logged too, so the book
+/// says how long one ran and not only that it started.
+fn community_policy_events(
+    old: &params::ResolvedPolicy,
+    new: &params::ResolvedPolicy,
+) -> Vec<String> {
+    let mut events = Vec::new();
+    let mut compare = |what: String, before: Option<PathBuf>, after: Option<PathBuf>| {
+        if before == after {
+            return;
+        }
+        let community =
+            |p: &Option<PathBuf>| p.as_deref().is_some_and(|p| origin_of(p) == "community");
+        if community(&after) {
+            let source = library_source(after.as_deref().expect("community is a path"));
+            events.push(format!("{what} now runs {source} (community)"));
+        } else if community(&before) {
+            let source = library_source(before.as_deref().expect("community is a path"));
+            events.push(format!("{what} no longer runs {source} (community)"));
+        }
+    };
+    for slot in Slot::ALL {
+        compare(
+            slot.as_str().to_owned(),
+            old.slot(slot).map(PathBuf::from),
+            new.slot(slot).map(PathBuf::from),
+        );
+    }
+    let path_of = |cfg: &params::ResolvedPolicy, name: &str| {
+        cfg.skills
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(params::SkillDef::resolved_path)
+    };
+    let mut names: Vec<&str> = old.skills.iter().map(|s| s.name.as_str()).collect();
+    for skill in &new.skills {
+        if !names.contains(&skill.name.as_str()) {
+            names.push(&skill.name);
+        }
+    }
+    for name in names {
+        compare(
+            format!("skill {name}"),
+            path_of(old, name),
+            path_of(new, name),
+        );
+    }
+    events
+}
+
+/// `org/name@revision` for a file in the library, which is where every community policy lives
+/// (`<library>/<org>/<name>/<revision>/<file>`); the path itself for anything else.
+fn library_source(path: &std::path::Path) -> String {
+    let parts: Option<Vec<String>> = path.strip_prefix(params::POLICY_LIBRARY).ok().map(|rest| {
+        rest.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    });
+    match parts.as_deref() {
+        Some([org, name, revision, ..]) => format!("{org}/{name}@{revision}"),
+        _ => path.display().to_string(),
+    }
+}
+
 /// The per-slot answer to `robot.policies`: what is loaded, from where, and why not.
 ///
 /// Derived rather than stored, from the three things that between them decide it — what config
@@ -442,7 +700,7 @@ const OFFICIAL_ORG: &str = "pollen-robotics";
 fn slot_report(
     policy_params: &params::PolicyParams,
     cfg: &params::ResolvedPolicy,
-    errors: &SlotErrors,
+    errors: &OverrideErrors,
 ) -> Vec<proto::PolicySlot> {
     Slot::ALL
         .into_iter()
@@ -459,7 +717,8 @@ fn slot_report(
         .collect()
 }
 
-/// Drop any *overridden* slot whose file will not load, before the controller is built.
+/// Drop any *overridden* slot, and any configured skill, whose file will not load — before the
+/// controller is built.
 ///
 /// The sharp edge of `robotctl policy load` writing config: a file that loaded when it was tried
 /// can be gone by the next boot — deleted, on a wiped library, on a reflashed board whose config
@@ -472,14 +731,38 @@ fn slot_report(
 /// fault that belongs to the board rather than to the release being gated, where reverting the
 /// daemon cannot help and only churns the boot counter.
 ///
+/// A `[[policy.skill]]` entry is the same case: one whose file is gone costs that skill, and every
+/// other policy on the robot loads. When it replaced a skill the release ships, the shipped one
+/// runs instead.
+///
 /// **Only overrides.** An official path that will not load is a broken bundle and must reach the
-/// health gate as unhealthy, which is exactly what rolls it back.
+/// health gate as unhealthy, which is exactly what rolls it back. That includes a skill entry that
+/// only retunes a shipped skill and so runs the release's own file
+/// ([`params::is_release_policy`]).
+///
+/// The config file is not touched, so the entry works again at the next start or reload once its
+/// file is back.
 ///
 /// **And only faults that name a file.** A missing ONNX Runtime fails every path equally; taking
 /// it as evidence against each override in turn would silently strip a board's whole
 /// configuration because a dylib was not installed. `docs/design/policy-channel-design.md` §5.
-fn drop_unloadable_overrides(policy_params: &mut params::PolicyParams, errors: &mut SlotErrors) {
+fn drop_unloadable_overrides(
+    policy_params: &mut params::PolicyParams,
+    errors: &mut OverrideErrors,
+) {
     drop_unloadable_overrides_with(policy_params, errors, duck_control::policy::validate)
+}
+
+/// Where the mouth is wanted, as a servo angle — the one answer a mouth-family policy's command
+/// is made from (`duck_control::model::mouth_command`), and the angle a legacy policy's mouth
+/// servo is sent.
+///
+/// The same precedence the loop drives a legacy policy's mouth by — the chorale writes the servo
+/// after the theremin does — so a chorale that is up owns it, a theremin that is up next, then a
+/// client's opening or the idle yawn, whichever is wider. Each is an opening, 0 closed to 1 open,
+/// and 0 is closed for both families: −5°, past shut, so the beak grips what it holds.
+fn mouth_wanted(theremin: Option<f64>, chorale: Option<f64>, open: f64) -> f64 {
+    duck_control::model::mouth_target(chorale.or(theremin).unwrap_or(open))
 }
 
 /// [`drop_unloadable_overrides`] with the check injected, so its two rules can be tested on a
@@ -487,7 +770,7 @@ fn drop_unloadable_overrides(policy_params: &mut params::PolicyParams, errors: &
 /// is itself one of the cases the rules are about.
 fn drop_unloadable_overrides_with(
     policy_params: &mut params::PolicyParams,
-    errors: &mut SlotErrors,
+    errors: &mut OverrideErrors,
     validate: impl Fn(&std::path::Path) -> Result<(), PolicyError>,
 ) {
     if !policy_params.enabled {
@@ -535,15 +818,74 @@ fn drop_unloadable_overrides_with(
         errors.set(slot, e.to_string());
         policy_params.set_slot(slot, None);
     }
+
+    // After the slots, because a skill slot that was just dropped may fall back to an entry here.
+    let manifest = params::set_manifest();
+    for skill in policy_params.skills.clone() {
+        // `[policy] roulade = ...` decides what the `roulade` skill runs, so the entry's own file is
+        // not one this robot opens.
+        let slot = Slot::SKILLS.into_iter().find(|s| s.as_str() == skill.name);
+        if slot.is_some_and(|slot| policy_params.slot(slot).is_some()) {
+            continue;
+        }
+        let Some(path) = skill.resolved_path() else {
+            continue;
+        };
+        if params::is_release_policy(&path, manifest.as_ref()) {
+            continue;
+        }
+        let Err(e) = validate(&path) else {
+            continue;
+        };
+        if e.path().is_none() {
+            tracing::error!(error = %e, "cannot validate policies at all; leaving config alone");
+            return;
+        }
+        policy_params.skills.retain(|s| *s != skill);
+        let replaced = policy_params
+            .resolved_skills_with(manifest.as_ref())
+            .iter()
+            .any(|s| s.name == skill.name);
+        tracing::error!(
+            skill = %skill.name,
+            path = %path.display(),
+            error = %e,
+            replaced,
+            "configured skill will not load; leaving it out"
+        );
+        let reason = if replaced {
+            format!("{e}; running this robot's own {} instead", skill.name)
+        } else {
+            e.to_string()
+        };
+        errors.skills.push((skill.name, reason));
+    }
+}
+
+/// Why a skill this robot's config names is not one it has, or `None` when that is not the case.
+///
+/// For the answers that would otherwise say "no such skill" about a name the caller can see in the
+/// config. A skill that fell back to the shipped one is still there to ask for, so it is not this.
+fn dropped_skill(state: &RobotState, skill: &str) -> Option<String> {
+    if do_names(&state.policies.load(), &state.emotions)
+        .iter()
+        .any(|s| s == skill)
+    {
+        return None;
+    }
+    let errors = state.skill_errors.load();
+    let (_, reason) = errors.iter().find(|(name, _)| name == skill)?;
+    Some(format!(
+        "{skill:?} is configured but its policy would not load: {reason}"
+    ))
 }
 
 struct RobotState {
-    /// `[bow]`, read once at startup: how far into the pick the bow goes, and how long. Here
-    /// rather than in the policy config because a controller is rebuilt on every policy change
-    /// and the bow is not a policy — it is the pick's arm, tuned once.
-    bow: params::BowParams,
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
+    /// The control loop's period, ns: the spacing of `state_tx`'s samples, which a decimated
+    /// subscription needs to tell a late tick from an early one ([`Decimator`]).
+    tick_ns: u64,
     ticks: AtomicU64,
     /// Ticks whose work overran the period. Cumulative, for diagnosis; the rate check is
     /// what catches a sustained problem.
@@ -559,11 +901,12 @@ struct RobotState {
     /// reading the startup pose. Non-zero means the loop is still waiting for a robot to
     /// answer and has never commanded anything.
     startup_bus_failures: AtomicU32,
-    /// While waiting: the servo IDs the last ping round found silent. Empty once the bus is up,
-    /// and when the port would not open at all — then nothing was asked.
-    startup_missing: ArcSwap<Vec<u8>>,
-    /// While waiting: every servo answered and the IMU board did not. False once the bus is up.
-    startup_imu_missing: AtomicBool,
+    /// The servo IDs the last ping round found silent: while waiting for the bus, and on a
+    /// running loop during a run of failed reads ([`CENSUS_INTERVAL`]). Empty on a working bus,
+    /// and when the port would not open or the ping itself failed — then nothing was learned.
+    bus_missing: ArcSwap<Vec<u8>>,
+    /// The same rounds: every servo answered and the IMU board did not.
+    imu_missing: AtomicBool,
     /// Motor-bus voltage, EMA-smoothed, as `f64::to_bits`. Zero means *not read yet* — a
     /// distinction that has to survive to the wire, since zero volts and unknown volts look
     /// nothing alike to whoever is deciding whether to charge the robot.
@@ -574,6 +917,10 @@ struct RobotState {
     motor_mean_c: AtomicU64,
     /// Index into [`duck_control::JOINT_NAMES`] of the hottest joint.
     motor_hottest: AtomicU32,
+    /// The Goal PWM last written while `bus.battery_voltage_based_pwm_limit` is on, for
+    /// `robot.health`. Zero means *not written* — off, or before the first write — since a
+    /// written Goal PWM is never 0.
+    goal_pwm: AtomicU32,
     /// Hottest board thermal zone, as `f64::to_bits`. Zero means no reading — off Linux, or a
     /// kernel with no thermal sysfs ([`soc`]).
     cpu_temp_c: AtomicU64,
@@ -594,6 +941,8 @@ struct RobotState {
     shutdown: AtomicBool,
     /// What `robot.flashlight` last asked for, as [`leds::Flashlight`] stores it.
     flashlight: AtomicU8,
+    /// How bright, in thousandths of full: [`leds::flashlight_level`] of the last call that lit it.
+    flashlight_level: std::sync::atomic::AtomicU16,
     /// Whether this board has a flashlight, so `robot.flashlight` refuses on one that does not
     /// rather than accepting into the dark. Read once: an LED does not appear on a running board.
     has_flashlight: bool,
@@ -628,6 +977,10 @@ struct RobotState {
     ///
     /// A change to one slot is reported on that slot instead, which says more.
     policy_change_error: ArcSwapOption<String>,
+    /// Why the user config layer was set aside at startup, if it was
+    /// ([`Params::user_layer_rejected`]). Degraded, never unhealthy: it is a file on this board,
+    /// so no release the update gate could revert to would read it any differently.
+    config_error: Option<String>,
     /// Which policy files this process is running, as file names. `None` when the policy is
     /// disabled.
     ///
@@ -650,6 +1003,9 @@ struct RobotState {
     /// whole picture and is read when somebody asks a question about policies, which is rare.
     /// Swapped together and by the same thread, so the two cannot disagree.
     policy_slots: ArcSwap<Vec<proto::PolicySlot>>,
+    /// The configured skills that were left out because their file would not load, with why.
+    /// Swapped with the two above; see [`drop_unloadable_overrides`].
+    skill_errors: ArcSwap<Vec<(String, String)>>,
     /// `[policy] enabled`. A startup constant — nothing switches it at runtime — and it is here
     /// because `robot.policies` has to distinguish a robot that is deliberately holding its pose
     /// from one whose slots merely look empty.
@@ -666,12 +1022,20 @@ struct RobotState {
     /// accepting it into silence. Read once at startup, like the policies: the postinstall
     /// renders the bank and restarts robotd, so a bank cannot appear under a running one.
     has_voice: bool,
+    /// The emotions `robot.do` plays, from `[emotions] dir`. Read once at startup, like the voice
+    /// bank: adding one is copying its files and restarting this daemon.
+    emotions: emotion::Library,
     /// Whether a theremin can be picked up: the params allow one, and the depth stream is
     /// actually delivering frames. Published by the loop rather than read once at startup,
     /// because unlike a voice bank the sensor comes and goes — `tofd` restarts, the ToF
     /// drops off the I²C bus — and an accepted theremin on a duck with no depth is a
     /// feature that silently does nothing.
     theremin_ready: AtomicBool,
+    /// Whether laser tracking is switched on, and whether a theremin is up — the loop's own
+    /// knowledge, republished every tick for `robot.mode`, which is what a phone on Bluetooth
+    /// reads to know which game the duck is playing (it has no `robot.state` stream).
+    laser_on: AtomicBool,
+    theremin_on: AtomicBool,
     /// Whether `[theremin] enabled` allows an instrument at all, and there is a voice to play
     /// it in. Read once at startup, like the policies — and kept separate from
     /// [`State::theremin_ready`] so that the refusal can name the switch. Off is the default,
@@ -698,9 +1062,10 @@ struct RobotState {
     /// distinguishes them.
     homed: AtomicBool,
 
-    /// The duck is parked in its seat, latched there by `sit_toggle`.
+    /// Where the duck is in the sit↔stand cycle, as a [`control::Seat`] byte.
     ///
-    /// **Published because "stand up" means two different calls.** A duck on its feet stands with
+    /// **Published because "stand up" means two different calls**, and because what a robot may
+    /// start depends on it. On the wire it is `sitting` — the seat or the way into it. A duck on its feet stands with
     /// `robot.init`; a duck in the seat is *held* there by a latch this daemon drives, and `init`
     /// argues with it rather than winning. What ends a sit is `robot.do sit_toggle`, and a client
     /// cannot know which of the two to send without this — the playground sent `init` at a seated
@@ -708,7 +1073,11 @@ struct RobotState {
     ///
     /// Not `busy`: a seated duck is parked, not travelling, which is the distinction
     /// [`control::Controller::busy`] already draws.
-    sitting: AtomicBool,
+    ///
+    /// A byte rather than the bool it was, so `robot.do` can refuse what the loop would drop:
+    /// the glide down and the rise each refuse moves the bool could not tell apart from the
+    /// states either side of them. [`control::pose_blocks`] is the rule both ask.
+    seat: AtomicU8,
 
     /// The vet book: the robot's lifetime record. The loop hands it what it counted once a second
     /// and never waits for it — see [`vetbook`].
@@ -730,20 +1099,21 @@ impl RobotState {
         force_busy: bool,
     ) -> Self {
         Self {
-            bow: params.bow,
             started: Instant::now(),
+            tick_ns: u64::try_from(params.period().as_nanos()).unwrap_or(u64::MAX),
             ticks: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             last_tick_us: AtomicU64::new(0),
             achieved_hz: AtomicU64::new(0),
             consecutive_errors: AtomicU32::new(0),
             startup_bus_failures: AtomicU32::new(0),
-            startup_missing: ArcSwap::from_pointee(Vec::new()),
-            startup_imu_missing: AtomicBool::new(false),
+            bus_missing: ArcSwap::from_pointee(Vec::new()),
+            imu_missing: AtomicBool::new(false),
             battery_v: AtomicU64::new(0),
             motor_max_c: AtomicU64::new(0),
             motor_mean_c: AtomicU64::new(0),
             motor_hottest: AtomicU32::new(0),
+            goal_pwm: AtomicU32::new(0),
             cpu_temp_c: AtomicU64::new(0),
             cpu_throttle: ArcSwapOption::empty(),
             imu_stale_blocks: AtomicU64::new(0),
@@ -751,6 +1121,7 @@ impl RobotState {
             imu_ready: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             flashlight: AtomicU8::new(0),
+            flashlight_level: std::sync::atomic::AtomicU16::new(leds::FULL),
             has_flashlight: leds::flashlight_fitted(),
             leds_changed: tokio::sync::Notify::new(),
             state_tx: tokio::sync::broadcast::Sender::new(STATE_BUFFER),
@@ -760,23 +1131,28 @@ impl RobotState {
             board: params.board.version,
             policy_error: ArcSwapOption::empty(),
             policy_change_error: ArcSwapOption::empty(),
+            config_error: params.user_layer_rejected.clone(),
             policies: ArcSwap::from_pointee(PolicyNames::of(&params.policy.resolved())),
             policy_slots: ArcSwap::from_pointee(slot_report(
                 &params.policy,
                 &params.policy.resolved(),
-                &SlotErrors::default(),
+                &OverrideErrors::default(),
             )),
+            skill_errors: ArcSwap::from_pointee(Vec::new()),
             policy_enabled: params.policy.enabled,
             config_path: config_path.to_owned(),
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
+            emotions: emotion::Library::load_release(&params.emotions.dir),
             theremin_ready: AtomicBool::new(false),
+            laser_on: AtomicBool::new(false),
+            theremin_on: AtomicBool::new(false),
             theremin_allowed: params.theremin.enabled && params.audio.enabled,
             chorale_accepted: params.chorale.accept,
             mode: AtomicU8::new(mode_code(params.policy.mode)),
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
-            sitting: AtomicBool::new(false),
+            seat: AtomicU8::new(control::Seat::Up.as_u8()),
             // In memory until `main` opens the robot's own; tests keep it that way.
             vetbook: vetbook::Book::open(None, env!("CARGO_PKG_VERSION")),
             period_us: params.period().as_micros() as u64,
@@ -802,6 +1178,10 @@ impl RobotState {
                 degraded,
                 reason,
                 battery: self.battery(),
+                goal_pwm: match self.goal_pwm.load(Ordering::Relaxed) {
+                    0 => None,
+                    pwm => Some(pwm as u16),
+                },
                 motors: self.motor_thermal(),
                 cpu_temp_c: {
                     // Zero is "never read", the same sentinel the battery uses: a board at
@@ -814,13 +1194,13 @@ impl RobotState {
                 bus: proto::BusHealth {
                     consecutive_errors: self.consecutive_errors.load(Ordering::Relaxed),
                     startup_failures: self.startup_bus_failures.load(Ordering::Relaxed),
-                    missing: self.startup_missing.load().as_ref().clone(),
+                    missing: self.bus_missing.load().as_ref().clone(),
                 },
                 imu: Some(proto::ImuHealth {
                     ready: self.imu_ready.load(Ordering::Relaxed),
                     stale_blocks: self.imu_stale_blocks.load(Ordering::Relaxed),
                     consecutive_stale_blocks: self.imu_stale_run.load(Ordering::Relaxed),
-                    missing: self.startup_imu_missing.load(Ordering::Relaxed),
+                    missing: self.imu_missing.load(Ordering::Relaxed),
                 }),
             };
 
@@ -841,38 +1221,11 @@ impl RobotState {
             if waiting > 0 {
                 // Degraded, not unhealthy: an unpowered bench board must not roll back every
                 // release shipped to it. The bus not answering is the same before and after.
-                //
-                // Some servos answering is not "no robot": the robot is there with parts of it
-                // unplugged, and the fix is finding those, not the power switch.
-                let bus = proto::BusHealth {
-                    missing: self.startup_missing.load().as_ref().clone(),
-                    ..Default::default()
-                };
-                if bus.partly_missing() {
-                    return degraded(format!(
-                        "servo{} {} not answering on the motor bus after {waiting} attempts; \
-                         {} plugged in?",
-                        if bus.missing.len() == 1 { "" } else { "s" },
-                        bus.describe_missing(),
-                        if bus.missing.len() == 1 {
-                            "is it"
-                        } else {
-                            "are they"
-                        },
-                    ));
-                }
-                // Every servo answering is a robot, whatever the first read went on to do.
-                if self.startup_imu_missing.load(Ordering::Relaxed) {
-                    return degraded(format!(
-                        "the IMU board (id {}) is not answering on the motor bus after \
-                         {waiting} attempts; is it plugged in?",
-                        duck_control::model::IMU_DXL_ID,
-                    ));
-                }
-                return degraded(format!(
-                    "no robot on the motor bus after {waiting} attempts; \
-                     is servo power on and the bus wired?"
-                ));
+                let after = format!("after {waiting} attempts");
+                return degraded(
+                    self.silent_hardware(&after)
+                        .unwrap_or_else(|| no_robot_on_the_bus(&after)),
+                );
             }
             return unhealthy("control loop has not completed a cycle yet".into());
         }
@@ -890,15 +1243,33 @@ impl RobotState {
         // would make every subsequent release fail its health check over a stale config line.
         // The robot walks; it walks with the policy it shipped with, and says so.
         let fell_back = self.policy_slots.load();
-        let mut fell_back = fell_back
+        let fell_back: Vec<String> = fell_back
             .iter()
             .filter_map(|slot| slot.error.as_ref().map(|e| format!("{}: {e}", slot.slot)))
-            .peekable();
-        if fell_back.peek().is_some() {
-            return degraded(format!(
+            .collect();
+        // A configured skill whose file would not load: the same property of the board, and the
+        // same verdict. The robot walks and does everything else it is asked.
+        let skills: Vec<String> = self
+            .skill_errors
+            .load()
+            .iter()
+            .map(|(name, e)| format!("{name}: {e}"))
+            .collect();
+        let mut reasons = Vec::new();
+        if !fell_back.is_empty() {
+            reasons.push(format!(
                 "using the default policy where an override would not load — {}",
-                fell_back.collect::<Vec<_>>().join("; ")
+                fell_back.join("; ")
             ));
+        }
+        if !skills.is_empty() {
+            reasons.push(format!(
+                "configured skills that would not load — {}",
+                skills.join("; ")
+            ));
+        }
+        if !reasons.is_empty() {
+            return degraded(reasons.join("; "));
         }
 
         // A reload or a reset that would not build. Same verdict and the same reasoning as the
@@ -910,6 +1281,15 @@ impl RobotState {
 
         let errors = self.consecutive_errors.load(Ordering::Relaxed);
         if errors >= self.max_consecutive_errors {
+            // The same hardware as the waiting branch above, and the same verdict: a servo
+            // unplugged while the loop runs is the servo unplugged at boot, and reverting the
+            // daemon finds neither. Only a run where the ping round heard every device — or had
+            // nothing to say — is left unhealthy, because then it is the reading that fails.
+            if let Some(reason) =
+                self.silent_hardware(&format!("after {errors} consecutive failed reads"))
+            {
+                return degraded(reason);
+            }
             return unhealthy(format!("{errors} consecutive bus read failures"));
         }
 
@@ -930,7 +1310,50 @@ impl RobotState {
             ));
         }
 
+        // Last, so it never hides an unhealthy verdict above: the robot is running, on the
+        // image's settings instead of its owner's, and the owner needs to know which file to fix.
+        if let Some(reason) = &self.config_error {
+            return degraded(format!(
+                "running without this robot's own settings, which are invalid — {reason}"
+            ));
+        }
+
         describe(true, false, None)
+    }
+
+    /// What the last ping round found silent, in the words someone goes and looks with — or
+    /// `None` when it found nothing, or there has been no round to go on.
+    ///
+    /// `after` is what was failing while it was asked: attempts at bringing the bus up, or a run
+    /// of failed reads on a running loop.
+    fn silent_hardware(&self, after: &str) -> Option<String> {
+        let bus = proto::BusHealth {
+            missing: self.bus_missing.load().as_ref().clone(),
+            ..Default::default()
+        };
+        // Some servos answering is not "no robot": the robot is there with parts of it
+        // unplugged, and the fix is finding those, not the power switch.
+        if bus.partly_missing() {
+            let one = bus.missing.len() == 1;
+            return Some(format!(
+                "servo{} {} not answering on the motor bus {after}; {} plugged in?",
+                if one { "" } else { "s" },
+                bus.describe_missing(),
+                if one { "is it" } else { "are they" },
+            ));
+        }
+        if !bus.missing.is_empty() {
+            return Some(no_robot_on_the_bus(after));
+        }
+        // Every servo answering is a robot, whatever the read went on to do.
+        if self.imu_missing.load(Ordering::Relaxed) {
+            return Some(format!(
+                "the IMU board (id {}) is not answering on the motor bus {after}; \
+                 is it plugged in?",
+                duck_control::model::IMU_DXL_ID,
+            ));
+        }
+        None
     }
 
     /// The loop's own numbers, as the readout reports them.
@@ -1023,6 +1446,26 @@ async fn main() -> ExitCode {
         .params
         .clone()
         .unwrap_or_else(|| PathBuf::from(params::DEFAULT_PATH));
+    // At startup as well as on the first edit, so the old edits move to the layer an OS update
+    // keeps even on a robot nobody edits. Only where there is a `/var/lib/robot` — on a laptop
+    // running the default path there is nothing to adopt into.
+    if let Some(user) = params::user_layer_for(&params_path)
+        && user.parent().is_some_and(std::path::Path::is_dir)
+    {
+        match params::edit::adopt_base_edits(&params_path, &user) {
+            Ok(keys) if keys.is_empty() => {}
+            Ok(keys) => tracing::warn!(
+                ?keys,
+                to = %user.display(),
+                "moved this robot's own settings out of the base config, once"
+            ),
+            Err(e) => tracing::error!(
+                error = %e,
+                "could not move this robot's settings into its user config; they still apply \
+                 from the base, and the next start tries again"
+            ),
+        }
+    }
     let mut params = match Params::load(&params_path, explicit) {
         Ok(params) => params,
         Err(e) => {
@@ -1077,6 +1520,9 @@ async fn main() -> ExitCode {
     }
 
     let intents = Arc::new(Intents::new());
+    // Where the duck on its own starts; `robot.autonomous` (an NFC tag, `robotctl autonomous`)
+    // changes it until the next boot.
+    intents.set_autonomous(params.autonomous.enabled);
 
     start_head_imu(&state, &params, args.fake || args.sim.is_some());
 
@@ -1115,6 +1561,23 @@ async fn main() -> ExitCode {
                 every.tick().await;
                 let state = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || state.vetbook.save()).await;
+            }
+        }
+    });
+
+    // Until NTP sets the clock, every few seconds: the vet book re-dates what it wrote with an
+    // unset one (`vetbook::Book::settle_clock`). The shorter the gap, the less it has to guess.
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                every.tick().await;
+                let state = Arc::clone(&state);
+                let set = tokio::task::spawn_blocking(move || state.vetbook.settle_clock()).await;
+                if set.unwrap_or(true) {
+                    break;
+                }
             }
         }
     });
@@ -1363,6 +1826,47 @@ type BusIo = duck_control::bus::DynamixelIo;
 #[cfg(not(target_os = "linux"))]
 type BusIo = FakeIo;
 
+/// Every servo silent, or nothing learned while waiting: the wording for servo power being off.
+fn no_robot_on_the_bus(after: &str) -> String {
+    format!("no robot on the motor bus {after}; is servo power on and the bus wired?")
+}
+
+/// Ping the bus during a run of failed reads and publish what went quiet, for `robot.health`.
+///
+/// What the round learned replaces the last round's, including learning nothing: a ping that
+/// could not be made says nothing about any servo, and leaves health with the read failures alone.
+fn take_census<T: RobotIo>(safety: &mut duck_control::safety::Safety<T>, state: &RobotState) {
+    let heard_nothing = || duck_control::Census {
+        missing: Vec::new(),
+        imu_answers: true,
+    };
+    let census = match safety.census() {
+        Ok(census) => census.unwrap_or_else(heard_nothing),
+        Err(e) => {
+            tracing::warn!(error = %e, "bus reads are failing and the servos cannot be pinged");
+            heard_nothing()
+        }
+    };
+    let before = state.bus_missing.load();
+    let imu_before = state.imu_missing.load(Ordering::Relaxed);
+    // As at startup: the IMU board counts as missing only when every servo answered, since
+    // power being off silences it along with them.
+    let imu_missing = census.missing.is_empty() && !census.imu_answers;
+    if before.as_slice() != census.missing.as_slice() || imu_before != imu_missing {
+        if census.anything_missing() {
+            tracing::error!(
+                missing = ?census.missing,
+                imu_answers = census.imu_answers,
+                "bus reads are failing and these stopped answering their pings; unplugged?"
+            );
+        } else if !before.is_empty() || imu_before {
+            tracing::warn!("every servo and the IMU board answer again; the reads still fail");
+        }
+    }
+    state.bus_missing.store(Arc::new(census.missing));
+    state.imu_missing.store(imu_missing, Ordering::Relaxed);
+}
+
 /// Open and verify the bus, waiting for a robot to answer.
 ///
 /// Same reasoning as [`adopt_startup_pose`], one step earlier: an unpowered board cannot
@@ -1389,8 +1893,8 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
             match imu_answers(&mut io, attempt) {
                 Some(true) => {
                     state.startup_bus_failures.store(0, Ordering::Relaxed);
-                    state.startup_missing.store(Arc::new(Vec::new()));
-                    state.startup_imu_missing.store(false, Ordering::Relaxed);
+                    state.bus_missing.store(Arc::new(Vec::new()));
+                    state.imu_missing.store(false, Ordering::Relaxed);
                     return Some(io);
                 }
                 Some(false) => imu_missing = true,
@@ -1402,10 +1906,8 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
         attempt += 1;
         // Published before sleeping, so `robot.health` can name the cause immediately — and
         // which servos, when some answered and these did not, or that it is the IMU board.
-        state.startup_missing.store(Arc::new(missing));
-        state
-            .startup_imu_missing
-            .store(imu_missing, Ordering::Relaxed);
+        state.bus_missing.store(Arc::new(missing));
+        state.imu_missing.store(imu_missing, Ordering::Relaxed);
         state.startup_bus_failures.store(attempt, Ordering::Relaxed);
 
         // Nothing to retry on a platform that has no bus at all.
@@ -1421,11 +1923,31 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
 /// Open and verify the bus, or explain why not.
 /// The body IMU's sensor→trunk mount on `board`: the power board stands on edge in a `zero3`
 /// and lies flat in a `beta`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the bus is opened on Linux only
 fn body_imu_mount(board: robotd_params::board::Board) -> [f64; 4] {
     use duck_control::imu::SflpDecoder;
     match board {
         robotd_params::board::Board::Zero3 => SflpDecoder::DEFAULT_MOUNT,
-        robotd_params::board::Board::Beta => SflpDecoder::BETA_MOUNT,
+        robotd_params::board::Board::Beta | robotd_params::board::Board::FaceBoardV1 => {
+            SflpDecoder::BETA_MOUNT
+        }
+    }
+}
+
+/// What `[bus]` asks the servos' impact guard to be: its six settings, or off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the bus is opened on Linux only
+fn impact_guard(bus: &params::Bus) -> duck_control::model::ImpactGuard {
+    use duck_control::model::ImpactGuard;
+    if !bus.impact_guard {
+        return ImpactGuard::OFF;
+    }
+    ImpactGuard {
+        v_min: bus.impact_guard_v_min,
+        brake_ms: bus.impact_guard_brake_ms,
+        decel: bus.impact_guard_decel,
+        i_hold_ma: bus.impact_guard_i_hold_ma,
+        v_fast: bus.impact_guard_v_fast,
+        pwm_fast: bus.impact_guard_pwm_fast,
     }
 }
 
@@ -1456,6 +1978,14 @@ fn open_bus(
     // and "turned off in robotd.toml" is otherwise indistinguishable from "this board is slow".
     if !bus.fast_sync_read && loud {
         tracing::warn!("bus.fast_sync_read is off; every sync read is a plain one");
+    }
+    let guard = impact_guard(bus);
+    io.set_impact_guard(guard);
+    if !bus.impact_guard && loud {
+        tracing::info!("bus.impact_guard is off; guard servos run as the factory firmware");
+    } else if guard != duck_control::model::ImpactGuard::DEFAULT && loud {
+        // Said once a start so a recording can be matched to the settings it ran on.
+        tracing::warn!(?guard, "bus.impact_guard_* differ from the defaults");
     }
     if !adopt_missing_servo(&mut io, loud, missing, adopted) {
         return None;
@@ -1723,6 +2253,21 @@ fn slew(ema: &mut f64, target: f64, alpha: f64) {
     }
 }
 
+/// [`slew`], then at most `accel × dt` of change: the twist's per-axis acceleration limit
+/// (`[policy] accel_*`, resolved per mode). `None` is the bare EMA, unchanged.
+///
+/// After the EMA rather than instead of it, so a small stick move is exactly the EMA it always
+/// was: the EMA's rate is proportional to the jump, and only a large one — full forward to full
+/// back — reaches the slope and becomes a ramp.
+fn ramp(ema: &mut f64, target: f64, alpha: f64, accel: Option<f64>, dt: f64) {
+    let before = *ema;
+    slew(ema, target, alpha);
+    if let Some(accel) = accel {
+        let step = accel * dt;
+        *ema = before + (*ema - before).clamp(-step, step);
+    }
+}
+
 async fn adopt_startup_pose<T: RobotIo>(
     safety: &mut Safety<T>,
     state: &RobotState,
@@ -1798,17 +2343,49 @@ async fn adopt_startup_pose<T: RobotIo>(
 /// mid-stride — and a walking robot whose targets stop arriving for a second falls over.
 struct PendingSwap {
     change: intents::PolicyChange,
-    /// The config the change asks for, from the one that is running.
-    candidate: params::PolicyParams,
-    cfg: params::ResolvedPolicy,
     /// The network that was driving when the request landed is one this change replaces. The
     /// robot goes home first and the new controller starts fresh there, as every change used to.
     /// Otherwise the new controller is swapped in wherever the robot is and continues from the
     /// old one's state — see [`Controller::carry_over`].
     disturbs: bool,
-    loading: std::sync::mpsc::Receiver<Result<Option<Controller>, String>>,
+    loading: std::sync::mpsc::Receiver<Result<LoadedChange, String>>,
     /// What the thread came back with, once it has.
-    built: Option<Result<Option<Controller>, String>>,
+    built: Option<Result<LoadedChange, String>>,
+}
+
+/// A policy change that loaded: the controller, and the config it was built from.
+struct LoadedChange {
+    /// The config the change asks for, less whatever this board could not load.
+    candidate: params::PolicyParams,
+    cfg: params::ResolvedPolicy,
+    errors: OverrideErrors,
+    controller: Option<Controller>,
+}
+
+/// Load what `candidate` asks for. On the loading thread, never inside a tick: checking a file
+/// opens an ONNX session, which is most of a tick's budget for each one.
+///
+/// `errors` is what is already known to be wrong ([`OverrideErrors::after`]). A reload adds to it:
+/// the file it re-read may name a slot or a skill this board cannot load, and the check startup
+/// runs drops those and reports degraded rather than failing the whole change. The other changes
+/// are somebody trying one file, whose failure is the answer they are waiting for.
+fn load_change(
+    change: &intents::PolicyChange,
+    mut candidate: params::PolicyParams,
+    mut errors: OverrideErrors,
+    limp_fall: bool,
+) -> Result<LoadedChange, String> {
+    if matches!(change, intents::PolicyChange::Reload) {
+        drop_unloadable_overrides(&mut candidate, &mut errors);
+    }
+    let cfg = candidate.resolved();
+    let controller = try_controller(&cfg, limp_fall).map_err(|e| e.to_string())?;
+    Ok(LoadedChange {
+        candidate,
+        cfg,
+        errors,
+        controller,
+    })
 }
 
 impl PendingSwap {
@@ -1878,7 +2455,7 @@ fn change_disturbs(
         Driving::Stand => before.stand != after.stand,
         Driving::SitStand => before.sitstand != after.sitstand,
         Driving::Seated => false,
-        Driving::GroundPick | Driving::Bow => before.ground_pick != after.ground_pick,
+        Driving::GroundPick => before.ground_pick != after.ground_pick,
         Driving::Skill(_) => before.skills != after.skills,
     }
 }
@@ -1892,7 +2469,6 @@ fn candidate_params(
     change: &intents::PolicyChange,
     current: &params::PolicyParams,
     params_path: &std::path::Path,
-    slot_errors: &mut SlotErrors,
 ) -> Option<params::PolicyParams> {
     let mut candidate = current.clone();
     match change {
@@ -1915,9 +2491,6 @@ fn candidate_params(
                 let mode = candidate.mode;
                 candidate = fresh.policy;
                 candidate.mode = mode;
-                // A file may name a skill this board cannot load; the same check startup runs
-                // drops it and reports degraded rather than failing.
-                drop_unloadable_overrides(&mut candidate, slot_errors);
             }
             Err(e) => {
                 tracing::error!(
@@ -1935,7 +2508,6 @@ fn candidate_params(
 fn try_controller(
     policy_cfg: &params::ResolvedPolicy,
     limp_fall: bool,
-    bow: params::BowParams,
 ) -> Result<Option<Controller>, PolicyError> {
     if !policy_cfg.enabled {
         tracing::warn!("policy disabled; holding the startup pose");
@@ -1955,7 +2527,6 @@ fn try_controller(
             ground_pick_end_phase: policy_cfg.ground_pick_end_phase,
             ground_pick_action_scale: policy_cfg.ground_pick_action_scale,
             ground_pick_gain_ratio: policy_cfg.ground_pick_gain_ratio,
-            bow,
             sitstand_rise_s: policy_cfg.sitstand_rise_s,
             sitstand_ramp_s: policy_cfg.sitstand_ramp_s,
             skills: policy_cfg.skills.clone(),
@@ -2037,7 +2608,7 @@ fn load_mode(
     controller: &mut Option<Controller>,
     limp_fall: bool,
     state: &RobotState,
-    slot_errors: &SlotErrors,
+    slot_errors: &OverrideErrors,
 ) {
     policy_params.mode = target;
     let cfg = policy_params.resolved();
@@ -2068,7 +2639,7 @@ fn build_controller(
     limp_fall: bool,
     state: &RobotState,
 ) -> Option<Controller> {
-    match try_controller(policy_cfg, limp_fall, state.bow) {
+    match try_controller(policy_cfg, limp_fall) {
         Ok(controller) => controller,
         Err(e) => {
             tracing::error!(error = %e, "policy unavailable; holding the pose");
@@ -2092,9 +2663,10 @@ async fn control_loop<T: RobotIo>(
     // what the file said: `robot.setMode` replaces the mode, `robot.loadPolicy` replaces one
     // slot, and the line below drops any override this board cannot actually load.
     let mut policy_params = params.policy.clone();
-    // Slots running their default because an override would not load. Empty on nearly every
+    // Slots running their default because an override would not load, and configured skills left
+    // out for the same reason. Empty on nearly every
     // robot; anything in it makes health degraded and shows up in `robot.policies`.
-    let mut slot_errors = SlotErrors::default();
+    let mut slot_errors = OverrideErrors::default();
     drop_unloadable_overrides(&mut policy_params, &mut slot_errors);
     // `mut` because a mode switch replaces it: the resolved policy *is* the mode, once the
     // per-mode defaults have been applied.
@@ -2108,6 +2680,9 @@ async fn control_loop<T: RobotIo>(
         &policy_cfg,
         &slot_errors,
     )));
+    state
+        .skill_errors
+        .store(Arc::new(slot_errors.skills.clone()));
     let mut safety = Safety::new(
         io,
         SafetyConfig {
@@ -2135,12 +2710,34 @@ async fn control_loop<T: RobotIo>(
     // The vet book's tally for this process, and what each servo says it is. Read once, here,
     // before the loop has a deadline to keep: a servo is not going to change model mid-run.
     let mut vettally = vetbook::Tracker::default();
+    // Which servos run ROBOTIS's impact guard firmware, from the same read. Any other firmware
+    // still drives the robot: it is named here, once a start, and left out of the guard state.
+    let mut guarded = [false; NUM_JOINTS];
     match safety.servo_identity() {
-        Ok(Some(ids)) => state.vetbook.identify(&ids),
+        Ok(Some(ids)) => {
+            state.vetbook.identify(&ids);
+            guarded =
+                ids.map(|s| duck_control::model::IMPACT_GUARD_FIRMWARES.contains(&s.firmware));
+            let unguarded: Vec<_> = (0..NUM_JOINTS)
+                .filter(|&j| !guarded[j])
+                .map(|j| format!("{}={}", duck_control::JOINT_NAMES[j], ids[j].firmware))
+                .collect();
+            if !unguarded.is_empty() {
+                tracing::warn!(
+                    servos = unguarded.join(" "),
+                    want = ?duck_control::model::IMPACT_GUARD_FIRMWARES,
+                    "servo firmware without the impact guard"
+                );
+            }
+        }
         Ok(None) => {}
         Err(e) => tracing::debug!(error = %e, "vet book: servo identity read failed"),
     }
     let mut last_alert_read = Instant::now();
+    // `None` until the first voltage reading, so the cap goes on with the first sample rather
+    // than ten seconds after it.
+    let mut last_goal_pwm: Option<Instant> = None;
+    let pwm_follows_battery = params.bus.battery_voltage_based_pwm_limit;
 
     tracing::warn!(
         joints = NUM_JOINTS,
@@ -2172,6 +2769,9 @@ async fn control_loop<T: RobotIo>(
     // Dropped bus reads: when one was last reported, how many have gone unreported since, and how
     // many happened in this summary window. See [`BUS_DROP_QUIET`].
     let mut last_bus_drop: Option<Instant> = None;
+    // When this run of failed reads last pinged the bus — see [`CENSUS_INTERVAL`]. `None` on a
+    // working bus, which is also what says a good read has a census to clear.
+    let mut last_census: Option<Instant> = None;
     let mut bus_drops_quiet = 0u32;
     let mut bus_drops_window = 0u32;
     let mut was_driving = false;
@@ -2237,20 +2837,45 @@ async fn control_loop<T: RobotIo>(
         predicted_z: params.safety.limp_fall_predict_z,
         lookahead: Duration::from_millis(params.safety.limp_fall_lookahead_ms),
         debounce: Duration::from_millis(params.safety.limp_fall_debounce_ms),
+        arm: Duration::from_millis(params.safety.limp_fall_arm_ms),
     });
     let limp_fall_still = Duration::from_millis(params.safety.limp_fall_still_ms);
     let limp_fall_max = Duration::from_millis(params.safety.limp_fall_max_ms);
     let limp_fall_pose = Duration::from_millis(params.safety.limp_fall_pose_ms);
     let mut limp_fall = LimpFall::Idle;
+    // The stalled-stand-up watch ([`StandUp`]): started whenever the policy takes the robot,
+    // gone once the robot is up, the retries are spent, or something else took over.
+    let mut standup: Option<StandUp> = None;
+    let standup_timeout = Duration::from_millis(params.safety.limp_fall_standup_ms);
+    let standup_upright = Duration::from_millis(params.safety.limp_fall_arm_ms);
+    // Retries spent: parked at home, policy off, until somebody stands it on its feet.
+    let mut standup_parked: Option<Parked> = None;
+    let standup_resume = Duration::from_millis(params.safety.limp_fall_standup_resume_ms);
 
     // The voice, and the ear. Both optional equipment: a robot without a codec or a bank
     // walks identically — the player degrades to a debug line, and the mic worker is only
     // spawned when configured, with its own retry loop when arecord flaps.
     //
     // A configured card this board lacks means ALSA's `default` instead (resolve_devices).
-    let audio = params.audio.resolve_devices(&robotd_params::alsa_card_ids(
+    let cards = robotd_params::alsa_card_ids(
         &std::fs::read_to_string("/proc/asound/cards").unwrap_or_default(),
-    ));
+    );
+    let audio = params.audio.resolve_devices(&cards);
+    // The speaker level, over whatever the board left (`aic3104-init.service` runs before this unit
+    // and sets the HAT codec's full level). On the configured card, or the board's own codec where
+    // it fell back to `default` — the face board's RK809 (`SpeakerCodec`).
+    if params.audio.enabled
+        && let Some(mixer) = params.audio.speaker_mixer(&cards)
+    {
+        match robotd_params::set_speaker_volume(&mixer, params.audio.volume) {
+            Ok(()) => tracing::info!(
+                volume = params.audio.volume,
+                card = %mixer.card,
+                "speaker level set"
+            ),
+            Err(e) => tracing::warn!(error = %e, "could not set the speaker level"),
+        }
+    }
     if params.audio.enabled
         && let Some(card) = &audio.missing_card
     {
@@ -2264,6 +2889,10 @@ async fn control_loop<T: RobotIo>(
         .audio
         .enabled
         .then(|| sound::Sound::new(params.audio.bank.clone(), audio.playback.clone()));
+    // The emotions' sounds, sung again in this duck's own voice (emotion.rs, "Whose voice").
+    if let Some(own) = voice.as_mut().and_then(sound::Sound::personality) {
+        state.emotions.revoice(own, emotion::voice_dir(own.seed));
+    }
     let pet: Option<pet_detect::worker::PetHandle> = if params.audio.enabled
         && params.audio.pet_detect_resolved(params.policy.mode)
         && let Some(model) = params.audio.pet_model_resolved()
@@ -2307,12 +2936,34 @@ async fn control_loop<T: RobotIo>(
     // connection as well as for frames — a second of silence that reads as a broken feature.
     // Also off when audio is off, since a theremin with no voice is a mouth opening for no
     // reason.
+    // What the microphone heard, for `robot.state.hearing`: petting as a level, noises and voices
+    // as counters, so a subscriber that missed a frame still sees that something happened.
+    let mut hearing = proto::HearingState::default();
     let mut theremin = (params.theremin.enabled && params.audio.enabled)
         .then(|| theremin::Theremin::spawn(params.theremin.socket.clone(), params.theremin.hand()));
+    // Laser tracking. The reader holds no connection to `mediad` while tracking is off, so on a
+    // duck that never switches it on this is one sleeping thread. `[laser]` is re-read by that
+    // thread while it is on — tuning it must not need a restart that drops the robot.
+    let mut laser = laser::Laser::spawn(params.laser.clone(), params_path.clone());
+    // Autonomous soccer, the laser's sibling: likewise one sleeping thread until it is switched
+    // on, and `[soccer]` re-read live while it is.
+    let mut soccer = soccer::Soccer::spawn(params.soccer.clone(), params_path.clone());
+    // Following a duck or a person, the laser's sibling again: one sleeping thread until `[follow]`
+    // is on, and `[follow]` re-read live while it is — `enabled` included.
+    let mut follow = follow::Follow::spawn(params.follow.clone(), params_path.clone());
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
     let mut chorale_head = [0.0f64; 4];
+    // The mouth command a mouth-family policy observes, radians from home: the one source of the
+    // mouth's target, whichever of the theremin, the chorale, a client or the idle yawn set it,
+    // made at the end of a tick and read by the next (20 ms stale, like the chorale's head sway).
+    // Unless the network declares the mouth its own, the loop writes the same target to the servo
+    // and the network only observes it; only who applies it changes, so a swap between networks
+    // does not move what the mouth was asked for.
+    let mut mouth_command = PolicyCommand::default().mouth;
+    // The emotion being played, if any — see `emotion`.
+    let mut playing: Option<emotion::Playing> = None;
     // The robot looking around while nothing is happening — see `idle_head`. Seeded from the
     // clock, so two robots side by side do not glance in step.
     let mut idle_head = idle_head::IdleHead::new(
@@ -2331,6 +2982,10 @@ async fn control_loop<T: RobotIo>(
     let mut chorale = (params.chorale.accept && params.audio.enabled)
         .then(|| {
             let personality = voice.as_mut().and_then(|v| v.personality())?;
+            // Downloaded pieces first, so a pin naming one is checked against them.
+            chorale::use_library(params.chorale.library.clone().unwrap_or_else(|| {
+                std::path::PathBuf::from(sounds::chorale::library::DEFAULT_DIR)
+            }));
             // `DUCK_CHORALE_PIECE=<id>` pins the conductor's pick — a bench lever for testing
             // one piece, read once like everything else about this process's configuration.
             let forced_piece = std::env::var("DUCK_CHORALE_PIECE")
@@ -2358,6 +3013,11 @@ async fn control_loop<T: RobotIo>(
         voice.play("greet", false);
     }
 
+    // The second quack of the two that say autonomous soccer has ended, and when it is due. Not
+    // played back to back: a sound cuts off the one before it, so two in one tick are one.
+    const SOCCER_QUACK_GAP: Duration = Duration::from_millis(350);
+    let mut soccer_quack_again: Option<Instant> = None;
+
     // When the joints in `sensors` were actually read, `CLOCK_MONOTONIC` ns — the clock
     // `tof.frame` and a mapper share. Stamped at the read, not at publish, because
     // `controller.step()` (an ONNX forward pass) sits between the two and would bias every
@@ -2372,11 +3032,26 @@ async fn control_loop<T: RobotIo>(
         let fresh = match safety.read() {
             Ok(sensors) => {
                 state.consecutive_errors.store(0, Ordering::Relaxed);
+                if last_census.take().is_some() {
+                    // Everything is answering again, or this read could not have worked.
+                    state.bus_missing.store(Arc::new(Vec::new()));
+                    state.imu_missing.store(false, Ordering::Relaxed);
+                }
                 sensors_read_ns = read_at;
                 Some(sensors)
             }
             Err(e) => {
-                let n = state.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                // Only this loop writes the count, so it can be published after the census:
+                // gated on the same threshold that turns the run into a health verdict, the bus is
+                // asked why before health can read the run as one.
+                let n = state.consecutive_errors.load(Ordering::Relaxed) + 1;
+                if n >= state.max_consecutive_errors
+                    && last_census.is_none_or(|at| at.elapsed() >= CENSUS_INTERVAL)
+                {
+                    last_census = Some(Instant::now());
+                    take_census(&mut safety, &state);
+                }
+                state.consecutive_errors.store(n, Ordering::Relaxed);
                 bus_drops_window += 1;
 
                 // A run of them is a fault, and stays as loud as it was: every tenth, at once.
@@ -2423,7 +3098,178 @@ async fn control_loop<T: RobotIo>(
         }
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
-        let snapshot = intents.snapshot();
+        let mut snapshot = intents.snapshot();
+
+        // Laser tracking takes what nobody else is asking for. Before the emotion, so a playing
+        // emotion still has the robot; and each half only when no client wants it: a fresh,
+        // non-zero twist is somebody driving, and a pad's stick always wins over a dot on the
+        // floor. A centred stick reads as zero, so the dot has the legs back the moment it is let
+        // go — and with no dot in sight `tick` asks for nothing, and the client's command stands.
+        if let Some(active) = intents.take_laser_request() {
+            laser.set_active(active);
+        }
+        let mut laser_state = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            if let Some(drive) = laser.tick(&pose, snapshot.command.head[0], tick_start) {
+                let mut block = drive.state;
+                let client_twist = snapshot.twist_age
+                    < Duration::from_millis(params.safety.deadman_ms)
+                    && snapshot.command.twist.iter().any(|v| *v != 0.0);
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    // Somebody is steering the head, so the idle look-around keeps out.
+                    snapshot.head_age = Duration::ZERO;
+                    block.head = true;
+                }
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    // A live driver for the deadman's purposes: the dot is as fresh as `[laser]
+                    // memory_ms` allows, and the reader drops it the moment `mediad` goes quiet.
+                    snapshot.twist_age = Duration::ZERO;
+                    block.walk = true;
+                }
+                laser_state = Some(block);
+            }
+        }
+
+        // Soccer mode. Manual soccer moves nothing here — it is the pad's bumpers — so its block
+        // only says so; autonomous soccer shares the robot exactly as the laser does above, and
+        // after it, so the two never both drive (`robot.soccer` and `robot.laserTrack` switch each
+        // other off besides).
+        let soccer_switch = intents.soccer();
+        // A kick autonomous soccer queued this tick, by name, until the skill code below says
+        // whether it started — which `soccer.kick_outcome` is then told, this same tick.
+        let mut soccer_kick: Option<&'static str> = None;
+        let mut soccer_kick_result: Option<Result<(), String>> = None;
+        let soccer_was_autonomous = soccer.autonomous();
+        soccer.set_autonomous(soccer_switch.autonomous);
+        // Said aloud, for whoever holds the pad or the tag: one quack as the robot starts playing
+        // by itself, two as it stops — whoever switched it, the pad, `robotctl` or `autod`. Always
+        // the same quacks rather than the bank's random pick, so the cue is recognised: the
+        // bank's first chirp, and for the second of the pair its second, so the two differ.
+        if soccer_switch.autonomous != soccer_was_autonomous {
+            if let Some(voice) = voice.as_mut() {
+                voice.play_same("chirp", 0);
+            }
+            soccer_quack_again = (!soccer_switch.autonomous).then(|| tick_start + SOCCER_QUACK_GAP);
+        }
+        if soccer_quack_again.is_some_and(|at| tick_start >= at) {
+            soccer_quack_again = None;
+            if let Some(voice) = voice.as_mut() {
+                voice.play_same("chirp", 1);
+            }
+        }
+        let mut soccer_state = soccer_switch.active.then(|| proto::SoccerState {
+            phase: "manual".into(),
+            ..Default::default()
+        });
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            let driving = snapshot.enabled && bringup == Bringup::Ready;
+            if let Some(drive) = soccer.tick(&pose, snapshot.command.head[0], driving, tick_start) {
+                let mut block = drive.state;
+                let client_twist = snapshot.twist_age
+                    < Duration::from_millis(params.safety.deadman_ms)
+                    && snapshot.command.twist.iter().any(|v| *v != 0.0);
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.head = true;
+                }
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    // Live for the deadman: the ball is as fresh as `[soccer] memory_ms` allows,
+                    // and the search turn stops the moment autonomous is switched off.
+                    snapshot.twist_age = Duration::ZERO;
+                    block.walk = true;
+                }
+                // Queued like a pad's `robot.do`, and taken below in this same tick. Not while
+                // somebody is steering: their stick says they have the robot.
+                if let Some(kick) = drive.kick {
+                    if client_twist {
+                        soccer_kick_result = Some(Err("a stick is pushed".to_owned()));
+                    } else if !queue_skill(&state, &intents, kick, None) {
+                        soccer_kick_result =
+                            Some(Err(format!("this robot has no {kick} skill configured")));
+                    }
+                    soccer_kick = Some(kick);
+                }
+                soccer_state = Some(block);
+            }
+        }
+
+        // Following, after the laser and soccer and sharing the robot the same way: each half only
+        // when nobody else is asking for it. The two before it count as somebody — they leave a
+        // fresh, non-zero command — so the follower never drives against them. While the robot is
+        // not walking, the twist goes nowhere and following is the head alone.
+        let mut follow_state = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            if let Some(drive) = follow.tick(&pose, snapshot.command.head[0], tick_start) {
+                let mut block = drive.state;
+                let client_twist = snapshot.twist_age
+                    < Duration::from_millis(params.safety.deadman_ms)
+                    && snapshot.command.twist.iter().any(|v| *v != 0.0);
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.head = true;
+                }
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    // Live for the deadman: the target is as fresh as `[follow] memory_ms`
+                    // allows, and the reader drops it the moment `mediad` goes quiet.
+                    snapshot.twist_age = Duration::ZERO;
+                    block.walk = true;
+                }
+                follow_state = Some(block);
+            }
+        }
+
+        // An emotion in progress has the head, the body and the beak, and holds the robot still.
+        if let Some(p) = playing.as_ref() {
+            match p.frame(tick_start) {
+                Some(frame) => frame.apply(&mut snapshot),
+                None => {
+                    tracing::info!(emotion = %p.name, "emotion over");
+                    playing = None;
+                }
+            }
+        }
         let (gated, deadman) = safety.gate(snapshot.command, snapshot.twist_age);
         let mut limits: Vec<duck_control::safety::Limit> = deadman.into_iter().collect();
 
@@ -2569,9 +3415,6 @@ async fn control_loop<T: RobotIo>(
                             Err(reason) => tracing::warn!(reason, "sit toggle refused"),
                         }
                     }
-                    if requests.bow {
-                        outcome("bow", controller.start_bow());
-                    }
                     // The configurable one-shots, in priority order. A held button lands here
                     // every tick, so only the *start* of one is journal-worthy: `Ok(false)` is a
                     // chain refresh and stays quiet.
@@ -2581,16 +3424,89 @@ async fn control_loop<T: RobotIo>(
                             .get(index)
                             .cloned()
                             .unwrap_or_else(|| index.to_string());
-                        match controller.start_skill(index) {
-                            Ok(true) => tracing::warn!(skill = %name, "skill started"),
+                        // The twist a `robot.do` gave for this run, if it gave one. A button
+                        // never does, and holds on the skill's stored constant.
+                        let aimed = requests.command_for(index);
+                        let started = controller.start_skill(index, aimed);
+                        if soccer_kick == Some(name.as_str()) {
+                            soccer_kick_result = Some(started.map(|_| ()).map_err(str::to_owned));
+                        }
+                        match started {
+                            Ok(true) => match aimed {
+                                Some(command) => {
+                                    tracing::warn!(skill = %name, ?command, "skill started");
+                                }
+                                None => tracing::warn!(skill = %name, "skill started"),
+                            },
                             Ok(false) => {}
-                            Err(reason) => {
-                                tracing::debug!(skill = %name, reason, "skill refused");
-                            }
+                            // A request that came with a twist is one somebody is waiting on,
+                            // not a held button: said out loud, with why the twist was not
+                            // taken when that is the reason. It does not run on the stored
+                            // constant instead.
+                            Err(reason) => match aimed {
+                                Some(command) => {
+                                    let detail = controller.aim_refusal(index, command);
+                                    tracing::warn!(
+                                        skill = %name,
+                                        ?command,
+                                        reason,
+                                        detail = detail.as_deref().unwrap_or(""),
+                                        "aimed skill refused"
+                                    );
+                                }
+                                None => tracing::debug!(skill = %name, reason, "skill refused"),
+                            },
                         }
                     }
                 }
                 _ => tracing::info!("skill request ignored: the policy is not driving"),
+            }
+        }
+        if let Some(kick) = soccer_kick {
+            let outcome = soccer_kick_result.unwrap_or_else(|| {
+                Err(format!("{kick} was not started: the policy is not driving"))
+            });
+            soccer.kick_outcome(outcome, tick_start);
+        }
+
+        // Emotions, like the skills above: started on a robot the policy drove last tick with no
+        // move in flight, and over the moment that stops being true, sound included. One at a
+        // time: a request while one plays is dropped. X re-sends while held, so an emotion on X
+        // plays again when it ends, the way a chaining skill would.
+        let can_emote = was_driving && shutdown_sit.is_none() && !safety.fallen();
+        if let Some(index) = intents.take_emotion()
+            && let Some((name, wanted)) = state.emotions.get(index)
+        {
+            if playing.is_some() {
+                tracing::debug!(emotion = name, "emotion dropped: one is playing");
+            } else if can_emote && controller.as_ref().is_some_and(|c| !c.busy()) {
+                tracing::warn!(emotion = name, "emotion started");
+                if let (Some(voice), Some(wav)) = (voice.as_mut(), wanted.sound()) {
+                    voice.play_file(wav);
+                }
+                playing = Some(emotion::Playing::start(
+                    name,
+                    Arc::clone(wanted),
+                    tick_start,
+                ));
+            } else {
+                tracing::debug!(emotion = name, "emotion refused: not driving, or busy");
+            }
+        }
+        if playing.is_some() && !can_emote {
+            playing = None;
+            if let Some(voice) = voice.as_mut() {
+                voice.stop();
+            }
+        }
+        if let Some(p) = playing.as_mut()
+            && p.sit_due(tick_start)
+            && let Some(c) = controller.as_mut()
+            && !c.is_sitting()
+        {
+            match c.sit_toggle() {
+                Ok(_) => tracing::info!(emotion = %p.name, "emotion: sitting down"),
+                Err(reason) => tracing::info!(emotion = %p.name, reason, "emotion: sit refused"),
             }
         }
 
@@ -2630,11 +3546,20 @@ async fn control_loop<T: RobotIo>(
                         }
                         pet_detect::PettingEvent::End => tracing::debug!("petting ended"),
                     }
+                    hearing.petting = matches!(ev, pet_detect::PettingEvent::Start);
                 }
-                // Ambient sound events have no consumer until the autonomous brain arrives;
-                // surfaced at debug so mic tuning on a bench has data to look at.
+                // Counted for `robot.state.hearing`, where the autonomous brain reads them, and
+                // still logged at debug so mic tuning on a bench has data to look at.
                 while let Some(ev) = pet.try_recv_sound() {
                     tracing::debug!(event = ?ev, "ambient sound");
+                    match ev {
+                        pet_detect::worker::SoundEvent::Noise => {
+                            hearing.noises = hearing.noises.wrapping_add(1);
+                        }
+                        pet_detect::worker::SoundEvent::Voice => {
+                            hearing.voices = hearing.voices.wrapping_add(1);
+                        }
+                    }
                 }
             }
         }
@@ -2780,8 +3705,7 @@ async fn control_loop<T: RobotIo>(
                     change = describe_change(&change),
                     "policy change refused: the robot is shutting down"
                 );
-            } else if let Some(candidate) =
-                candidate_params(&change, &policy_params, &params_path, &mut slot_errors)
+            } else if let Some(candidate) = candidate_params(&change, &policy_params, &params_path)
             {
                 let cfg = candidate.resolved();
                 // Only a network that stepped last tick counts as driving: a robot that is
@@ -2793,17 +3717,15 @@ async fn control_loop<T: RobotIo>(
                 };
                 let disturbs = change_disturbs(driving.as_ref(), &change, &policy_cfg, &cfg);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let load_cfg = cfg.clone();
+                let load = change.clone();
+                let errors = slot_errors.after(&change);
                 let limp_fall = params.safety.limp_fall;
-                let bow = state.bow;
                 let spawned = std::thread::Builder::new()
                     .name("policy-load".to_owned())
                     .spawn(move || {
                         // A receiver that has gone away is a loop that has stopped; nothing
                         // to do with the result then.
-                        let _ = tx.send(
-                            try_controller(&load_cfg, limp_fall, bow).map_err(|e| e.to_string()),
-                        );
+                        let _ = tx.send(load_change(&load, candidate, errors, limp_fall));
                     });
                 match spawned {
                     Err(e) => tracing::error!(
@@ -2843,8 +3765,6 @@ async fn control_loop<T: RobotIo>(
                         }
                         pending_swap = Some(PendingSwap {
                             change,
-                            candidate,
-                            cfg,
                             disturbs,
                             loading: rx,
                             built: None,
@@ -3083,6 +4003,112 @@ async fn control_loop<T: RobotIo>(
                     }
                 }
             }
+
+            // A stand-up that stalls: what Start twice does by hand, done by itself — see
+            // [`StandUp`]. The watch is started on the driving edge further down.
+            if let Some(watch) = standup.as_mut() {
+                let still_ours = snapshot.enabled
+                    && bringup == Bringup::Ready
+                    && shutdown_sit.is_none()
+                    && !powered_off
+                    && controller
+                        .as_ref()
+                        .is_some_and(|c| !c.busy() && !c.is_sitting());
+                if !still_ours || params.safety.limp_fall_standup_retries == 0 {
+                    // A disable, a skill, a sit, a shutdown: somebody else has the robot.
+                    standup = None;
+                } else if limp_fall != LimpFall::Idle || !was_driving {
+                    // Posing for a retry, limping through a fresh fall, paused: the policy is
+                    // not the one failing to stand it up right now.
+                    watch.restart(tick_start);
+                } else {
+                    match watch.observe(
+                        fresh.as_ref().map(|s| s.imu.gravity[2]),
+                        tick_start,
+                        period,
+                        params.safety.limp_fall_tilt_z,
+                        standup_upright,
+                        standup_timeout,
+                    ) {
+                        StandUpVerdict::Waiting => {}
+                        StandUpVerdict::Up => {
+                            if watch.retries > 0 {
+                                tracing::warn!(retries = watch.retries, "stood up after retrying");
+                            }
+                            standup = None;
+                        }
+                        StandUpVerdict::Stuck
+                            if watch.retries < params.safety.limp_fall_standup_retries =>
+                        {
+                            watch.retries += 1;
+                            watch.restart(tick_start);
+                            tracing::warn!(
+                                retry = watch.retries,
+                                of = params.safety.limp_fall_standup_retries,
+                                after_ms = standup_timeout.as_millis(),
+                                gravity_z =
+                                    fresh.as_ref().map(|s| format!("{:.2}", s.imu.gravity[2])),
+                                "stand-up stalled — posing back to standing and handing over again"
+                            );
+                            // The limp-fall sequence's own pose ramp, from where the robot is,
+                            // and its hand-back resets the controller: the Start-off/Start-on a
+                            // human does, through the path that already owns a robot on the floor.
+                            limp_fall = LimpFall::Posing {
+                                from: coast.known_positions(hold),
+                                since: tick_start,
+                            };
+                            falling.reset();
+                        }
+                        StandUpVerdict::Stuck => {
+                            tracing::warn!(
+                                retries = watch.retries,
+                                resume_ms = standup_resume.as_millis(),
+                                "stand-up still stalled — parking at the home pose; stand it on \
+                                 its feet to hand it back, or Start twice"
+                            );
+                            standup = None;
+                            // The same ramp to the standing pose, and then held there: parked
+                            // keeps `driving` false, so the hand-back at the end of the ramp
+                            // leaves the robot at `hold`, which it sets to the home pose.
+                            limp_fall = LimpFall::Posing {
+                                from: coast.known_positions(hold),
+                                since: tick_start,
+                            };
+                            falling.reset();
+                            standup_parked = Some(Parked::default());
+                        }
+                    }
+                }
+            }
+
+            // Parked after giving up: wait to be stood on its feet. Anything that takes the
+            // robot — Start (a disable), a relax, a shutdown — ends the park, and the next
+            // enable starts over with a fresh set of retries.
+            if let Some(parked) = standup_parked.as_mut() {
+                let still_ours = snapshot.enabled
+                    && bringup == Bringup::Ready
+                    && shutdown_sit.is_none()
+                    && !powered_off;
+                if !still_ours {
+                    standup_parked = None;
+                } else if limp_fall == LimpFall::Idle
+                    && parked.observe(
+                        fresh.as_ref().map(|s| {
+                            (
+                                s.imu.gravity[2],
+                                s.imu.gyro.iter().map(|w| w * w).sum::<f64>().sqrt(),
+                            )
+                        }),
+                        period,
+                        params.safety.limp_fall_tilt_z,
+                        params.safety.limp_fall_still_rate,
+                        standup_resume,
+                    )
+                {
+                    tracing::warn!("on its feet — handing the parked robot back to the policy");
+                    standup_parked = None;
+                }
+            }
         }
         let in_limp_fall = limp_fall != LimpFall::Idle;
 
@@ -3097,6 +4123,7 @@ async fn control_loop<T: RobotIo>(
                     && snapshot.enabled
                     && bringup == Bringup::Ready
                     && !in_limp_fall
+                    && standup_parked.is_none()
                     && safety.imu_ready()
                     && shutdown_sit.is_none()
                     && shutdown_rest.is_none()
@@ -3138,11 +4165,16 @@ async fn control_loop<T: RobotIo>(
         if in_limp_fall {
             twist_ema = [0.0; 3];
         }
-        for (ema, target) in twist_ema.iter_mut().zip(twist_target) {
-            slew(ema, target, cmd_alpha);
+        for ((ema, target), accel) in twist_ema
+            .iter_mut()
+            .zip(twist_target)
+            .zip(policy_cfg.twist_accel)
+        {
+            ramp(ema, target, cmd_alpha, accel, period.as_secs_f64());
         }
+        let head_rate = snapshot.head_alpha.unwrap_or(head_alpha);
         for (ema, target) in head_ema.iter_mut().zip(gated.head) {
-            slew(ema, target, head_alpha);
+            slew(ema, target, head_rate);
         }
         if snapshot.pose.active {
             for (ema, target) in body_ema.iter_mut().zip(snapshot.pose.body) {
@@ -3151,9 +4183,13 @@ async fn control_loop<T: RobotIo>(
         } else {
             body_ema = [0.0; 3];
         }
-        // Still: the policy has the robot, nothing asks it to move or is moving it, nobody has
-        // steered the head lately, and it is not singing (the chorale owns the head then).
-        let still = was_driving
+        // Still: the look-around is on in this mode, the policy has the robot, nothing asks it
+        // to move or is moving it, nobody has steered the head lately, and it is not singing (the
+        // chorale owns the head then). The mode is asked every tick because `robot.setMode`
+        // changes it under the loop — and the roller has it off by default, its network folding
+        // under a head command it was not trained with (`IdleParams::enabled_in`).
+        let still = params.idle.enabled_in(policy_cfg.mode)
+            && was_driving
             && !in_limp_fall
             && !pickup_paused
             && twist_target == [0.0; 3]
@@ -3179,19 +4215,17 @@ async fn control_loop<T: RobotIo>(
             twist: twist_ema,
             // The chorale's sway rides on top of whatever the head was asked to do, computed
             // last tick (20 ms stale, invisible at sway speed) and slewed to zero when the
-            // singing stops so the head settles rather than snaps. The idle sweep rides the
-            // same way, and the two never overlap: singing is not still.
-            head: [
-                head_ema[0] + chorale_head[0] + idle_offset[0],
-                head_ema[1] + chorale_head[1] + idle_offset[1],
-                head_ema[2] + chorale_head[2] + idle_offset[2],
-                head_ema[3] + chorale_head[3] + idle_offset[3],
-            ],
+            // singing stops so the head settles rather than snaps. The idle look-around takes
+            // the head over instead, so it centres on the straight head and not on a pose the
+            // pad left parked; the two never overlap: singing is not still.
+            head: [0, 1, 2, 3]
+                .map(|i| head_ema[i] * (1.0 - idle.takeover) + chorale_head[i] + idle_offset[i]),
             body: BodyPose {
                 z: body_ema[0] + breath,
                 roll: body_ema[1],
                 pitch: body_ema[2],
             },
+            mouth: mouth_command,
         };
 
         // Bring the robot up when someone asks it to drive and it has no torque yet.
@@ -3301,14 +4335,17 @@ async fn control_loop<T: RobotIo>(
         {
             let PendingSwap {
                 change,
-                candidate,
-                cfg,
                 disturbs,
                 built,
                 ..
             } = swap;
             match built.expect("take_if checked the load has finished") {
-                Ok(mut built) => {
+                Ok(LoadedChange {
+                    candidate,
+                    cfg,
+                    errors,
+                    controller: mut built,
+                }) => {
                     // The network driving is unchanged, so the robot need not notice: the
                     // new controller takes over the old one's seat, skill and filter state
                     // and the next tick is the same network from the same place.
@@ -3319,15 +4356,7 @@ async fn control_loop<T: RobotIo>(
                     }
                     controller = built;
                     policy_params = candidate;
-                    // Whatever this slot could not do before, it is not doing it now: either
-                    // it loaded, or it went back to a default that is known to.
-                    match &change {
-                        intents::PolicyChange::Slot { slot, .. } => slot_errors.clear(*slot),
-                        // A reload re-reads every file, so every slot's verdict is fresh again.
-                        intents::PolicyChange::ResetAll | intents::PolicyChange::Reload => {
-                            slot_errors = SlotErrors::default()
-                        }
-                    }
+                    slot_errors = errors;
                     state.policy_error.store(None);
                     state.policy_change_error.store(None);
                     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
@@ -3336,6 +4365,14 @@ async fn control_loop<T: RobotIo>(
                         &cfg,
                         &slot_errors,
                     )));
+                    state
+                        .skill_errors
+                        .store(Arc::new(slot_errors.skills.clone()));
+                    // Here and not where the request was accepted: a load that fails to build
+                    // never ran, and the book is a record of what did.
+                    for text in community_policy_events(&policy_cfg, &cfg) {
+                        state.vetbook.policy(&text);
+                    }
                     policy_cfg = cfg;
                     tracing::warn!(
                         change = describe_change(&change),
@@ -3384,8 +4421,11 @@ async fn control_loop<T: RobotIo>(
             .store(bringup == Bringup::Ready, Ordering::Relaxed);
         // Beside `homed` and for the same reason: a client deciding what to press needs the
         // robot's answer, not its own guess. No controller means no seat to be in.
-        state.sitting.store(
-            controller.as_ref().is_some_and(|c| c.is_sitting()),
+        state.seat.store(
+            controller
+                .as_ref()
+                .map_or(control::Seat::Up, |c| c.seat())
+                .as_u8(),
             Ordering::Relaxed,
         );
 
@@ -3471,6 +4511,8 @@ async fn control_loop<T: RobotIo>(
             // The limp-fall sequence owns the robot for its duration: the whole point is
             // that the policy is *not* driving while the robot falls, lands and is posed.
             && !in_limp_fall
+            // Parked at home after a stand-up that would not happen, until it is on its feet.
+            && standup_parked.is_none()
             // Held in somebody's hand: the robot holds the pause pose until it is put down.
             && !pickup_paused
             // The rest ramp has the robot for the end of a shutdown.
@@ -3495,6 +4537,15 @@ async fn control_loop<T: RobotIo>(
             // A seated robot is held in its seat, not at home: start the network from there.
             if start_from_hold && let Some(controller) = controller.as_mut() {
                 controller.seed_from_pose(&hold);
+            }
+            // Every time the policy takes the robot, watch it get up — a robot that is already
+            // standing passes in `limp_fall_arm_ms`. Kept, not restarted, across a retry's own
+            // hand-back, or the retries would never run out.
+            if params.safety.limp_fall
+                && params.safety.limp_fall_standup_retries > 0
+                && standup.is_none()
+            {
+                standup = Some(StandUp::new(tick_start));
             }
         }
         if was_driving && !driving {
@@ -3543,6 +4594,12 @@ async fn control_loop<T: RobotIo>(
             1.0
         };
 
+        // Whether this tick's mouth target is the policy's own output — a mouth-family network
+        // that declares the mouth its own (`duck_control::obs::MouthOwner`) drove. Then nothing
+        // below writes the mouth servo: what wanted the mouth goes into the next tick's mouth
+        // command instead. Any other network — legacy, or mouth-family without the claim, which
+        // is every export to date — leaves the servo to the loop.
+        let mut policy_mouth = false;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -3600,13 +4657,16 @@ async fn control_loop<T: RobotIo>(
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
-                    Ok(step) => (
-                        step.targets,
-                        step.gain,
-                        // A scripted move is motion whatever the twist says; so is walking.
-                        step.busy || command.twist_magnitude() > 0.0,
-                        step.label,
-                    ),
+                    Ok(step) => {
+                        policy_mouth = step.drives_mouth;
+                        (
+                            step.targets,
+                            step.gain,
+                            // A scripted move is motion whatever the twist says; so is walking.
+                            step.busy || command.twist_magnitude() > 0.0,
+                            step.label,
+                        )
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "inference failed; holding");
                         (hold, policy_cfg.gain, false, "held".into())
@@ -3631,6 +4691,7 @@ async fn control_loop<T: RobotIo>(
         // mouth opening. Before the mouth is written, because while an instrument is up it
         // *is* what the mouth is doing — the intent from a client is not competing with it.
         let mut theremin_state = None;
+        let mut theremin_mouth = None;
         if let Some(instrument) = theremin.as_mut() {
             // Whether an instrument could be picked up right now, for the IPC side to
             // refuse on. Republished every tick because the sensor can go away under a
@@ -3672,12 +4733,14 @@ async fn control_loop<T: RobotIo>(
                             voice.theremin_set(theremin_hz, level, note.mouth);
                         }
                     }
-                    // Whatever the policy is doing, unlike the mouth *intent* below. The
-                    // mouth is not part of any policy, and a duck playing a theremin while
-                    // sitting — which is how anyone will first try this — has to be able to
-                    // open its beak: gating on `driving` made the visible half of the whole
-                    // gesture silently absent on a sitting robot.
-                    if snapshot.enabled && bringup == Bringup::Ready {
+                    // Whatever the policy is doing, unlike the mouth *intent* below. A legacy
+                    // policy has no mouth, and a duck playing a theremin while sitting — which
+                    // is how anyone will first try this — has to be able to open its beak:
+                    // gating on `driving` made the visible half of the whole gesture silently
+                    // absent on a sitting robot. A policy that owns the mouth opens it from the
+                    // command.
+                    theremin_mouth = Some(note.mouth);
+                    if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                         targets[duck_control::model::MOUTH_INDEX] =
                             duck_control::model::mouth_target(note.mouth);
                     }
@@ -3777,7 +4840,7 @@ async fn control_loop<T: RobotIo>(
                 for (offset, target) in chorale_head.iter_mut().zip(head_target) {
                     *offset += (target - *offset) * alpha;
                 }
-                if snapshot.enabled && bringup == Bringup::Ready {
+                if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                     targets[duck_control::model::MOUTH_INDEX] =
                         duck_control::model::mouth_target(chorale_mouth);
                 }
@@ -3800,15 +4863,21 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        // The mouth is not part of any policy; the intent, and the idle yawn, are what move it.
-        // Only while driving — a held or homing robot keeps whatever its hold pose says, so
-        // a restart cannot snap a mouth.
-        // An idle yawn opens it further than a client asked, never less: the yawn only runs
-        // while nothing asks the robot to move, and a client holding the beak open keeps it so.
-        if driving && theremin_state.is_none() && chorale_state.is_none() {
-            targets[duck_control::model::MOUTH_INDEX] =
-                duck_control::model::mouth_target(snapshot.mouth.max(idle.mouth));
+        // Unless the policy owns the mouth, the intent and the idle yawn are what move it. Only
+        // while driving — a held or homing robot keeps whatever its hold pose says, so a restart
+        // cannot snap a mouth. An idle yawn opens it further than a client asked, never less: the
+        // yawn only runs while nothing asks the robot to move, and a client holding the beak open
+        // keeps it so. The same opening is the next mouth command either way: a mouth-family
+        // network observes the mouth it is getting, and one that owns it, the mouth to make.
+        let open = snapshot.mouth.max(idle.mouth);
+        if driving && theremin_state.is_none() && chorale_state.is_none() && !policy_mouth {
+            targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(open);
         }
+        mouth_command = duck_control::model::mouth_command(mouth_wanted(
+            theremin_mouth,
+            chorale_state.is_some().then_some(chorale_mouth),
+            open,
+        ));
 
         // The next feature row pairs its reading with this command.
         if let Some(watch) = pickup_watch.as_mut() {
@@ -3820,6 +4889,11 @@ async fn control_loop<T: RobotIo>(
             Ok(applied) => limits.extend(applied.limits),
             Err(e) => tracing::warn!(error = %e, "bus write failed"),
         }
+
+        state.laser_on.store(laser.active(), Ordering::Relaxed);
+        state
+            .theremin_on
+            .store(theremin_state.is_some(), Ordering::Relaxed);
 
         vettally.tick(&vetbook::Facts {
             dt,
@@ -3846,11 +4920,25 @@ async fn control_loop<T: RobotIo>(
         if state.state_tx.receiver_count() > 0
             && let Some(sensors) = sensors.as_ref()
         {
+            // A bus transaction of its own (~1 ms), so here: after the goal positions went out,
+            // where it cannot delay a read or a write the policy depends on, and only while
+            // someone is recording.
+            let impact_guard = match guarded.contains(&true).then(|| safety.impact_guard()) {
+                Some(Ok(Some(states))) => (0..NUM_JOINTS)
+                    .map(|j| guarded[j].then_some(states[j]))
+                    .collect(),
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "impact guard state read failed");
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
             let _ = state.state_tx.send(proto::RobotState {
                 t: state.started.elapsed().as_secs_f64(),
                 movement: proto::MoveState {
                     requested: snapshot.command.twist,
                     applied: command.twist,
+                    source: intents.twist_source(),
                     limited_by: limits.iter().map(|l| limit_name(*l).to_owned()).collect(),
                 },
                 head: command.head,
@@ -3886,11 +4974,16 @@ async fn control_loop<T: RobotIo>(
                 } else {
                     Vec::new()
                 },
+                impact_guard,
                 odom: proto::OdomState {
                     position: odometry.position(),
                     yaw: odometry.yaw(),
                 },
                 theremin: theremin_state.clone(),
+                laser: laser_state.clone(),
+                soccer: soccer_state.clone(),
+                follow: follow_state.clone(),
+                autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
                 imu: Some(proto::ImuState {
@@ -3901,6 +4994,7 @@ async fn control_loop<T: RobotIo>(
                     &sensors.positions,
                 ))),
                 skeleton: mapping::skeleton_at(&sensors.positions),
+                hearing: pet.as_ref().map(|_| hearing),
             });
         }
 
@@ -3946,6 +5040,39 @@ async fn control_loop<T: RobotIo>(
             }
             vettally.handoff(&state.vetbook, volts, false);
 
+            // `bus.battery_voltage_based_pwm_limit`: Goal PWM follows the pack, so the motors see
+            // ~6 V whether it is full or nearly flat, rewritten every interval even when
+            // unchanged — see `Safety::set_goal_pwm`. Off writes full duty once: Goal PWM is
+            // servo RAM, so a cap from an earlier run outlives a robotd restart otherwise.
+            let want = if pwm_follows_battery {
+                duck_control::goal_pwm_for(volts)
+            } else {
+                last_goal_pwm
+                    .is_none()
+                    .then_some(duck_control::model::GOAL_PWM_MAX)
+            };
+            if last_goal_pwm.is_none_or(|t| t.elapsed() >= GOAL_PWM_INTERVAL)
+                && let Some(pwm) = want
+            {
+                last_goal_pwm = Some(Instant::now());
+                let previous = safety.goal_pwm();
+                let result = safety.set_goal_pwm(pwm);
+                if pwm_follows_battery && result.is_ok() {
+                    state.goal_pwm.store(u32::from(pwm), Ordering::Relaxed);
+                }
+                match result {
+                    Ok(()) if previous.is_none() => tracing::info!(
+                        goal_pwm = pwm,
+                        battery_v = format!("{volts:.2}"),
+                        follows_battery = pwm_follows_battery,
+                        "goal PWM set"
+                    ),
+                    Ok(()) => tracing::debug!(goal_pwm = pwm, battery_v = volts, "goal PWM"),
+                    // Retried by the next apply, and again in ten seconds.
+                    Err(e) => tracing::debug!(error = %e, goal_pwm = pwm, "goal PWM write failed"),
+                }
+            }
+
             if last_summary.elapsed() >= LOOP_SUMMARY_INTERVAL {
                 tracing::info!(
                     total = ticks,
@@ -3960,6 +5087,7 @@ async fn control_loop<T: RobotIo>(
                         "{:.2}",
                         f64::from_bits(state.battery_v.load(Ordering::Relaxed))
                     ),
+                    goal_pwm = safety.goal_pwm(),
                     motor_max_c = format!(
                         "{:.0}",
                         f64::from_bits(state.motor_max_c.load(Ordering::Relaxed))
@@ -4231,9 +5359,8 @@ async fn claim_socket(socket_path: &Path) -> std::io::Result<(std::fs::File, Uni
 /// Only the `beta`'s is: on `zero3` the BMI088 is tofd's (it shares the HAT's bus with the ToF),
 /// and a subscriber here is told so rather than handed silence.
 fn start_head_imu(state: &Arc<RobotState>, params: &Params, no_hardware: bool) {
-    use robotd_params::board::Board;
     let board = params.board.version;
-    if board != Board::Beta {
+    if !board.is_beta_main_board() {
         state.head_imu.lost(format!(
             "on this board the head IMU is read by {}: subscribe to head_imu.stream on its socket",
             robotd_params::HeadImuParams::reader(board)
@@ -4322,6 +5449,67 @@ async fn serve(
     }
 }
 
+/// Which state samples a subscription that asked for `hz` gets.
+///
+/// **On a schedule, not "a period since the last one sent".** The samples come a control tick
+/// apart, give or take the loop's jitter; comparing each one with the last *sent* drops every
+/// sample that lands a hair early, so a 50 Hz request off a 50 Hz loop got ~32 Hz. Here each send
+/// moves the due time on by exactly one period, and a sample counts as on time within half a
+/// tick of it — so 50 Hz is every tick, 25 Hz every other one, 30 Hz alternates one and two
+/// ticks and averages 30, and none of them drifts.
+///
+/// Decided on the sample's own `t_ns` (the tick's read time), so jitter in when this task runs
+/// does not matter, and the check is integer compares: cheaper than the clock read it replaces.
+#[derive(Debug, Clone, Copy)]
+struct Decimator {
+    /// Requested spacing, ns. Zero: every sample.
+    period_ns: u64,
+    /// Half the control tick: how early a sample may be and still be the due one.
+    slack_ns: u64,
+    next_due_ns: Option<u64>,
+}
+
+impl Decimator {
+    fn every_tick() -> Self {
+        Self {
+            period_ns: 0,
+            slack_ns: 0,
+            next_due_ns: None,
+        }
+    }
+
+    fn new(hz: Option<u32>, tick_ns: u64) -> Self {
+        Self {
+            period_ns: hz
+                .filter(|hz| *hz > 0)
+                .map_or(0, |hz| 1_000_000_000 / u64::from(hz)),
+            slack_ns: tick_ns / 2,
+            next_due_ns: None,
+        }
+    }
+
+    /// Whether the sample captured at `t_ns` goes out.
+    fn take(&mut self, t_ns: u64) -> bool {
+        if self.period_ns == 0 {
+            return true;
+        }
+        if let Some(due) = self.next_due_ns
+            && t_ns.saturating_add(self.slack_ns) < due
+        {
+            return false;
+        }
+        self.next_due_ns = Some(match self.next_due_ns {
+            // A whole period behind (a stall, a lagged receiver, a rate above the loop's): start
+            // again from this sample rather than sending a burst to catch up.
+            Some(due) if t_ns < due.saturating_add(self.period_ns) => {
+                due.saturating_add(self.period_ns)
+            }
+            _ => t_ns.saturating_add(self.period_ns),
+        });
+        true
+    }
+}
+
 async fn handle(
     state: Arc<RobotState>,
     intents: Arc<Intents>,
@@ -4336,8 +5524,10 @@ async fn handle(
     // What to advertise, once `btd` has subscribed. A second stream on the same connection, which
     // is why the read loop selects over a pair of options rather than one receiver.
     let mut beacons: Option<tokio::sync::broadcast::Receiver<proto::ChoraleAdvertise>> = None;
-    let mut decimate = Duration::ZERO;
-    let mut last_sent: Option<Instant> = None;
+    let mut decimate = Decimator::every_tick();
+    // What the client called itself in `hello`, for `move.source`: the brain's only way to see a
+    // pad that has taken over, since nothing here arbitrates between drivers.
+    let mut client: Option<Arc<str>> = None;
 
     loop {
         // Three things can happen: a request arrives, a state frame is due for a subscriber, or a
@@ -4399,11 +5589,7 @@ async fn handle(
                             Ok(state) => {
                                 // Decimate per subscriber: a dashboard asking for 10 Hz
                                 // should not cost what a digital twin asking for 50 does.
-                                let due = last_sent
-                                    .map(|at| at.elapsed() >= decimate)
-                                    .unwrap_or(true);
-                                if due {
-                                    last_sent = Some(Instant::now());
+                                if decimate.take(state.t_ns) {
                                     write_line(&mut write_half, &proto::Request::notify_state(&state))
                                         .await?;
                                 }
@@ -4449,6 +5635,20 @@ async fn handle(
 
         let call = request.as_call();
 
+        if let Ok(proto::Call::Hello(hello)) = &call {
+            client = hello.client.as_deref().map(Arc::from);
+        }
+        // The twist is stamped with who sent it, so it is set here, where the connection is known,
+        // rather than in `apply_intent`, which serves every connection alike.
+        if let Ok(proto::Call::RobotMove(p)) = &call {
+            intents.set_twist_from([p.vx, p.vy, p.vyaw], client.clone());
+            if let Some(id) = request.id.clone() {
+                let response = proto::Response::ok(Some(id), &proto::IntentResult::accepted());
+                write_line(&mut write_half, &response).await?;
+            }
+            continue;
+        }
+
         // Notifications get no reply, per the spec. Continuous intents arrive this way —
         // at 50 Hz a response per message would be pure overhead, and there is nothing
         // useful to say about a velocity that is superseded 20 ms later.
@@ -4473,14 +5673,9 @@ async fn handle(
         }
 
         if let Ok(proto::Call::RobotSubscribe(params)) = &call {
-            decimate = params
-                .hz
-                .filter(|hz| *hz > 0)
-                .map(|hz| Duration::from_secs_f64(1.0 / hz as f64))
-                .unwrap_or(Duration::ZERO);
+            decimate = Decimator::new(params.hz, state.tick_ns);
             // Subscribing again replaces the rate rather than opening a second stream.
             states = Some(state.state_tx.subscribe());
-            last_sent = None;
         }
 
         let response = match call {
@@ -4505,7 +5700,10 @@ fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bo
             true
         }
         proto::Call::RobotHead(p) => {
-            intents.set_head([p.neck_pitch, p.head_pitch, p.head_yaw, p.head_roll]);
+            intents.set_head_at(
+                [p.neck_pitch, p.head_pitch, p.head_yaw, p.head_roll],
+                p.alpha,
+            );
             true
         }
         proto::Call::RobotPose(p) => {
@@ -4529,8 +5727,16 @@ fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bo
         // resends `roulade` every tick to keep a chain alive, and an answer per resend
         // would be pure overhead. The one-shot press stays a request (`dispatch` refuses
         // it with a reason); the loop arbitrates either way.
+        //
+        // One that carries a twist it cannot have is dropped whole rather than run on the stored
+        // constant: a move aimed somewhere, run aimed somewhere else, is worse than no move.
         proto::Call::RobotDo(p) => {
-            queue_skill(state, intents, &p.skill);
+            match command_refusal(state, p) {
+                Some(reason) => tracing::warn!(skill = %p.skill, reason, "skill refused"),
+                None => {
+                    queue_skill(state, intents, &p.skill, p.command);
+                }
+            }
             true
         }
         // Same story for the wheee hold, which arrives per tick while the trigger is down.
@@ -4614,10 +5820,9 @@ fn already_loaded(
 /// different questions: the snapshot says what is *loaded*, and this says what is *configured* —
 /// which is what an editor needs, including an entry whose file has gone missing.
 ///
-/// `built_in` carries the names `robot.do` answers to that are not table entries at all:
-/// `ground_pick` writes a scripted phase, `sit_toggle` is latched, and `bow` is the pick run
-/// partway and back. A client offering "what can this robot do" needs both lists, and would
-/// otherwise conclude those three do not exist.
+/// `built_in` carries the two names `robot.do` answers to that are not table entries at all:
+/// `ground_pick` writes a scripted phase and `sit_toggle` is latched. A client offering "what can
+/// this robot do" needs both lists, and would otherwise conclude those two do not exist.
 fn skills_report(state: &RobotState) -> proto::SkillsResult {
     let configured = params::Params::load(&state.config_path, false)
         .map(|p| p.policy.clone())
@@ -4626,6 +5831,7 @@ fn skills_report(state: &RobotState) -> proto::SkillsResult {
         configured.skills.iter().map(|s| s.name.clone()).collect();
 
     let names = state.policies.load();
+    let errors = state.skill_errors.load();
     proto::SkillsResult {
         skills: configured
             .resolved_skills()
@@ -4640,15 +5846,21 @@ fn skills_report(state: &RobotState) -> proto::SkillsResult {
                 chain: Some(skill.chain),
                 action_scale: skill.params.action_scale,
                 gain_ratio: skill.params.gain_ratio,
+                entry_pose: (!skill.entry_pose.is_standing())
+                    .then(|| skill.entry_pose.as_str().to_owned()),
                 overridden: overridden.contains(&skill.name),
+                error: errors
+                    .iter()
+                    .find(|(name, _)| *name == skill.name)
+                    .map(|(_, reason)| reason.clone()),
             })
             .collect(),
-        built_in: ["ground_pick", "sit_toggle", "bow"]
+        built_in: ["ground_pick", "sit_toggle"]
             .into_iter()
             .filter(|name| {
                 names.skills.iter().all(|s| s != name)
                     && match *name {
-                        "ground_pick" | "bow" => names.ground_pick.is_some(),
+                        "ground_pick" => names.ground_pick.is_some(),
                         _ => names.sitstand.is_some(),
                     }
             })
@@ -4665,7 +5877,7 @@ fn skills_report(state: &RobotState) -> proto::SkillsResult {
 /// restart — the exact state `robotctl policy load` exists to reconcile.
 ///
 /// The reload is what checks the policy: it opens the file and refuses the shape, reporting the
-/// slot as degraded rather than taking the robot down. So this validates what it cheaply can —
+/// skill as degraded rather than taking the robot down. So this validates what it cheaply can —
 /// a name, a length, a path that exists — and leaves the network to the loader.
 fn set_skill_request(
     p: &proto::SkillParams,
@@ -4715,12 +5927,10 @@ fn set_skill_request(
         Some(path) => Some(std::path::PathBuf::from(path)),
         None => existing.as_ref().and_then(|s| s.path.clone()),
     };
-    // **Through the same gate `robot.loadPolicy` puts a slot's file through**, and for a sharper
-    // reason here: a skill is not one of `Slot::ALL`, so the startup check that drops an
-    // unloadable *slot* override never looks at it. Without this, a skill pointed at something
-    // that is not a policy is accepted, the reload it triggers fails building the controller,
-    // the robot keeps what it had, and the only trace is a log line — the caller is told the
-    // skill was added and finds out by pressing the button.
+    // **Through the same gate `robot.loadPolicy` puts a slot's file through.** Without it, a skill
+    // pointed at something that is not a policy is accepted and written, the reload it triggers
+    // drops it, and the caller is told the skill was added and finds out from `robot.health` or by
+    // pressing the button.
     if let Some(path) = &path
         && !params::is_none_sentinel(path)
     {
@@ -4746,6 +5956,10 @@ fn set_skill_request(
             .command
             .or(existing.as_ref().map(|s| s.command))
             .unwrap_or_default(),
+        // `robot.setSkill` does not carry a range, so retuning a skill through it keeps the one
+        // `robotctl policy add` wrote rather than quietly taking the guard off.
+        command_min: existing.as_ref().and_then(|s| s.command_min),
+        command_max: existing.as_ref().and_then(|s| s.command_max),
         unwind: p
             .unwind
             .or(existing.as_ref().map(|s| s.unwind))
@@ -4758,6 +5972,18 @@ fn set_skill_request(
             .chain
             .or(existing.as_ref().map(|s| s.chain))
             .unwrap_or(false),
+        entry_pose: match p.entry_pose.as_deref() {
+            Some(pose) => match params::EntryPose::from_manifest(pose) {
+                Some(pose) => pose,
+                None => {
+                    return proto::IntentResult::refused(format!(
+                        "entry_pose {pose:?} is not a pose a skill can start from: \
+                         \"standing\" or \"seated\""
+                    ));
+                }
+            },
+            None => existing.as_ref().map(|s| s.entry_pose).unwrap_or_default(),
+        },
         params: params::SkillOverrides {
             action_scale: p
                 .action_scale
@@ -4861,7 +6087,7 @@ fn ramp_target(
 fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::PadBindingsResult {
     let bindings = params::edit::pad_bindings(config).unwrap_or_default();
     let defaults = params::PadParams::default();
-    let known = do_names(&state.policies.load());
+    let known = do_names(&state.policies.load(), &state.emotions);
 
     proto::PadBindingsResult {
         bindings: params::PadParams::BUTTONS
@@ -4873,8 +6099,10 @@ fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::P
                     skill: skill.to_owned(),
                     overridden: Some(skill) != defaults.skill(button),
                     // An empty binding is a button switched off on purpose, not a fault.
-                    error: (!skill.is_empty() && !known.iter().any(|s| s == skill))
-                        .then(|| format!("this robot has no skill called {skill:?}")),
+                    error: (!skill.is_empty() && !known.iter().any(|s| s == skill)).then(|| {
+                        dropped_skill(state, skill)
+                            .unwrap_or_else(|| format!("this robot has no skill called {skill:?}"))
+                    }),
                 })
             })
             .collect(),
@@ -4891,6 +6119,53 @@ fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::P
 /// The name is checked against the skills this robot has, which is the reason this call is served
 /// here rather than beside the rest of `pad.*` in `configd`. A refusal naming the real skills is
 /// worth much more than a button that turns out to do nothing.
+/// The speaker level in the config, and whether this board has the mixer it is written to.
+fn volume_now(config: &std::path::Path) -> Result<proto::VolumeResult, String> {
+    let params = params::Params::load(config, false).map_err(|e| e.to_string())?;
+    Ok(proto::VolumeResult {
+        volume: params.audio.volume,
+        applies: speaker_mixer(&params.audio).is_some(),
+    })
+}
+
+/// This board's speaker mixer, when it has one this build can drive and audio is on.
+fn speaker_mixer(audio: &params::AudioParams) -> Option<params::SpeakerMixer> {
+    if !audio.enabled {
+        return None;
+    }
+    audio.speaker_mixer(&robotd_params::alsa_card_ids(
+        &std::fs::read_to_string("/proc/asound/cards").unwrap_or_default(),
+    ))
+}
+
+/// `robot.setVolume`: written to `[audio] volume` — through the same editor and validation
+/// `robotctl configure` uses — then to the mixer, so it is heard at once and kept.
+///
+/// The file first: a level that could not be kept is refused rather than heard until the next
+/// restart quietly undoes it. A mixer that will not take it is logged, not refused — the level is
+/// stored, and `applies` already tells a client whether this board can hear it.
+fn set_volume_request(
+    p: &proto::VolumeParams,
+    config: &std::path::Path,
+) -> Result<proto::VolumeResult, String> {
+    if p.volume > 100 {
+        return Err(format!("volume {} is over 100 %", p.volume));
+    }
+    params::edit::set_key(config, "audio.volume", &p.volume.to_string())?;
+    let loaded = params::Params::load(config, false).map_err(|e| e.to_string())?;
+    let mixer = speaker_mixer(&loaded.audio);
+    if let Some(speaker) = &mixer
+        && let Err(e) = robotd_params::set_speaker_volume(speaker, loaded.audio.volume)
+    {
+        tracing::warn!(error = %e, "speaker level stored but not applied");
+    }
+    let now = proto::VolumeResult {
+        volume: loaded.audio.volume,
+        applies: mixer.is_some(),
+    };
+    Ok(now)
+}
+
 fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::IntentResult {
     let defaults = params::PadParams::default();
     if defaults.skill(&p.button).is_none() {
@@ -4908,7 +6183,10 @@ fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::Inte
     };
 
     if !wanted.is_empty() {
-        let known = do_names(&state.policies.load());
+        if let Some(reason) = dropped_skill(state, wanted) {
+            return proto::IntentResult::refused(reason);
+        }
+        let known = do_names(&state.policies.load(), &state.emotions);
         if !known.iter().any(|s| s == wanted) {
             return proto::IntentResult::refused(format!(
                 "this robot has no skill called {wanted:?} — it has {}",
@@ -5062,16 +6340,18 @@ fn load_policy_request(
 /// reading them twice could straddle a mode switch.
 /// Every name `robot.do` answers to on this robot, in the order [`queue_skill`] tries them.
 ///
-/// **`policies.skills` is not that list**, and the difference is a real trap: `ground_pick`,
-/// `sit_toggle` and `bow` are driven by their own arm of the cascade rather than being config
-/// entries, so they are absent from it while being perfectly good things to ask for. A caller
-/// validating a skill name against `skills` alone rejects two of the five the pad ships bound
-/// to — which is exactly what `pad.bindings` did until a test caught it.
+/// **`policies.skills` is not that list**, and the difference is a real trap: `ground_pick` and
+/// `sit_toggle` are driven by their own arm of the cascade rather than being config entries, so
+/// they are absent from it while being perfectly good things to ask for. A caller validating a
+/// skill name against `skills` alone rejects two of the five the pad ships bound to — which is
+/// exactly what `pad.bindings` did until a test caught it.
 ///
-/// Each is conditional on the policy behind it being loaded, because a robot whose `sitstand`
-/// slot is switched off genuinely cannot sit, and the bow is the pick run partway. The bow alone
-/// yields its name to a table entry, since a trained bow is a better bow.
-fn do_names(policies: &PolicyNames) -> Vec<String> {
+/// Both are conditional on the policy behind them being loaded, because a robot whose `sitstand`
+/// slot is switched off genuinely cannot sit.
+///
+/// The emotions come last: a policy skill of the same name wins, because it is the one
+/// [`queue_skill`] finds first.
+fn do_names(policies: &PolicyNames, emotions: &emotion::Library) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if policies.ground_pick.is_some() {
         names.push("ground_pick".to_owned());
@@ -5079,19 +6359,89 @@ fn do_names(policies: &PolicyNames) -> Vec<String> {
     if policies.sitstand.is_some() {
         names.push("sit_toggle".to_owned());
     }
-    if policies.ground_pick.is_some() && !policies.skills.iter().any(|s| s == "bow") {
-        names.push("bow".to_owned());
-    }
     names.extend(policies.skills.iter().cloned());
+    names.extend(emotions.names().map(str::to_owned));
     names
 }
 
-fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
-    queue_skill_names(&state.policies.load(), intents, skill)
+/// Where the loop last said the robot is in the sit↔stand cycle.
+fn seat_of(state: &RobotState) -> control::Seat {
+    control::Seat::from_u8(state.seat.load(Ordering::Relaxed))
 }
 
-/// [`queue_skill`] against a given set of names — the part a test can reach without a daemon.
-fn queue_skill_names(policies: &PolicyNames, intents: &Intents, skill: &str) -> bool {
+/// Why the robot's pose rules out `skill`, or `None` when it does not.
+///
+/// The loop starts each move only from the pose it was trained from, and says so only in the
+/// journal at debug level — it cannot do more, because a held pad button lands there fifty times
+/// a second. A request is the one place a caller is waiting for an answer, so it is refused here,
+/// by the same rule ([`control::pose_blocks`]) on the seat the loop published, in the loop's own
+/// words. The glide down and the rise included: those were where "queued" used to mean dropped.
+///
+/// What is left is one queue hop — a `sit_toggle` and a move sent back to back, before the loop
+/// has ticked in between — which is 20 ms rather than two seconds. Emotions and `sit_toggle` are
+/// not moves this rule is about: the loop already sits for the emotions that sit.
+fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
+    let policies = state.policies.load();
+    let entry = if policies.seated.iter().any(|s| s == skill) {
+        params::EntryPose::Seated
+    } else if skill == "ground_pick" || policies.skills.iter().any(|s| s == skill) {
+        params::EntryPose::Standing
+    } else {
+        return None;
+    };
+    control::pose_blocks(seat_of(state), entry)
+}
+
+/// Why `robot.do`'s `command` cannot be honoured for this request, or `None` when it can — which
+/// includes every request that carries none.
+///
+/// **Only a configured skill takes a twist.** Its network reads a constant in those three slots,
+/// and the request is naming the constant for one run. `ground_pick` writes its scripted phase
+/// there and the sit↔stand its posture flag, so a twist handed to either would have to be
+/// silently dropped or silently break the move; an emotion has no network at all. Each is refused
+/// by name instead. A name this robot does not know is left to the caller's own "no skill named"
+/// answer, which is the more useful one.
+fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<String> {
+    let command = params.command?;
+    let skill = params.skill.as_str();
+    let policies = state.policies.load();
+    match skill {
+        "ground_pick" if policies.ground_pick.is_some() => Some(
+            "ground_pick takes no command: its twist slots carry the pick's own phase".to_owned(),
+        ),
+        "sit_toggle" if policies.sitstand.is_some() => {
+            Some("sit_toggle takes no command: its twist slots carry the sit/stand flag".to_owned())
+        }
+        // The skill's own range, which it must have: a skill that declares none was trained on
+        // its one constant and takes no command. Refused, not clamped: an aim that is off by
+        // more than the policy can reach is not an aim at the edge of its reach.
+        //
+        // The loop asks again when the skill starts, against the controller's own definition
+        // (`Controller::start_skill`); this is the answer the caller gets to hear.
+        name if policies.skills.iter().any(|s| s == name) => {
+            let index = policies.skills.iter().position(|s| s == name)?;
+            let range = policies.command_ranges.get(index)?;
+            params::command_refusal(range, command).map(|reason| format!("{name}: {reason}"))
+        }
+        name if state.emotions.index(name).is_some() => Some(format!(
+            "{name:?} is an emotion, which takes no command; only a policy skill does"
+        )),
+        // No such move: the caller's own "no skill named" is the better answer — unless the
+        // numbers are not numbers, which is wrong whatever they were for.
+        _ => (!command.iter().all(|v| v.is_finite()))
+            .then(|| format!("command {command:?} is not three finite numbers")),
+    }
+}
+
+/// Queue `skill` for the loop. `command` is the twist a configured skill holds on for this one
+/// run, in place of its stored constant; [`command_refusal`] has already said it may have one.
+fn queue_skill(
+    state: &RobotState,
+    intents: &Intents,
+    skill: &str,
+    command: Option<[f64; 3]>,
+) -> bool {
+    let policies = state.policies.load();
     match skill {
         "ground_pick" if policies.ground_pick.is_some() => {
             intents.request_ground_pick();
@@ -5101,19 +6451,21 @@ fn queue_skill_names(policies: &PolicyNames, intents: &Intents, skill: &str) -> 
             intents.request_sit_toggle();
             true
         }
-        // The bow is the pick run partway, so it needs the pick's network, and it steps aside
-        // for a trained one that took its name — the table is checked first, so that entry is
-        // reachable.
-        "bow" if policies.ground_pick.is_some() && !policies.skills.iter().any(|s| s == "bow") => {
-            intents.request_bow();
-            true
-        }
         name => match policies.skills.iter().position(|s| s == name) {
             Some(index) => {
-                intents.request_skill(index);
+                match command {
+                    Some(command) => intents.request_skill_with(index, command),
+                    None => intents.request_skill(index),
+                }
                 true
             }
-            None => false,
+            None => match state.emotions.index(name) {
+                Some(index) => {
+                    intents.request_emotion(index);
+                    true
+                }
+                None => false,
+            },
         },
     }
 }
@@ -5152,6 +6504,7 @@ fn dispatch(
                         head_pitch,
                         head_yaw,
                         head_roll,
+                        alpha: None,
                     },
                     clamped: gaze.clamped,
                 },
@@ -5179,10 +6532,16 @@ fn dispatch(
                 proto::IntentResult::refused(
                     "the robot is still going to its home pose; try again in a moment",
                 )
-            } else if queue_skill(state, intents, &p.skill) {
+            } else if let Some(reason) = pose_refusal(state, &p.skill) {
+                proto::IntentResult::refused(reason)
+            } else if let Some(reason) = command_refusal(state, p) {
+                proto::IntentResult::refused(reason)
+            } else if queue_skill(state, intents, &p.skill, p.command) {
                 proto::IntentResult::accepted()
+            } else if let Some(reason) = dropped_skill(state, &p.skill) {
+                proto::IntentResult::refused(reason)
             } else {
-                let known = do_names(&state.policies.load());
+                let known = do_names(&state.policies.load(), &state.emotions);
                 proto::IntentResult::refused(if known.is_empty() {
                     "this robot has no skills configured".to_owned()
                 } else {
@@ -5239,6 +6598,50 @@ fn dispatch(
             proto::Response::ok(Some(id), &result)
         }
 
+        // Laser tracking on or off. Nothing to refuse at the door: whether `mediad` answers is a
+        // circumstance that changes under a running daemon, and the reader says what it is
+        // waiting for in `robot.state`'s laser block rather than here.
+        proto::Call::RobotLaserTrack(p) => {
+            intents.request_laser(p.active);
+            // One chaser at a time: a dot and a ball would fight over the legs.
+            if p.active {
+                intents.set_soccer(false, false);
+            }
+            proto::Response::ok(Some(id), &proto::LaserTrackResult::default())
+        }
+
+        // Soccer mode, and autonomous soccer on it. Nothing to refuse at the door, for the
+        // laser's reason: whether `mediad` answers is a circumstance, and the soccer block in
+        // `robot.state` says what it is waiting for. Laser tracking goes off, as above.
+        proto::Call::RobotSoccer(p) => {
+            if p.active {
+                intents.request_laser(false);
+            }
+            intents.set_soccer(p.active, p.autonomous);
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+
+        // The duck on its own. A switch `autod` reads in `robot.state`; it moves nothing here, so
+        // there is nothing to refuse. Whether `autod` is running is `systemctl`'s to say.
+        //
+        // Switched off, the laser and a ball game the duck may have been playing go off here, not
+        // only in `autod`: an `autod` that is down, or restarting, when the switch goes off would
+        // otherwise leave the camera looking for a dot and the legs following it, on a robot
+        // somebody just switched back to being theirs. Soccer by hand is left alone — it is a pad's.
+        proto::Call::RobotAutonomous(p) => {
+            if intents.autonomous() && !p.active {
+                intents.request_laser(false);
+                if intents.soccer().autonomous {
+                    intents.set_soccer(false, false);
+                }
+            }
+            if intents.autonomous() != p.active {
+                tracing::warn!(on = p.active, "the duck on its own switched");
+            }
+            intents.set_autonomous(p.active);
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+
         // A sound is queued for the loop's next tick. Never refused for *circumstance* —
         // unlike a skill it moves nothing, and a chirp out of a fallen robot is
         // diagnostics, not danger — but refused when this robot has no voice at all, the
@@ -5264,9 +6667,13 @@ fn dispatch(
         proto::Call::RobotFlashlight(p) => {
             let result = if state.has_flashlight {
                 let current = state.flashlight.load(Ordering::Relaxed);
-                state
-                    .flashlight
-                    .store(leds::flashlight_after(current, p), Ordering::Relaxed);
+                let after = leds::flashlight_after(current, p);
+                if after != 0 {
+                    state
+                        .flashlight_level
+                        .store(leds::flashlight_level(p), Ordering::Relaxed);
+                }
+                state.flashlight.store(after, Ordering::Relaxed);
                 state.leds_changed.notify_one();
                 proto::IntentResult::accepted()
             } else {
@@ -5301,6 +6708,15 @@ fn dispatch(
                     "no policy on this robot, so there is nothing to switch between",
                 ),
                 Some(mode) => {
+                    // The games off with a real switch, as the mode tag has always done, so that
+                    // the new mode does not start by chasing an old dot or ball on the other
+                    // policy — whoever asked: the app, `robotctl`, the tag. Here rather than in
+                    // the loop, because a caller that switches a game on right after (the
+                    // `laser_mode` tag on a roller robot) must find the switch already made.
+                    // Not for the mode it is already in: that is a no-op, and stays one.
+                    if mode != mode_of(state.mode.load(Ordering::Relaxed)) {
+                        games_off(intents);
+                    }
                     intents.request_mode_switch(mode_code(mode));
                     state.vetbook.bump(proto::vetbook::key::GAIT_CHANGES, 1.0);
                     proto::IntentResult::accepted()
@@ -5324,6 +6740,27 @@ fn dispatch(
             state.vetbook.tally(p);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
+        // Not gated on `[chorale] accept`: what a robot *could* sing is worth knowing before
+        // deciding to let it.
+        proto::Call::RobotChoralePieces => proto::Response::ok(
+            Some(id),
+            &proto::ChoralePieces {
+                pieces: chorale::pieces(),
+            },
+        ),
+
+        proto::Call::RobotVolume => match volume_now(&state.config_path) {
+            Ok(result) => proto::Response::ok(Some(id), &result),
+            Err(e) => {
+                proto::Response::err(Some(id), proto::Error::new(proto::code::INTERNAL_ERROR, e))
+            }
+        },
+        proto::Call::RobotSetVolume(p) => match set_volume_request(p, &state.config_path) {
+            Ok(result) => proto::Response::ok(Some(id), &result),
+            Err(e) => {
+                proto::Response::err(Some(id), proto::Error::new(proto::code::INVALID_PARAMS, e))
+            }
+        },
         proto::Call::RobotVetbookNote(p) => {
             let result = match state.vetbook.note(&p.text) {
                 Ok(()) => proto::IntentResult::accepted(),
@@ -5344,7 +6781,7 @@ fn dispatch(
                 // The same flag `robot.do` refuses on, so a client can wait for it rather than
                 // be told no and guess whether asking again would help.
                 homed: Some(state.homed.load(Ordering::Relaxed)),
-                sitting: Some(state.sitting.load(Ordering::Relaxed)),
+                sitting: Some(seat_of(state).is_sitting()),
                 change_error: state
                     .policy_change_error
                     .load_full()
@@ -5407,6 +6844,11 @@ fn dispatch(
                 mode: mode_of(state.mode.load(Ordering::Relaxed))
                     .as_str()
                     .to_owned(),
+                soccer: Some(intents.soccer()).filter(|s| s.active),
+                autonomous: intents.autonomous(),
+                laser: state.laser_on.load(Ordering::Relaxed),
+                theremin: state.theremin_on.load(Ordering::Relaxed),
+                flashlight: state.flashlight.load(Ordering::Relaxed) != 0,
             },
         ),
 
@@ -5434,7 +6876,11 @@ fn dispatch(
                     accepted: false,
                     reason: Some("this robot has no voice to sing with".to_owned()),
                 }
-            } else if let Some(id) = p.piece.filter(|id| !chorale::known_piece(*id)) {
+            } else if let Some(id) = p.piece.filter(|id| {
+                // What is on disk *now*: the pin most often names a piece downloaded a moment ago.
+                chorale::refresh_library(true);
+                !chorale::known_piece(*id)
+            }) {
                 // Refused at the door with the catalogue, rather than accepted into the coin:
                 // a pin that silently did not pin is exactly the confusion it exists to end.
                 proto::ChoraleResult {
@@ -5475,7 +6921,14 @@ fn dispatch(
                     stand: policies.stand.clone(),
                     sitstand: policies.sitstand.clone(),
                     ground_pick: policies.ground_pick.clone(),
-                    skills: policies.skills.clone(),
+                    // The emotions too: this list is the names `robot.do` answers to, and it is
+                    // what `robotctl pad bind` checks a name against.
+                    skills: policies
+                        .skills
+                        .iter()
+                        .cloned()
+                        .chain(state.emotions.names().map(str::to_owned))
+                        .collect(),
                     unavailable: state.policy_error.load_full().map_or_else(
                         || {
                             policies.walk.is_none().then(|| {
@@ -5568,12 +7021,6 @@ fn dispatch(
                 model_api: MODEL_API,
             },
         ),
-        // No media stack, so no session can be live. `mediad` owns the real answer
-        // (architecture.md §5.2); reporting `false` here is honest for now, and the updater
-        // treats unknown as false anyway.
-        proto::Call::RobotRemoteSessionActive => {
-            proto::Response::ok(Some(id), &proto::SessionActiveResult { active: false })
-        }
         proto::Call::Hello(_) => proto::Response::ok(
             Some(id),
             &proto::HelloResult {
@@ -5699,7 +7146,7 @@ mod mapping {
     pub fn model() -> proto::ModelResult {
         let model = kinematics::Model::alpha();
         proto::ModelResult {
-            asset: "alpha".to_owned(),
+            asset: "dvt".to_owned(),
             trunk_height_m: model.trunk_height_m(),
             joint_names: proto::JOINT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
             head_joints: HEAD.iter().map(|s| (*s).to_owned()).collect(),
@@ -5789,6 +7236,49 @@ mod mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Full forward to full back on the roller's 1 m/s² limit: never faster than the slope, and
+    /// there in the 1.1 s that 1.1 m/s takes at it, plus the EMA's own tail for the last few
+    /// hundredths — where the bare EMA got there in a quarter of a second and the robot fell over.
+    #[test]
+    fn an_acceleration_limit_turns_a_reversal_into_a_ramp() {
+        let dt = 0.02;
+        let mut v = 0.6;
+        let mut ticks = 0;
+        while (v - -0.5f64).abs() > 1e-3 {
+            let before = v;
+            ramp(&mut v, -0.5, 0.2, Some(1.0), dt);
+            assert!((before - v) <= 1.0 * dt + 1e-12, "faster than the slope");
+            ticks += 1;
+            assert!(ticks < 500, "never got there");
+        }
+        let seconds = f64::from(ticks) * dt;
+        assert!((1.1..1.6).contains(&seconds), "{seconds} s");
+    }
+
+    /// Without a limit it is the EMA, bit for bit: walking must not move by a hair.
+    #[test]
+    fn without_a_limit_the_ramp_is_the_ema() {
+        let (mut a, mut b) = (0.6, 0.6);
+        for _ in 0..50 {
+            slew(&mut a, -0.5, 0.2);
+            ramp(&mut b, -0.5, 0.2, None, 0.02);
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    /// A small stick move stays the EMA under the limit, and a bad target is still dropped.
+    #[test]
+    fn the_limit_only_bites_on_a_large_jump() {
+        let (mut a, mut b) = (0.0, 0.0);
+        slew(&mut a, 0.05, 0.2);
+        ramp(&mut b, 0.05, 0.2, Some(1.0), 0.02);
+        assert_eq!(a, b, "0.01 m/s in a tick is under 0.02");
+
+        let mut v = 0.3;
+        ramp(&mut v, f64::INFINITY, 0.2, Some(1.0), 0.02);
+        assert_eq!(v, 0.3);
+    }
 
     /// A `RobotState` over a real config file, for the two calls that write one.
     fn state_over(text: &str) -> (tempfile::TempDir, Arc<RobotState>) {
@@ -5979,58 +7469,28 @@ mod tests {
     /// config entries, so they are absent from `skills` while being perfectly good asks.
     #[test]
     fn the_daemon_driven_skills_count_as_skills() {
-        let names = do_names(&PolicyNames {
-            ground_pick: Some("alpha_ground_pick.onnx".to_owned()),
-            sitstand: Some("alpha_sitstand.onnx".to_owned()),
-            skills: vec!["roulade".to_owned()],
-            ..Default::default()
-        });
-        assert_eq!(names, ["ground_pick", "sit_toggle", "bow", "roulade"]);
+        let names = do_names(
+            &PolicyNames {
+                ground_pick: Some("alpha_ground_pick.onnx".to_owned()),
+                sitstand: Some("alpha_sitstand.onnx".to_owned()),
+                skills: vec!["roulade".to_owned()],
+                ..Default::default()
+            },
+            &emotion::Library::default(),
+        );
+        assert_eq!(names, ["ground_pick", "sit_toggle", "roulade"]);
 
         // And a slot switched off takes its name away, because that robot really cannot sit.
-        let without = do_names(&PolicyNames {
-            ground_pick: None,
-            sitstand: None,
-            skills: vec!["roulade".to_owned()],
-            ..Default::default()
-        });
-        assert_eq!(without, ["roulade"]);
-    }
-
-    /// **The bow is the pick run partway, so it needs the pick's network** — and it is the one
-    /// built-in that yields its name: a trained bow in the table is what `robot.do bow` should
-    /// run.
-    #[test]
-    fn the_bow_needs_the_pick_and_yields_to_a_trained_one() {
-        let with_pick = do_names(&PolicyNames {
-            ground_pick: Some("alpha_ground_pick.onnx".to_owned()),
-            skills: vec!["roulade".to_owned()],
-            ..Default::default()
-        });
-        assert_eq!(with_pick, ["ground_pick", "bow", "roulade"]);
-
-        let no_pick = do_names(&PolicyNames {
-            ground_pick: None,
-            skills: vec!["roulade".to_owned()],
-            ..Default::default()
-        });
-        assert_eq!(no_pick, ["roulade"]);
-
-        let trained = PolicyNames {
-            ground_pick: Some("alpha_ground_pick.onnx".to_owned()),
-            skills: vec!["bow".to_owned()],
-            ..Default::default()
-        };
-        assert_eq!(
-            do_names(&trained),
-            ["ground_pick", "bow"],
-            "once, the table's"
+        let without = do_names(
+            &PolicyNames {
+                ground_pick: None,
+                sitstand: None,
+                skills: vec!["roulade".to_owned()],
+                ..Default::default()
+            },
+            &emotion::Library::default(),
         );
-        let intents = Intents::default();
-        assert!(queue_skill_names(&trained, &intents, "bow"));
-        let taken = intents.take_skills();
-        assert!(!taken.bow, "the choreography stepped aside");
-        assert_eq!(taken.skills, 1, "and the table entry was queued");
+        assert_eq!(without, ["roulade"]);
     }
 
     /// **An unknown skill is refused with the list, before anything is written.**
@@ -6229,6 +7689,104 @@ mod tests {
         );
     }
 
+    /// The stalled-stand-up watch: a robot that gets up passes once it has stood for the
+    /// arming time, and one that stays tipped past the timeout is stuck.
+    #[test]
+    fn a_stand_up_passes_on_standing_and_stalls_on_the_timeout() {
+        let period = Duration::from_millis(20);
+        let held = Duration::from_millis(60);
+        let timeout = Duration::from_secs(3);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Lying on its back, then up: three upright ticks and it is standing.
+        let mut w = StandUp::new(t0);
+        assert_eq!(
+            w.observe(Some(0.0), at(1_000), period, -0.9, held, timeout),
+            StandUpVerdict::Waiting
+        );
+        for ms in [1_020, 1_040] {
+            assert_eq!(
+                w.observe(Some(-0.98), at(ms), period, -0.9, held, timeout),
+                StandUpVerdict::Waiting
+            );
+        }
+        assert_eq!(
+            w.observe(Some(-0.98), at(1_060), period, -0.9, held, timeout),
+            StandUpVerdict::Up
+        );
+
+        // Stuck half-way — rocking through vertical for a tick now and then is not standing.
+        let mut w = StandUp::new(t0);
+        assert_eq!(
+            w.observe(Some(-0.95), at(2_000), period, -0.9, held, timeout),
+            StandUpVerdict::Waiting
+        );
+        assert_eq!(
+            w.observe(Some(-0.4), at(2_980), period, -0.9, held, timeout),
+            StandUpVerdict::Waiting
+        );
+        assert_eq!(
+            w.observe(Some(-0.4), at(3_000), period, -0.9, held, timeout),
+            StandUpVerdict::Stuck
+        );
+    }
+
+    /// The clock counts only the policy's own time: restarting it — the retry's pose ramp, a
+    /// pause — gives the next hand-back the whole timeout, and a blind tick is not upright.
+    #[test]
+    fn a_restart_gives_the_stand_up_its_whole_time_again() {
+        let period = Duration::from_millis(20);
+        let held = Duration::from_millis(60);
+        let timeout = Duration::from_secs(3);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        let mut w = StandUp::new(t0);
+        w.observe(Some(-0.98), at(2_000), period, -0.9, held, timeout);
+        w.observe(Some(-0.98), at(2_020), period, -0.9, held, timeout);
+        w.restart(at(2_900));
+        assert_eq!(
+            w.observe(None, at(3_500), period, -0.9, held, timeout),
+            StandUpVerdict::Waiting,
+            "timed from the restart, and the upright count went with it"
+        );
+        assert_eq!(
+            w.observe(Some(-0.4), at(5_900), period, -0.9, held, timeout),
+            StandUpVerdict::Stuck
+        );
+    }
+
+    /// A parked robot goes back to the policy only once it is on its feet *and* still for the
+    /// whole hold: lying there is not it, being carried upright is not it, and a blind tick
+    /// restarts the count.
+    #[test]
+    fn a_parked_robot_resumes_only_standing_still_on_its_feet() {
+        let period = Duration::from_millis(20);
+        let held = Duration::from_millis(60);
+        let observe = |p: &mut Parked, imu| p.observe(imu, period, -0.9, 1.0, held);
+        let mut p = Parked::default();
+
+        // Still on its back, as it was parked: never.
+        for _ in 0..50 {
+            assert!(!observe(&mut p, Some((0.1, 0.0))));
+        }
+        // Upright but swinging in somebody's hands: never.
+        for _ in 0..50 {
+            assert!(!observe(&mut p, Some((-0.98, 2.0))));
+        }
+        // Set down: two still ticks, a blind one, then the full three.
+        assert!(!observe(&mut p, Some((-0.98, 0.2))));
+        assert!(!observe(&mut p, Some((-0.98, 0.2))));
+        assert!(!observe(&mut p, None), "blind, not standing");
+        assert!(!observe(&mut p, Some((-0.98, 0.2))));
+        assert!(!observe(&mut p, Some((-0.98, 0.2))));
+        assert!(
+            observe(&mut p, Some((-0.98, 0.2))),
+            "on its feet and let go"
+        );
+    }
+
     /// Limp-fall ships ON, and it must refuse a fallen robot nothing.
     ///
     /// This is the contract that answers "I booted it face-down and pressed Start": enable
@@ -6386,17 +7944,45 @@ mod tests {
             .expect("an object")
         };
 
-        // Default params name a walking bundle, so there is something to switch between.
+        // Default params name a walking bundle, so there is something to switch between. The
+        // robot is playing when the switch comes: the games go off before the new mode starts.
+        intents.set_soccer(true, true);
+        intents.set_autonomous(true);
         assert!(set("roller").accepted, "a real mode is accepted");
+        assert!(!intents.soccer().active, "soccer goes off with a switch");
+        assert!(!intents.autonomous(), "so does the duck on its own");
+        assert_eq!(intents.take_laser_request(), Some(false), "and the laser");
         assert_eq!(
             intents.take_mode_switch(),
             Some(mode_code(Mode::Roller)),
             "the loop is the thing that switches; dispatch only queues it"
         );
 
-        // The same mode is an acceptance, not a refusal: the caller asked for a state.
+        // The same mode is an acceptance, not a refusal: the caller asked for a state. And it
+        // switches nothing, so a game being played is left to play.
+        intents.set_soccer(true, false);
+        intents.set_autonomous(true);
         assert!(set("walk").accepted);
         assert_eq!(intents.take_mode_switch(), Some(mode_code(Mode::Walk)));
+        assert!(
+            intents.soccer().active && intents.autonomous(),
+            "the mode it is already in stops no game"
+        );
+        assert_eq!(intents.take_laser_request(), None);
+
+        // A game switched on right after the switch — the `laser_mode` tag on a roller robot —
+        // stays on: the games went off at the request, not later in the loop.
+        assert!(set("roller").accepted);
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
+        );
+        assert_eq!(intents.take_laser_request(), Some(true));
+        assert_eq!(intents.take_mode_switch(), Some(mode_code(Mode::Roller)));
+        intents.set_soccer(false, false);
+        intents.set_autonomous(false);
 
         let refused = set("hovercraft");
         assert!(!refused.accepted);
@@ -6633,20 +8219,115 @@ mod tests {
                 .expect("robot.safeToRestart must deserialize as SafeToRestartResult");
         assert!(safe.safe);
 
-        let session: proto::SessionActiveResult = dispatch(
-            &s,
-            &Intents::new(),
-            id(),
-            &proto::Call::RobotRemoteSessionActive,
-        )
-        .result_as()
-        .expect("robot.remoteSessionActive must deserialize as SessionActiveResult");
-        assert!(!session.active);
-
         let mode: proto::ModeResult = dispatch(&s, &Intents::new(), id(), &proto::Call::RobotMode)
             .result_as()
             .expect("robot.mode must deserialize as ModeResult");
         assert_eq!(mode.mode, "walk");
+    }
+
+    /// Soccer mode is read back in `robot.mode`, which is how a pad learns an NFC tag switched it;
+    /// autonomous implies soccer mode; and laser tracking and soccer switch each other off.
+    #[test]
+    fn soccer_is_answered_in_robot_mode_and_excludes_the_laser() {
+        let s = state();
+        let intents = Intents::new();
+        let id = || proto::Id::Number(1);
+        let mode = |intents: &Intents| -> Option<proto::SoccerParams> {
+            dispatch(&s, intents, id(), &proto::Call::RobotMode)
+                .result_as::<proto::ModeResult>()
+                .unwrap()
+                .soccer
+        };
+        let soccer = |active, autonomous| {
+            proto::Call::RobotSoccer(proto::SoccerParams { active, autonomous })
+        };
+        assert_eq!(mode(&intents), None);
+
+        let answer: proto::IntentResult = dispatch(&s, &intents, id(), &soccer(true, true))
+            .result_as()
+            .unwrap();
+        assert!(answer.accepted);
+        assert_eq!(
+            mode(&intents),
+            Some(proto::SoccerParams {
+                active: true,
+                autonomous: true
+            })
+        );
+        assert_eq!(
+            intents.take_laser_request(),
+            Some(false),
+            "the laser goes off"
+        );
+        // Off is both off, whatever `autonomous` says.
+        dispatch(&s, &intents, id(), &soccer(false, true));
+        assert_eq!(mode(&intents), None);
+
+        dispatch(&s, &intents, id(), &soccer(true, false));
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
+        );
+        assert_eq!(mode(&intents), None, "the laser switches soccer off");
+    }
+
+    /// The duck on its own is a level `robot.autonomous` sets and `robot.mode` reads back — the
+    /// pad daemons' way to learn an NFC tag switched it — and it touches no other switch: the
+    /// brain manages the laser and the ball itself.
+    #[test]
+    fn autonomy_is_a_switch_answered_in_robot_mode() {
+        let s = state();
+        let intents = Intents::new();
+        let id = || proto::Id::Number(1);
+        let on = |intents: &Intents| -> bool {
+            dispatch(&s, intents, id(), &proto::Call::RobotMode)
+                .result_as::<proto::ModeResult>()
+                .unwrap()
+                .autonomous
+        };
+        assert!(!on(&intents));
+        let answer: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotAutonomous(proto::AutonomyParams { active: true }),
+        )
+        .result_as()
+        .unwrap();
+        assert!(answer.accepted);
+        assert!(on(&intents));
+        assert_eq!(
+            intents.take_laser_request(),
+            None,
+            "the laser is left alone"
+        );
+        // The duck playing ball when it is switched off: the game and the laser go with it.
+        intents.set_soccer(true, true);
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotAutonomous(proto::AutonomyParams { active: false }),
+        );
+        assert!(!on(&intents));
+        assert_eq!(
+            intents.take_laser_request(),
+            Some(false),
+            "the laser goes off"
+        );
+        assert!(!intents.soccer().active, "the ball game ends");
+        // Off when already off touches nothing; soccer by hand is a pad's, never the switch's.
+        intents.set_soccer(true, false);
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotAutonomous(proto::AutonomyParams { active: false }),
+        );
+        assert_eq!(intents.take_laser_request(), None);
+        assert!(intents.soccer().active && !intents.soccer().autonomous);
     }
 
     /// `robot.look` is a promise with two halves: the head actually moves (the intent is
@@ -6786,6 +8467,265 @@ mod tests {
         std::fs::remove_dir_all(&empty).ok();
     }
 
+    /// **`robot.do`'s `command` reaches the loop with the skill it was given for, and only a
+    /// configured skill may carry one.** The moves with their own encoding in the twist slots
+    /// refuse it by name rather than run without it, and so does an emotion — "accepted", then a
+    /// move aimed somewhere other than where the caller said, is the answer to avoid.
+    #[test]
+    fn robot_do_carries_a_command_to_a_skill_and_refuses_it_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("yes.json"),
+            r#"{"keyframes": [{"t": 0.0}]}"#,
+        )
+        .unwrap();
+        let mut params = Params::default();
+        params.emotions.dir = dir.path().to_owned();
+        // The one skill here that says what it may be asked: a twist needs a range to be in.
+        params.policy.skills = vec![params::SkillDef {
+            name: "grasp".into(),
+            path: Some(PathBuf::from("/test/grasp.onnx")),
+            duration: 3.0,
+            command_min: Some([0.0, -0.1, 0.0]),
+            command_max: Some([0.2, 0.1, 0.0]),
+            ..Default::default()
+        }];
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let ask = |skill: &str, command: Option<[f64; 3]>| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: skill.into(),
+                    command,
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let grasp = s
+            .policies
+            .load()
+            .skills
+            .iter()
+            .position(|name| name == "grasp")
+            .expect("configured above");
+
+        // Given a twist, it is queued with the skill it is for.
+        assert!(ask("grasp", Some([0.11, -0.02, 0.0])).accepted);
+        let queued = intents.take_skills();
+        assert_eq!(queued.requested().collect::<Vec<_>>(), [grasp]);
+        assert_eq!(queued.command_for(grasp), Some([0.11, -0.02, 0.0]));
+        assert_eq!(queued.command_for(grasp + 1), None, "for that skill only");
+
+        // Given none, none is queued — and the one before does not linger.
+        assert!(ask("grasp", None).accepted);
+        let queued = intents.take_skills();
+        assert_eq!(queued.requested().collect::<Vec<_>>(), [grasp]);
+        assert!(!queued.aimed());
+
+        // The moves that write their own encoding, an emotion, and a number that is not one.
+        for (skill, command, says) in [
+            (
+                "ground_pick",
+                [0.1, 0.0, 0.0],
+                "ground_pick takes no command",
+            ),
+            ("sit_toggle", [0.1, 0.0, 0.0], "sit_toggle takes no command"),
+            ("yes", [0.1, 0.0, 0.0], "emotion"),
+            ("grasp", [f64::NAN, 0.0, 0.0], "finite"),
+            ("grasp", [0.1, f64::INFINITY, 0.0], "finite"),
+        ] {
+            let refused = ask(skill, Some(command));
+            assert!(!refused.accepted, "{skill} took {command:?}");
+            let reason = refused.reason.unwrap();
+            assert!(reason.contains(says), "{skill}: {reason}");
+            let queued = intents.take_skills();
+            assert!(!queued.any(), "{skill}: a refusal must not queue");
+            assert!(!queued.aimed());
+            assert_eq!(intents.take_emotion(), None, "{skill}");
+        }
+
+        // An unknown name keeps its own answer, twist or no twist.
+        let unknown = ask("no-such-move", Some([0.1, 0.0, 0.0]));
+        assert!(unknown.reason.unwrap().contains("no skill named"));
+
+        // The notification is the same request without an answer: the twist rides along, and one
+        // that cannot be honoured drops the request whole.
+        apply_intent(
+            &s,
+            &intents,
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "grasp".into(),
+                command: Some([0.09, 0.01, 0.0]),
+            }),
+        );
+        assert_eq!(
+            intents.take_skills().command_for(grasp),
+            Some([0.09, 0.01, 0.0])
+        );
+        apply_intent(
+            &s,
+            &intents,
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "ground_pick".into(),
+                command: Some([0.09, 0.01, 0.0]),
+            }),
+        );
+        assert!(!intents.take_skills().any());
+    }
+
+    /// **A skill with a command range refuses a `robot.do` command outside it** — on any axis,
+    /// naming the axis, the value and what it may be — and queues nothing, so the move does not
+    /// run on the stored constant instead. Refused, never clamped. A skill with no range takes
+    /// no command at all.
+    #[test]
+    fn robot_do_refuses_a_command_outside_the_skills_range() {
+        let skill = |name: &str| params::SkillDef {
+            name: name.into(),
+            path: Some(PathBuf::from("/test/grasp.onnx")),
+            duration: 3.0,
+            command: [0.10, 0.0, 0.0],
+            ..Default::default()
+        };
+        let mut params = Params::default();
+        params.policy.skills = vec![
+            params::SkillDef {
+                command_min: Some([0.05, -0.05, 0.0]),
+                command_max: Some([0.15, 0.05, 0.0]),
+                ..skill("object-grasp")
+            },
+            skill("unbounded"),
+            // Half a range: a typo in the file, which must not read as "no range".
+            params::SkillDef {
+                command_min: Some([0.05, -0.05, 0.0]),
+                ..skill("half")
+            },
+        ];
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let ask = |skill: &str, command: Option<[f64; 3]>| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: skill.into(),
+                    command,
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let index = |name: &str| {
+            s.policies
+                .load()
+                .skills
+                .iter()
+                .position(|n| n == name)
+                .expect("configured")
+        };
+
+        // Inside, the bounds included, is taken as given.
+        for inside in [[0.11, -0.02, 0.0], [0.05, -0.05, 0.0], [0.15, 0.05, 0.0]] {
+            assert!(ask("object-grasp", Some(inside)).accepted, "{inside:?}");
+            assert_eq!(
+                intents.take_skills().command_for(index("object-grasp")),
+                Some(inside)
+            );
+        }
+
+        // Outside on each axis in turn: refused by name, and nothing queued.
+        for (outside, says) in [
+            (
+                [1.0, 0.0, 0.0],
+                "command x is 1, outside the allowed 0.05 to 0.15",
+            ),
+            (
+                [0.10, 0.5, 0.0],
+                "command y is 0.5, outside the allowed -0.05 to 0.05",
+            ),
+            ([0.10, 0.0, 0.3], "command z is 0.3, and must be exactly 0"),
+        ] {
+            let refused = ask("object-grasp", Some(outside));
+            assert!(!refused.accepted, "{outside:?} was taken");
+            let reason = refused.reason.unwrap();
+            assert!(reason.contains(says), "{reason}");
+            assert!(reason.contains("object-grasp"), "{reason}");
+            let queued = intents.take_skills();
+            assert!(!queued.any(), "a refusal must not queue");
+            assert!(!queued.aimed());
+        }
+
+        // The range is about what a request gives: with no command the skill runs as stored.
+        assert!(ask("object-grasp", None).accepted);
+        assert!(intents.take_skills().any());
+
+        // **No range, no command.** A skill that does not say what it may be asked was trained
+        // on its one constant — the stock roulade and kicks included — and is refused any twist,
+        // its own stored one too, with the way to give it a range. It still runs when asked
+        // plainly.
+        for name in ["unbounded", "roulade", "kick_left"] {
+            for command in [[1.0, 0.5, 0.3], [0.10, 0.0, 0.0], [0.0; 3]] {
+                let refused = ask(name, Some(command));
+                assert!(!refused.accepted, "{name} took {command:?}");
+                let reason = refused.reason.unwrap();
+                assert!(reason.contains("declares no command range"), "{reason}");
+                assert!(reason.contains("--command-min"), "{reason}");
+                assert!(
+                    !intents.take_skills().any(),
+                    "{name}: a refusal must not queue"
+                );
+            }
+            assert!(ask(name, None).accepted, "{name}");
+            let queued = intents.take_skills();
+            assert_eq!(queued.requested().collect::<Vec<_>>(), [index(name)]);
+            assert!(!queued.aimed());
+        }
+
+        // A pinned axis is pinned: minus zero is zero, and nothing else is, however small.
+        assert!(ask("object-grasp", Some([0.10, 0.0, -0.0])).accepted);
+        assert!(intents.take_skills().aimed());
+        let tiny = ask("object-grasp", Some([0.10, 0.0, 1e-9]));
+        assert!(tiny.reason.unwrap().contains("must be exactly 0"));
+        assert!(!intents.take_skills().any());
+
+        // A malformed range fails closed for commands, and only for commands.
+        let refused = ask("half", Some([0.10, 0.0, 0.0]));
+        assert!(!refused.accepted);
+        assert!(refused.reason.unwrap().contains("no command_max"));
+        assert!(!intents.take_skills().any());
+        assert!(ask("half", None).accepted);
+        assert!(intents.take_skills().any());
+
+        // The notification path drops an out-of-range request whole.
+        apply_intent(
+            &s,
+            &intents,
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "object-grasp".into(),
+                command: Some([1.0, 0.0, 0.0]),
+            }),
+        );
+        assert!(!intents.take_skills().any());
+    }
+
     /// A skill whose network was never configured is refused at the door with a reason —
     /// not queued for a loop that would silently drop it. And a configured one is queued:
     /// the request must reach the intents for the loop to take.
@@ -6804,6 +8744,7 @@ mod tests {
             id(),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "ground_pick".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -6838,6 +8779,7 @@ mod tests {
             id(),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "kick_left".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -6856,12 +8798,170 @@ mod tests {
             id(),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "sit_toggle".into(),
+                command: None,
             }),
         )
         .result_as()
         .unwrap();
         assert!(down.accepted, "fallen must not refuse a skill");
         assert!(intents.take_skills().sit_toggle);
+    }
+
+    /// **A move in the wrong pose is refused at the door**, with the loop's reason, rather than
+    /// answering "queued" and having the loop drop it into the debug log — at every seat the loop
+    /// publishes, the glide down and the rise included. Standing up is always accepted, and what
+    /// is accepted is queued while what is refused is not.
+    #[test]
+    fn robot_do_refuses_a_move_in_the_wrong_pose() {
+        use control::Seat;
+        let mut params = Params::default();
+        params.policy.skills.push(params::SkillDef {
+            name: "scoot".into(),
+            duration: 2.5,
+            entry_pose: params::EntryPose::Seated,
+            ..Default::default()
+        });
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let ask = |skill: &str| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams {
+                    skill: skill.into(),
+                    command: None,
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+
+        // (seat, the standing moves' answer, the seated skill's answer); `None` is accepted.
+        let rising = Some("the robot is standing up");
+        let cases = [
+            (Seat::Up, None, Some(control::STANDING)),
+            (
+                Seat::SittingDown,
+                Some(control::SITTING),
+                Some("still sitting down"),
+            ),
+            (Seat::Seated, Some(control::SITTING), None),
+            (Seat::Rising, rising, rising),
+        ];
+        for (seat, standing, seated) in cases {
+            s.seat.store(seat.as_u8(), Ordering::Relaxed);
+            intents.take_skills();
+            for skill in ["kick_left", "roulade", "ground_pick"] {
+                let answer = ask(skill);
+                assert_eq!(answer.accepted, standing.is_none(), "{skill} at {seat:?}");
+                assert_eq!(answer.reason.as_deref(), standing, "{skill} at {seat:?}");
+            }
+            let answer = ask("scoot");
+            assert_eq!(answer.accepted, seated.is_none(), "scoot at {seat:?}");
+            assert_eq!(answer.reason.as_deref(), seated, "scoot at {seat:?}");
+
+            let queued = intents.take_skills();
+            let expected = if standing.is_none() { 2 } else { 0 } + u32::from(seated.is_none());
+            assert_eq!(queued.skills.count_ones(), expected, "queued at {seat:?}");
+            assert_eq!(queued.ground_pick, standing.is_none(), "pick at {seat:?}");
+
+            assert!(ask("sit_toggle").accepted, "sit_toggle at {seat:?}");
+            assert!(intents.take_skills().sit_toggle);
+        }
+    }
+
+    /// An emotion is a skill as far as a client can tell: `robot.do` queues it, and it is in the
+    /// names a button is bound against — on this side and in the subscribe answer `robotctl pad
+    /// bind` checks. Missing either is a button refused for an emotion the robot plays fine.
+    #[test]
+    fn robot_do_queues_an_emotion_and_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("yes.json"),
+            r#"{"keyframes": [{"t": 0.0}]}"#,
+        )
+        .unwrap();
+        let mut params = Params::default();
+        params.emotions.dir = dir.path().to_owned();
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+
+        let accepted: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "yes".into(),
+                command: None,
+            }),
+        )
+        .result_as()
+        .unwrap();
+        assert!(accepted.accepted);
+        assert_eq!(intents.take_emotion(), Some(0));
+        assert_eq!(intents.take_skills().skills, 0, "not a policy skill");
+
+        assert!(do_names(&s.policies.load(), &s.emotions).contains(&"yes".to_owned()));
+        let ack: proto::SubscribeResult = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(2),
+            &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(1) }),
+        )
+        .result_as()
+        .unwrap();
+        assert!(ack.skills.contains(&"yes".to_owned()), "{:?}", ack.skills);
+    }
+
+    /// **The mouth command a mouth-family policy sees.** Nobody asking — every pad with its
+    /// triggers let go — is closed, −5°, as a legacy mouth is: the squeeze is by design. A
+    /// client's opening or the yawn is its servo angle; a chorale and a theremin that are up own
+    /// the mouth over both, even shut. And the answer
+    /// takes no family: it is the one source both families' mouths come from, so a swap between
+    /// them changes who applies it and nothing else.
+    #[test]
+    fn the_mouth_command_comes_from_the_same_sources_as_the_legacy_mouth() {
+        use duck_control::model::{MOUTH_CLOSED, MOUTH_OPEN, mouth_command, mouth_target};
+        assert_eq!(mouth_wanted(None, None, 0.0), mouth_target(0.0));
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 0.0)),
+            MOUTH_CLOSED,
+            "closed, not home"
+        );
+        assert_eq!(mouth_wanted(None, None, 0.5), mouth_target(0.5));
+        assert_eq!(mouth_command(mouth_wanted(None, None, 1.0)), MOUTH_OPEN);
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 9.0)),
+            MOUTH_OPEN,
+            "clamped"
+        );
+        // The chorale, then the theremin, then the client — the chorale's write to a legacy
+        // policy's mouth lands last — and owning it closed is still owning it.
+        assert_eq!(mouth_wanted(Some(0.2), Some(0.9), 1.0), mouth_target(0.9));
+        assert_eq!(mouth_wanted(Some(0.2), None, 1.0), mouth_target(0.2));
+        assert_eq!(
+            mouth_command(mouth_wanted(Some(0.0), None, 1.0)),
+            MOUTH_CLOSED
+        );
+        assert_eq!(
+            mouth_command(mouth_wanted(None, Some(0.0), 0.0)),
+            MOUTH_CLOSED
+        );
     }
 
     /// The pose and mouth intents land in their slots like move and head do — including via
@@ -7059,6 +9159,75 @@ mod tests {
         );
     }
 
+    /// Run the loop on a `FakeIo` until the first battery sample lands, and a few ticks more;
+    /// return every Goal PWM it wrote. The slow-sensor window is a `std` second, so this takes
+    /// one real second whatever tokio's clock does.
+    async fn goal_pwms_after_first_battery_sample(params: Params) -> Vec<u16> {
+        let s = Arc::new(RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loop_state = Arc::clone(&s);
+        let handle = tokio::spawn(async move {
+            let mut io = FakeIo::at(DEFAULT_POSITION);
+            control_loop(
+                Borrowed(&mut io),
+                loop_state,
+                Arc::new(Intents::new()),
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(2),
+                Arc::new(|| {}),
+            )
+            .await;
+            tx.send(io.goal_pwms).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.battery_v.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_ne!(
+            s.battery_v.load(Ordering::Relaxed),
+            0,
+            "a battery sample landed"
+        );
+        let ticks = s.ticks.load(Ordering::Relaxed);
+        while s.ticks.load(Ordering::Relaxed) < ticks + 10 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        rx.recv().unwrap()
+    }
+
+    /// On, the cap goes on with the first voltage sample — `FakeIo`'s 7.4 V pack is 718 of 885 —
+    /// and is not rewritten every tick.
+    #[tokio::test(start_paused = true)]
+    async fn goal_pwm_follows_the_battery_when_asked() {
+        let mut params = Params::default();
+        params.bus.battery_voltage_based_pwm_limit = true;
+        let written = goal_pwms_after_first_battery_sample(params).await;
+        assert_eq!(written, vec![duck_control::goal_pwm_for(7.4).unwrap()]);
+        assert_eq!(written, vec![718]);
+    }
+
+    /// Off, the default, writes full duty once: Goal PWM is servo RAM, and a cap from an earlier
+    /// run with the setting on would otherwise outlive the restart that turned it off.
+    #[tokio::test(start_paused = true)]
+    async fn goal_pwm_is_reset_to_full_duty_when_off() {
+        let params = Params::default();
+        assert!(
+            !params.bus.battery_voltage_based_pwm_limit,
+            "off by default"
+        );
+        let written = goal_pwms_after_first_battery_sample(params).await;
+        assert_eq!(written, vec![duck_control::model::GOAL_PWM_MAX]);
+    }
+
     /// `FakeIo` by reference, so a test can read what the loop did to it after the loop ends.
     struct Borrowed<'a, T>(&'a mut T);
     impl<T: RobotIo> RobotIo for Borrowed<'_, T> {
@@ -7071,6 +9240,9 @@ mod tests {
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
             self.0.set_gain(kp)
         }
+        fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+            self.0.set_goal_pwm(pwm)
+        }
         fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.0.set_torque(on)
         }
@@ -7079,6 +9251,18 @@ mod tests {
         }
         fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
             self.0.slow_sensors()
+        }
+        fn census(&mut self) -> duck_control::io::Result<Option<duck_control::Census>> {
+            self.0.census()
+        }
+        fn servo_identity(
+            &mut self,
+        ) -> duck_control::io::Result<Option<[duck_control::io::ServoIdentity; NUM_JOINTS]>>
+        {
+            self.0.servo_identity()
+        }
+        fn impact_guard(&mut self) -> duck_control::io::Result<Option<[u8; NUM_JOINTS]>> {
+            self.0.impact_guard()
         }
     }
 
@@ -7197,7 +9381,6 @@ mod tests {
             Driving::Stand,
             Driving::SitStand,
             Driving::GroundPick,
-            Driving::Bow,
         ] {
             assert!(
                 change_disturbs(Some(&moving), &intents::PolicyChange::Reload, &cfg, &cfg),
@@ -7502,6 +9685,90 @@ mod tests {
         );
     }
 
+    /// `move.source` is how the autonomous brain sees a pad that has taken over, and nothing else
+    /// tells it. So a client that named itself in `hello` must be the name on its twist, on both
+    /// framings of `robot.move`, and an unnamed client must not inherit the previous driver's name.
+    #[tokio::test]
+    async fn a_named_client_is_the_source_of_its_twist() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let s = Arc::new(RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server));
+        let (read, mut write) = client.into_split();
+        let mut replies = tokio::io::BufReader::new(read).lines();
+
+        let hello = proto::Request::call(
+            proto::Id::Number(1),
+            &proto::Call::Hello(proto::HelloParams {
+                api_version: proto::API_VERSION,
+                client: Some("padd".into()),
+            }),
+        );
+        let twist = proto::Call::RobotMove(proto::MoveParams {
+            vx: 0.2,
+            vy: 0.0,
+            vyaw: 0.0,
+        });
+        for line in [
+            serde_json::to_string(&hello).unwrap(),
+            serde_json::to_string(&proto::Request::notify(&twist)).unwrap(),
+        ] {
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        replies.next_line().await.unwrap().expect("hello answered");
+        // A request after the notification: once it is answered, the notification before it has
+        // been applied too, since one connection is served in order.
+        let request = proto::Request::call(proto::Id::Number(2), &twist);
+        write
+            .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let reply: proto::Response =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(reply.result_as::<proto::IntentResult>().unwrap().accepted);
+        assert_eq!(intents.twist_source().as_deref(), Some("padd"));
+        assert_eq!(intents.snapshot().command.twist, [0.2, 0.0, 0.0]);
+
+        drop(write);
+        served.await.unwrap().unwrap();
+
+        // A second, anonymous connection drives: the name goes with it.
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server));
+        let (read, mut write) = client.into_split();
+        let mut replies = tokio::io::BufReader::new(read).lines();
+        write
+            .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        replies.next_line().await.unwrap().expect("move answered");
+        assert_eq!(intents.twist_source(), None);
+        drop(write);
+        served.await.unwrap().unwrap();
+    }
+
+    /// A head target may carry its own smoothing rate; the next one without it goes back to the
+    /// shared rate rather than keeping the last client's.
+    #[test]
+    fn a_head_rate_applies_to_its_own_target_only() {
+        let intents = Intents::new();
+        intents.set_head_at([0.0, 0.1, 0.0, 0.0], Some(0.9));
+        assert_eq!(intents.snapshot().head_alpha, Some(0.9));
+        intents.set_head_at([0.0, 0.1, 0.0, 0.0], Some(7.0));
+        assert_eq!(intents.snapshot().head_alpha, Some(1.0), "clamped");
+        intents.set_head([0.0; 4]);
+        assert_eq!(intents.snapshot().head_alpha, None);
+    }
+
     /// **The policy-failure contract.** A policy that cannot load must not stop the robot
     /// working: the loop keeps ticking at rate, holds its pose, and health says why.
     ///
@@ -7643,6 +9910,69 @@ mod tests {
         assert_eq!(frame.joints.len(), NUM_JOINTS);
     }
 
+    /// Samples `n` ticks of a 50 Hz loop with ±0.4 ms of jitter, through a decimator for `hz`:
+    /// how many went out, and the largest gap between two that did.
+    fn decimated(hz: Option<u32>, n: u64) -> (usize, u64) {
+        let tick = 20_000_000u64;
+        let mut d = Decimator::new(hz, tick);
+        let mut sent = Vec::new();
+        for k in 0..n {
+            // A fixed pseudo-random jitter pattern, early and late, up to 0.4 ms.
+            let jitter = [0i64, -400_000, 250_000, -100_000, 400_000, -300_000][(k % 6) as usize];
+            let t = (1_000_000_000 + k * tick)
+                .checked_add_signed(jitter)
+                .unwrap();
+            if d.take(t) {
+                sent.push(t);
+            }
+        }
+        let gap = sent.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        (sent.len(), gap)
+    }
+
+    /// The bug this replaced: 50 Hz asked of a 50 Hz loop came out at ~32 Hz, because a tick a
+    /// hair early was a tick dropped.
+    #[test]
+    fn a_rate_the_loop_runs_at_gets_every_tick() {
+        let (n, gap) = decimated(Some(50), 500);
+        assert_eq!(n, 500);
+        assert!(gap <= 20_800_000, "{gap}");
+        assert_eq!(decimated(None, 500).0, 500);
+        assert_eq!(decimated(Some(0), 500).0, 500);
+        // Faster than the loop is every tick, not a burst.
+        assert_eq!(decimated(Some(200), 500).0, 500);
+    }
+
+    #[test]
+    fn a_divisor_of_the_loop_rate_is_exactly_every_nth_tick() {
+        let (n, gap) = decimated(Some(25), 500);
+        assert_eq!(n, 250);
+        assert!(gap <= 40_800_000, "{gap}");
+        let (n, gap) = decimated(Some(10), 500);
+        assert_eq!(n, 100);
+        assert!(gap <= 100_800_000, "{gap}");
+    }
+
+    /// A rate that is not a divisor alternates gaps and averages what was asked, without drift.
+    #[test]
+    fn any_other_rate_averages_what_was_asked() {
+        let (n, gap) = decimated(Some(30), 1500); // 30 s
+        assert!((898..=902).contains(&n), "{n}");
+        assert!(gap <= 40_800_000, "{gap}");
+    }
+
+    /// After a stall the stream resumes at its rate from the next sample, with no catch-up burst.
+    #[test]
+    fn a_stall_does_not_cause_a_burst() {
+        let mut d = Decimator::new(Some(25), 20_000_000);
+        assert!(d.take(1_000_000_000));
+        assert!(d.take(1_040_000_000));
+        // Two seconds without a sample.
+        assert!(d.take(3_040_000_000));
+        assert!(!d.take(3_060_000_000));
+        assert!(d.take(3_080_000_000));
+    }
+
     /// Measured velocity and load must reach the state stream.
     ///
     /// They arrive in the same twelve-byte block as position (`bus.rs`, register 124), so the
@@ -7755,6 +10085,107 @@ mod tests {
 
         assert!(frame.velocities.is_empty(), "{:?}", frame.velocities);
         assert!(frame.currents_ma.is_empty(), "{:?}", frame.currents_ma);
+    }
+
+    /// Servos on ROBOTIS's impact guard firmwares, V3 and one on V4, every one but the mouth
+    /// here, with the guard holding after an impact.
+    fn guarded_io() -> FakeIo {
+        use duck_control::model::{IMPACT_GUARD_ENABLE_FIRMWARE, IMPACT_GUARD_FIRMWARES};
+        let mut io = FakeIo::at(DEFAULT_POSITION);
+        let mut identity = [duck_control::io::ServoIdentity {
+            model: 1200,
+            firmware: IMPACT_GUARD_FIRMWARES[0],
+        }; NUM_JOINTS];
+        identity[0].firmware = IMPACT_GUARD_ENABLE_FIRMWARE;
+        identity[duck_control::model::MOUTH_INDEX].firmware = 53;
+        io.identity = Some(identity);
+        io.impact_guard = Some([2; NUM_JOINTS]);
+        io
+    }
+
+    /// An untouched `[bus]` is off, `impact_guard = true` is setting R, a retuned one is written
+    /// as asked, and `impact_guard = false` is off whatever the six settings say.
+    #[test]
+    fn bus_params_pick_the_impact_guard() {
+        use duck_control::model::ImpactGuard;
+        let mut bus = params::Bus::default();
+        assert_eq!(impact_guard(&bus), ImpactGuard::OFF);
+        bus.impact_guard = true;
+        assert_eq!(impact_guard(&bus), ImpactGuard::DEFAULT);
+        bus.impact_guard_decel = 1000;
+        bus.impact_guard_i_hold_ma = 800;
+        assert_eq!(
+            impact_guard(&bus),
+            ImpactGuard {
+                decel: 1000,
+                i_hold_ma: 800,
+                ..ImpactGuard::DEFAULT
+            }
+        );
+        bus.impact_guard = false;
+        assert_eq!(impact_guard(&bus), ImpactGuard::OFF);
+    }
+
+    /// The guard's state reaches the stream for the servos that have one, and a servo on any
+    /// other firmware is `null` — what its unused register 66 holds is not a state, and a 0 there
+    /// would read as a guard that never fired.
+    #[tokio::test]
+    async fn the_frame_carries_the_impact_guard_of_the_servos_that_have_one() {
+        let frame = a_frame_from(guarded_io(), Params::default()).await;
+
+        let mouth = duck_control::model::MOUTH_INDEX;
+        assert_eq!(frame.impact_guard.len(), NUM_JOINTS);
+        assert_eq!(frame.impact_guard[mouth], None);
+        assert!(
+            (0..NUM_JOINTS)
+                .filter(|&j| j != mouth)
+                .all(|j| frame.impact_guard[j] == Some(2)),
+            "{:?}",
+            frame.impact_guard
+        );
+    }
+
+    /// The guard's state is a bus transaction of its own, so a robot nobody is recording must not
+    /// pay for it: the tick's bus traffic is what it was before the guard existed.
+    #[tokio::test]
+    async fn nobody_recording_means_no_impact_guard_read() {
+        let params = Params {
+            policy: params::PolicyParams {
+                enabled: false,
+                ..params::PolicyParams::default()
+            },
+            ..Params::default()
+        };
+        let s = Arc::new(RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loop_state = Arc::clone(&s);
+        let handle = tokio::spawn(async move {
+            let mut io = guarded_io();
+            control_loop(
+                Borrowed(&mut io),
+                loop_state,
+                Arc::new(Intents::new()),
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(2),
+                noop_poweroff(),
+            )
+            .await;
+            tx.send(io.impact_guard_reads).unwrap();
+        });
+        while s.ticks.load(Ordering::Relaxed) < 5 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert_eq!(rx.recv().unwrap(), 0);
     }
 
     /// Run the loop over one backend until it publishes a frame, and stop it.
@@ -8121,7 +10552,7 @@ mod tests {
             false,
         );
         s.startup_bus_failures.store(4, Ordering::Relaxed);
-        s.startup_missing.store(Arc::new(vec![32, 33, 34]));
+        s.bus_missing.store(Arc::new(vec![32, 33, 34]));
 
         let health = s.health();
         assert!(
@@ -8136,7 +10567,7 @@ mod tests {
         );
         assert!(!reason.contains("servo power"), "{reason}");
 
-        s.startup_missing.store(Arc::new(vec![13]));
+        s.bus_missing.store(Arc::new(vec![13]));
         let reason = s.health().reason.unwrap();
         assert!(
             reason.starts_with("servo 13 right_knee not answering"),
@@ -8157,7 +10588,7 @@ mod tests {
             false,
         );
         s.startup_bus_failures.store(4, Ordering::Relaxed);
-        s.startup_imu_missing.store(true, Ordering::Relaxed);
+        s.imu_missing.store(true, Ordering::Relaxed);
 
         let health = s.health();
         assert!(
@@ -8260,7 +10691,7 @@ mod tests {
         let mut policy = params::PolicyParams::default();
         policy.set_slot(Slot::Walk, Some(PathBuf::from("/srv/mine.onnx")));
         policy.set_slot(Slot::Roulade, Some(PathBuf::from("/srv/roll.onnx")));
-        let mut errors = SlotErrors::default();
+        let mut errors = OverrideErrors::default();
 
         drop_unloadable_overrides_with(&mut policy, &mut errors, |_| {
             Err(PolicyError::RuntimeMissing {
@@ -8284,7 +10715,7 @@ mod tests {
     fn an_unloadable_override_falls_back_to_the_default() {
         let mut policy = params::PolicyParams::default();
         policy.set_slot(Slot::Walk, Some(PathBuf::from("/srv/mine.onnx")));
-        let mut errors = SlotErrors::default();
+        let mut errors = OverrideErrors::default();
 
         drop_unloadable_overrides_with(&mut policy, &mut errors, |path| {
             Err(shape_error(&path.display().to_string()))
@@ -8308,7 +10739,7 @@ mod tests {
         let mut policy = params::PolicyParams::default();
         policy.set_slot(Slot::Walk, Some(PathBuf::from("/srv/mine.onnx")));
         let asked = std::cell::RefCell::new(Vec::new());
-        let mut errors = SlotErrors::default();
+        let mut errors = OverrideErrors::default();
 
         drop_unloadable_overrides_with(&mut policy, &mut errors, |path| {
             asked.borrow_mut().push(path.display().to_string());
@@ -8319,6 +10750,249 @@ mod tests {
             asked.into_inner(),
             vec!["/srv/mine.onnx".to_string()],
             "the six slots resolving to release defaults are not this check's business"
+        );
+    }
+
+    fn skill(name: &str, path: &str) -> params::SkillDef {
+        params::SkillDef {
+            name: name.to_owned(),
+            path: Some(PathBuf::from(path)),
+            duration: 4.0,
+            ..Default::default()
+        }
+    }
+
+    fn missing(path: &std::path::Path) -> PolicyError {
+        PolicyError::Read {
+            path: path.to_owned(),
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        }
+    }
+
+    /// Refuses exactly the files listed, as a board without them would.
+    fn all_but<'a>(
+        gone: &'a [&'a str],
+    ) -> impl Fn(&std::path::Path) -> Result<(), PolicyError> + 'a {
+        move |path| match gone.iter().any(|g| std::path::Path::new(g) == path) {
+            true => Err(missing(path)),
+            false => Ok(()),
+        }
+    }
+
+    /// The names a resolved config answers to, which is what the controller is built from.
+    fn skill_names(policy: &params::PolicyParams) -> Vec<String> {
+        PolicyNames::of(&policy.resolved()).skills
+    }
+
+    /// **A configured skill whose file is gone costs that skill and nothing else.** It used to fail
+    /// the whole load: no controller, no walking, and an unhealthy verdict that rolled back every
+    /// daemon release over a file none of them could have supplied.
+    #[test]
+    fn a_missing_skill_is_dropped_and_the_rest_are_kept() {
+        let mut policy = params::PolicyParams {
+            skills: vec![
+                skill("grasp", "/srv/grasp.onnx"),
+                skill("bow", "/srv/bow.onnx"),
+            ],
+            ..Default::default()
+        };
+        policy.set_slot(Slot::Walk, Some(PathBuf::from("/srv/mine.onnx")));
+        let mut errors = OverrideErrors::default();
+
+        drop_unloadable_overrides_with(&mut policy, &mut errors, all_but(&["/srv/grasp.onnx"]));
+
+        assert_eq!(
+            skill_names(&policy),
+            ["roulade", "kick_left", "kick_right", "bow"]
+        );
+        assert!(policy.slot(Slot::Walk).is_some(), "the slots are untouched");
+        assert_eq!(errors.skills.len(), 1);
+        let (name, reason) = &errors.skills[0];
+        assert_eq!(name, "grasp");
+        assert!(reason.contains("/srv/grasp.onnx"), "{reason}");
+        assert!(!reason.contains("instead"), "nothing replaced it: {reason}");
+    }
+
+    /// **An entry running the release's own file is never dropped.** Retuning a built-in writes one,
+    /// with the path or without, and that file not loading is a broken bundle: it has to reach the
+    /// health gate as unhealthy.
+    #[test]
+    fn a_skill_running_the_releases_own_file_is_not_dropped() {
+        let shipped = PathBuf::from(params::POLICY_DIR).join("ball_kick_left.onnx");
+        let mut policy = params::PolicyParams {
+            skills: vec![
+                skill("kick_left", &shipped.display().to_string()),
+                params::SkillDef {
+                    path: None,
+                    ..skill("roulade", "")
+                },
+            ],
+            ..Default::default()
+        };
+        let before = policy.skills.clone();
+        let mut errors = OverrideErrors::default();
+
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| Err(missing(path)));
+
+        assert_eq!(policy.skills, before);
+        assert!(errors.skills.is_empty());
+    }
+
+    /// No ONNX Runtime fails every file alike, so it is evidence against none of them.
+    #[test]
+    fn a_fault_that_names_no_file_drops_no_skill() {
+        let mut policy = params::PolicyParams {
+            skills: vec![skill("grasp", "/srv/grasp.onnx")],
+            ..Default::default()
+        };
+        let mut errors = OverrideErrors::default();
+
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |_| {
+            Err(PolicyError::RuntimeMissing {
+                searched: "libonnxruntime.so".into(),
+                detail: "cannot open shared object file".into(),
+            })
+        });
+
+        assert_eq!(policy.skills.len(), 1);
+        assert!(errors.skills.is_empty());
+    }
+
+    /// An entry that replaced a shipped skill gives the shipped one back, with its own timing.
+    #[test]
+    fn an_unloadable_replacement_falls_back_to_the_shipped_skill() {
+        let shipped = params::PolicyParams::default().resolved();
+        let mut policy = params::PolicyParams {
+            skills: vec![skill("roulade", "/srv/roll.onnx")],
+            ..Default::default()
+        };
+        let mut errors = OverrideErrors::default();
+
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| Err(missing(path)));
+
+        assert_eq!(policy.resolved().skills, shipped.skills);
+        let (name, reason) = &errors.skills[0];
+        assert_eq!(name, "roulade");
+        assert!(reason.contains("this robot's own roulade"), "{reason}");
+    }
+
+    /// `[policy] roulade` decides what the skill runs, so the entry's own file is not opened — but
+    /// once that slot is itself dropped, the entry is what would run, and it is checked.
+    #[test]
+    fn a_skill_entry_is_judged_only_when_its_file_would_run() {
+        let policy = || {
+            let mut policy = params::PolicyParams {
+                skills: vec![skill("roulade", "/srv/entry.onnx")],
+                ..Default::default()
+            };
+            policy.set_slot(Slot::Roulade, Some(PathBuf::from("/srv/slot.onnx")));
+            policy
+        };
+
+        let (mut shadowed, mut errors) = (policy(), OverrideErrors::default());
+        let check = all_but(&["/srv/entry.onnx"]);
+        drop_unloadable_overrides_with(&mut shadowed, &mut errors, check);
+        assert_eq!(shadowed.skills.len(), 1, "its timing is still in use");
+        assert!(errors.skills.is_empty());
+
+        let (mut both, mut errors) = (policy(), OverrideErrors::default());
+        drop_unloadable_overrides_with(&mut both, &mut errors, |path| Err(missing(path)));
+        assert!(both.skills.is_empty() && both.slot(Slot::Roulade).is_none());
+        assert!(errors.get(Slot::Roulade).is_some());
+        assert_eq!(errors.skills.len(), 1);
+    }
+
+    /// A slot loaded or reset says nothing about a skill whose file is still gone; only a reload,
+    /// which checks every entry again, starts clean.
+    #[test]
+    fn a_dropped_skill_stays_reported_until_a_reload() {
+        let mut errors = OverrideErrors::default();
+        errors.set(Slot::Walk, "gone".into());
+        errors.skills.push(("grasp".into(), "gone".into()));
+
+        let reset_walk = errors.after(&intents::PolicyChange::Slot {
+            slot: Slot::Walk,
+            path: None,
+        });
+        assert!(reset_walk.get(Slot::Walk).is_none());
+        assert_eq!(reset_walk.skills.len(), 1);
+
+        let reset_all = errors.after(&intents::PolicyChange::ResetAll);
+        assert!(reset_all.slots.is_empty());
+        assert_eq!(reset_all.skills.len(), 1);
+
+        let reloaded = errors.after(&intents::PolicyChange::Reload);
+        assert!(reloaded.slots.is_empty() && reloaded.skills.is_empty());
+    }
+
+    /// **The whole of what a person sees for a dropped skill**: degraded and not unhealthy, the
+    /// entry still listed with why, and the same reason from `robot.do` and from a button bound to
+    /// it — rather than "no such skill" about a name that is plainly in the config.
+    #[test]
+    fn a_dropped_skill_is_named_everywhere_it_is_asked_about() {
+        let text = "[pad]\nx = \"grasp\"\n[[policy.skill]]\nname = \"grasp\"\n\
+                    path = \"/srv/grasp.onnx\"\nduration = 4.0\n";
+        let (_dir, s) = state_over(text);
+        s.ticks.store(1, Ordering::Relaxed);
+        s.last_tick_us
+            .store(s.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // What the loop publishes at startup on a board without the file.
+        let mut policy = params::Params::load(&s.config_path, false).unwrap().policy;
+        let mut errors = OverrideErrors::default();
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| Err(missing(path)));
+        s.policies
+            .store(Arc::new(PolicyNames::of(&policy.resolved())));
+        s.skill_errors.store(Arc::new(errors.skills));
+
+        let health = s.health();
+        assert!(!health.healthy);
+        assert!(health.degraded, "this must not roll a release back");
+        let reason = health.reason.unwrap();
+        assert!(reason.contains("grasp: "), "it names the skill: {reason}");
+        assert!(reason.contains("/srv/grasp.onnx"), "and why: {reason}");
+
+        let listed = skills_report(&s);
+        let grasp = listed.skills.iter().find(|k| k.name == "grasp").unwrap();
+        assert!(grasp.error.as_deref().unwrap().contains("/srv/grasp.onnx"));
+        let mut others = listed.skills.iter().filter(|k| k.name != "grasp");
+        assert!(others.all(|k| k.error.is_none()));
+
+        let intents = Intents::default();
+        intents.set_enabled(true);
+        s.homed.store(true, Ordering::Relaxed);
+        let refused: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "grasp".into(),
+                command: None,
+            }),
+        )
+        .result_as()
+        .unwrap();
+        assert!(!refused.accepted);
+        let reason = refused.reason.unwrap();
+        assert!(reason.contains("would not load"), "{reason}");
+        assert!(!intents.take_skills().any(), "a refusal must not queue");
+
+        let bindings = pad_bindings_report(&s.config_path, &s).bindings;
+        let x = bindings.iter().find(|b| b.button == "x").unwrap();
+        assert!(x.error.as_deref().unwrap().contains("would not load"));
+
+        let bind = bind_pad_request(
+            &proto::PadBindParams {
+                button: "y".into(),
+                skill: Some("grasp".into()),
+            },
+            &s,
+        );
+        assert!(!bind.accepted);
+        assert!(bind.reason.unwrap().contains("would not load"));
+        assert_eq!(
+            std::fs::read_to_string(&s.config_path).unwrap(),
+            text,
+            "the config file is not ours to repair"
         );
     }
 
@@ -8566,7 +11240,7 @@ mod tests {
     fn a_config_that_disables_walking_is_repaired_at_startup() {
         let mut policy = params::PolicyParams::default();
         policy.set_slot(Slot::Walk, Some(PathBuf::from("none")));
-        let mut errors = SlotErrors::default();
+        let mut errors = OverrideErrors::default();
 
         drop_unloadable_overrides_with(&mut policy, &mut errors, |_| Ok(()));
 
@@ -8877,6 +11551,7 @@ mod tests {
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "roulade".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -8907,6 +11582,7 @@ mod tests {
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "roulade".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -9072,12 +11748,15 @@ mod tests {
         // `robot.init` and `robot.do sit_toggle` has no other way to know which one stands a duck
         // up, and guessing sits a standing one down every other press.
         assert_eq!(read(&s).sitting, Some(false), "a duck on its feet says so");
-        s.sitting.store(true, Ordering::Relaxed);
-        assert_eq!(
-            read(&s).sitting,
-            Some(true),
-            "and a duck in its seat says so"
-        );
+        for (seat, sitting) in [
+            (control::Seat::SittingDown, true),
+            (control::Seat::Seated, true),
+            (control::Seat::Rising, false),
+            (control::Seat::Up, false),
+        ] {
+            s.seat.store(seat.as_u8(), Ordering::Relaxed);
+            assert_eq!(read(&s).sitting, Some(sitting), "{seat:?}");
+        }
     }
 
     /// `robot.policies` answers for every slot, including the empty ones, and says where each
@@ -9117,6 +11796,56 @@ mod tests {
             assert!(!slot.overridden, "{slot:?}");
             assert!(slot.error.is_none(), "{slot:?}");
         }
+    }
+
+    /// The book hears when a slot or a skill starts or stops running a community policy, and
+    /// about nothing official.
+    #[test]
+    fn community_policies_coming_and_going_are_vet_book_events() {
+        let library = std::path::Path::new(params::POLICY_LIBRARY);
+        let flamingo = library.join("RemiFabre/microduck-flamingo-cycle/main/policy.onnx");
+        let ours = library.join("pollen-robotics/microduck-flamingo/main/policy.onnx");
+        let bow = library.join("fffiloni/microduck-polite-bow/v2/policy.onnx");
+
+        let base = params::PolicyParams::default();
+        let with = |edit: &dyn Fn(&mut params::PolicyParams)| {
+            let mut p = base.clone();
+            edit(&mut p);
+            p.resolved()
+        };
+        let plain = base.resolved();
+        let community_walk = with(&|p| p.walk = Some(flamingo.clone()));
+        let official_walk = with(&|p| p.walk = Some(ours.clone()));
+        let community_skill = with(&|p| {
+            p.skills.push(params::SkillDef {
+                name: "polite-bow".into(),
+                path: Some(bow.clone()),
+                duration: 4.0,
+                ..Default::default()
+            })
+        });
+
+        assert_eq!(
+            community_policy_events(&plain, &community_walk),
+            vec!["walk now runs RemiFabre/microduck-flamingo-cycle@main (community)"]
+        );
+        assert_eq!(
+            community_policy_events(&community_walk, &plain),
+            vec!["walk no longer runs RemiFabre/microduck-flamingo-cycle@main (community)"]
+        );
+        assert!(
+            community_policy_events(&plain, &official_walk).is_empty(),
+            "an official policy is not what the book is asking about"
+        );
+        assert!(community_policy_events(&community_walk, &community_walk).is_empty());
+        assert_eq!(
+            community_policy_events(&plain, &community_skill),
+            vec!["skill polite-bow now runs fffiloni/microduck-polite-bow@v2 (community)"]
+        );
+        assert_eq!(
+            community_policy_events(&community_skill, &plain),
+            vec!["skill polite-bow no longer runs fffiloni/microduck-polite-bow@v2 (community)"]
+        );
     }
 
     /// The three origins, told apart by the path — because the path is made of the answer.
@@ -9197,6 +11926,34 @@ mod tests {
         assert_eq!(walk.path.as_deref(), Some("/srv/mine.onnx"));
     }
 
+    /// A user config layer that was set aside is degraded, for the same reason as a slot that
+    /// fell back: it is this board's file, and an update that rolled back over it would roll back
+    /// every release after it too. It still names the file somebody has to fix.
+    #[test]
+    fn a_set_aside_user_config_is_degraded_and_names_the_file() {
+        let params = Params {
+            user_layer_rejected: Some(
+                "parsing /var/lib/robot/robotd.toml: expected `]` at line 1".into(),
+            ),
+            ..Params::default()
+        };
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        s.ticks.store(1, Ordering::Relaxed);
+        s.last_tick_us
+            .store(s.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+        let health = s.health();
+        assert!(!health.healthy);
+        assert!(health.degraded, "this must not roll a release back");
+        let reason = health.reason.unwrap();
+        assert!(reason.contains("/var/lib/robot/robotd.toml"), "{reason}");
+    }
+
     /// The other unhealthy states *are* evidence about the release, so they must not be
     /// degraded — otherwise auto-rollback stops working for the cases it exists for.
     #[test]
@@ -9214,6 +11971,63 @@ mod tests {
         let health = s.health();
         assert!(!health.healthy);
         assert!(!health.degraded, "this must still roll back");
+    }
+
+    /// A run of failed reads on a running loop, with servos the ping round found silent, is the
+    /// robot it would be on its next boot: degraded, naming them. It was unhealthy — the verdict
+    /// that blames the release — for no reason but having been unplugged after `robotd` started.
+    #[test]
+    fn servos_unplugged_on_a_running_loop_are_degraded_not_unhealthy() {
+        let s = state();
+        s.ticks.store(1, Ordering::Relaxed);
+        s.consecutive_errors
+            .store(s.max_consecutive_errors, Ordering::Relaxed);
+        s.bus_missing.store(Arc::new(vec![32, 33]));
+
+        let health = s.health();
+        assert!(health.degraded, "a cable must not roll a release back");
+        assert_eq!(health.bus.missing, vec![32, 33]);
+        let reason = health.reason.unwrap();
+        assert!(
+            reason.starts_with("servos 32 head_yaw, 33 head_roll not answering on the motor bus"),
+            "{reason}"
+        );
+        assert!(reason.contains("consecutive failed reads"), "{reason}");
+        assert!(reason.contains("are they plugged in?"), "{reason}");
+    }
+
+    /// Every servo silent mid-run is servo power gone, which is degraded at boot too.
+    #[test]
+    fn servo_power_lost_on_a_running_loop_is_degraded() {
+        let s = state();
+        s.ticks.store(1, Ordering::Relaxed);
+        s.consecutive_errors
+            .store(s.max_consecutive_errors, Ordering::Relaxed);
+        s.bus_missing.store(Arc::new(proto::JOINT_IDS.to_vec()));
+
+        let health = s.health();
+        assert!(health.degraded);
+        let reason = health.reason.unwrap();
+        assert!(
+            reason.starts_with("no robot on the motor bus after"),
+            "{reason}"
+        );
+    }
+
+    /// And the IMU board, when it is the one that went quiet.
+    #[test]
+    fn an_imu_board_unplugged_on_a_running_loop_is_degraded() {
+        let s = state();
+        s.ticks.store(1, Ordering::Relaxed);
+        s.consecutive_errors
+            .store(s.max_consecutive_errors, Ordering::Relaxed);
+        s.imu_missing.store(true, Ordering::Relaxed);
+
+        let health = s.health();
+        assert!(health.degraded);
+        assert!(health.imu.expect("always attached").missing);
+        let reason = health.reason.unwrap();
+        assert!(reason.starts_with("the IMU board (id 200)"), "{reason}");
     }
 
     /// Before any read is attempted there is nothing to blame, so the plain starting-up
@@ -9293,6 +12107,9 @@ mod tests {
             fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
                 self.0.set_gain(kp)
             }
+            fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+                self.0.set_goal_pwm(pwm)
+            }
             fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
                 self.0.set_torque(on)
             }
@@ -9301,6 +12118,9 @@ mod tests {
             }
             fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
                 self.0.slow_sensors()
+            }
+            fn census(&mut self) -> duck_control::io::Result<Option<duck_control::Census>> {
+                self.0.census()
             }
         }
         control_loop(
@@ -9689,6 +12509,9 @@ mod tests {
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
             self.inner.set_gain(kp)
         }
+        fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+            self.inner.set_goal_pwm(pwm)
+        }
         fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
             self.inner.set_torque(on)
         }
@@ -9703,6 +12526,9 @@ mod tests {
         }
         fn imu_ready(&self) -> bool {
             self.inner.imu_ready()
+        }
+        fn census(&mut self) -> duck_control::io::Result<Option<duck_control::Census>> {
+            self.inner.census()
         }
     }
 
@@ -9812,6 +12638,80 @@ mod tests {
                 "attempt {attempt}: robot.mode says {mode:?} and the walk slot is {walk}"
             );
         }
+
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+    }
+
+    /// The loop itself asks the bus, on a run of failed reads, and health reads what it learned:
+    /// degraded naming the servo while it is out, and the names gone once a read succeeds.
+    #[tokio::test]
+    async fn a_running_loop_names_the_servo_that_went_quiet() {
+        let down = Arc::new(AtomicBool::new(false));
+        let mut inner = FakeIo::at(DEFAULT_POSITION);
+        inner.census = Some(duck_control::Census {
+            missing: vec![13],
+            imu_answers: true,
+        });
+        let io = Flaky {
+            inner,
+            down: Arc::clone(&down),
+        };
+        let s = Arc::new(state());
+        let intents = Arc::new(Intents::new());
+        let handle = tokio::spawn({
+            let s = Arc::clone(&s);
+            let intents = Arc::clone(&intents);
+            async move {
+                let mut io = io;
+                control_loop_probe_with(&mut io, s, intents, Duration::from_millis(2)).await;
+            }
+        });
+        until(
+            || s.ticks.load(Ordering::Relaxed) >= 5,
+            Duration::from_secs(2),
+            "no ticks",
+        )
+        .await;
+        assert!(
+            s.bus_missing.load().is_empty(),
+            "a working bus is not pinged"
+        );
+
+        down.store(true, Ordering::Relaxed);
+        until(
+            || s.consecutive_errors.load(Ordering::Relaxed) >= s.max_consecutive_errors,
+            Duration::from_secs(2),
+            "the reads never failed",
+        )
+        .await;
+        // What the loop published, not the whole verdict: a host without ONNX Runtime has a
+        // policy error, which outranks the bus — the verdict tests above cover the mapping.
+        until(
+            || s.bus_missing.load().as_slice() == [13],
+            Duration::from_secs(2),
+            "the loop never pinged the bus",
+        )
+        .await;
+        let reason = s
+            .silent_hardware("after a run")
+            .expect("a silent servo is named");
+        assert!(
+            reason.starts_with("servo 13 right_knee not answering"),
+            "{reason}"
+        );
+
+        down.store(false, Ordering::Relaxed);
+        until(
+            || s.consecutive_errors.load(Ordering::Relaxed) == 0,
+            Duration::from_secs(2),
+            "the bus never came back",
+        )
+        .await;
+        assert!(
+            s.bus_missing.load().is_empty(),
+            "a good read clears the census"
+        );
 
         s.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();

@@ -1,6 +1,7 @@
 //! Offline inference only: never opens a motor bus.
 //! cargo run --release -p duck-control --example policy-rehearsal -- policy.onnx [trace.json]
-//! Trace: [{"obs": [61 floats], "reset": false}, ...]. Outputs actions and latency JSON.
+//! Trace: [{"obs": [61 or 65 floats, the policy's width], "reset": false}, ...]. Outputs actions
+//! and latency JSON.
 use duck_control::{
     obs::Observation,
     policy::{Net, Policy, PolicyPaths},
@@ -29,25 +30,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         0.05,
     )?;
+    // The network's own family decides the observation width, as it does on the robot.
+    let family = policy.family(Net::Walk);
     // Warm CPU/kernel caches, then discard all memory from these synthetic steps.
     for _ in 0..50 {
-        policy.infer(&Observation::zeroed(), Net::Walk)?;
+        policy.infer(&Observation::zeroed(family), Net::Walk)?;
     }
     policy.reset();
     let mut actions = Vec::with_capacity(trace.len());
     let mut times = Vec::with_capacity(trace.len());
-    let mut previous = [0.0; 14];
+    let mut previous = vec![0.0f32; family.action_len()];
+    // Where the previous-action block starts: after gyro, gravity, positions and velocities.
+    let previous_at = 6 + 2 * family.action_len();
     for entry in trace {
-        let mut x = [0.0f32; 61];
-        if entry.is_null() {
+        let x: Vec<f32> = if entry.is_null() {
+            let mut x = vec![0.0f32; family.obs_len()];
             x[5] = -1.0;
-            x[34..48].copy_from_slice(&previous);
+            x[previous_at..previous_at + previous.len()].copy_from_slice(&previous);
+            x
         } else {
             let values: Vec<f32> =
                 serde_json::from_value(entry.get("obs").ok_or("trace entry missing obs")?.clone())?;
-            x = values
-                .try_into()
-                .map_err(|_| "trace observations must contain exactly 61 numbers")?;
+            if values.len() != family.obs_len() {
+                return Err(format!(
+                    "trace observations must contain exactly {} numbers for a {family} policy",
+                    family.obs_len()
+                )
+                .into());
+            }
             if entry
                 .get("reset")
                 .and_then(|v| v.as_bool())
@@ -55,12 +65,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             {
                 policy.reset();
             }
-        }
-        let observation = Observation::from(x);
+            values
+        };
+        let observation = Observation::try_from(x.as_slice())?;
         let start = Instant::now();
-        previous = policy.infer(&observation, Net::Walk)?;
+        previous = policy.infer(&observation, Net::Walk)?.as_slice().to_vec();
         times.push(start.elapsed().as_secs_f64() * 1000.0);
-        actions.push(previous);
+        actions.push(previous.clone());
     }
     times.sort_by(f64::total_cmp);
     let percentile = |p: f64| times[((times.len() as f64 * p).ceil() as usize).saturating_sub(1)];

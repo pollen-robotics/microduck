@@ -30,9 +30,10 @@ pub const MAX_NAME: usize = 24;
 /// A known default rather than a random per-board value, deliberately, and it is the weakest
 /// link here: everyone in radio range knows it, so it proves physical presence and nothing more.
 /// It exists so the *process* is in place — the agent, the storage, the six-digit contract — and
-/// so a robot is provisionable out of the box. A per-device PIN printed under the robot is
-/// provisioning's job (`updater-design.md` §5.7), and `is_default` on the result exists so every
-/// client can say out loud that this one is not a secret.
+/// so a robot is provisionable out of the box. A robot whose ID EEPROM carries its label serial
+/// uses the PIN derived from that instead ([`crate::identity::default_pin`]); this one is for the
+/// rest, and `is_default` on the result exists so every client can say out loud that this one is
+/// not a secret.
 pub const DEFAULT_PIN: &str = "000000";
 
 /// How many digits a PIN has.
@@ -50,6 +51,8 @@ struct Config {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pairing_pin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    looks: Option<duck_ipc_proto::Looks>,
 }
 
 pub struct Store {
@@ -61,6 +64,9 @@ pub struct Store {
     /// [`crate::identity`] turns the SoC serial into `duck-7f3a` — and this type is a file, not a
     /// place that knows about hardware.
     fallback: String,
+    /// The PIN when none has been set: the label-derived one where the board has it, otherwise
+    /// [`DEFAULT_PIN`]. Supplied by the caller for the same reason as `fallback`.
+    default_pin: String,
 }
 
 impl Store {
@@ -68,7 +74,14 @@ impl Store {
         Self {
             path: path.into(),
             fallback: fallback.into(),
+            default_pin: DEFAULT_PIN.to_owned(),
         }
+    }
+
+    /// Use this PIN, rather than [`DEFAULT_PIN`], until one is set.
+    pub fn with_default_pin(mut self, pin: impl Into<String>) -> Self {
+        self.default_pin = pin.into();
+        self
     }
 
     /// The robot's name, or the fallback.
@@ -106,12 +119,40 @@ impl Store {
         Ok(name)
     }
 
-    /// The pairing PIN, or the factory default.
+    /// The shell colour and sticker pattern the owner picked, or `None` if nobody has said.
+    pub fn looks(&self) -> Option<duck_ipc_proto::Looks> {
+        self.read().ok().and_then(|config| config.looks)
+    }
+
+    /// Store the looks. Any plain word is taken: the app owns the catalogue
+    /// ([`duck_ipc_proto::Looks`]).
+    pub fn set_looks(&self, colour: &str, pattern: &str) -> std::io::Result<duck_ipc_proto::Looks> {
+        for word in [colour, pattern] {
+            if !is_look(word) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{word:?} is not a colour or a pattern: 1 to {MAX_LOOK} of a-z, 0-9 and -"
+                    ),
+                ));
+            }
+        }
+        let looks = duck_ipc_proto::Looks {
+            colour: colour.to_owned(),
+            pattern: pattern.to_owned(),
+        };
+        let mut config = self.read().unwrap_or_default();
+        config.looks = Some(looks.clone());
+        self.write(&config)?;
+        Ok(looks)
+    }
+
+    /// The pairing PIN, or the board's default.
     pub fn pairing_pin(&self) -> String {
         self.read()
             .ok()
             .and_then(|config| config.pairing_pin)
-            .unwrap_or_else(|| DEFAULT_PIN.to_owned())
+            .unwrap_or_else(|| self.default_pin.clone())
     }
 
     /// Store a PIN. Six digits, leading zeros kept.
@@ -184,6 +225,18 @@ impl Store {
     }
 }
 
+/// Longest colour or pattern word accepted.
+const MAX_LOOK: usize = 24;
+
+/// A word that can be part of a file name: the Space that draws the vet book's card picks its art
+/// by these.
+fn is_look(word: &str) -> bool {
+    (1..=MAX_LOOK).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Trim, drop anything unprintable, and truncate to [`MAX_NAME`] on a character boundary.
 ///
 /// Control characters are the ones that matter: this string reaches a BLE advertisement, a log
@@ -212,6 +265,38 @@ mod tests {
 
     fn store(dir: &Path) -> Store {
         Store::new(dir.join("config.json"), "radxa-zero3")
+    }
+
+    /// A board with a label serial pairs with the PIN on its label, which is not the public one,
+    /// until someone sets another.
+    #[test]
+    fn a_label_pin_is_the_default_and_is_not_the_factory_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).with_default_pin("000001");
+        let result = store.name_and_pin_result();
+        assert_eq!(result.pin, "000001");
+        assert!(!result.is_default);
+
+        store.set_pairing_pin("424242").unwrap();
+        assert_eq!(store.pairing_pin(), "424242");
+    }
+
+    #[test]
+    fn looks_are_kept_beside_the_name_and_refused_when_not_a_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        assert_eq!(store.looks(), None);
+        store.set_looks("graphite", "wave").unwrap();
+        store.set_name("Ducky").unwrap();
+        for bad in ["", "../etc", "Graphite", "a b", &"a".repeat(25)] {
+            assert!(store.set_looks("sky", bad).is_err(), "{bad:?}");
+        }
+        let looks = store.looks().unwrap();
+        assert_eq!(
+            (looks.colour.as_str(), looks.pattern.as_str()),
+            ("graphite", "wave")
+        );
+        assert_eq!(store.name(), "Ducky");
     }
 
     /// An unprovisioned robot still has a name.

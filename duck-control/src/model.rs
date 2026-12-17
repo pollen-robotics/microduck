@@ -23,9 +23,9 @@ pub use duck_ipc_proto::JOINT_NAMES;
 const _: () = assert!(JOINT_NAMES.len() == NUM_JOINTS);
 const _: () = assert!(JOINT_IDS.len() == NUM_JOINTS);
 
-/// The mouth is absent from every alpha policy — they are all 61-D observation, 14-action,
-/// and the action vector skips this index. Named so that omission is deliberate rather
-/// than an off-by-one someone has to rediscover.
+/// The mouth. Policies of the original family (61-D observation, 14 actions) skip this index on
+/// both sides; the mouth family (65-D, 15 actions) does not skip it. Named so that the skip is
+/// deliberate rather than an off-by-one someone has to rediscover — see [`crate::obs::Family`].
 pub const MOUTH_INDEX: usize = 9;
 
 /// Home pose. The trunk sits ~5 mm further forward than the v1.5 pose so the CoM is over
@@ -80,8 +80,9 @@ pub const REST_POSITION: [f64; NUM_JOINTS] = [
 /// Mouth travel, radians: closed and fully open. The alpha reuses the v1.6 range,
 /// −5°..+30°, from `microduck_runtime`'s `variant.rs`.
 ///
-/// The mouth is not part of any policy — every alpha network is 14 actions with this joint
-/// skipped — so these two numbers and [`mouth_target`] are the whole of mouth control.
+/// Under a policy of the original family, which skips the mouth, these two numbers and
+/// [`mouth_target`] are the whole of mouth control. Under the mouth family they are also the
+/// range of the mouth command the policy observes ([`mouth_command`]).
 pub const MOUTH_CLOSED: f64 = -5.0 * std::f64::consts::PI / 180.0;
 pub const MOUTH_OPEN: f64 = 30.0 * std::f64::consts::PI / 180.0;
 
@@ -94,6 +95,24 @@ pub fn mouth_target(open: f64) -> f64 {
         0.0
     };
     MOUTH_CLOSED + open * (MOUTH_OPEN - MOUTH_CLOSED)
+}
+
+/// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target — the
+/// same [`mouth_target`] a legacy policy's mouth servo is sent — clamped to the mouth's travel
+/// ([`MOUTH_CLOSED`]..[`MOUTH_OPEN`], absolute joint angles), then expressed as a delta from the
+/// home pose, in radians. Clamping before the subtraction keeps it right whatever the mouth's
+/// home is (0 today).
+///
+/// Nobody asking is an opening of 0, which is **closed**, −5°, under either family: the beak
+/// squeezes past shut on purpose, so it grips what it holds. A NaN reads as closed too, rather
+/// than reaching the network.
+pub fn mouth_command(target: f64) -> f64 {
+    let absolute = if target.is_finite() {
+        target.clamp(MOUTH_CLOSED, MOUTH_OPEN)
+    } else {
+        MOUTH_CLOSED
+    };
+    absolute - DEFAULT_POSITION[MOUTH_INDEX]
 }
 
 /// The `imu_to_dxl` v2 board's Dynamixel ID. It rides the motor bus and is read in the
@@ -127,6 +146,94 @@ pub const EXPECTED_REGISTERS: &[(&str, u8)] = &[
     ("pwm_slope", 255),
     ("shutdown", 52),
 ];
+
+/// `current_limit`, mA, asserted alongside [`EXPECTED_REGISTERS`] and kept apart because it is a
+/// `u16`. The XL330 ships at 1750. 1000 is what a microduck walks the same ONNX with, and what the
+/// gear-breakage bench ran ROBOTIS's impact guard firmware at; that firmware is the one that
+/// enforces it in position control, the factory's only does so in the current-based modes.
+pub const CURRENT_LIMIT_MA: u16 = 1000;
+
+/// `firmware_version` of ROBOTIS's impact guard firmwares, V3 and V4: a servo that hits something
+/// brakes and then holds softly, which is what keeps the gear teeth whole. Their settings are
+/// [`ImpactGuard`], at the same addresses on both; register 66 says what the guard is doing
+/// ([`crate::io::RobotIo::impact_guard`]).
+pub const IMPACT_GUARD_FIRMWARES: [u8; 2] = [3, IMPACT_GUARD_ENABLE_FIRMWARE];
+
+/// `firmware_version` of V4, whose guard does nothing until Impact Guard Enable (register 67, RAM)
+/// is on. Every power-up and every start of the firmware turns it off: the gear bench lost two
+/// teeth in about 17 shots to a V4 servo left that way (2026-11-06).
+pub const IMPACT_GUARD_ENABLE_FIRMWARE: u8 = 4;
+
+/// The impact guard's six settings on [`IMPACT_GUARD_FIRMWARES`], in the registers' own units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImpactGuard {
+    /// V Min, rad/s: an impact counts only while the servo moves toward its goal faster than this.
+    pub v_min: u8,
+    /// Brake Time, ms: how long the H-bridge is shorted after an impact.
+    pub brake_ms: u8,
+    /// Deceleration, rad/s²: what counts as an impact.
+    pub decel: u16,
+    /// i Hold, mA: the current the hold allows after the brake, until the goal comes back past
+    /// the position.
+    pub i_hold_ma: u16,
+    /// V Fast, rad/s: where the PWM limit has fallen to `pwm_fast`. Never 0: the firmware divides
+    /// by it.
+    pub v_fast: u8,
+    /// PWM Fast, % of PWM Limit: the limit at `v_fast` and above.
+    pub pwm_fast: u8,
+}
+
+impl ImpactGuard {
+    /// What a microduck walks with: brake 20 ms on a deceleration past 400 rad/s² toward the goal
+    /// faster than 6 rad/s, no hold, and a PWM limit falling from PWM Limit at rest to 40 % at
+    /// 7 rad/s, which keeps arrivals near 7 rad/s. Found on a robot with the walking ONNX
+    /// (2026-11-05). ROBOTIS's factory values, the gear bench's (V Min 1, brake 50 ms, hold
+    /// 0.5 A, 50 % at 9 rad/s), tripped the brake on nearly every step, and the hold, which
+    /// lasts until the goal comes back past the position, softened the stance leg: the robot
+    /// kept falling. The hold stays off until the firmware can end it on its own.
+    pub const DEFAULT: Self = Self {
+        v_min: 6,
+        brake_ms: 20,
+        decel: 400,
+        i_hold_ma: 32767,
+        v_fast: 7,
+        pwm_fast: 40,
+    };
+
+    /// The factory firmware with only Current Limit: a deceleration no impact reaches, a hold
+    /// current the motor never draws, and PWM Fast at the 100 % PWM Limit this robot keeps.
+    pub const OFF: Self = Self {
+        decel: 32767,
+        i_hold_ma: 32767,
+        pwm_fast: 100,
+        ..Self::DEFAULT
+    };
+
+    /// Whether the startup check writes these settings to a servo on `firmware`. Never to one
+    /// with no guard, and [`Self::OFF`] never to V4: its switch turns the guard off, so off leaves
+    /// in place the settings that switching it back on will run.
+    pub fn written_to(self, firmware: u8) -> bool {
+        IMPACT_GUARD_FIRMWARES.contains(&firmware)
+            && !(firmware == IMPACT_GUARD_ENABLE_FIRMWARE && self == Self::OFF)
+    }
+
+    /// What V4's Impact Guard Enable should hold: 0, the factory firmware's behaviour, for
+    /// [`Self::OFF`], and 1 for anything else.
+    pub fn enable(self) -> u8 {
+        u8::from(self != Self::OFF)
+    }
+
+    /// The two EEPROM blocks the settings fill, as (address, bytes): 40–43 (V Min, Brake Time,
+    /// Deceleration `u16`) and 56–59 (i Hold `u16`, V Fast, PWM Fast).
+    pub fn blocks(self) -> [(u8, [u8; 4]); 2] {
+        let [d0, d1] = self.decel.to_le_bytes();
+        let [h0, h1] = self.i_hold_ma.to_le_bytes();
+        [
+            (40, [self.v_min, self.brake_ms, d0, d1]),
+            (56, [h0, h1, self.v_fast, self.pwm_fast]),
+        ]
+    }
+}
 
 /// `homing_offset` on the knees, in raw position counts (0.088° each, so −45°).
 ///
@@ -190,6 +297,38 @@ pub fn battery_percent(volts: f64) -> f64 {
     ((volts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V)).clamp(0.0, 1.0) * 100.0
 }
 
+// ── voltage-compensated PWM ──────────────────────────────────────────────────
+//
+// The servos drive their motor with PWM straight off the pack, so a full 8.2 V pack puts
+// 8.2 V across the motor at 100 % duty, where a nearly flat one puts 6.2 V. Capping Goal PWM
+// at `MOTOR_MAX_V / pack` keeps the most the motor ever sees at about 6 V whatever the charge:
+// the robot behaves the same at the top of the pack as near the bottom, and the gears are not
+// asked for the extra torque a fresh pack would otherwise hand them.
+//
+// Goal PWM (100, RAM) rather than PWM Limit (36, EEPROM): PWM Limit only reaches Goal PWM at
+// boot, so changing it would need a reboot per servo. Goal PWM takes effect at once and is
+// itself capped by PWM Limit, which nothing here writes and so stays at its factory 885.
+
+/// Goal PWM at 100 % duty: the XL330's factory PWM Limit.
+pub const GOAL_PWM_MAX: u16 = 885;
+
+/// The most the motor should see, in volts. Goal PWM is set to this fraction of the pack.
+pub const MOTOR_MAX_V: f64 = 6.0;
+
+/// Goal PWM that puts at most [`MOTOR_MAX_V`] across the motor on a pack at `volts`.
+///
+/// 8.2 V (full) gives 648, 73 %; 6.2 V gives 856, 97 %; at or below 6 V, 885. `None` for a
+/// non-finite or non-positive reading — "no answer from the bus", the same meaning
+/// [`battery_percent`] gives it — so the caller leaves the servos where they are rather than
+/// guessing a pack.
+pub fn goal_pwm_for(volts: f64) -> Option<u16> {
+    if !volts.is_finite() || volts <= 0.0 {
+        return None;
+    }
+    let fraction = (MOTOR_MAX_V / volts).min(1.0);
+    Some((fraction * GOAL_PWM_MAX as f64).round() as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +351,57 @@ mod tests {
         seen.sort_unstable();
         seen.windows(2)
             .for_each(|w| assert_ne!(w[0], w[1], "duplicate Dynamixel ID {}", w[0]));
+    }
+
+    /// The default must be byte for byte the setting the robot test settled on; off must be
+    /// unreachable rather than merely high, and keep V Fast off zero, which the firmware divides
+    /// by.
+    #[test]
+    fn impact_guard_default_is_the_robot_setting_and_off_never_fires() {
+        assert_eq!(
+            ImpactGuard::DEFAULT.blocks(),
+            [(40, [6, 20, 0x90, 0x01]), (56, [0xFF, 0x7F, 7, 40])]
+        );
+        let [(_, low), (_, high)] = ImpactGuard::OFF.blocks();
+        assert_eq!(u16::from_le_bytes([low[2], low[3]]), 32767, "deceleration");
+        assert_eq!(u16::from_le_bytes([high[0], high[1]]), 32767, "i hold");
+        assert_eq!(high[3], 100, "pwm fast: no taper");
+        assert_ne!(high[2], 0, "v fast");
+    }
+
+    /// `bus.impact_guard = false` has to reach V4's switch: off settings behind a switch left on
+    /// are still the guard's code path.
+    #[test]
+    fn only_off_turns_the_v4_switch_off() {
+        assert_eq!(ImpactGuard::OFF.enable(), 0);
+        assert_eq!(ImpactGuard::DEFAULT.enable(), 1);
+    }
+
+    /// V3 has no switch, so off is its settings; V4 is switched off and keeps its own.
+    #[test]
+    fn off_writes_settings_only_to_the_firmware_without_a_switch() {
+        assert!(ImpactGuard::OFF.written_to(3));
+        assert!(!ImpactGuard::OFF.written_to(IMPACT_GUARD_ENABLE_FIRMWARE));
+        assert!(ImpactGuard::DEFAULT.written_to(3));
+        assert!(ImpactGuard::DEFAULT.written_to(IMPACT_GUARD_ENABLE_FIRMWARE));
+        assert!(!ImpactGuard::DEFAULT.written_to(53));
+    }
+
+    /// Every setting lands at its own address, the two `u16`s little-endian.
+    #[test]
+    fn impact_guard_settings_fill_their_registers() {
+        let guard = ImpactGuard {
+            v_min: 2,
+            brake_ms: 30,
+            decel: 1000,
+            i_hold_ma: 800,
+            v_fast: 8,
+            pwm_fast: 70,
+        };
+        assert_eq!(
+            guard.blocks(),
+            [(40, [2, 30, 0xE8, 0x03]), (56, [0x20, 0x03, 8, 70])]
+        );
     }
 
     /// The IMU board shares the bus with the servos, so its ID must not collide with one.
@@ -296,6 +486,30 @@ mod tests {
     /// A bus that did not answer arrives here as 0.0, and NaN is what a mean over an empty
     /// set produces. Both must be 0 rather than a wild number a caller might print.
     #[test]
+    fn goal_pwm_holds_the_motor_at_six_volts() {
+        assert_eq!(goal_pwm_for(BATTERY_FULL_V), Some(648));
+        assert_eq!(goal_pwm_for(6.2), Some(856));
+        assert_eq!(goal_pwm_for(MOTOR_MAX_V), Some(GOAL_PWM_MAX));
+        // A pack below the motor's voltage cannot be compensated for: full duty, never more.
+        assert_eq!(goal_pwm_for(5.0), Some(GOAL_PWM_MAX));
+        for v in [6.5, 7.0, 7.4, 8.0, 8.4] {
+            let pwm = goal_pwm_for(v).unwrap();
+            let motor_v = v * pwm as f64 / GOAL_PWM_MAX as f64;
+            assert!(
+                (motor_v - MOTOR_MAX_V).abs() < 0.01,
+                "{v} V → {pwm} → {motor_v} V"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_pwm_is_not_guessed_without_a_reading() {
+        assert_eq!(goal_pwm_for(0.0), None);
+        assert_eq!(goal_pwm_for(-1.0), None);
+        assert_eq!(goal_pwm_for(f64::NAN), None);
+    }
+
+    #[test]
     fn battery_percent_treats_no_reading_as_zero() {
         assert_eq!(battery_percent(0.0), 0.0);
         assert_eq!(battery_percent(f64::NAN), 0.0);
@@ -311,6 +525,28 @@ mod tests {
         assert_eq!(mouth_target(-3.0), mouth_target(0.0));
         assert_eq!(mouth_target(7.0), mouth_target(1.0));
         assert_eq!(mouth_target(f64::NAN), mouth_target(0.0));
+    }
+
+    /// The mouth command is the legacy mouth target: closed (−5°, a squeeze) when nobody asks —
+    /// the same as a legacy mouth, not home — and never past the travel a policy was trained on.
+    /// The home pose's mouth is 0, so the delta and the angle are the same number.
+    #[test]
+    fn the_mouth_command_is_the_mouth_target_closed_by_default_and_clamped() {
+        assert_eq!(DEFAULT_POSITION[MOUTH_INDEX], 0.0);
+        assert_eq!(
+            mouth_command(mouth_target(0.0)),
+            MOUTH_CLOSED,
+            "nobody asking is closed"
+        );
+        assert_eq!(mouth_command(f64::NAN), MOUTH_CLOSED);
+        assert_eq!(mouth_command(mouth_target(1.0)), MOUTH_OPEN);
+        assert_eq!(mouth_command(mouth_target(0.5)), mouth_target(0.5));
+        assert_eq!(mouth_command(0.2), 0.2);
+        assert_eq!(mouth_command(-1.0), MOUTH_CLOSED);
+        assert_eq!(mouth_command(2.0), MOUTH_OPEN);
+        // The training side's range: −0.0873 closed, +0.5236 (π/6) fully open.
+        assert!((MOUTH_CLOSED + 0.0873).abs() < 1e-4);
+        assert!((MOUTH_OPEN - std::f64::consts::FRAC_PI_6).abs() < 1e-12);
     }
 
     /// The legs are mirrored: the roll/pitch/ankle pairs are equal and opposite. A sign

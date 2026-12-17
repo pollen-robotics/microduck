@@ -108,6 +108,10 @@
               pkgs.gst_all_1.gstreamer
               pkgs.gst_all_1.gst-plugins-base
               pkgs.gst_all_1.gst-plugins-bad
+              # `v4l2-sys-mit` generates its camera bindings with bindgen at build time, which
+              # needs libclang and the C headers; the hook sets LIBCLANG_PATH and the include
+              # flags. An Ubuntu CI runner has clang already, so ci.yml names no package for it.
+              pkgs.rustPlatform.bindgenHook
             ];
 
             # nixpkgs' rustc does not ship the standard library sources; rust-analyzer reads this.

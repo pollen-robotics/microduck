@@ -105,6 +105,7 @@ pub fn letterbox_rgb(
 pub fn decode(raw: &[f32], letterbox: Letterbox, threshold: f32, iou_limit: f32) -> Vec<Detection> {
     let candidates = raw.len() / STRIDE;
     let mut found: Vec<Detection> = Vec::new();
+    let unit = box_unit(raw, candidates);
 
     // The tensor is `[1, 5, N]`: all the cx values, then all the cy values, and so on — not five
     // numbers per box. Reading it as interleaved gives boxes that are almost plausible, which is
@@ -114,10 +115,10 @@ pub fn decode(raw: &[f32], letterbox: Letterbox, threshold: f32, iou_limit: f32)
         if score < threshold {
             continue;
         }
-        let cx = raw[index];
-        let cy = raw[candidates + index];
-        let w = raw[2 * candidates + index];
-        let h = raw[3 * candidates + index];
+        let cx = raw[index] * unit;
+        let cy = raw[candidates + index] * unit;
+        let w = raw[2 * candidates + index] * unit;
+        let h = raw[3 * candidates + index] * unit;
         // Out of the letterbox, back into the frame the camera took.
         let unpad = |value: f32, pad: f32| (value - pad) / letterbox.scale;
         found.push(Detection {
@@ -144,6 +145,30 @@ pub fn decode(raw: &[f32], letterbox: Letterbox, threshold: f32, iou_limit: f32)
     kept
 }
 
+/// What one unit of the box rows is worth in input pixels: 1 for a model that emits pixels, the
+/// input side for one that emits boxes as fractions of it.
+///
+/// **Why a model would emit fractions.** The head is one `[1, 5, N]` tensor, and INT8 gives a
+/// tensor one scale. In pixels the box rows reach ~450, so a step is ~1.8 and every score under
+/// ~0.9 rounds to zero: the quantised model drops most of the ducks the float one sees.
+/// `duck_detector`'s `to_rknn.py` therefore divides the box rows by the input side before
+/// quantising (from model v3), so boxes and scores share a 0..~1.4 range. The `.onnx` CPU fallback
+/// stays in pixels.
+///
+/// **Told apart by the data, not a flag**, so every model on either side of that change decodes.
+/// The candidates are anchored on a grid over the whole input, so a pixel model's largest `cx` is
+/// near the input side (316 of 320) and a fractional one's is near 1. Nothing falls in between.
+///
+/// The side follows from the candidate count: strides 8, 16 and 32 give `N = 21 · side² / 1024`,
+/// so 2100 candidates is 320.
+fn box_unit(raw: &[f32], candidates: usize) -> f32 {
+    let widest = raw[..candidates].iter().copied().fold(0.0_f32, f32::max);
+    if widest > 4.0 {
+        return 1.0;
+    }
+    ((candidates as f32) * 1024.0 / 21.0).sqrt().round()
+}
+
 fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let x0 = a[0].max(b[0]);
     let y0 = a[1].max(b[1]);
@@ -159,11 +184,11 @@ fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
 mod tests {
     use super::*;
 
-    /// A tall frame fits inside the square with grey above and below, and nothing stretches.
+    /// A tall frame fits inside the square with grey left and right, and nothing stretches.
     ///
-    /// The camera is portrait after the daemon's quarter turn — 720×1280 — so this is the only case
-    /// that actually happens, and getting the padding wrong moves every box by a constant nobody
-    /// notices until the robot reaches for a duck that is not there.
+    /// The Zero 3W's frame is portrait once its quarter turn is undone — 720×1280 — and getting the
+    /// padding wrong moves every box by a constant nobody notices until the robot reaches for a
+    /// duck that is not there.
     #[test]
     fn a_portrait_frame_is_padded_left_and_right() {
         // 4×8 red, into a 8×8 square: scale 1.0, 2 columns of padding each side.
@@ -177,6 +202,26 @@ mod tests {
         assert_eq!(&out[2 * 3..2 * 3 + 3], &[255, 255, 255]);
         // And the last column is padding again.
         assert_eq!(&out[7 * 3..7 * 3 + 3], &[PAD, PAD, PAD]);
+    }
+
+    /// A wide frame fits with grey above and below — the beta boards' case: their camera is
+    /// upright, so the frame stays 1280×720 landscape.
+    #[test]
+    fn a_landscape_frame_is_padded_above_and_below() {
+        // 8×4 white, into an 8×8 square: scale 1.0, 2 rows of padding top and bottom.
+        let frame = vec![255u8; 8 * 4 * 3];
+        let mut out = Vec::new();
+        let fit = letterbox_rgb(&frame, 8, 4, 8, &mut out);
+        assert_eq!(out.len(), 8 * 8 * 3);
+        assert_eq!((fit.scale, fit.pad_x, fit.pad_y), (1.0, 0.0, 2.0));
+        // The first two rows are padding, the middle four the frame, the last two padding again.
+        let row = |r: usize| &out[r * 8 * 3..r * 8 * 3 + 3];
+        assert_eq!(row(0), &[PAD, PAD, PAD]);
+        assert_eq!(row(1), &[PAD, PAD, PAD]);
+        assert_eq!(row(2), &[255, 255, 255]);
+        assert_eq!(row(5), &[255, 255, 255]);
+        assert_eq!(row(6), &[PAD, PAD, PAD]);
+        assert_eq!(row(7), &[PAD, PAD, PAD]);
     }
 
     /// The layout of the head, which is the thing most likely to be read wrong.
@@ -250,5 +295,40 @@ mod tests {
             pad_y: 0.0,
         };
         assert_eq!(decode(&raw, fit, 0.5, 0.5).len(), 2);
+    }
+
+    /// A model quantised with its boxes as fractions of the input decodes to the same pixels as
+    /// the float model in pixels: the full 2100-candidate head, the anchor grid spanning the input.
+    #[test]
+    fn fractional_boxes_decode_to_the_same_pixels() {
+        let candidates = 2100;
+        let mut pixels = vec![0.0f32; candidates * STRIDE];
+        for index in 0..candidates {
+            // Anchor centres spread over the input, as the real grid's are.
+            pixels[index] = (index % 40) as f32 * 8.0 + 4.0;
+            pixels[candidates + index] = 160.0;
+            pixels[2 * candidates + index] = 30.0;
+            pixels[3 * candidates + index] = 60.0;
+        }
+        pixels[4 * candidates + 123] = 0.9; // one duck
+        let mut fractions = pixels.clone();
+        for value in &mut fractions[..4 * candidates] {
+            *value /= 320.0;
+        }
+        assert_eq!(box_unit(&pixels, candidates), 1.0);
+        assert_eq!(box_unit(&fractions, candidates), 320.0);
+
+        let fit = Letterbox {
+            scale: 0.25,
+            pad_x: 0.0,
+            pad_y: 70.0,
+        };
+        let from_pixels = decode(&pixels, fit, 0.5, 0.5);
+        let from_fractions = decode(&fractions, fit, 0.5, 0.5);
+        assert_eq!(from_pixels.len(), 1);
+        assert_eq!(from_fractions.len(), 1);
+        for (a, b) in from_pixels[0].box_.iter().zip(from_fractions[0].box_) {
+            assert!((a - b).abs() < 1e-3, "{a} against {b}");
+        }
     }
 }

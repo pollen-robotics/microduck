@@ -18,7 +18,15 @@
 //! the robot, never written with an audience in mind, so `note` events are dropped; and the two
 //! bookkeeping fields `robotd` uses to tell a boot from a restart are dropped with them. Everything
 //! else is counters, dates and servo wear. A `share` block is added: the robot's name, the owner,
-//! when, from which release, and which card this share drew.
+//! when, from which release, which card this share drew, and the colour and stickers its owner gave
+//! it in the app (`configd`'s, [`proto::Looks`]), which the card draws it with.
+//!
+//! **Listing is the owner's choice, made on every share.** The dataset is public either way —
+//! the card's link reads it — but only a share that says `listed` puts the duck in the Space's
+//! gallery, where strangers browse, search and sort ducks. Two marks say so, and the Space wants
+//! both: the dataset card's [`GALLERY_TAG`], which is how it finds the books without reading every
+//! one, and `share.listed` in the book, which is what it believes. Anybody can tag a dataset; only
+//! this share writes `listed`. Sharing unlisted rewrites both, which takes the duck back out.
 //!
 //! **The card is drawn at random**, one of three, when the book is shared — so a link keeps its
 //! card for as long as it stands, and sharing again re-rolls it.
@@ -50,17 +58,29 @@ pub const CARDS: [&str; 8] = [
     "notebook", "purikura", "profile", "receipt", "passport", "gameboy", "polaroid", "fifa",
 ];
 
+/// The dataset tag a listed book carries: the gallery asks the Hub for datasets with it.
+pub const GALLERY_TAG: &str = "microduck-vetbook-gallery";
+
 /// How long `robotd` and `configd` each get to answer. Both answer from memory.
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One Hugging Face round trip.
-const HUB_TIMEOUT: Duration = Duration::from_secs(30);
+/// Creating the dataset: a small call, quick when the Hub is well.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long to wait for the Hub to say the book is saved. Not how long the upload may take: the
+/// request is a few kilobytes, and the Hub can take most of a minute to answer it (49 s seen on a
+/// new dataset) while it saves it anyway. Past this the share is answered as
+/// [`proto::VetbookShareResult::pending`]. Short enough that the whole share fits the app's
+/// 60-second Bluetooth budget: two asks of 5 s, the create, and this.
+pub const COMMIT_WAIT: Duration = Duration::from_secs(25);
 
 /// Who to ask for the book and the name.
 #[derive(Debug, Clone)]
 pub struct Sources {
     pub robot_socket: PathBuf,
     pub config_socket: PathBuf,
+    /// [`COMMIT_WAIT`], shorter in tests.
+    pub commit_wait: Duration,
 }
 
 impl Default for Sources {
@@ -68,15 +88,34 @@ impl Default for Sources {
         Self {
             robot_socket: PathBuf::from(proto::socket::ROBOT),
             config_socket: PathBuf::from(proto::socket::CONFIG),
+            commit_wait: COMMIT_WAIT,
         }
     }
+}
+
+/// A request error with its causes: reqwest's own words are "error sending request for url",
+/// and the reason — a timeout, a refused connection, a TLS failure — is in the chain under it.
+fn why(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let text = c.to_string();
+        if !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        cause = c.source();
+    }
+    out
 }
 
 /// `vetbook.share`.
 pub async fn share(
     account: &crate::account::Account,
     sources: &Sources,
+    params: &proto::VetbookShareParams,
 ) -> Result<proto::VetbookShareResult> {
+    let listed = params.listed;
     // A token near its end is renewed first, so a share is not the thing that finds out.
     if let Err(e) = account.refresh_if_due().await {
         tracing::warn!(error = %e, "vet book share: token refresh failed; trying the one we have");
@@ -121,7 +160,9 @@ pub async fn share(
             sources.robot_socket.display()
         )));
     };
-    let name = robot_name(&sources.config_socket).await;
+    let info = robot_info(&sources.config_socket).await;
+    let looks = info.as_ref().and_then(|i| i.looks.clone());
+    let name = robot_name(info);
 
     let card = draw_card();
     let slug = slug(&name);
@@ -130,12 +171,12 @@ pub async fn share(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let shared = shared_copy(book, &name, &user, card, now);
+    let shared = shared_copy(book, &name, &user, card, now, listed, looks.as_ref());
     // This share's own image address: the Space draws the latest book whatever `v` says, but a new
     // address is what makes Hugging Face's image proxy (the README) and a social network's preview
     // fetch it again rather than show the last share's card.
     let image = format!("{url}/card.png?v={now}");
-    let readme = dataset_card(&name, &user, &url, &image);
+    let readme = dataset_card(&name, &user, &url, &image, listed);
 
     let endpoint = account.config().endpoint.trim_end_matches('/').to_owned();
     let client = crate::source::http::client()?;
@@ -146,7 +187,7 @@ pub async fn share(
         &format!("{slug}-vetbook"),
     )
     .await?;
-    commit(
+    let committed = commit(
         &client,
         &endpoint,
         &stored.access_token,
@@ -159,24 +200,32 @@ pub async fn share(
             ),
             ("README.md", readme.into_bytes()),
         ],
+        sources.commit_wait,
     )
     .await?;
+    let pending = committed == Committed::Pending;
 
-    tracing::info!(%repo, card, "vet book shared");
+    tracing::info!(%repo, card, listed, pending, "vet book shared");
     Ok(proto::VetbookShareResult {
         image,
         url,
         dataset: repo,
         card: card.to_owned(),
+        listed,
+        pending,
     })
 }
 
-/// The robot's name from `configd`, or the hostname, or `microduck`.
-async fn robot_name(config_socket: &Path) -> String {
+/// Who the robot is, from `configd`: its name and its looks.
+async fn robot_info(config_socket: &Path) -> Option<proto::SystemInfoResult> {
     crate::robot::ask_socket(config_socket, &proto::Call::SystemInfo, ASK_TIMEOUT)
         .await
-        .and_then(|v| serde_json::from_value::<proto::SystemInfoResult>(v).ok())
-        .map(|info| info.name)
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// The name in `info`, or the hostname, or `microduck`.
+fn robot_name(info: Option<proto::SystemInfoResult>) -> String {
+    info.map(|info| info.name)
         .filter(|n| !n.trim().is_empty())
         .or_else(|| {
             std::fs::read_to_string("/etc/hostname")
@@ -224,13 +273,16 @@ pub fn slug(name: &str) -> String {
 }
 
 /// The book as it is published: without diary notes and `robotd`'s bookkeeping, with a `share`
-/// block saying whose, when and which card.
+/// block saying whose, when, which card, whether the gallery may show it, and the looks the card
+/// draws the duck with, when its owner has said.
 pub fn shared_copy(
     mut book: serde_json::Value,
     name: &str,
     user: &str,
     card: &str,
     now: i64,
+    listed: bool,
+    looks: Option<&proto::Looks>,
 ) -> serde_json::Value {
     if let Some(obj) = book.as_object_mut() {
         obj.remove("last_boot_id");
@@ -246,17 +298,25 @@ pub fn shared_copy(
                 "card": card,
                 "shared_at": now,
                 "daemon": env!("CARGO_PKG_VERSION"),
+                "listed": listed,
+                "looks": looks,
             }),
         );
     }
     book
 }
 
-/// The dataset's `README.md`: what this is, the card, and where it came from.
-fn dataset_card(name: &str, user: &str, url: &str, image: &str) -> String {
+/// The dataset's `README.md`: what this is, the card, and where it came from. A listed book's
+/// carries [`GALLERY_TAG`].
+pub fn dataset_card(name: &str, user: &str, url: &str, image: &str, listed: bool) -> String {
+    let gallery = if listed {
+        format!("- {GALLERY_TAG}\n")
+    } else {
+        String::new()
+    };
     format!(
         "---\npretty_name: \"{name}'s vet book\"\ntags:\n- microduck\n- robotics\n- pollen-robotics\n\
-         - vetbook\n---\n\n# {name}'s vet book\n\n[![{name}'s vet book card]({image})]({url})\n\n\
+         - vetbook\n{gallery}---\n\n# {name}'s vet book\n\n[![{name}'s vet book card]({image})]({url})\n\n\
          The lifetime record of **{name}**, a [microduck](https://pollen-robotics.com) belonging to \
          [@{user}](https://huggingface.co/{user}): hours awake, distance walked, falls, cuddles, \
          tricks, and every servo it has been through. Shared from the robot with \
@@ -275,15 +335,23 @@ async fn create_dataset(
     let response = client
         .post(&url)
         .bearer_auth(token)
-        .timeout(HUB_TIMEOUT)
+        .timeout(CREATE_TIMEOUT)
         .json(&serde_json::json!({ "type": "dataset", "name": name, "private": false }))
         .send()
         .await
-        .map_err(|e| Error::Network(format!("creating the dataset: {e}")))?;
+        .map_err(|e| Error::Network(format!("creating the dataset: {}", why(&e))))?;
     match response.status().as_u16() {
         200..=299 | 409 => Ok(()),
         status => Err(refused("creating the dataset", status, response).await),
     }
+}
+
+/// What became of a commit that was not refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    Saved,
+    /// Sent; the answer did not come in time. See [`COMMIT_WAIT`].
+    Pending,
 }
 
 async fn commit(
@@ -293,7 +361,8 @@ async fn commit(
     repo: &str,
     summary: &str,
     files: &[(&str, Vec<u8>)],
-) -> Result<()> {
+    wait: Duration,
+) -> Result<Committed> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut body = serde_json::to_string(&serde_json::json!({
         "key": "header",
@@ -311,18 +380,32 @@ async fn commit(
         );
     }
     let url = format!("{endpoint}/api/datasets/{repo}/commit/main");
-    let response = client
+    let response = match client
         .post(&url)
         .bearer_auth(token)
-        .timeout(HUB_TIMEOUT)
+        .timeout(wait)
         .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
         .body(body)
         .send()
         .await
-        .map_err(|e| Error::Network(format!("uploading the vet book: {e}")))?;
+    {
+        Ok(response) => response,
+        // Connected, sent, and still waiting for the answer: the Hub is saving it, slowly. Not a
+        // failure — it lands a minute later — so not reported as one.
+        Err(e) if e.is_timeout() && !e.is_connect() => {
+            tracing::warn!(%repo, error = %why(&e), "vet book: no answer from the Hub yet; it is likely still saving");
+            return Ok(Committed::Pending);
+        }
+        Err(e) => {
+            return Err(Error::Network(format!(
+                "uploading the vet book: {}",
+                why(&e)
+            )));
+        }
+    };
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
-        Ok(())
+        Ok(Committed::Saved)
     } else {
         Err(refused("uploading the vet book", status, response).await)
     }
@@ -374,7 +457,15 @@ mod tests {
                 { "kind": "swap", "text": "left_knee (id 23): new servo" },
             ],
         });
-        let shared = shared_copy(book, "graphite-bang", "apirrone", "purikura", 42);
+        let shared = shared_copy(
+            book,
+            "graphite-bang",
+            "apirrone",
+            "purikura",
+            42,
+            false,
+            None,
+        );
         let text = shared.to_string();
         assert!(!text.contains("hunter2"));
         assert!(!text.contains("last_boot_id"));
@@ -384,6 +475,25 @@ mod tests {
         assert_eq!(shared["share"]["card"], "purikura");
         assert_eq!(shared["share"]["owner"], "apirrone");
         assert_eq!(shared["share"]["robot"], "graphite-bang");
+        assert_eq!(shared["share"]["listed"], false);
+    }
+
+    #[test]
+    fn only_a_listed_book_carries_the_gallery_tag() {
+        let args = (
+            "graphite-bang",
+            "apirrone",
+            "https://x/d/a/g",
+            "https://x/d/a/g/card.png",
+        );
+        let listed = dataset_card(args.0, args.1, args.2, args.3, true);
+        let unlisted = dataset_card(args.0, args.1, args.2, args.3, false);
+        assert!(
+            listed.contains(&format!("\n- {GALLERY_TAG}\n---\n")),
+            "{listed}"
+        );
+        assert!(!unlisted.contains(GALLERY_TAG), "{unlisted}");
+        assert!(unlisted.contains("\n- vetbook\n---\n"), "{unlisted}");
     }
 
     #[test]

@@ -24,6 +24,7 @@
 
 pub mod chorale;
 pub mod personality;
+pub mod revoice;
 pub mod rng;
 pub mod stream;
 pub mod synth;
@@ -39,14 +40,15 @@ pub use synth::SR;
 
 /// Bump when the synth changes enough that existing banks should re-render on the next
 /// install — the `.seed` marker includes it, so old banks stop matching and regenerate.
-/// v4 was the last Python bank; v5 is the Rust port (new RNG, 48 kHz native).
-pub const BANK_VERSION: u32 = 5;
+/// v4 was the last Python bank; v5 is the Rust port (new RNG, 48 kHz native); v6 adds `bwep`,
+/// and leaves every other tag as it was.
+pub const BANK_VERSION: u32 = 6;
 
 /// A recipe: personality + variant in, f32 mono at [`SR`] out.
 pub type Recipe = fn(&Personality, u32) -> Vec<f32>;
 
 /// Every tag and its recipe. Order is the render order, nothing more.
-pub const TAGS: [(&str, Recipe); 7] = [
+pub const TAGS: [(&str, Recipe); 8] = [
     ("alarm", voices::alarm),
     ("greet", voices::greet),
     ("inquire", voices::inquire),
@@ -54,6 +56,7 @@ pub const TAGS: [(&str, Recipe); 7] = [
     ("chirp", voices::chirp),
     ("coo", voices::coo),
     ("wheee", voices::wheee),
+    ("bwep", voices::bwep),
 ];
 
 /// How many variants each tag gets. The robot picks a random variant at play time, so more
@@ -95,6 +98,42 @@ pub fn to_wav(buffer: &[f32], path: &Path) -> Result<()> {
     }
     writer.finalize()?;
     Ok(())
+}
+
+/// Read a mono wav at [`SR`] (16-bit or float), as f32 in -1..1.
+///
+/// Any other rate is refused rather than resampled: everything this crate writes and everything
+/// the robot plays is 48 kHz, so another rate is a file that was never meant for a duck.
+pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path).with_context(|| path.display().to_string())?;
+    let spec = reader.spec();
+    anyhow::ensure!(
+        spec.sample_rate == SR,
+        "{}: {} Hz, not {SR}",
+        path.display(),
+        spec.sample_rate
+    );
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 * scale))
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let channels = usize::from(spec.channels.max(1));
+    Ok(samples
+        .chunks(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect())
+}
+
+/// Sing the wav at `input`, made in `from`'s voice, again in `to`'s, into `out` (see [`revoice`]).
+pub fn revoice_file(input: &Path, out: &Path, from: &Personality, to: &Personality) -> Result<()> {
+    let sound = read_wav(input)?;
+    to_wav(&revoice::revoice(&sound, from, to), out)
 }
 
 /// Render every (tag, variant) pair into `<out_dir>/<tag>/<tag>_<letter>.wav` — the layout
@@ -172,8 +211,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sounds-test-{}", std::process::id()));
         let p = Personality::from_seed(100);
         let paths = render_all(&p, &dir).unwrap();
-        // 6 one-shot tags × their variants + wheee (6 × 3 segments).
-        let expected = 10 + 12 + 10 + 10 + 12 + 10 + 6 * 3;
+        // 7 one-shot tags × their variants + wheee (6 × 3 segments).
+        let expected = 10 + 12 + 10 + 10 + 12 + 10 + 6 * 3 + 10;
         assert_eq!(paths.len(), expected);
         assert!(dir.join("chirp/chirp_a.wav").exists());
         assert!(dir.join("chirp/chirp_l.wav").exists(), "12 chirp variants");
