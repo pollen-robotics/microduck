@@ -14,8 +14,9 @@
 //!
 //! ## What decides who hears whom
 //!
-//! Distance, because [`ChoraleHeard`] has no signal strength in it — a real scanner either sees an
-//! advertisement or does not, and a beacon out of range simply never arrives. So the ether asks each
+//! Distance — a real scanner either sees an advertisement or does not, and a beacon out of range
+//! simply never arrives. Each beacon heard carries a signal strength made from the distance too
+//! ([`rssi_at`]), for the duck's sense of who is near. So the ether asks each
 //! simulator where its duck is standing and delivers a beacon only to ducks within [`RANGE`] of it.
 //! That is a cruder radio than a real one and a far more controllable one: a range that is a number
 //! makes "these two can hear each other and those two cannot" a thing you can set up in a second,
@@ -107,6 +108,13 @@ struct Weather {
 /// Deterministic noise from a name and a counter — a splitmix step, which is short, well distributed
 /// and needs no dependency. Deterministic is the point: a radio that is flaky differently every run
 /// cannot be used to chase a bug.
+/// A signal strength for a distance, dBm: a plain path-loss curve, -59 at a metre and 25 dB a
+/// decade, which is about what a room gives. A real one is noisier by far; this is for the duck's
+/// sense of a friend coming closer to have something to read in the twin.
+fn rssi_at(distance_m: f64) -> i16 {
+    (-59.0 - 25.0 * distance_m.max(0.1).log10()).round() as i16
+}
+
 fn noise(seed: u64, key: &str, salt: u64) -> u64 {
     let mut x = seed ^ salt;
     for byte in key.as_bytes() {
@@ -366,6 +374,7 @@ async fn nearby(
             // advertisement arrived at the instant it is being handed over, which is the one
             // reading a real scanner never produces.
             age_us: 1_000,
+            rssi: Some(rssi_at(distance)),
         });
     }
     heard

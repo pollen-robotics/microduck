@@ -288,6 +288,7 @@ pub fn run(scenario: &Scenario, seed: u64) -> Verdict {
                     beacon,
                     from: format!("{:02X}:00:00:00:00:{from:02X}", rng.next() as u8),
                     age_us: 0,
+                    rssi: None,
                 };
                 ducks[to].chorale.heard(&heard, at(ms));
             }

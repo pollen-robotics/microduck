@@ -3179,7 +3179,10 @@ async fn control_loop<T: RobotIo>(
 
     // The chorale. Off unless the config opted in — see `[chorale] accept`, and note that off
     // means putting nothing on the air rather than declining politely.
-    let mut chorale = (params.chorale.accept && params.audio.enabled)
+    // Built too for `[social] presence`, which puts the duck on the air without singing; a chorale
+    // itself is still refused without `accept` (`robot.chorale`).
+    let mut chorale = ((params.chorale.accept || params.social.presence != Some(false))
+        && params.audio.enabled)
         .then(|| {
             let personality = voice.as_mut().and_then(|v| v.personality())?;
             // Downloaded pieces first, so a pin naming one is checked against them.
@@ -3198,7 +3201,7 @@ async fn control_loop<T: RobotIo>(
             ))
         })
         .flatten();
-    if chorale.is_some() {
+    if chorale.is_some() && params.chorale.accept {
         tracing::warn!("chorale: this robot will sing with others");
     }
 
@@ -5324,10 +5327,18 @@ async fn control_loop<T: RobotIo>(
         // The chorale: where in the piece the ensemble is, and this duck's line of it. Before the
         // mouth, like the theremin, because while a duck is singing its beak is doing that.
         let mut chorale_state = None;
+        let mut ducks_around = Vec::new();
         if let Some(ensemble) = chorale.as_mut() {
             if let Some((active, piece_pin)) = intents.take_chorale_request() {
                 ensemble.set_active(active, tick_start, piece_pin);
             }
+            ensemble.set_present(
+                params
+                    .social
+                    .presence
+                    .unwrap_or_else(|| intents.autonomous()),
+            );
+            ducks_around = ensemble.around(tick_start);
             for heard in intents.take_chorale_heard() {
                 ensemble.heard(&heard, tick_start);
             }
@@ -5572,6 +5583,7 @@ async fn control_loop<T: RobotIo>(
                 autonomous: intents.autonomous(),
                 reserved: intents.reserved(),
                 chorale: chorale_state.clone(),
+                ducks: ducks_around.clone(),
                 t_ns: sensors_read_ns,
                 imu: Some(proto::ImuState {
                     gyro: sensors.imu.gyro,

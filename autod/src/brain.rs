@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::attention::{self, Attention, Focus, Sighting};
+use crate::ducks::{self, Ducks, Event as DuckEvent};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
 use crate::personality::{Colour, Form, Personality, factor};
@@ -167,6 +168,10 @@ pub struct World {
     /// The beak is measured shut further than anything held would let it.
     pub jaw_empty: bool,
     pub offer: OfferInput,
+    /// Other ducks heard over Bluetooth this tick (`robot.state`'s `ducks`).
+    pub ducks: Vec<ducks::Heard>,
+    /// The wall clock, seconds since the epoch: how long since it last met a duck.
+    pub unix: u64,
 }
 
 /// One tick's output. Targets are smoothed by `robotd` (and by `head_alpha`); events are edges.
@@ -423,6 +428,16 @@ enum Trigger {
     /// Turned down what a hand held out.
     Refused,
     Pushed,
+    /// A duck it has never met.
+    DuckNew,
+    /// A duck it has met before, not a friend yet.
+    DuckKnown,
+    /// A friend arrived.
+    Friend,
+    /// A friend around is coming closer.
+    FriendNear,
+    /// A friend that had been around has gone.
+    FriendLeft,
     /// Smelled an object.
     Smelled,
     /// Smelled an object of the colour or shape it loves.
@@ -441,7 +456,32 @@ enum Trigger {
 /// The odds that a trigger stirs something, how long before it can again (s), and what it stirs,
 /// by weight: the duck's temper, all in one place.
 type Feeling = (Trigger, f64, f64, &'static [(&'static str, f64)]);
-const FEELINGS: [Feeling; 13] = [
+const FEELINGS: [Feeling; 18] = [
+    (
+        Trigger::DuckNew,
+        0.9,
+        30.0,
+        &[("curious", 3.0), ("mmh", 1.0)],
+    ),
+    (
+        Trigger::DuckKnown,
+        0.8,
+        60.0,
+        &[("yes", 2.0), ("mmh", 1.0), ("curious", 1.0)],
+    ),
+    (
+        Trigger::Friend,
+        1.0,
+        120.0,
+        &[("excited", 3.0), ("laugh", 2.0), ("yes_fast", 1.0)],
+    ),
+    (
+        Trigger::FriendNear,
+        0.7,
+        120.0,
+        &[("yes_fast", 2.0), ("excited", 1.0)],
+    ),
+    (Trigger::FriendLeft, 0.8, 300.0, &[("sad", 1.0)]),
     (
         Trigger::Hello,
         0.7,
@@ -546,6 +586,10 @@ const LOOK_BACK_S: f64 = 1.8;
 
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
+/// News of another duck it was too busy to answer is let go after this long, seconds.
+const DUCK_NEWS_S: f64 = 10.0;
+/// How long it looks round for a duck it heard and did not greet with a feeling.
+const DUCK_LOOK_S: f64 = 4.0;
 /// At most one photo of its own this often, seconds, for a duck of middling curiosity.
 const PHOTO_GAP_S: f64 = 600.0;
 /// None in its first minutes: what it sees first is where it was switched on.
@@ -1029,6 +1073,10 @@ pub struct Brain {
     rng: Rng,
     /// Who this duck is: shifts the odds and intervals below. The default is the brain as written.
     persona: Personality,
+    /// The ducks it has met, and who is around.
+    ducks: Ducks,
+    /// What happened with them that it has not answered yet, and when.
+    duck_news: Vec<(DuckEvent, f64)>,
     state: State,
     /// Time in the current state (s).
     t_state: f64,
@@ -1328,6 +1376,8 @@ impl Brain {
         Self {
             rng,
             persona: Personality::default(),
+            ducks: Ducks::default(),
+            duck_news: Vec::new(),
             state: State::Chill,
             t_state: 0.0,
             state_dur: 3.0,
@@ -2148,6 +2198,10 @@ impl Brain {
 
     /// Advance by `dt` seconds.
     pub fn step(&mut self, dt: f64, world: &World) -> Step {
+        // Who is around is kept whatever the duck is doing; it answers once it is free.
+        let news = self.ducks.step(self.clock, world.unix, &world.ducks);
+        self.duck_news
+            .extend(news.into_iter().map(|e| (e, self.clock)));
         let mut sound: Option<Sound> = None;
         let mut ground_pick = false;
         let mut sit_toggle = false;
@@ -2205,6 +2259,8 @@ impl Brain {
                 hands_off: self.state == State::Fetch,
             };
         }
+
+        self.answer_ducks(world, &mut sound);
 
         // Seated without having asked to be: someone sat the robot down from the pad and walked
         // away. Adopt it as a nap, so the brain stands it back up eventually instead of animating
@@ -5276,6 +5332,75 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
+    /// The ducks it has met, for the file: restored at start, saved now and then.
+    pub fn known_ducks(&mut self) -> Option<std::collections::BTreeMap<u16, ducks::Known>> {
+        self.ducks.take_dirty().then(|| self.ducks.known().clone())
+    }
+
+    pub fn restore_ducks(&mut self, known: std::collections::BTreeMap<u16, ducks::Known>) {
+        self.ducks = Ducks::new(known);
+    }
+
+    /// Answer what happened with the other ducks, once free to: a stranger gets a curious look
+    /// round, one met before a nod, a friend a delighted hello, a friend walking over some
+    /// anticipation, and a friend leaving a sigh. News it was too busy for goes stale.
+    fn answer_ducks(&mut self, world: &World, sound: &mut Option<Sound>) {
+        let now = self.clock;
+        self.duck_news.retain(|(_, at)| now - at < DUCK_NEWS_S);
+        let free = !world.busy
+            && !world.sitting
+            && matches!(
+                self.state,
+                State::Chill
+                    | State::LookAround
+                    | State::Wander
+                    | State::TurnInPlace
+                    | State::Survey
+            );
+        if !free || self.duck_news.is_empty() {
+            return;
+        }
+        let (event, _) = self.duck_news.remove(0);
+        let (trigger, greets) = match event {
+            DuckEvent::Met {
+                id, first: true, ..
+            } => {
+                tracing::info!(duck = format_args!("{id:04x}"), "a duck it has never met");
+                (Trigger::DuckNew, true)
+            }
+            DuckEvent::Met {
+                id, friend: true, ..
+            } => {
+                tracing::info!(duck = format_args!("{id:04x}"), "a friend is here");
+                (Trigger::Friend, true)
+            }
+            DuckEvent::Met { id, .. } => {
+                tracing::info!(duck = format_args!("{id:04x}"), "a duck it has met before");
+                (Trigger::DuckKnown, true)
+            }
+            DuckEvent::Nearing { id } => {
+                tracing::info!(duck = format_args!("{id:04x}"), "a friend coming closer");
+                (Trigger::FriendNear, true)
+            }
+            DuckEvent::Left { id, friend } => {
+                tracing::info!(duck = format_args!("{id:04x}"), friend, "a duck has gone");
+                if !friend {
+                    return;
+                }
+                (Trigger::FriendLeft, false)
+            }
+        };
+        // A greeting looks round for the duck it heard; it cannot tell from where.
+        if !self.feel(trigger, greets.then_some(State::Survey)) && greets {
+            *sound = Some(Sound::Chirp);
+            self.enter(State::Survey);
+            self.state_dur = DUCK_LOOK_S;
+        }
+        if matches!(trigger, Trigger::Friend) {
+            self.start_quack_burst();
+        }
+    }
+
     /// Something caught its eye: a photo of it in a moment, once its head is on it — now and then,
     /// a curious duck more often, never in the dark.
     fn want_photo(&mut self, why: &'static str) {
@@ -5347,7 +5472,9 @@ impl Brain {
 
     /// Below this much company, it is lonely: higher for a sociable duck.
     fn lonely(&self) -> f64 {
-        (LONELY * factor(self.persona.sociable, 1.6)).min(0.6)
+        // A friend around is company of a kind: lonely at half the want.
+        let friend = if self.ducks.friend_around() { 0.5 } else { 1.0 };
+        (LONELY * factor(self.persona.sociable, 1.6)).min(0.6) * friend
     }
 
     /// The least time between two fetches: never under `FETCH_EVERY_S`, longer for a duck that
@@ -6178,6 +6305,8 @@ mod tests {
             object: None,
             held: None,
             jaw_empty: false,
+            ducks: Vec::new(),
+            unix: 0,
             offer: OfferInput::default(),
         }
     }
@@ -8050,6 +8179,55 @@ mod tests {
         bench.brain.photo_due = Some(("a duck", 0.0, -1.0));
         assert_eq!(bench.brain.photo_now(&world), None, "the moment passed");
         assert!(bench.brain.photo_due.is_none());
+    }
+
+    /// A friend arriving gets a delighted hello, a stranger a curious look round, and a friend
+    /// that stayed a while and left a sigh.
+    #[test]
+    fn it_greets_the_ducks_it_knows() {
+        let friend = ducks::Known {
+            met: ducks::FRIEND_MEETINGS,
+            ..ducks::Known::default()
+        };
+        let felt = |id: u16, stay_s: usize| {
+            let mut bench = feeling(5);
+            bench
+                .brain
+                .restore_ducks(std::collections::BTreeMap::from([(1, friend.clone())]));
+            let mut said = Vec::new();
+            let heard = [ducks::Heard {
+                id,
+                rssi: Some(-60),
+            }];
+            for k in 0..(stay_s + 60) * 50 {
+                let here = k < stay_s * 50;
+                let out = bench.tick(|w| {
+                    w.unix = 10_000_000 + (k / 50) as u64;
+                    if here {
+                        w.ducks = heard.to_vec();
+                    }
+                });
+                if let Some((name, _)) = out.emotion {
+                    said.push(name);
+                }
+            }
+            said
+        };
+        let with_friend = felt(1, 120);
+        assert!(
+            matches!(
+                with_friend.first(),
+                Some(&("excited" | "laugh" | "yes_fast"))
+            ),
+            "{with_friend:?}"
+        );
+        assert_eq!(with_friend.last(), Some(&"sad"), "{with_friend:?}");
+        let stranger = felt(2, 120);
+        assert!(
+            matches!(stranger.first(), Some(&("curious" | "mmh"))),
+            "{stranger:?}"
+        );
+        assert!(!stranger.contains(&"sad"), "{stranger:?}");
     }
 
     /// The pen of 2026-12-16, 8.6 times as long as wide.

@@ -1149,6 +1149,10 @@ mode = "walk"
 
 # Who this duck is: each trait is drawn from its serial, 0 to 1, and one set here replaces it.
 # 0.5 is an ordinary duck. docs/design/autonomous.md says what each one changes.
+# [social]
+# On the air for other ducks to know it is around, without singing. Unset: while autonomous.
+# presence = false
+
 # [personality]
 # sociable = 0.5
 # playful = 0.5

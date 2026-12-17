@@ -1052,6 +1052,13 @@ should take part. A chorale moves the mouth and the head, so a duck that started
 another duck walked in would be doing motion nobody asked for. Off also means *invisible*: a duck
 that has not opted in puts nothing on the air, rather than politely declining.
 
+**Present without singing** is a separate thing: `[social] presence`. A duck on its own puts an idle
+beacon on the air marked "here, not singing", and listens, so it knows which ducks are around and how
+near — `robot.state`'s `ducks` (API v91). Unset, it follows autonomous mode; `presence = false` keeps the
+duck off the air whatever it does. A chorale never counts a present-only duck as a singer, and singing
+still needs `accept`. On the air, the robot's other advertisement goes out half as often, so a phone
+finds it a little slower, and the scan takes some airtime from the gamepad.
+
 How it works, in the order the questions come up:
 
 - **Nobody is in charge.** Ducks that hear only idle ducks let the lowest id conduct — and if that

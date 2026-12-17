@@ -596,6 +596,8 @@ pub struct Params {
     pub autonomous: AutonomousParams,
     /// Who the duck on its own is: `autod` reads it.
     pub personality: PersonalityParams,
+    /// Other ducks: whether this one is on the air for them to know it is around.
+    pub social: SocialParams,
     /// Why the user layer ([`USER_PATH`]) was set aside, when it was — not a key in any file.
     ///
     /// A broken user layer does not stop the robot: it runs on the base alone, and `robotd`
@@ -721,6 +723,22 @@ pub struct AutonomousParams {
     pub enabled: bool,
     /// Seconds of an untouched pad before `padd` goes quiet and the brain takes back over.
     pub pad_idle_s: f64,
+}
+
+/// `[social]` — other ducks.
+///
+/// `presence`: on the air for other ducks to know this one is around, and listening for theirs —
+/// an idle beacon that says "here, not singing" (`ChoraleBeacon::present_only`) — so a duck on its
+/// own can greet the ducks it has met. Unset follows the autonomy switch: present while the duck is
+/// on its own, invisible otherwise. `false` is never on the air, whatever the mode; it does not
+/// touch `[chorale] accept`, which a chorale asked for needs as before. On the air, the robot's
+/// other advertisement goes out half as often (a phone finds it a little slower) and the scan takes
+/// some airtime from the gamepad.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SocialParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<bool>,
 }
 
 /// `[personality]` — any of the duck's traits, set by hand, 0 to 1; 0.5 is the duck as

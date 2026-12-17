@@ -874,7 +874,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::PHOTO_SNAP`]: a picture as the camera sees it now, without the photo tag's pose and
 /// countdown, kept in the gallery and marked [`Photo::by`] `duck`. The duck on its own asks for one
 /// now and then. Local only; an older `nfcd` refuses the method by name and the duck takes none.
-pub const API_VERSION: u32 = 90;
+///
+/// # v91 — ducks that know each other are around
+///
+/// `[social] presence`: a duck puts an idle beacon on the air and listens without singing
+/// ([`ChoraleBeacon::present_only`]), on by default while it is on its own. [`RobotState::ducks`]
+/// lists the ducks heard, with [`ChoraleHeard::rssi`] for how near. Additive; an older `btd` sends
+/// no strength and an older `robotd` no list.
+pub const API_VERSION: u32 = 91;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -6614,6 +6621,10 @@ pub struct RobotState {
     /// state of a duck — see [`ChoraleState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chorale: Option<ChoraleState>,
+    /// Other ducks heard over Bluetooth lately, singing or only present, nearest first. Empty
+    /// while this duck is neither in a chorale nor present (`[social] presence`). (v91)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ducks: Vec<DuckAround>,
     /// `CLOCK_MONOTONIC` at this tick, nanoseconds — the same clock as [`TofFrame::t_ns`], so a
     /// mapper can put a state sample and a depth frame on one axis. Zero from a daemon predating
     /// it; `t` is still the loop's own elapsed time. (v24)
@@ -6736,6 +6747,23 @@ pub struct SkeletonLink {
     /// Index of this link's parent in [`ModelResult::skeleton`], or `None` for the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<usize>,
+}
+
+/// Another duck heard over Bluetooth, in [`RobotState::ducks`]. (v91)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuckAround {
+    /// Its beacon id ([`ChoraleBeacon::id`]): the same duck tomorrow, derived from its serial.
+    pub id: u16,
+    /// The signal's strength when last heard, dBm. A rough nearness, and noisy: walls, bodies and
+    /// the antennas' angle move it as much as distance does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
+    /// How long ago it was last heard, milliseconds.
+    pub age_ms: u64,
+    /// It is singing in a chorale, rather than only present.
+    #[serde(default, skip_serializing_if = "not")]
+    pub singing: bool,
 }
 
 /// What the duck chorale is doing, in [`RobotState`].
@@ -8127,6 +8155,10 @@ pub struct ChoraleHeard {
     /// trip down a socket in a way a timestamp from another process's clock does not. `robotd`
     /// subtracts it from its own clock on arrival.
     pub age_us: u64,
+    /// The signal's strength when it was heard, dBm, as BlueZ reported it: a rough nearness, for
+    /// the duck's sense of who is close. Absent from an older `btd`. (v91)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
 }
 
 /// The duck chorale's beacon: what one duck puts on the air so others can sing with it.
@@ -8228,6 +8260,14 @@ impl ChoraleBeacon {
 
     /// The piece number that means "willing, but not singing".
     pub const IDLE: u8 = 0;
+
+    /// Whether this is a duck that is only *here* — on the air for other ducks to know it is
+    /// around, and not singing nor willing to (`[social] presence`). Said as an idle beacon with
+    /// [`ChoraleBeacon::timed`] set, which an idle beacon never otherwise has: no layout change, and
+    /// a chorale counts no such duck as a singer. (v91)
+    pub fn present_only(&self) -> bool {
+        self.piece == Self::IDLE && self.timed
+    }
 
     /// Marks the payload as a chorale beacon rather than some other four bytes.
     ///
@@ -10157,6 +10197,7 @@ mod tests {
             autonomous: false,
             reserved: None,
             chorale: None,
+            ducks: Vec::new(),
             t_ns: 0,
             imu: None,
             frames: None,

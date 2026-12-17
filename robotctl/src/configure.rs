@@ -187,7 +187,7 @@ fn apply_for(key: &str) -> Option<Apply> {
         // The editor writes the mixer as the slider moves, and robotd re-applies the saved level
         // at its next start: nothing to restart for it.
         "audio" if name == "volume" => Apply::Live("the speaker"),
-        "bus" | "control" | "update_gate" | "policy" | "safety" | "chorale" | "idle"
+        "bus" | "control" | "update_gate" | "policy" | "safety" | "chorale" | "social" | "idle"
         | "theremin" | "pickup" | "audio" | "emotions" => Apply::Restart("robotd"),
         _ => return None,
     })
