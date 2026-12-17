@@ -213,7 +213,7 @@ is never recognised stays an island: it is kept, and it is not drawn.
 ## 5. What is kept
 
 The map is the keyframes, the pose graph and the islands, in one JSON file at `[map] path`
-(`/var/lib/mapd/map.json`, `StateDirectory=mapd` — the robot's, surviving updates and rollbacks).
+(`/var/lib/robot/mapd/map.json`, `StateDirectory=robot/mapd` — the robot's, surviving updates and rollbacks).
 Saved every `autosave_s` while it changes, when the pose has moved 30 cm since the last save (so the
 boot hint is close), and on shutdown. Written atomically.
 

@@ -173,6 +173,18 @@ The rule that fixes it:
   default and reports **degraded**, naming the file;
 - an **official** policy that fails to load stays **unhealthy**.
 
+A configured **skill** (`[[policy.skill]]`, §10) follows the same rule. One whose file is missing
+or is not a policy is left out, and everything else on the robot loads: a one-shot nobody has
+pressed must not cost the gait. If the entry had replaced a skill the release ships, the shipped one
+runs instead, with its own timing. The exception is the same too. An entry that only retunes a
+shipped skill runs the release's own file, so it is never left out, and that file failing is
+unhealthy. "The release's own" means a file the installed set declares, not any file in its
+directory: an entry naming one the set no longer ships is a stale config line.
+
+The check runs at startup and on every reload, where it runs on the thread that loads the networks
+(§4). It stops without dropping anything when the fault names no file, because a missing ONNX
+Runtime fails every file alike and is evidence against none of them.
+
 This is the distinction `HealthResult::degraded` exists for. A missing override is a property of
 the board, not of the release being gated — reverting the daemon cannot fix it, and would only
 churn the boot counter. A broken official policy genuinely is a broken bundle, and rolling it
@@ -182,6 +194,11 @@ Note this does **not** silently repair the config. The override stays written an
 `robotctl health` says which file could not be loaded, so the state is visible and `policy
 reset <slot>` is the fix. A daemon that quietly rewrote config on a bad boot would be a worse
 surprise than a degraded robot that says why.
+
+For a skill, the reason is also on its entry in `robot.skills` (`error`), which `robotctl policy
+list` prints, and it is the refusal `robot.do`, `pad.bind` and `pad.bindings` give for that name.
+`policy remove <skill>` drops the entry. It works again at the next start or reload once its file
+is back.
 
 ## 6. Versions, and checking for a newer one
 

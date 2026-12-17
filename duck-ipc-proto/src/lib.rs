@@ -849,12 +849,20 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`MotionSeen::camera_ms`], for `autod`'s flashlight. An older `mediad` leaves it out, and the duck
 /// does not light its way.
 ///
-/// # v87 — somebody has the robot to themselves
+/// # v87 — a configured skill that would not load
+///
+/// `main`'s v79, renumbered after the branches met (see v84): [`SkillParams::error`], why a
+/// `[[policy.skill]]` entry was left out of what the robot is running. Such an entry used to take
+/// every policy down with it; now it costs its own skill, and this is where `robot.skills` says so.
+/// Absent when the skill is fine. A client from before it, reading a robot with such an entry,
+/// refuses the unknown field, and needs this release to list that robot's skills.
+///
+/// # v88 — somebody has the robot to themselves
 ///
 /// [`method::ROBOT_RESERVE`], a lease `nfcd` takes for the photo sequence, and
 /// [`RobotState::reserved`], which `autod` reads to stand aside. An older `robotd` refuses the method
 /// by name: the photo is taken all the same, with the duck on its own moving through it as before.
-pub const API_VERSION: u32 = 87;
+pub const API_VERSION: u32 = 88;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1249,7 +1257,7 @@ pub mod method {
     pub const ROBOT_OBJECT: &str = "robot.object";
     /// Have the robot to yourself for a while: what it is playing at ends — an emotion, a fetch, the
     /// laser, a ball game it plays by itself — and the duck on its own stands aside until the lease is
-    /// given back or runs out. It refuses nobody's commands. See [`ReserveParams`]. (v87)
+    /// given back or runs out. It refuses nobody's commands. See [`ReserveParams`]. (v88)
     pub const ROBOT_RESERVE: &str = "robot.reserve";
     /// Fetch: find the small object on the floor, walk to it on footsteps, place the feet, pick
     /// it up with the grasp skill and check the beak holds it — or, with `stop`, end that now.
@@ -3569,7 +3577,7 @@ pub struct ObjectAskParams {
     pub truth_m: Option<[f64; 2]>,
 }
 
-/// See [`method::ROBOT_RESERVE`]. (v87)
+/// See [`method::ROBOT_RESERVE`]. (v88)
 ///
 /// A lease, renewed while it is needed, so a client that crashes does not leave the duck standing
 /// there. What the robot was playing at ends on the first call, not on each renewal.
@@ -6549,7 +6557,7 @@ pub struct RobotState {
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
-    /// Who has the robot to themselves ([`method::ROBOT_RESERVE`]). Absent while nobody does. (v87)
+    /// Who has the robot to themselves ([`method::ROBOT_RESERVE`]). Absent while nobody does. (v88)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved: Option<String>,
     /// What the chorale is doing, when one is running. Absent otherwise, which is the ordinary
@@ -7403,6 +7411,10 @@ pub struct SkillParams {
     /// Ignored on the way in — a client cannot make a built-in an override by saying so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
+    /// Read-only: why this entry is configured and not running — its file is gone, or is not a
+    /// policy. Ignored on the way in, so a client can still edit an entry and send it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Parameters for [`Call::RobotRemoveSkill`].

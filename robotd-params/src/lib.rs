@@ -2725,7 +2725,7 @@ impl Default for MapParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            path: PathBuf::from("/var/lib/mapd/map.json"),
+            path: PathBuf::from("/var/lib/robot/mapd/map.json"),
             autosave_s: 60,
             state_hz: 25,
             tof_latency_ms: 60.0,
@@ -3677,6 +3677,26 @@ fn builtin_skills(manifest: Option<&SetManifest>) -> Vec<SkillDef> {
     }
 
     fallback_skills()
+}
+
+/// Is `path` one of the files the installed set itself supplies?
+///
+/// Asked of a configured skill before its file is judged. Retuning a built-in writes an entry that
+/// names the release's own `.onnx` — or no path at all, which resolves to one — and that file not
+/// loading is a broken bundle, not a board whose config points at something gone.
+///
+/// By what the set declares rather than by being under [`POLICY_DIR`]: an entry naming a file there
+/// that no set ships any more is a stale config line like any other.
+pub fn is_release_policy(path: &std::path::Path, manifest: Option<&SetManifest>) -> bool {
+    let listed = manifest.is_some_and(|m| {
+        m.policies
+            .iter()
+            .any(|p| PathBuf::from(POLICY_DIR).join(&p.file) == path)
+    });
+    listed
+        || builtin_skills(manifest)
+            .iter()
+            .any(|s| s.resolved_path().as_deref() == Some(path))
 }
 
 /// The three skills every robot has had since the prototype, for a board whose set says nothing
@@ -5981,6 +6001,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// What counts as the release's own file is what the set declares, not what sits in its
+    /// directory: an entry still naming a file the set stopped shipping is a stale config line.
+    #[test]
+    fn a_release_policy_is_one_the_set_declares() {
+        let in_set = |file: &str| PathBuf::from(POLICY_DIR).join(file);
+        assert!(is_release_policy(&in_set("ball_kick_left.onnx"), None));
+        assert!(is_release_policy(&in_set("roulade.onnx"), None));
+        assert!(!is_release_policy(&in_set("retired.onnx"), None));
+        assert!(!is_release_policy(
+            std::path::Path::new("/srv/roulade.onnx"),
+            None
+        ));
+
+        let manifest: SetManifest =
+            serde_json::from_str(r#"{"policies": [{"file": "velstand.onnx"}]}"#).unwrap();
+        assert!(is_release_policy(&in_set("velstand.onnx"), Some(&manifest)));
     }
 
     /// The pruner's list of skill keys is every field serde knows, and nothing else — or a key a
