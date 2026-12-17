@@ -610,6 +610,7 @@ mod tests {
             foot_ray,
             edge_rays: None,
             axis_rays: None,
+            colour: None,
             clipped: false,
         }
     }

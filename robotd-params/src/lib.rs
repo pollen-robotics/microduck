@@ -741,6 +741,15 @@ pub struct PersonalityParams {
     pub expressive: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweet: Option<f64>,
+    /// The colour it loves and the one it hates: `red`, `orange`, `yellow`, `green`, `blue`,
+    /// `purple` or `pink`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loves: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hates: Option<String>,
+    /// The shape of thing it likes: `long`, `round`, or `all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub likes: Option<String>,
 }
 
 impl Default for AutonomousParams {

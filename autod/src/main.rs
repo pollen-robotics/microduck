@@ -461,6 +461,7 @@ fn thing_of(o: &proto::ObjectState) -> Option<brain::Thing> {
         looks: o.looks,
         score: o.score.unwrap_or(0.0),
         shape: o.elongation.zip(o.extent_m.map(|e| e[0])),
+        colour: o.colour.as_deref().and_then(personality::Colour::of),
     })
 }
 

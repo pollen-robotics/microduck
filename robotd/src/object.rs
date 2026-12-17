@@ -214,6 +214,27 @@ struct Lying {
 
 /// What an older look still counts for when a new one arrives.
 const LIE_KEEP: f64 = 0.85;
+
+/// One look's colour, the older ones counting less.
+fn add_colour(colours: &mut Vec<(String, f64)>, colour: &str, weight: f64) {
+    for (_, w) in colours.iter_mut() {
+        *w *= LIE_KEEP;
+    }
+    match colours.iter_mut().find(|(c, _)| c == colour) {
+        Some((_, w)) => *w += weight,
+        None => colours.push((colour.to_owned(), weight)),
+    }
+}
+
+/// The colour the looks agree on: more than half of what they said.
+fn colour_of(colours: &[(String, f64)]) -> Option<String> {
+    let total: f64 = colours.iter().map(|(_, w)| w).sum();
+    colours
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|(_, w)| *w > total / 2.0)
+        .map(|(c, _)| c.clone())
+}
 /// A width is never taken as less than this, metres, for the ratio: a pen seen edge-on.
 const LIE_WIDTH_MIN: f64 = 0.004;
 /// The mean of the doubled-angle vectors must be at least this long for a direction to be
@@ -295,6 +316,8 @@ struct Track {
     strangers: u32,
     /// How it lies, over the looks that said.
     lying: Option<Lying>,
+    /// What colour the looks said, each word's weight decaying as [`LIE_KEEP`].
+    colours: Vec<(String, f64)>,
     /// The last look's box and the pose it was projected with, for the camera fit.
     last: (proto::SeenObject, Pose),
 }
@@ -629,8 +652,8 @@ impl Object {
             state.score = Some(track.score);
             state.looks = track.looks;
             state.px = px;
+            let round = |v: f64, to: f64| (v * to).round() / to;
             if let Some(lying) = track.lying.as_mut() {
-                let round = |v: f64, to: f64| (v * to).round() / to;
                 state.elongation = Some(round(lying.elongation(), 100.0));
                 state.extent_m = Some([round(lying.length, 1e4), round(lying.width, 1e4)]);
                 if let Some(dir) = lying.dir(params.long_min) {
@@ -638,6 +661,7 @@ impl Object {
                     state.angle = Some(round(grasp_angle(dir, pose.yaw), 1e4));
                 }
             }
+            state.colour = colour_of(&track.colours);
             if let Some(truth) = self.truth {
                 state.error_m = Some([target[0] - truth[0], target[1] - truth[1]]);
                 state.suggest_deg = self.suggest;
@@ -700,6 +724,13 @@ impl Object {
             score: m.seen.score,
             strangers: 0,
             lying: m.lie.map(|lie| Lying::start(lie, m.weight)),
+            colours: m
+                .seen
+                .colour
+                .iter()
+                .filter(|_| !m.clipped)
+                .map(|c| (c.clone(), m.weight))
+                .collect(),
             last: (m.seen.clone(), *then),
         };
         let Some(track) = self.track.as_mut() else {
@@ -761,6 +792,9 @@ impl Object {
                 Some(lying) => lying.add(lie, m.weight),
                 None => track.lying = Some(Lying::start(lie, m.weight)),
             }
+        }
+        if let Some(colour) = m.seen.colour.as_ref().filter(|_| !m.clipped) {
+            add_colour(&mut track.colours, colour, m.weight);
         }
         track.last = (m.seen.clone(), *then);
     }
@@ -1344,6 +1378,30 @@ mod tests {
     use super::synth::ray_to;
     use super::*;
 
+    /// The colour is what most recent looks said, and nothing while they disagree.
+    #[test]
+    fn the_colour_is_what_the_looks_agree_on() {
+        let mut colours = Vec::new();
+        for _ in 0..3 {
+            add_colour(&mut colours, "red", 1.0);
+        }
+        add_colour(&mut colours, "orange", 1.0);
+        assert_eq!(
+            colour_of(&colours).as_deref(),
+            Some("red"),
+            "one stray look"
+        );
+        for _ in 0..4 {
+            add_colour(&mut colours, "orange", 1.0);
+        }
+        assert_eq!(colour_of(&colours).as_deref(), Some("orange"));
+        let mut torn = Vec::new();
+        for c in ["red", "green", "blue"] {
+            add_colour(&mut torn, c, 1.0);
+        }
+        assert_eq!(colour_of(&torn), None, "no colour most looks agree on");
+    }
+
     fn trained(at: [f64; 2]) -> bool {
         in_range(at, (GRASP_X, GRASP_Y))
     }
@@ -1385,6 +1443,7 @@ mod tests {
             // gets; the simulation beside this covers the edges.
             edge_rays: None,
             axis_rays: None,
+            colour: None,
             clipped: false,
         }
     }

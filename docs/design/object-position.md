@@ -182,6 +182,16 @@ that out, and in the simulator a 14 cm pen comes out within 6° and 2.5 cm from 
 whichever way it lies. On a robot's floor the projection is not yet measured: a pen on a sheet
 with a ruled line and `robotctl robot object --watch` (with `--json`, `angle`) is the check.
 
+**Its colour.** The same patch gives the thing's colour: the median of its samples' luma and two
+chromas, so its shadow and a highlight do not pull it, named in a word by `uyvy::shape::colour_name`
+— `red`, `orange`, `brown`, `yellow`, `green`, `blue`, `purple`, `pink`, `white`, `grey`, `black` —
+by turning it into RGB and reading the hue family (BT.601 limited range, as the camera sends it).
+Coarse on purpose: the white balance and the room's light leave the family of a colour, not its
+shade. Each look says it (`SeenObject::colour`, API 89), and `robot.state.object.colour` is the
+word that more than half of the recent looks said, older ones counting less as for the shape;
+absent while they disagree. `robotctl robot object --watch` prints it. Not yet checked against
+real objects on a robot's camera: the names are only as good as that check.
+
 ## 5. How wrong it is
 
 `robotd/src/object_sim.rs` is the measurement off the robot: objects (a bottle cap, a 2 cm cube,

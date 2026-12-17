@@ -444,6 +444,17 @@ take it).
 | expressive | how often it quacks, how often a feeling turns into an emotion, and how close together |
 | sweet | which emotion it picks: excited, laugh, yes and mmh at 1; angry, defiant, mock, impatient and no at 0 |
 
+**What it likes.** From the same seed each duck loves one bright colour and cannot stand another (red,
+orange, yellow, green, blue, purple or pink), and likes long things (a pen, at least twice as long as wide),
+round ones (no more than 1.4) or does not mind. The colour is the object's own, from the pixels its shape is
+read from (`colour` in `robot.state`'s `object` block, [object-position.md](object-position.md)). A thing scores
+1 for the loved colour, -1 for the hated one, and half a point for the liked shape or against the other.
+At 1 or more it loves it: it goes back to smell it after 20 s where an ordinary thing waits minutes, is
+delighted when it has (excited, laugh, yes_fast), and fetches it as soon as the 30 s floor allows however
+little it plays. At -1 or less it will not have it: no fetch, no smell, a "no" when one turns up within a
+metre, and held out within 35 cm of its beak, it is turned down. `[personality]` `loves`, `hates` and `likes`
+set them by hand.
+
 **A light in the dark.** When it is dark the duck lights its way with the flashlight at a tenth. `mediad`
 says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
 read every 5 s and only while somebody subscribes to `media.motion`, so on the duck's own only in

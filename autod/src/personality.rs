@@ -23,6 +23,102 @@ pub struct Personality {
     pub expressive: f64,
     /// Which feelings it shows: 1 laughs and says yes, 0 mocks and gets cross.
     pub sweet: f64,
+    /// The colour it loves, and the one it cannot stand.
+    pub loves: Colour,
+    pub hates: Colour,
+    /// The shape of thing it likes; the other one it likes less. `None` minds no shape.
+    pub likes: Option<Form>,
+}
+
+/// A colour, as the camera names an object's (`uyvy::shape::colour_name`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colour {
+    Red,
+    Orange,
+    Brown,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Pink,
+    White,
+    Grey,
+    Black,
+}
+
+/// The colours a duck may love or hate: the bright ones, which an object is worth noticing for.
+const TASTES: [Colour; 7] = [
+    Colour::Red,
+    Colour::Orange,
+    Colour::Yellow,
+    Colour::Green,
+    Colour::Blue,
+    Colour::Purple,
+    Colour::Pink,
+];
+
+impl Colour {
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "red" => Self::Red,
+            "orange" => Self::Orange,
+            "brown" => Self::Brown,
+            "yellow" => Self::Yellow,
+            "green" => Self::Green,
+            "blue" => Self::Blue,
+            "purple" => Self::Purple,
+            "pink" => Self::Pink,
+            "white" => Self::White,
+            "grey" => Self::Grey,
+            "black" => Self::Black,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Brown => "brown",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Pink => "pink",
+            Self::White => "white",
+            Self::Grey => "grey",
+            Self::Black => "black",
+        }
+    }
+}
+
+/// The shape of a thing, as far as liking it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// A pen, a stick: at least twice as long as wide.
+    Long,
+    /// A ball, a cube, a cap: not much longer than wide.
+    Round,
+}
+
+impl Form {
+    /// From how long a thing is for its width; in between is neither.
+    pub fn of(elongation: f64) -> Option<Self> {
+        if elongation >= 2.0 {
+            Some(Self::Long)
+        } else if elongation <= 1.4 {
+            Some(Self::Round)
+        } else {
+            None
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Long => "long",
+            Self::Round => "round",
+        }
+    }
 }
 
 impl Default for Personality {
@@ -35,6 +131,9 @@ impl Default for Personality {
             energetic: 0.5,
             expressive: 0.5,
             sweet: 0.5,
+            loves: Colour::Yellow,
+            hates: Colour::Purple,
+            likes: None,
         }
     }
 }
@@ -56,13 +155,28 @@ impl Personality {
             z ^= z >> 31;
             LOW + (HIGH - LOW) * (z >> 11) as f64 / (1u64 << 53) as f64
         };
+        let (sociable, playful, curious, energetic, expressive, sweet) =
+            (draw(), draw(), draw(), draw(), draw(), draw());
+        // Tastes after the traits, so the traits stay what they were. `draw` is 0.1 to 0.9.
+        let mut pick = |n: usize| (((draw() - LOW) / (HIGH - LOW)) * n as f64) as usize % n;
+        let loves = TASTES[pick(TASTES.len())];
+        let hates = TASTES
+            .iter()
+            .copied()
+            .filter(|c| *c != loves)
+            .nth(pick(TASTES.len() - 1))
+            .unwrap_or(Colour::Brown);
+        let likes = [None, Some(Form::Long), Some(Form::Round)][pick(3)];
         Self {
-            sociable: draw(),
-            playful: draw(),
-            curious: draw(),
-            energetic: draw(),
-            expressive: draw(),
-            sweet: draw(),
+            sociable,
+            playful,
+            curious,
+            energetic,
+            expressive,
+            sweet,
+            loves,
+            hates,
+            likes,
         }
     }
 
@@ -89,6 +203,22 @@ impl Personality {
             energetic: pick(set.energetic, self.energetic),
             expressive: pick(set.expressive, self.expressive),
             sweet: pick(set.sweet, self.sweet),
+            loves: set
+                .loves
+                .as_deref()
+                .and_then(Colour::of)
+                .unwrap_or(self.loves),
+            hates: set
+                .hates
+                .as_deref()
+                .and_then(Colour::of)
+                .unwrap_or(self.hates),
+            likes: match set.likes.as_deref() {
+                Some("long") => Some(Form::Long),
+                Some("round") => Some(Form::Round),
+                Some(_) => None,
+                None => self.likes,
+            },
         }
     }
 }
@@ -102,8 +232,17 @@ impl std::fmt::Display for Personality {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "sociable {:.2}, playful {:.2}, curious {:.2}, energetic {:.2}, expressive {:.2}, sweet {:.2}",
-            self.sociable, self.playful, self.curious, self.energetic, self.expressive, self.sweet
+            "sociable {:.2}, playful {:.2}, curious {:.2}, energetic {:.2}, expressive {:.2}, sweet {:.2}; \
+             loves {}, hates {}, likes {} things",
+            self.sociable,
+            self.playful,
+            self.curious,
+            self.energetic,
+            self.expressive,
+            self.sweet,
+            self.loves.name(),
+            self.hates.name(),
+            self.likes.map_or("all", Form::name)
         )
     }
 }
@@ -119,8 +258,8 @@ mod tests {
         assert_eq!(a, Personality::from_seed(0xC96F_1146));
         assert_eq!(format!("{a}"), PINNED);
     }
-    const PINNED: &str =
-        "sociable 0.25, playful 0.21, curious 0.17, energetic 0.17, expressive 0.74, sweet 0.63";
+    const PINNED: &str = "sociable 0.25, playful 0.21, curious 0.17, energetic 0.17, expressive 0.74, sweet 0.63; \
+         loves pink, hates purple, likes round things";
 
     #[test]
     fn ducks_differ_and_stay_in_range() {

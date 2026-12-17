@@ -1908,6 +1908,21 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalFloat,
         "The duck on its own: warm feelings at 1, cross ones at 0 (unset: drawn from its serial)",
     ),
+    entry(
+        "personality.loves",
+        Kind::Text,
+        "The duck on its own: the colour it loves — red, orange, yellow, green, blue, purple, pink (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.hates",
+        Kind::Text,
+        "The duck on its own: the colour it cannot stand (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.likes",
+        Kind::Text,
+        "The duck on its own: the shape it likes — long, round or all (unset: drawn from its serial)",
+    ),
 ];
 
 /// Sections that changed name: `(old, new)`.

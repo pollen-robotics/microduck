@@ -28,6 +28,47 @@ pub struct Shape {
     pub minor: [[f64; 2]; 2],
     /// The patch's share of the box, 0 to 1.
     pub fill: f64,
+    /// The thing's own colour, `[y, u, v]`: the median of the patch's samples, so its shadow and
+    /// a highlight do not pull it. [`colour_name`] says it in a word.
+    pub yuv: [f32; 3],
+}
+
+/// A colour in a word, from a UYVY sample's `[y, u, v]` (BT.601, limited range): `black`, `white`,
+/// `grey`, or a hue — `red`, `orange`, `brown`, `yellow`, `green`, `blue`, `purple`, `pink`. Coarse
+/// on purpose: what the camera's white balance and the room's light leave of a colour is the hue
+/// family, not the shade.
+pub fn colour_name([y, u, v]: [f32; 3]) -> &'static str {
+    let (y, u, v) = ((y - 16.0) * 255.0 / 219.0, u - 128.0, v - 128.0);
+    let rgb = [y + 1.596 * v, y - 0.392 * u - 0.813 * v, y + 2.017 * u]
+        .map(|c| c.clamp(0.0, 255.0) / 255.0);
+    let max = rgb.iter().copied().fold(0.0f32, f32::max);
+    let min = rgb.iter().copied().fold(1.0f32, f32::min);
+    let chroma = max - min;
+    if max < 0.18 {
+        return "black";
+    }
+    if chroma < 0.12 || chroma / max < 0.22 {
+        return if max > 0.75 { "white" } else { "grey" };
+    }
+    let [r, g, b] = rgb;
+    let hue = if max == r {
+        60.0 * ((g - b) / chroma).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / chroma + 2.0)
+    } else {
+        60.0 * ((r - g) / chroma + 4.0)
+    };
+    match hue {
+        h if h < 15.0 => "red",
+        h if h < 42.0 && max < 0.55 => "brown",
+        h if h < 42.0 => "orange",
+        h if h < 70.0 => "yellow",
+        h if h < 165.0 => "green",
+        h if h < 255.0 => "blue",
+        h if h < 290.0 => "purple",
+        h if h < 340.0 => "pink",
+        _ => "red",
+    }
 }
 
 /// The most samples along the padded box's longer side: a larger box is sampled every other
@@ -305,10 +346,25 @@ impl ShapeFinder {
             ]
         };
         let (am, bm) = ((a0 + a1) / 2.0, (b0 + b1) / 2.0);
+        // Its colour: the median of each channel over the patch's samples.
+        ring.clear();
+        ring.extend(
+            (0..label.len())
+                .filter(|&at| label[at] == best)
+                .map(|at| colour[at]),
+        );
+        let mut median = |k: usize| {
+            along.clear();
+            along.extend(ring.iter().map(|c| f64::from(c[k])));
+            let mid = along.len() / 2;
+            *along.select_nth_unstable_by(mid, f64::total_cmp).1 as f32
+        };
+        let yuv = [median(0), median(1), median(2)];
         Some(Shape {
             major: [mid(a0, bm), mid(a1, bm)],
             minor: [mid(am, b0), mid(am, b1)],
             fill,
+            yuv,
         })
     }
 }
@@ -316,6 +372,34 @@ impl ShapeFinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RGB as a camera would send it: BT.601, limited range.
+    fn yuv_of([r, g, b]: [f32; 3]) -> [f32; 3] {
+        [
+            16.0 + 0.257 * r + 0.504 * g + 0.098 * b,
+            128.0 - 0.148 * r - 0.291 * g + 0.439 * b,
+            128.0 + 0.439 * r - 0.368 * g - 0.071 * b,
+        ]
+    }
+
+    #[test]
+    fn colours_are_named_by_family() {
+        for (rgb, name) in [
+            ([220.0, 30.0, 30.0], "red"),
+            ([240.0, 140.0, 20.0], "orange"),
+            ([110.0, 60.0, 25.0], "brown"),
+            ([230.0, 210.0, 40.0], "yellow"),
+            ([40.0, 170.0, 60.0], "green"),
+            ([30.0, 80.0, 210.0], "blue"),
+            ([130.0, 50.0, 190.0], "purple"),
+            ([240.0, 110.0, 180.0], "pink"),
+            ([245.0, 245.0, 240.0], "white"),
+            ([120.0, 120.0, 125.0], "grey"),
+            ([20.0, 20.0, 25.0], "black"),
+        ] {
+            assert_eq!(colour_name(yuv_of(rgb)), name, "{rgb:?}");
+        }
+    }
 
     /// A frame of even floor with a bar of another colour: `half` its half length and half
     /// width, turned by `angle`.
@@ -393,6 +477,8 @@ mod tests {
     fn a_grey_thing_on_a_grey_floor_is_found_by_its_luma() {
         let data = frame(320, 240, [100.0, 80.0], [30.0, 8.0], 0.4, [30, 120, 135]);
         let found = shape_in_box(&data, 320, 240, [68.0, 58.0, 132.0, 102.0]).expect("a patch");
+        // Its own colour, not the floor's.
+        assert_eq!(found.yuv, [30.0, 120.0, 135.0]);
         assert!(
             (direction(&found) - 0.4f64.to_degrees()).abs() < 4.0,
             "{found:?}"
