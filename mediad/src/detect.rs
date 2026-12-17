@@ -534,6 +534,7 @@ impl Looker {
                     ),
                     // Filled below, for one box of the look.
                     axis_rays: None,
+                    colour: None,
                     clipped: y1 >= upright_h as f64 - CLIPPED_PX,
                 });
             }
@@ -549,7 +550,10 @@ impl Looker {
             .map(|(i, _)| i)
         {
             let box_px = objects[best].box_px;
-            objects[best].axis_rays = self.axes(data, width, height, box_px);
+            if let Some((rays, colour)) = self.axes(data, width, height, box_px) {
+                objects[best].axis_rays = Some(rays);
+                objects[best].colour = Some(colour.to_owned());
+            }
         }
         proto::ObjectsSeen {
             objects,
@@ -569,7 +573,7 @@ impl Looker {
         width: usize,
         height: usize,
         [x0, y0, x1, y1]: [f64; 4],
-    ) -> Option<[[f64; 2]; 4]> {
+    ) -> Option<([[f64; 2]; 4], &'static str)> {
         let a = self.geometry.source_px(x0, y0, width, height);
         let b = self.geometry.source_px(x1, y1, width, height);
         let source = [
@@ -579,7 +583,7 @@ impl Looker {
             a[1].max(b[1]),
         ];
         let shape = self.shapes.find(data, width, height, source)?;
-        Some(
+        Some((
             [
                 shape.major[0],
                 shape.major[1],
@@ -587,7 +591,8 @@ impl Looker {
                 shape.minor[1],
             ]
             .map(|[u, v]| self.geometry.ray(u, v)),
-        )
+            uyvy::shape::colour_name(shape.yuv),
+        ))
     }
 }
 

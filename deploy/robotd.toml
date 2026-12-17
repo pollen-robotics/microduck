@@ -1156,3 +1156,8 @@ mode = "walk"
 # energetic = 0.5
 # expressive = 0.5
 # sweet = 0.5
+# The colour it loves and the one it hates: red, orange, yellow, green, blue, purple or pink.
+# loves = "yellow"
+# hates = "purple"
+# The shape it likes: long, round or all.
+# likes = "all"

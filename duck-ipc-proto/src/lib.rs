@@ -862,7 +862,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`method::ROBOT_RESERVE`], a lease `nfcd` takes for the photo sequence, and
 /// [`RobotState::reserved`], which `autod` reads to stand aside. An older `robotd` refuses the method
 /// by name: the photo is taken all the same, with the duck on its own moving through it as before.
-pub const API_VERSION: u32 = 88;
+///
+/// # v89 — the colour of the object on the floor
+///
+/// [`SeenObject::colour`] and [`ObjectState::colour`]: a word for the thing's own colour, from the
+/// pixels its shape is read from, for the duck's likes and dislikes. Additive; an older `mediad`
+/// leaves it out, and the duck then has no favourite to see.
+pub const API_VERSION: u32 = 89;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -3677,6 +3683,10 @@ pub struct ObjectState {
     /// it. (v83)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extent_m: Option<[f64; 2]>,
+    /// Its colour in a word ([`SeenObject::colour`]), the one most of the recent looks said, and
+    /// absent while none says one more than half the time. (v89)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
     /// Something to measure from: `[x of the front of the toes, y of the midline between the
     /// feet]` in the grasp frame, metres, from the leg joints as they are now. The trunk origin
     /// is inside the robot; the toes are where a tape measure can start.
@@ -4366,6 +4376,11 @@ pub struct SeenObject {
     /// detector, and absent when nothing in the box stands out from the floor round it. (v83)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis_rays: Option<[[f64; 2]; 4]>,
+    /// The thing's own colour in a word, from the same pixels as `axis_rays` and present with them:
+    /// `red`, `orange`, `brown`, `yellow`, `green`, `blue`, `purple`, `pink`, `white`, `grey` or
+    /// `black` (`uyvy::shape::colour_name`). (v89)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
     /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
     /// it is *nearer* than `foot_ray` lands, never farther.
     #[serde(default, skip_serializing_if = "not")]

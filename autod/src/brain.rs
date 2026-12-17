@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
-use crate::personality::{Personality, factor};
+use crate::personality::{Colour, Form, Personality, factor};
 use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
 use kinematics::offer::{self, Event as OfferEvent, Jaw};
@@ -88,6 +88,8 @@ pub struct Thing {
     pub score: f32,
     /// How long it is for its width, and its length in metres, once a look gave it a shape.
     pub shape: Option<(f64, f64)>,
+    /// Its colour, once the looks agree on one.
+    pub colour: Option<Colour>,
 }
 
 /// What `mapd` says about where the robot is.
@@ -410,6 +412,10 @@ enum Trigger {
     Pushed,
     /// Smelled an object.
     Smelled,
+    /// Smelled an object of the colour or shape it loves.
+    Loved,
+    /// An object it cannot stand turned up close.
+    Disliked,
     /// Gave somebody what it carried.
     Gave,
     /// The hand that petted it has gone.
@@ -422,7 +428,7 @@ enum Trigger {
 /// The odds that a trigger stirs something, how long before it can again (s), and what it stirs,
 /// by weight: the duck's temper, all in one place.
 type Feeling = (Trigger, f64, f64, &'static [(&'static str, f64)]);
-const FEELINGS: [Feeling; 11] = [
+const FEELINGS: [Feeling; 13] = [
     (
         Trigger::Hello,
         0.7,
@@ -462,6 +468,18 @@ const FEELINGS: [Feeling; 11] = [
         &[("excited", 1.0), ("laugh", 1.0), ("yes", 1.0)],
     ),
     (Trigger::Petted, 0.3, 60.0, &[("mmh", 2.0), ("laugh", 1.0)]),
+    (
+        Trigger::Loved,
+        0.9,
+        20.0,
+        &[("excited", 3.0), ("laugh", 1.0), ("yes_fast", 1.0)],
+    ),
+    (
+        Trigger::Disliked,
+        0.8,
+        60.0,
+        &[("no", 3.0), ("defiant", 1.0), ("mock", 1.0)],
+    ),
     (
         Trigger::BallDone,
         0.8,
@@ -515,6 +533,10 @@ const LOOK_BACK_S: f64 = 1.8;
 
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
+/// An object the camera saw this close is what is held out to the beak.
+const HELD_OUT_M: f64 = 0.35;
+/// One it cannot stand turning up this close gets a "no".
+const DISLIKE_M: f64 = 1.0;
 const REFUSE_EVERY_S: f64 = 120.0;
 const REFUSED_S: f64 = 12.0;
 /// Something held out no further than this from a wall the map knows is the wall: one it stopped at
@@ -1121,6 +1143,8 @@ pub struct Brain {
     sniffed: Vec<([f64; 2], f64)>,
     sniff_next: f64,
     smelling: bool,
+    /// What it is going to smell is a thing it loves.
+    smelling_loved: bool,
     /// Where the camera pointed while it looked for objects and the duck stood still: clock,
     /// bearing and head pitch. Cleared by a step.
     gazes: VecDeque<(f64, f64, f64)>,
@@ -1345,6 +1369,7 @@ impl Brain {
             sniffed: Vec::new(),
             sniff_next: FETCH_FIRST_S,
             smelling: false,
+            smelling_loved: false,
             gazes: VecDeque::new(),
             things: Vec::new(),
             appeared: None,
@@ -3115,6 +3140,11 @@ impl Brain {
                     let sneeze = self.smelling && self.rng.chance(SNIFF_SNEEZE);
                     if sneeze {
                         self.enter(State::Sneeze);
+                    } else if self.smelling
+                        && self.smelling_loved
+                        && self.feel(Trigger::Loved, None)
+                    {
+                        tracing::info!("it loves that one");
                     } else if self.smelling && self.feel(Trigger::Smelled, None) {
                     } else {
                         self.start_quack_burst();
@@ -3330,7 +3360,17 @@ impl Brain {
         let Some(o) = world.object.filter(|o| o.seen && o.looks >= FETCH_LOOKS) else {
             return;
         };
-        if !self.could_fetch(world) {
+        let loved = self.taste(&o) >= 1.0;
+        // A thing it loves is fetched as soon as the floor allows, however little it plays.
+        let early = if loved {
+            self.fetch_every() - FETCH_EVERY_S
+        } else {
+            0.0
+        };
+        self.fetch_next -= early;
+        let can = self.could_fetch(world);
+        self.fetch_next += early;
+        if !can {
             return;
         }
         let now = self.clock;
@@ -3338,7 +3378,9 @@ impl Brain {
         self.fetch_avoid.retain(|(_, at)| now - at <= FETCH_AVOID_S);
         let [x, y, yaw] = self.last_pose;
         let bearing = wrap_angle((o.xy[1] - y).atan2(o.xy[0] - x) - yaw);
-        let no = if o.clipped {
+        let no = if self.taste(&o) <= -1.0 {
+            Some("not a thing it likes")
+        } else if o.clipped {
             Some("half out of the picture")
         } else if o.score < FETCH_SCORE {
             Some("not sure it is one")
@@ -3374,6 +3416,7 @@ impl Brain {
                 bearing = format_args!("{bearing:.2}"),
                 score = format_args!("{:.2}", o.score),
                 shape = ?o.shape,
+                colour = o.colour.map(Colour::name),
                 not_taken = no,
                 "an object on the floor"
             );
@@ -3475,14 +3518,36 @@ impl Brain {
             .iter()
             .chain(&self.fetch_avoid)
             .any(|(p, _)| far(*p, o.xy) < FETCH_AVOID_M);
+        let taste = self.taste(&o);
+        // What it cannot stand it keeps away from, and says so when one turns up close.
+        if taste <= -1.0 {
+            if news && far([x, y], o.xy) < DISLIKE_M && self.could_sniff(world) {
+                tracing::info!(colour = o.colour.map(Colour::name), "not that, thank you");
+                self.appeared = None;
+                self.feel(Trigger::Disliked, Some(State::TurnInPlace));
+            }
+            return;
+        }
+        // What it loves it goes back to: smelled a while ago is reason enough.
+        let loved = taste >= 1.0;
+        let lately = self
+            .sniffed
+            .iter()
+            .any(|(p, at)| far(*p, o.xy) < FETCH_AVOID_M && now - at < SNIFF_EVERY_S);
+        let waits = if loved {
+            lately
+        } else {
+            known || now < self.sniff_next
+        };
         if !self.could_sniff(world)
             || far([x, y], o.xy) > SNIFF_MAX_M
             || self.toward_edge(bearing)
             || self.edges.iter().any(|(p, _)| far(*p, o.xy) < EDGE_NEAR_M)
-            || !news && (known || now < self.sniff_next || o.looks < FETCH_LOOKS)
+            || !news && (waits || o.looks < FETCH_LOOKS)
         {
             return;
         }
+        self.smelling_loved = loved;
         // A fetch waits for a few more looks: one that may come is not sniffed away.
         if o.looks < FETCH_LOOKS && self.could_fetch(world) {
             return;
@@ -3687,8 +3752,9 @@ impl Brain {
         let step = self.offer.step(now, o.hand, jaw, accepting);
         match step.event {
             Some(OfferEvent::Opened)
-                if self.clock - self.refused_at > REFUSE_EVERY_S
-                    && self.rng.chance(REFUSE_CHANCE)
+                if (self.held_out_hated(world)
+                    || self.clock - self.refused_at > REFUSE_EVERY_S
+                        && self.rng.chance(REFUSE_CHANCE))
                     && self.feel(Trigger::Refused, Some(State::TurnInPlace)) =>
             {
                 tracing::info!("not that one, thank you");
@@ -5108,6 +5174,31 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
+    /// How much it likes a thing: 1 for the colour it loves, -1 for the one it hates, half a point
+    /// either way for its shape. 1 or more it loves, -1 or less it will not have.
+    fn taste(&self, o: &Thing) -> f64 {
+        let p = &self.persona;
+        let colour = match o.colour {
+            Some(c) if c == p.loves => 1.0,
+            Some(c) if c == p.hates => -1.0,
+            _ => 0.0,
+        };
+        let form = match (p.likes, o.shape.and_then(|(long, _)| Form::of(long))) {
+            (Some(likes), Some(is)) if likes == is => 0.5,
+            (Some(_), Some(_)) => -0.5,
+            _ => 0.0,
+        };
+        colour + form
+    }
+
+    /// What is held out to the beak is the thing it cannot stand, as far as the camera saw it.
+    fn held_out_hated(&self, world: &World) -> bool {
+        let [x, y, _] = self.last_pose;
+        world.object.is_some_and(|o| {
+            (o.xy[0] - x).hypot(o.xy[1] - y) < HELD_OUT_M && self.taste(&o) <= -1.0
+        })
+    }
+
     /// Below this much company, it is lonely: higher for a sociable duck.
     fn lonely(&self) -> f64 {
         (LONELY * factor(self.persona.sociable, 1.6)).min(0.6)
@@ -7501,6 +7592,7 @@ mod tests {
             looks: 20,
             score: 0.8,
             shape: Some((1.2, 0.03)),
+            colour: None,
         }
     }
 
@@ -7557,6 +7649,7 @@ mod tests {
                 "longer than a pen",
                 Thing {
                     shape: Some((8.0, 0.30)),
+                    colour: None,
                     ..good
                 },
             ),
@@ -7564,6 +7657,7 @@ mod tests {
                 "big",
                 Thing {
                     shape: Some((1.2, 0.12)),
+                    colour: None,
                     ..good
                 },
             ),
@@ -7571,6 +7665,7 @@ mod tests {
                 "no shape",
                 Thing {
                     shape: None,
+                    colour: None,
                     ..good
                 },
             ),
@@ -7595,11 +7690,97 @@ mod tests {
         }
     }
 
+    /// What it cannot stand it does not fetch; what it loves it fetches as soon as the floor of
+    /// 30 s allows, even playing little. The duck as written loves yellow and hates purple.
+    #[test]
+    fn it_fetches_what_it_loves_and_not_what_it_hates() {
+        let coloured = |c| Thing {
+            colour: Some(c),
+            ..lego([0.5, 0.0])
+        };
+        assert!(asks(&mut keen(4), coloured(Colour::Purple), 20.0).is_none());
+        assert!(asks(&mut keen(4), coloured(Colour::Yellow), 20.0).is_some());
+        let lazy = |seed| {
+            let mut bench = keen(seed);
+            bench.brain.set_personality(Personality {
+                playful: 0.1,
+                ..Personality::default()
+            });
+            // 42 s since the last one: past the floor, short of what a duck this lazy waits.
+            bench.brain.fetch_next = bench.brain.clock + 10.0;
+            bench
+        };
+        assert!(asks(&mut lazy(4), coloured(Colour::Green), 5.0).is_none());
+        assert!(asks(&mut lazy(4), coloured(Colour::Yellow), 5.0).is_some());
+    }
+
+    /// What it loves it goes back to smell; an ordinary thing is smelled once.
+    #[test]
+    fn it_goes_back_to_what_it_loves() {
+        let sniffs = |colour| {
+            let mut bench = keen(8);
+            bench.brain.feels = true;
+            bench.brain.sniff_next = 0.0;
+            bench.brain.fetch_next = 1e9;
+            let at = [bench.pose[0] + 0.8, bench.pose[1]];
+            let pen = Thing {
+                shape: Some((6.0, 0.14)),
+                colour: Some(colour),
+                ..lego(at)
+            };
+            let (mut n, mut delighted) = (0, false);
+            for _ in 0..(150 * 50) {
+                let out = bench.tick(|w| w.object = Some(pen));
+                n += usize::from(out.ground_pick);
+                delighted |= matches!(out.emotion, Some(("excited" | "laugh" | "yes_fast", _)));
+            }
+            (n, delighted)
+        };
+        assert_eq!(sniffs(Colour::Green).0, 1);
+        let (n, delighted) = sniffs(Colour::Yellow);
+        assert!(n >= 2, "smelled {n} times");
+        assert!(delighted);
+    }
+
+    /// One it cannot stand, put down in front of it: a "no", and it does not go near it.
+    #[test]
+    fn it_says_no_to_what_it_hates() {
+        let said = (0..20)
+            .filter(|&seed| {
+                let mut bench = keen(seed);
+                bench.brain.feels = true;
+                bench.brain.sniff_next = 1e9;
+                bench.brain.fetch_next = 1e9;
+                bench.brain.enter(State::Chill);
+                bench.brain.state_dur = 1e9;
+                for _ in 0..200 {
+                    bench.tick(|_| {});
+                }
+                let [x, y, yaw] = bench.pose;
+                let thing = Thing {
+                    colour: Some(Colour::Purple),
+                    ..lego([x + 0.8 * yaw.cos(), y + 0.8 * yaw.sin()])
+                };
+                let mut no = false;
+                for _ in 0..300 {
+                    let out = bench.tick(|w| w.object = Some(thing));
+                    assert_ne!(bench.brain.state(), State::Sniff, "seed {seed}");
+                    no |= matches!(out.emotion, Some(("no" | "defiant" | "mock", _)));
+                }
+                no
+            })
+            .count();
+        // A thing put down is news three times in five (`an_object_thrown_in_front_of_it_is_investigated`),
+        // and news it hates gets its "no" eight times in ten.
+        assert!(said >= 6, "{said} of 20 said no");
+    }
+
     /// The pen of 2026-12-16, 8.6 times as long as wide.
     #[test]
     fn a_pen_is_tried() {
         let pen = Thing {
             shape: Some((8.64, 0.1093)),
+            colour: None,
             ..lego([0.5, 0.0])
         };
         assert!(asks(&mut keen(4), pen, 20.0).is_some());
@@ -7915,6 +8096,7 @@ mod tests {
         let at = [bench.pose[0] + 0.8, bench.pose[1]];
         let pen = Thing {
             shape: Some((6.0, 0.14)),
+            colour: None,
             ..lego(at)
         };
         let mut sniffs = 0;

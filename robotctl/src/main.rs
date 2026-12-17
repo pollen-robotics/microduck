@@ -1549,6 +1549,9 @@ fn object_line(object: &proto::ObjectState) -> String {
     if object.clipped {
         line.push_str(" · cut by the picture");
     }
+    if let Some(colour) = &object.colour {
+        line.push_str(&format!(" · {colour}"));
+    }
     if object.boxes > 1 {
         line.push_str(&format!(" · {} boxes", object.boxes));
     }

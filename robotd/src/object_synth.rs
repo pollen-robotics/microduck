@@ -227,6 +227,7 @@ pub(super) fn look(
             .map(|at| ray_of(k, at)),
         ),
         axis_rays: axes(&pixels, spoil.jitter_px, rng).map(|ends| ends.map(|at| ray_of(k, at))),
+        colour: None,
         clipped: y1 >= FRAME[1] - 2.0,
     })
 }
