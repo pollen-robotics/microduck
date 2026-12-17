@@ -115,6 +115,7 @@ qrcode = { version = "0.14", default-features = false }
 # policy, so the wheel would have to graft a copy in anyway. It also drops `libdbus-1-dev` from
 # what a `cargo install` needs. Not a dependency of ours to call — only its feature matters here.
 [target.'cfg(target_os = "linux")'.dependencies]
+bluez-async = "0.8.2"
 libdbus-sys = { version = "0.2", features = ["vendored"] }
 # The laptop's voice on Linux: libasound opened at run time, never linked. A linked one would be
 # grafted into the wheel, and that copy cannot find the PipeWire or PulseAudio plugin a
