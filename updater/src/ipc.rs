@@ -1266,7 +1266,11 @@ impl Server {
                     "nfc.write, nfc.read and nfc.hold are served by nfcd, on /run/nfcd/nfc.sock",
                 ),
             ),
-            Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) | Call::PhotoTake => Response::err(
+            Call::PhotoList
+            | Call::PhotoGet(_)
+            | Call::PhotoDelete(_)
+            | Call::PhotoTake
+            | Call::PhotoSnap(_) => Response::err(
                 Some(id),
                 proto::Error::new(
                     proto::code::METHOD_NOT_FOUND,

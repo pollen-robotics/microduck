@@ -276,6 +276,8 @@ fn permits(call: &proto::Call) -> bool {
         // where the authorisation to see the gallery lives; and the pose and countdown are the
         // photo tag's, nothing a peer that may stand the robot up cannot already do.
         PhotoTake => true,
+        // No warning, no pose: the duck's own, never a peer's (`btd`'s route says the same).
+        PhotoSnap(_) => false,
 
         // ── reading the robot's software ─────────────────────────────────────
         //

@@ -456,6 +456,16 @@ little it plays. At -1 or less it will not have it: no fetch, no smell, and a "n
 a metre. Held out to it, the same tastes decide (*Looking at what is held out*, below). `[personality]`
 `loves`, `hates` and `likes` set them by hand.
 
+**Photos of what caught its eye.** Now and then the duck keeps a picture of a moment: another duck it
+sees or stops to watch, somebody arriving after it had been alone a while, something landing in front of
+it, a thing in its favourite colour it goes to smell. Six of those moments in ten, it waits 1.2 s for
+its head to be on the thing, then takes the photo once it is standing still and not busy, letting the
+moment go if 4 s pass first. Never in the dark, none in its first 3 minutes, and at most one every 10
+minutes for a duck of middling curiosity: twice as often for the most curious, half as often for the
+least. `autod` asks `nfcd` with `photo.snap`, which keeps the picture in the gallery marked as the
+duck's ([nfc-tags.md](../robot/nfc-tags.md), *The photos*); without an `nfcd` it takes none.
+The journal says `a photo of what caught its eye why=…`, and `nfcd`'s `the duck took a photo`.
+
 **A light in the dark.** When it is dark the duck lights its way with the flashlight at a tenth. `mediad`
 says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
 read every 5 s and only while somebody subscribes to `media.motion`, so on the duck's own only in

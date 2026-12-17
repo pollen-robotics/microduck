@@ -1055,6 +1055,9 @@ fn client(
                     Ok(proto::Call::PhotoTake) => {
                         proto::Response::ok(id, &take_when_asked(posing, robot))
                     }
+                    Ok(proto::Call::PhotoSnap(params)) => {
+                        proto::Response::ok(id, &snap(posing, robot, params.why))
+                    }
                     Ok(_) => proto::Response::err(
                         id,
                         proto::Error::new(
@@ -1193,6 +1196,27 @@ fn take_when_asked(posing: &Arc<AtomicBool>, robot: &Sockets) -> proto::IntentRe
         let _turn = turn;
         let _robot = reserved;
         report_photo(photo::on_ask(&mut Session::without_reader(&mut sockets)));
+    });
+    proto::IntentResult::accepted()
+}
+
+/// `photo.snap`: a frame as the camera has it now, kept as the duck's own. No pose and no
+/// reservation — the duck on its own asked, and it is already looking at what it wants — and not
+/// while a photo sequence runs, which has the camera's moment to itself.
+fn snap(posing: &Arc<AtomicBool>, robot: &Sockets, why: Option<String>) -> proto::IntentResult {
+    if posing.load(Ordering::Acquire) {
+        return proto::IntentResult::refused("a photo is being taken");
+    }
+    let (media, photos) = (robot.media.clone(), robot.photos.clone());
+    std::thread::spawn(move || {
+        let kept = photo::capture(&media, QUICK_ANSWER).and_then(|jpeg| {
+            let name = photo::local_name(std::time::SystemTime::now());
+            gallery::keep_duck_photo(&photos, &name, &jpeg)
+        });
+        match kept {
+            Ok(path) => tracing::info!(photo = %path.display(), why, "the duck took a photo"),
+            Err(error) => tracing::warn!(%error, why, "the duck's photo was not kept"),
+        }
     });
     proto::IntentResult::accepted()
 }

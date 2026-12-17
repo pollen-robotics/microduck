@@ -868,7 +868,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`SeenObject::colour`] and [`ObjectState::colour`]: a word for the thing's own colour, from the
 /// pixels its shape is read from, for the duck's likes and dislikes. Additive; an older `mediad`
 /// leaves it out, and the duck then has no favourite to see.
-pub const API_VERSION: u32 = 89;
+///
+/// # v90 — the duck takes its own photos
+///
+/// [`method::PHOTO_SNAP`]: a picture as the camera sees it now, without the photo tag's pose and
+/// countdown, kept in the gallery and marked [`Photo::by`] `duck`. The duck on its own asks for one
+/// now and then. Local only; an older `nfcd` refuses the method by name and the duck takes none.
+pub const API_VERSION: u32 = 90;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1316,6 +1322,12 @@ pub mod method {
     /// ground pick, a rest — the tag's own rule. A robot that is not driving is started first,
     /// as for the tag. Answered by `nfcd`, which takes them. (v68)
     pub const PHOTO_TAKE: &str = "photo.take";
+    /// A picture as the camera sees it now, kept with the others and marked as the duck's own
+    /// ([`super::Photo::by`]): no quack, no pose, no countdown, no flash. For the duck on its own,
+    /// which takes one now and then of what caught its eye. Answered by `nfcd` once the picture is
+    /// asked for, not once it is kept; refused while a photo sequence runs. Local only: a picture
+    /// nobody is warned of is not one a phone may ask for. (v90)
+    pub const PHOTO_SNAP: &str = "photo.snap";
     /// Soccer mode, and autonomous soccer on top of it. Discrete; send as a request, idempotent;
     /// the answer is [`super::IntentResult`]. Params are [`super::SoccerParams`].
     ///
@@ -1949,6 +1961,8 @@ pub enum Call {
     PhotoDelete(PhotoDeleteParams),
     /// Take a photo; see [`method::PHOTO_TAKE`]. Answered by `nfcd`.
     PhotoTake,
+    /// Take a picture now, quietly; see [`method::PHOTO_SNAP`]. Answered by `nfcd`.
+    PhotoSnap(PhotoSnapParams),
     /// Answered by `mapd`; see [`method::MAP_STATUS`].
     MapStatus,
     MapStream,
@@ -2056,6 +2070,7 @@ impl Call {
             Call::PhotoList => method::PHOTO_LIST,
             Call::PhotoGet(_) => method::PHOTO_GET,
             Call::PhotoDelete(_) => method::PHOTO_DELETE,
+            Call::PhotoSnap(_) => method::PHOTO_SNAP,
             Call::PhotoTake => method::PHOTO_TAKE,
             Call::RobotSoccer(_) => method::ROBOT_SOCCER,
             Call::RobotAutonomous(_) => method::ROBOT_AUTONOMOUS,
@@ -2384,6 +2399,8 @@ impl Call {
             // Answered once the sequence has started — one `robot.state` read to see the robot is
             // free — not once the picture is kept.
             Call::PhotoTake => (Nfc, Prompt),
+            // Answered once the picture is asked for; the frame is read on a thread of its own.
+            Call::PhotoSnap(_) => (Nfc, Prompt),
             // ── mapd ────────────────────────────────────────────────────────
             //
             // Status and grid are lookups of what the mapper already holds; the grid is rendered
@@ -2476,6 +2493,7 @@ impl Call {
             Call::NfcHold(p) => encode(p),
             Call::PhotoGet(p) => encode(p),
             Call::PhotoDelete(p) => encode(p),
+            Call::PhotoSnap(p) => encode(p),
             Call::RobotSoccer(p) => encode(p),
             Call::RobotAutonomous(p) => encode(p),
             Call::RobotChorale(p) => encode(p),
@@ -2599,6 +2617,7 @@ impl Call {
             method::PHOTO_TAKE => Call::PhotoTake,
             method::PHOTO_GET => Call::PhotoGet(decode(params)?),
             method::PHOTO_DELETE => Call::PhotoDelete(decode(params)?),
+            method::PHOTO_SNAP => Call::PhotoSnap(decode(params)?),
             method::ROBOT_SOCCER => Call::RobotSoccer(decode(params)?),
             method::ROBOT_AUTONOMOUS => Call::RobotAutonomous(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
@@ -2983,6 +3002,9 @@ pub mod test_support {
                 name: "2026-11-11_14-03-27-2".into(),
             }),
             Call::PhotoTake,
+            Call::PhotoSnap(PhotoSnapParams {
+                why: Some("a duck".into()),
+            }),
             Call::MapStatus,
             Call::MapStream,
             Call::MapGrid(MapGridParams { res_m: Some(0.05) }),
@@ -3948,6 +3970,19 @@ pub struct Photo {
     /// that had no clock yet when it took the photo says so with a time in 1970, and the name has
     /// the same wrong time in it.
     pub taken_s: u64,
+    /// Who took it, when it was not a person: `duck` for one the duck on its own took
+    /// ([`method::PHOTO_SNAP`]). (v90)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// See [`method::PHOTO_SNAP`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhotoSnapParams {
+    /// What caught the duck's eye, for the journal: `a duck`, `somebody it had not seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// See [`method::PHOTO_GET`].
@@ -9098,7 +9133,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            103,
+            104,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }

@@ -191,6 +191,15 @@ path is not authenticated, and these are pictures of someone's home. `nfcd` answ
 photo sequence is running too. An `nfcd` older than API v64 answers that it serves `nfc.write` and
 `nfc.read` and nothing else.
 
+**The duck's own photos.** The duck on its own takes one now and then of what caught its eye
+([autonomous.md](../design/autonomous.md), *Photos of what caught its eye*) with `photo.snap {"why"}`: a
+frame as the camera has it, no quack, pose, countdown or flash, refused while a photo sequence runs.
+They sit with the others, named the same way, and `photo.list` gives each `"by": "duck"`, from an empty
+file of the photo's name in `/var/lib/robot/photos/.by-duck`. The newest 100 of the duck's are kept and
+older ones deleted as new ones come; a person's photos are never deleted that way. `photo.snap` is
+local only, refused over Bluetooth and WebRTC alike: a picture nobody is warned of is not one a phone
+may take. Since API v90.
+
 ## What happened
 
 ```bash

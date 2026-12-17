@@ -599,6 +599,10 @@ fn permits(call: &proto::Call) -> bool {
         // read back over this same link. It moves the robot no more than the photo tag does, and
         // a robot busy with a skill is refused, as the tag leaves it alone.
         PhotoTake => true,
+        // **A picture nobody is warned of is not a phone's to take.** The duck on its own takes
+        // these, on the robot; asked from a phone with no quack and no countdown, it would be a
+        // camera in somebody's home going off unseen.
+        PhotoSnap(_) => false,
         // The map is `mapd`'s, which is not a socket `btd` holds; a grid is tens of kilobytes,
         // which is minutes through a 20-byte pipe. A phone asking where its duck is will be a
         // reason to forward `map.status` — not yet one anybody has.
