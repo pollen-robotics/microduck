@@ -29,6 +29,13 @@ use duck_ipc_proto as proto;
 /// Where the previews are kept, inside the photo directory.
 pub const PREVIEWS: &str = ".previews";
 
+/// Where the duck's own photos are marked (`photo.snap`): an empty file of the photo's name, so the
+/// photos themselves stay plain JPEGs named for their time, like a person's.
+pub const BY_DUCK: &str = ".by-duck";
+
+/// The duck's own photos kept; the oldest go as new ones come. A person's are never deleted here.
+pub const DUCK_KEEPS: usize = 100;
+
 /// A preview's JPEG quality: a tile in a grid, looked at for a second.
 const PREVIEW_QUALITY: u8 = 80;
 
@@ -66,6 +73,11 @@ pub fn list(dir: &Path) -> Result<proto::PhotoListResult, proto::Error> {
                 name: name.to_owned(),
                 bytes: meta.len(),
                 taken_s,
+                by: dir
+                    .join(BY_DUCK)
+                    .join(name)
+                    .exists()
+                    .then(|| "duck".to_owned()),
             })
         })
         .collect();
@@ -108,7 +120,34 @@ pub fn delete(dir: &Path, name: &str) -> Result<proto::PhotoDeleteResult, proto:
     };
     // A preview left behind would only be remade for a photo of the same name; still, tidy.
     let _ = std::fs::remove_file(preview_path(dir, name));
+    let _ = std::fs::remove_file(dir.join(BY_DUCK).join(name));
     Ok(proto::PhotoDeleteResult { deleted })
+}
+
+/// Keep a picture the duck took itself: saved as any photo, marked as the duck's, and its oldest
+/// past [`DUCK_KEEPS`] deleted.
+pub fn keep_duck_photo(dir: &Path, name: &str, jpeg: &[u8]) -> Result<PathBuf, String> {
+    let path = crate::photo::save(dir, name, jpeg)?;
+    let kept = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{}: no name", path.display()))?;
+    let marks = dir.join(BY_DUCK);
+    let fail = |e: std::io::Error| format!("{}: {e}", marks.display());
+    std::fs::create_dir_all(&marks).map_err(fail)?;
+    std::fs::write(marks.join(kept), b"").map_err(fail)?;
+    if let Ok(listed) = list(dir) {
+        let duck: Vec<_> = listed
+            .photos
+            .iter()
+            .filter(|p| p.by.is_some())
+            .map(|p| p.name.clone())
+            .collect();
+        for old in duck.iter().skip(DUCK_KEEPS) {
+            let _ = delete(dir, old);
+        }
+    }
+    Ok(path)
 }
 
 /// Is this a name the sequence could have given a photo — and nothing that could leave `dir`?
@@ -209,6 +248,39 @@ fn internal(path: &Path, e: std::io::Error) -> proto::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The duck's own photos are marked as such, and only the newest of them are kept: a
+    /// person's are left alone however many the duck takes.
+    #[test]
+    fn the_ducks_own_photos_are_marked_and_kept_to_a_number() {
+        let dir = std::env::temp_dir().join(format!("gallery-duck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::photo::save(&dir, "2026-01-01_00-00-00", b"person").unwrap();
+        for i in 0..DUCK_KEEPS + 3 {
+            keep_duck_photo(&dir, &format!("duck-{i:04}"), b"duck").unwrap();
+        }
+        let photos = list(&dir).unwrap().photos;
+        let duck = photos
+            .iter()
+            .filter(|p| p.by.as_deref() == Some("duck"))
+            .count();
+        assert_eq!(duck, DUCK_KEEPS);
+        assert!(
+            photos
+                .iter()
+                .any(|p| p.name == "2026-01-01_00-00-00" && p.by.is_none())
+        );
+        assert!(
+            !photos.iter().any(|p| p.name == "duck-0000"),
+            "the oldest went"
+        );
+        delete(&dir, "duck-0100").unwrap();
+        assert!(
+            !dir.join(BY_DUCK).join("duck-0100").exists(),
+            "its mark goes with it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A directory of its own under the system's temporary one, removed when dropped.
     struct Scratch(PathBuf);

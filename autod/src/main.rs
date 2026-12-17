@@ -54,6 +54,11 @@ struct Args {
     #[arg(long, default_value = proto::socket::MAP)]
     map_socket: PathBuf,
 
+    /// `nfcd`'s socket, where the duck's own photos are kept (`photo.snap`). No `nfcd`, and it
+    /// takes none.
+    #[arg(long, default_value = proto::socket::NFC)]
+    nfc_socket: PathBuf,
+
     /// The robot's configuration, for `[pad_drive]`'s speeds.
     #[arg(long, default_value = robotd_params::DEFAULT_PATH)]
     config: PathBuf,
@@ -689,6 +694,42 @@ fn detect_feed() -> CameraFeed {
         },
         wanted: |s| s.looking,
     }
+}
+
+/// Ask `nfcd` for a photo of what the duck is looking at, on a thread of its own: the loop does not
+/// wait for a picture. `nfcd` answers once it has asked the camera, and keeps the picture.
+fn snap(socket: PathBuf, why: &'static str) {
+    std::thread::spawn(move || {
+        let call = proto::Call::PhotoSnap(proto::PhotoSnapParams {
+            why: Some(why.to_owned()),
+        });
+        let asked = (|| -> std::io::Result<proto::Response> {
+            let mut stream = UnixStream::connect(&socket)?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.write_all(&line_of(&proto::Request::call(
+                proto::Id::Number(1),
+                &call,
+            ))?)?;
+            let mut raw = String::new();
+            BufReader::new(stream).read_line(&mut raw)?;
+            serde_json::from_str(&raw).map_err(std::io::Error::other)
+        })();
+        match asked {
+            Ok(proto::Response {
+                error: Some(error), ..
+            }) => tracing::info!(error = error.message, "no photo: nfcd said no"),
+            Ok(response) => {
+                if let Some(refused) = response
+                    .result
+                    .and_then(|r| serde_json::from_value::<proto::IntentResult>(r).ok())
+                    .filter(|r| !r.accepted)
+                {
+                    tracing::info!(reason = ?refused.reason, "no photo: nfcd said not now");
+                }
+            }
+            Err(error) => tracing::info!(%error, socket = %socket.display(), "no photo: no nfcd"),
+        }
+    });
 }
 
 /// What a hand holds out, from `media.detect`'s object detector: only while a hand comes to the
@@ -1863,6 +1904,9 @@ fn drive(
         }
         if step.ground_pick {
             skill(commands, next_id, "ground_pick")?;
+        }
+        if let Some(why) = step.photo {
+            snap(args.nfc_socket.clone(), why);
         }
         if step.sit_toggle {
             skill(commands, next_id, "sit_toggle")?;

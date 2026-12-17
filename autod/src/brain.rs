@@ -201,6 +201,8 @@ pub struct Step {
     pub look_for_objects: bool,
     /// A hand is coming to the beak: look at what it holds ([`World::held`]).
     pub eyeing: bool,
+    /// Take a picture of what it is looking at, for this reason (`photo.snap`).
+    pub photo: Option<&'static str>,
     /// Play this emotion, which lasts that many seconds: `robotd` has the head and beak meanwhile.
     pub emotion: Option<(&'static str, f64)>,
     /// The flashlight, this bright (0 to 1), or off.
@@ -544,6 +546,16 @@ const LOOK_BACK_S: f64 = 1.8;
 
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
+/// At most one photo of its own this often, seconds, for a duck of middling curiosity.
+const PHOTO_GAP_S: f64 = 600.0;
+/// None in its first minutes: what it sees first is where it was switched on.
+const PHOTO_FIRST_S: f64 = 180.0;
+/// Of the moments worth one, the share it takes a photo of.
+const PHOTO_CHANCE: f64 = 0.6;
+/// Its head on the thing: this long after it caught its eye.
+const PHOTO_FRAME_S: f64 = 1.2;
+/// How long after that it waits to be standing still before letting the moment go.
+const PHOTO_WAIT_S: f64 = 4.0;
 /// What the hand held, seen longer ago than this, is not what is at the beak now.
 const HELD_SEEN_S: f64 = 4.0;
 /// One it cannot stand turning up this close gets a "no".
@@ -1167,6 +1179,10 @@ pub struct Brain {
     smelling_loved: bool,
     /// A hand is near the beak and an offer could follow: the camera looks at what it holds.
     eyeing: bool,
+    /// When it may take its next photo, by the brain's clock.
+    photo_next: f64,
+    /// A photo it means to take: why, when its head should be on it, and when to give up.
+    photo_due: Option<(&'static str, f64, f64)>,
     /// The open beak waits for a thing it loves.
     offered_loved: bool,
     /// What the hand held out holds, when the camera saw it, by the brain's clock.
@@ -1398,6 +1414,8 @@ impl Brain {
             smelling_loved: false,
             eyeing: false,
             offered_loved: false,
+            photo_next: PHOTO_FIRST_S,
+            photo_due: None,
             held_seen: None,
             gazes: VecDeque::new(),
             things: Vec::new(),
@@ -2181,6 +2199,7 @@ impl Brain {
                 fetch: self.state == State::Fetch && self.fetch_ran,
                 look_for_objects: false,
                 eyeing: false,
+                photo: None,
                 emotion: None,
                 light: self.night.dark.then_some(NIGHT_LIGHT),
                 hands_off: self.state == State::Fetch,
@@ -3353,6 +3372,7 @@ impl Brain {
                     || (self.t_state >= FETCH_SETTLE_S && !world.laser.on && !world.ball.on)),
             look_for_objects,
             eyeing: self.eyeing,
+            photo: self.photo_now(world),
             emotion: self.emote.take(),
             light: if self.state == State::Inspect
                 && (INSPECT_LIGHT_S..self.state_dur - 0.2).contains(&self.t_state)
@@ -3507,6 +3527,7 @@ impl Brain {
                 dist_m = format_args!("{:.2}", far([x, y], o.xy)),
                 "something just landed there — going to see"
             );
+            self.want_photo("something that landed in front of it");
             self.appeared = Some((o.xy, now + APPEAR_NEWS_S));
         }
     }
@@ -3588,6 +3609,9 @@ impl Brain {
             news,
             "what does it smell of?"
         );
+        if taste >= 1.0 {
+            self.want_photo("a thing in its favourite colour");
+        }
         self.appeared = None;
         self.sniff_at = Some(o.xy);
         self.inspect = self
@@ -4204,6 +4228,9 @@ impl Brain {
             tracing::info!(what = %f.label, moving = f.moving, "stopping to watch");
             self.watch_after = self.clock + WATCH_COOL_S;
             self.enter(State::LookAround);
+            if f.label == "duck" {
+                self.want_photo("another duck");
+            }
         }
         if f.new {
             tracing::info!(
@@ -4216,8 +4243,12 @@ impl Brain {
                 self.state,
                 State::Chill | State::LookAround | State::Wander | State::TurnInPlace
             );
+            if f.label == "duck" && free {
+                self.want_photo("another duck");
+            }
             if f.label == "person" && free && std::mem::take(&mut self.hello_due) {
                 tracing::info!("hello");
+                self.want_photo("somebody it had not seen in a while");
                 if !self.feel(Trigger::Hello, None) {
                     self.quack_t = 0.0;
                     self.quacks_left = 0;
@@ -5245,6 +5276,40 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
+    /// Something caught its eye: a photo of it in a moment, once its head is on it — now and then,
+    /// a curious duck more often, never in the dark.
+    fn want_photo(&mut self, why: &'static str) {
+        if self.photo_due.is_some() || self.clock < self.photo_next || self.night.dark {
+            return;
+        }
+        if !self
+            .rng
+            .chance((PHOTO_CHANCE * factor(self.persona.curious, 1.5)).min(1.0))
+        {
+            return;
+        }
+        let at = self.clock + PHOTO_FRAME_S;
+        self.photo_due = Some((why, at, at + PHOTO_WAIT_S));
+    }
+
+    /// The photo it meant to take, now that its head is on the thing and it is standing still; or
+    /// none, when the moment passed.
+    fn photo_now(&mut self, world: &World) -> Option<&'static str> {
+        let (why, at, until) = self.photo_due?;
+        if self.clock > until || self.night.dark {
+            self.photo_due = None;
+            return None;
+        }
+        let still = self.cmd.iter().all(|v| v.abs() < 0.02) && !world.busy && !world.sitting;
+        if self.clock < at || !still {
+            return None;
+        }
+        self.photo_due = None;
+        self.photo_next = self.clock + PHOTO_GAP_S / factor(self.persona.curious, 2.0);
+        tracing::info!(why, "a photo of what caught its eye");
+        Some(why)
+    }
+
     /// How much it likes a thing: 1 for the colour it loves, -1 for the one it hates, half a point
     /// either way for its shape. 1 or more it loves, -1 or less it will not have.
     fn taste(&self, o: &Thing) -> f64 {
@@ -7927,6 +7992,64 @@ mod tests {
         // A thing put down is news three times in five (`an_object_thrown_in_front_of_it_is_investigated`),
         // and news it hates gets its "no" eight times in ten.
         assert!(said >= 6, "{said} of 20 said no");
+    }
+
+    /// What caught its eye is photographed a moment later, standing still; not twice within the
+    /// gap, not in its first minutes, not in the dark, and only some of the time.
+    #[test]
+    fn it_takes_a_photo_of_what_caught_its_eye() {
+        let shots = |dark: bool, seed: u64| {
+            let mut bench = quiet_bench(seed, 0.9);
+            bench.brain.enter(State::Chill);
+            bench.brain.state_dur = 1e9;
+            bench.brain.night.dark = dark;
+            bench.brain.want_photo("too early");
+            let mut taken = Vec::new();
+            for k in 0..(20 * 60 * 50) {
+                if k % (30 * 50) == 0 {
+                    bench.brain.want_photo("a duck");
+                }
+                if let Some(why) = bench.tick(|_| {}).photo {
+                    taken.push((bench.brain.clock, why));
+                }
+            }
+            taken
+        };
+        let mut all = 0;
+        for seed in 0..6 {
+            let taken = shots(false, seed);
+            assert!(
+                taken.iter().all(|(t, _)| *t >= PHOTO_FIRST_S),
+                "seed {seed}: {taken:?}"
+            );
+            assert!(
+                taken
+                    .windows(2)
+                    .all(|w| w[1].0 - w[0].0 >= PHOTO_GAP_S / 2.0),
+                "seed {seed}: {taken:?}"
+            );
+            assert!(taken.iter().all(|(_, why)| *why == "a duck"));
+            all += taken.len();
+            assert!(shots(true, seed).is_empty(), "seed {seed}: in the dark");
+        }
+        // Twenty minutes, a moment every 30 s: about one every ten minutes after the first three.
+        assert!((6..=14).contains(&all), "{all} photos in 6 runs");
+    }
+
+    /// Walking, it waits to stand before it takes the photo, and lets the moment go if it never does.
+    #[test]
+    fn a_photo_waits_for_the_duck_to_stand_still() {
+        let mut bench = quiet_bench(2, 0.9);
+        bench.brain.photo_next = 0.0;
+        bench.brain.photo_due = Some(("a duck", 0.0, 3.0));
+        bench.brain.cmd = [0.2, 0.0, 0.0];
+        let world = world(bench.pose);
+        assert_eq!(bench.brain.photo_now(&world), None, "walking");
+        bench.brain.cmd = [0.0; 3];
+        assert_eq!(bench.brain.photo_now(&world), Some("a duck"));
+        bench.brain.photo_due = Some(("a duck", 0.0, -1.0));
+        assert_eq!(bench.brain.photo_now(&world), None, "the moment passed");
+        assert!(bench.brain.photo_due.is_none());
     }
 
     /// The pen of 2026-12-16, 8.6 times as long as wide.
