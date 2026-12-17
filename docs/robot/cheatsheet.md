@@ -76,10 +76,10 @@ all just numbers in the joints table; every one of them is obvious here. It is o
 appears whenever the terminal is wide enough (about 110 columns — the tables come first, and the
 robot takes what is spare). **`d`** turns it off; **`[`** and **`]`**, or `←`/`→`, orbit it.
 
-Whenever the ToF is delivering frames, what it sees is drawn into the same scene — yellow for a
-hit, green for floor — depth-tested against the robot's own body, so a point behind the beak is
-hidden by it. That is what makes "is it seeing my hand, or is it seeing itself" answerable. It
-needs no key: the points appear when frames arrive and go when they stop.
+Whenever the ToF is delivering frames, what it sees is drawn into the same scene — yellow for a hit,
+green for floor, red where a beam went over an edge — depth-tested against the robot's own body, so
+a point behind the beak is hidden by it. That is what makes "is it seeing my hand, or is it seeing
+itself" answerable. It needs no key: the points appear when frames arrive and go when they stop.
 
 Under it, when the column is tall enough, **a map of where the robot has been**: odometry's track
 from the foot contacts and the IMU, in braille. The panel never grows — the world zooms out as the
@@ -217,7 +217,7 @@ Three properties worth trusting:
   daemon's own loader first, atomically (temp file + rename), and rejected with the reason.
 
 Saving offers what the change actually needs, from the daemon that actually reads it: a restart
-for most keys (`[media]`, `[duck_detector]` and `[person_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
+for most keys (`[media]`, `[duck_detector]`, `[person_detector]` and `[object_detector]` are `mediad`'s, `[head_imu]` is `tofd`'s on a zero3 and `robotd`'s on a beta), a `robotd`
 *reload* for `[policy]` — the motors stay powered — and nothing at all for `[pad]`,
 `[pad_imu_head_control]` and the other `pad_` sections, which the pad daemon picks up within a second. `[autonomous] enabled` is read at the next boot. `sudo`, because the file
 is root-owned — without it the editor opens read-only and says so on the first write.
@@ -299,30 +299,50 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### The detectors (ducks, people)
+#### The detectors (ducks, people, objects)
 
-The models `mediad` finds ducks and people with live on the Hub the same way, one repo each
-(`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`), and
-version on their own lines:
-
-```
-robotctl detector check [duck|person]
-```
+The models `mediad` finds ducks, people and objects with live on the Hub the same way, one repo
+each (`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`,
+`pollen-robotics/microduck-object-detector`), and version on their own lines:
 
 ```
-sudo robotctl detector update [duck|person]
+robotctl detector check [duck|person|object]
+```
+
+```
+sudo robotctl detector update [duck|person|object]
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
 is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
 the Hub a minute after it starts** — after each install of a release and each boot — and fetches the
-person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
+person and object detectors the first time. It then restarts `mediad`, waiting until nobody is watching the
 camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
 with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
-the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
+the OS instead. `update` prints how far the download has got and restarts `mediad` at once, which drops the console's video for a moment. Interrupting it does not stop the install: `updaterd` finishes it, and until then any other update command is refused with what is running, since when and how far it is ("busy: installing the object detector, started 40 s ago (downloading …)"). Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
+
+**The object detector** finds small things on the floor the duck could pick up — a bottle cap, a
+pen, a lighter — as one class, `object`. `robot object` and `robot fetch` are what act on its boxes
+([`fetch.md`](fetch.md)); enabled, it is also drawn in the console. `updaterd` fetches it like the
+other two, from `pollen-robotics/microduck-object-detector`. That repo is private, so the robot
+must be [signed in](#the-hugging-face-account-updaterd) to a Hugging Face account in the
+`pollen-robotics` org; a robot that is not gets a 401 in the journal (`detector not refreshed`),
+and nothing else changes for it. A copy installed from the earlier
+`apirrone/microduck-object-detector` is replaced by the org's at the next start. To see its boxes:
+
+```
+sudo robotctl configure
+```
+
+In `configure`, set `[object_detector] enabled` to true and save; it offers to restart `mediad`.
+Open the console: objects are boxed in blue over the video (ducks are green, people amber), each
+box labelled with its score, and the `seen` line under the video counts them. To ask for more or
+less confidence, set `[object_detector] threshold` (unset is the model's own, 0.6) and restart
+`mediad` again. To stop, set `enabled` back to false. `sudo robotctl detector update object`
+fetches it at once rather than a minute after `updaterd` starts.
 
 #### Trying your own file
 
@@ -403,12 +423,28 @@ over reaching for something a metre away — so a skill takes one only inside a 
 when it was added:
 
 ```
-sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 0.10,0,0 --command-min 0.05,-0.05,0 --command-max 0.15,0.05,0
+sudo robotctl policy add my-grasp FILE_OR_REPO --command 0.10,0,0 --command-min 0.07,-0.06,0 --command-max 0.13,0.04,0
 ```
 
+The object grasp itself, `object-grasp-v2`, needs no `add`: `updaterd` keeps it current from
+`pollen-robotics/microduck-object-grasp-v2` and it comes with that range ([`fetch.md`](fetch.md),
+*What it needs*):
+
 ```
-robotctl robot do object-grasp --command 0.11,-0.02,0
+robotctl robot do object-grasp-v2 --command 0.11,-0.02,0
 ```
+
+Where the object is, in those same two numbers, as the robot sees it:
+
+```
+robotctl robot object --watch --head track
+```
+
+It prints `x y`, how sure it is, whether that is inside the grasp's range, and the same place
+from the toes. It only looks and prints: nothing walks and no grasp starts. It needs the `object`
+detector (`sudo robotctl detector update object`). Checking it against a ruler, and correcting a
+camera that points a few degrees off, is
+[object-position.md](../design/object-position.md) §6.
 
 Without `--command` the skill runs on what `policy add --command` stored, as a pad button always
 does. `ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a
@@ -420,8 +456,8 @@ saying which slot and what it may be — never moved to the nearest allowed valu
 position that far off is wrong, not nearly right:
 
 ```
-$ robotctl robot do object-grasp --command 1.0,0,0
-error: object-grasp: command x is 1, outside the allowed 0.05 to 0.15
+$ robotctl robot do object-grasp-v2 --command 1.0,0,0
+error: object-grasp-v2: command x is 1, outside the allowed 0.07 to 0.13
 ```
 
 **A skill added without a range takes no `--command` at all** — the kicks and the roulade were
@@ -970,6 +1006,7 @@ comparison.
 
 ```
 robotctl quack
+robotctl quack --muffled   # with something in the beak
 ```
 
 The loudest way to tell ducks apart: every robot's voice bank is generated from its SoC
@@ -1164,6 +1201,74 @@ Note that `robotctl monitor`'s ToF grid is stricter than the theremin — it mar
 outside 5/9 as `x`, *could not measure*. A grid full of `x` does not mean the sensor is
 broken; it means it is being pessimistic about numbers it does have.
 
+### Watch for motion (bench test)
+
+```
+robotctl autonomous off
+robotctl motion-watch            # --standing to watch without sitting down
+```
+
+The duck sits and turns its head to whatever moves, using only `media.motion` — the motion
+detector `autod` uses ([autonomous.md §4](../design/autonomous.md)), without the rest of `autod`.
+It keeps a look only if the head was still across it, aims the biggest moving region `--dist-m`
+(1.5) out along its ray, and goes back to straight ahead after 3 s with nothing moving. It steers
+the head the whole run, so the idle look-around stays out of it. The live
+line shows each look (regions, cells, where it aims, how much of the picture changed, rate and
+scan time) and counts of looks, looks that saw motion, looks aimed, and looks skipped because the
+head was moving. `--hz`, `--min-change` and `--min-cells` tune the detector. The console draws the
+same regions over the picture as cyan boxes, for anyone watching the stream. Ctrl-C stands the
+duck back up if the command sat it.
+
+### Give the duck something (prototype)
+
+```
+robotctl object-offer
+```
+
+Hold a small object out in front of the beak. The duck opens its beak, takes the object and
+closes on it. Runs until Ctrl-C, and lets go of anything it holds on the way out. The robot must
+be standing: robotd only moves the mouth while a policy is driving. The command is a client of
+`tofd` and `robotd`, so nothing in the daemons changes for it. The duck on its own takes objects the
+same way ([`autonomous.md`](../design/autonomous.md) §4): use one or the other, not both at once.
+
+1. **Offer.** Something arrives within `--offer-cm` (15) of the beak and stays `--dwell-ms` (500).
+   The beak opens with a rising quack. The space in front must have been clear first, so a wall the
+   duck is already facing never triggers it.
+2. **Give.** Put the object in the beak and keep hold of it until the beak closes. Something within
+   `--insert-cm` (9) of the sensor is in the beak; from 0.8 s after it opened, the beak closes when
+   that has stayed still (its range moving less than `--still-cm`, 2) for `--still-ms` (300), when
+   it has been gone for `--gone-ms` (300), and `--near-ms` (1500) after it came that close in any
+   case. A hand that backs off past `--leave-cm` (40), or stays out of reach for a second and a
+   half, without having come near closes the beak without a grab. With `--push-ma N` set, a push on
+   the open jaw (its current rising N mA above baseline) also closes it.
+3. **Check.** A jaw that stops more than `--hold-margin-deg` (1) short of where it closes on
+   nothing is holding something (chirp). Otherwise it missed and reopens `--retries` (1) times. The
+   empty angle is measured at start and corrected whenever the jaw closes further.
+4. **Give back.** Take your hand away, then hold it in front of the beak for a second. The beak
+   opens ("bwep") and closes once you have gone. If the object is pulled out or falls, the jaw
+   notices and the duck re-arms.
+
+The live line shows the phase, the nearest return in front of the beak (range and zone count), the
+jaw angle relative to closed, and its current. That line is how the thresholds get tuned. From the
+first sight of an offer until it lets go, the head stays where it was: the idle look-around would
+turn the beak off your hand, and its yawn would drop the object; `--free-head` turns that off.
+While it waits for an offer it sends nothing, so other features that move the head or the beak (the
+photo tag) are not fought — an offer arriving during one of them still takes the beak.
+
+To measure it, record a session:
+
+```
+robotctl object-offer --record offers.jsonl
+```
+
+Press Enter the moment the object is in the beak, and after each offer type how it went and what
+the object was (`ok lego`, `dropped pen`), then Enter. The file holds every depth frame, jaw
+reading and decision. The live line is off, so it does not write over what you type, and an
+existing file is refused rather than overwritten. On a laptop,
+`robotctl object-offer --replay offers.jsonl` decides the same offers again with whatever
+thresholds it is given, and prints that beside what the robot did and what you typed. It shows
+when the beak would open and close, not whether a close at another moment would have held.
+
 ### Follow a laser dot
 
 ```
@@ -1237,6 +1342,40 @@ below the picture: its distance is then only an upper bound, so the robot turns 
 walk closer. Distances consistently off against a tape measure: `floor_offset_m`; how it walks:
 `k_dist`, `k_yaw`, `vx_max`, `vyaw_max`; `head` and `walk` switch either half off.
 
+### Walk to a place
+
+Off until its two networks are installed — [`footsteps.md`](footsteps.md) says how, and what
+ends a walk.
+
+```
+robotctl robot goto 0.3 0 0      # 30 cm ahead
+robotctl robot goto 0 0.15 0     # 15 cm to the left
+robotctl robot goto 0 0 90       # a quarter turn to the left
+robotctl robot goto stop
+```
+
+`X Y THETA` — metres forward, metres left, degrees left, from where the robot stands. It plans
+footsteps, replans at every touchdown, and prints how far off it ended by its own odometry.
+Ctrl-C stops the walk as well as the wait, and so does the stick. The web console draws the plan
+from above while it runs.
+
+```
+sudo robotctl policy footsteps   # fetch the two networks from the Hub
+```
+
+### Fetch an object
+
+```
+robotctl robot fetch
+robotctl robot fetch stop
+```
+
+Looks for a small object on the floor, walks to it, picks it up with the beak and checks that
+it holds it; prints each phase and how it ended. It needs the footstep walk, the `object`
+detector and a grasp skill added with a command range, and says which is missing.
+[`fetch.md`](fetch.md) has the setup, every ending and the `[fetch]` keys. The stick, Ctrl-C or
+`fetch stop` end it at once.
+
 ### Play soccer
 
 ```
@@ -1285,9 +1424,10 @@ robot that stays put):
   trunk, within `tol_x_m`/`tol_y_m`, for `settle_ms`. +`kick_y_m` is the left foot (`kick_left`); a
   robot whose kicks come out mirrored wants it negative. `cooldown_ms` covers the kick and the ball
   rolling away.
+- **Searching.** With no ball known it stands and glances about, turns 50 to 90° at about `search_vyaw`
+  (0 stands still), and looks again.
 - **Walking.** It turns in place until it faces the ball within `align_rad`, then walks straight
-  at it; within `approach_m` it does the same aiming the kicking foot. `search_vyaw` (0 stands
-  still while searching), `k_x`, `k_y`, `k_yaw`, `vx_max`, `vy_max`, `vyaw_max`.
+  at it; within `approach_m` it does the same aiming the kicking foot. `k_x`, `k_y`, `k_yaw`, `vx_max`, `vy_max`, `vyaw_max`.
 - **No kick?** `spot +x +y` in the readout is how far the ball is from the kick spot, metres. The
   robot kicks once that is inside `tol_x_m`/`tol_y_m` for `settle_ms`, or inside twice them for
   `stall_ms` (it has stalled short) — then it stands still with its head neutral for `ready_ms`
@@ -1478,8 +1618,11 @@ rather than returning the previous scan's results.
 
 ### The Hugging Face account (`updaterd`)
 
-Signing the robot in is what will let you reach it from outside its own network. Nothing else
-needs it yet.
+Signing the robot in is what will let you reach it from outside its own network, and what lets
+`updaterd` read private model repos: the fetch models (the footstep walk, the object grasp, the
+object detector — [`fetch.md`](fetch.md)) live in private `pollen-robotics` repos, so sign in with
+an account that is a member of the org. Everything `updaterd` fetches from `huggingface.co` carries
+the account's token; a public repo is fetched without it if the Hub refuses it.
 
 ```
 sudo robotctl account login

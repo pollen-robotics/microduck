@@ -1997,6 +1997,7 @@ mod tests {
                 "safety",
                 "duck_detector",
                 "person_detector",
+                "object_detector",
                 "chorale",
                 "idle",
                 "pickup",
@@ -2004,6 +2005,8 @@ mod tests {
                 "laser",
                 "soccer",
                 "follow",
+                "object",
+                "fetch",
                 "head_imu",
                 "map",
                 "audio",
@@ -2019,7 +2022,8 @@ mod tests {
                 "pad_body",
                 "pad_roller",
                 "netpad",
-                "autonomous"
+                "autonomous",
+                "personality"
             ]
         );
     }

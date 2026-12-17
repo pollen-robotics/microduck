@@ -40,7 +40,11 @@
 use duck_control::model::{DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS};
 use duck_control::obs::{Action, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError};
+use duck_footstep_control::{Foot, PlannerOptions, Pose2};
+use duck_ipc_proto as proto;
 use robotd_params::EntryPose;
+
+use crate::footsteps::Footsteps;
 
 /// Where the robot is in the sit↔stand cycle, from outside the controller.
 ///
@@ -149,6 +153,12 @@ pub struct Tuning {
     pub head_lowpass: Option<f64>,
     /// Same, for the ten leg joints. Trained with 0.7.
     pub legs_lowpass: Option<f64>,
+    /// The footstep policy's output scale. 1.0: it is trained to be applied whole, and a foot
+    /// sent 10 % short of every joint offset lands short of every target.
+    pub footsteps_action_scale: f64,
+    /// The leg low-pass while the footstep policy drives. `None`, because it is trained on
+    /// unfiltered actions and placement is what it is for; the head keeps `head_lowpass`.
+    pub footsteps_legs_lowpass: Option<f64>,
 }
 
 impl Default for Tuning {
@@ -160,6 +170,8 @@ impl Default for Tuning {
             gain: 200,
             head_lowpass: Some(0.5),
             legs_lowpass: Some(0.7),
+            footsteps_action_scale: 1.0,
+            footsteps_legs_lowpass: None,
         }
     }
 }
@@ -217,6 +229,9 @@ pub struct Step {
     /// A scripted move is mid-flight — the robot is moving regardless of the twist, so
     /// restarting the daemon now would put it on the floor.
     pub busy: bool,
+    /// The footstep policy drove: the robot is walking although the twist command is zero, and
+    /// the footstep target is in the twist slots instead.
+    pub walking: bool,
     /// The network that drove owns the mouth — mouth family, and declared so in its export
     /// (`duck_control::obs::MouthOwner`) — so `targets[MOUTH_INDEX]` is its output and the caller
     /// must not overwrite it. `false` is any other network, legacy or a mouth-family one without
@@ -345,6 +360,8 @@ pub enum Driving {
     /// variant rather than a flag beside `SitStand`.
     Seated,
     GroundPick,
+    /// The footstep policy, walking a goal or a pattern.
+    Footsteps,
     /// A one-shot skill, by its config name.
     Skill(String),
 }
@@ -357,6 +374,7 @@ impl std::fmt::Display for Driving {
             Driving::SitStand => f.write_str("sitstand"),
             Driving::Seated => f.write_str("seated"),
             Driving::GroundPick => f.write_str("ground_pick"),
+            Driving::Footsteps => f.write_str("footsteps"),
             Driving::Skill(name) => f.write_str(name),
         }
     }
@@ -396,6 +414,8 @@ pub struct Controller {
     auto_rise: bool,
     /// The network the last [`Self::step`] ran. `None` before the first.
     last_net: Option<Net>,
+    /// Walking on planned footsteps — see [`crate::footsteps`].
+    footsteps: Footsteps,
 }
 
 impl Controller {
@@ -412,7 +432,179 @@ impl Controller {
             sit_settle: 0.0,
             auto_rise: false,
             last_net: None,
+            footsteps: Footsteps::default(),
         }
+    }
+
+    /// This tick's contact odometry: the support (anchor) foot, 0 = left, the left and right
+    /// sole-centre poses `[x, y, yaw]`, and the trunk's heading. `None` while the estimator is
+    /// not running.
+    pub fn set_odometry(&mut self, odometry: Option<(usize, [Pose2; 2], f64)>) {
+        self.footsteps.set_odometry(odometry);
+    }
+
+    /// The footstep policy and its planner are loaded.
+    pub fn has_footsteps(&self) -> bool {
+        self.policy.has_footsteps()
+    }
+
+    /// A goal or a pattern is being walked.
+    pub fn footstepping(&self) -> bool {
+        self.footsteps.walking()
+    }
+
+    /// Walk to `goal` — `[x, y, yaw]` in the stance frame now, or in the odometry's world with
+    /// `in_world` — FootstepNet replanning at every touchdown; `foot` puts that sole centre on
+    /// it, `None` the stance centre. A walk already in progress is replaced at its next
+    /// touchdown. See [`Footsteps::start_goal`] for what is refused.
+    pub fn start_goal(
+        &mut self,
+        goal: Pose2,
+        foot: Option<Foot>,
+        in_world: bool,
+    ) -> Result<(), String> {
+        let options = self.footsteps_may_start()?;
+        let started = self.footsteps.start_goal(&options, goal, foot, in_world)?;
+        tracing::info!(
+            x = goal[0],
+            y = goal[1],
+            yaw_deg = goal[2].to_degrees(),
+            ?foot,
+            in_world,
+            at_next_touchdown = !started,
+            "footstep goal"
+        );
+        Ok(())
+    }
+
+    /// Walk a scripted pattern from where the robot stands: landings in the start stance frame
+    /// (see [`duck_footstep_control::PatternRun`]). Replaces a walk in progress at its next touchdown.
+    pub fn start_pattern(&mut self, steps: Vec<(Pose2, Foot)>) -> Result<(), String> {
+        let options = self.footsteps_may_start()?;
+        let marks = steps.len();
+        let started = self.footsteps.start_pattern(&options, steps)?;
+        tracing::info!(
+            steps = marks,
+            at_next_touchdown = !started,
+            "footstep pattern"
+        );
+        Ok(())
+    }
+
+    /// The footsteps FootstepNet plans from where the feet are to `goal` — the stance centre's
+    /// pose in the odometry's world — without walking any of them: each landing's sole-centre
+    /// pose and its foot (0 left, 1 right). `None` without a planner, or when it fails. For
+    /// whoever steers the walking policy along the plan (the fetch's approach).
+    pub fn plan_footsteps(
+        &mut self,
+        support: usize,
+        soles: [Pose2; 2],
+        goal: Pose2,
+        max_steps: usize,
+    ) -> Option<Vec<(Pose2, usize)>> {
+        let obstacle = self.footsteps.obstacle();
+        let planner = self.policy.planner_mut()?;
+        // The stance centre on the goal is the left sole half a spacing to its left, as a
+        // footstep goal with no foot named puts it.
+        let half = planner.options().feet_spacing / 2.0;
+        let left = duck_footstep_control::compose(goal, [0.0, half, 0.0]);
+        let support = Foot::from_index(support);
+        match planner.plan(
+            soles[support.index()],
+            support,
+            left,
+            Foot::Left,
+            obstacle,
+            max_steps,
+        ) {
+            Ok(plan) => Some(
+                plan.steps
+                    .into_iter()
+                    .map(|(pose, foot)| (pose, foot.index()))
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::debug!(error = %e, "footstep plan for the approach failed");
+                None
+            }
+        }
+    }
+
+    /// What footstep plans keep the feet out of from now on — the walk's and
+    /// [`Self::plan_footsteps`]'s: a disc `[x, y, radius]` in the odometry's world, no larger
+    /// than FootstepNet was trained with. `None` for nothing. Whoever sets one sets it every
+    /// tick, and nothing keeps it for them.
+    pub fn set_footstep_obstacle(&mut self, disc: Option<[f64; 3]>) {
+        let most = self
+            .policy
+            .planner_mut()
+            .map_or(0.0, |planner| planner.options().obstacle_max_radius);
+        self.footsteps.set_obstacle(disc.and_then(|[x, y, radius]| {
+            let radius = radius.min(most);
+            (radius > 0.0).then_some(duck_footstep_control::Obstacle { x, y, radius })
+        }));
+    }
+
+    /// End the walk now (`robot.footstepStop`) — see [`Footsteps::stop`].
+    pub fn stop_footsteps(&mut self) {
+        self.footsteps.stop();
+    }
+
+    /// Drop the walk now, whatever the feet are doing — for when the footstep policy has already
+    /// lost the robot: another move started, the policy stopped driving, a fall.
+    pub fn drop_footsteps(&mut self, why: &str) {
+        self.footsteps.drop(why);
+    }
+
+    /// `dt` seconds went by: the last walk's ending settles and expires. Every loop tick,
+    /// whoever has the robot — see [`Footsteps::elapsed`].
+    pub fn footsteps_elapsed(&mut self, dt: f64) {
+        self.footsteps.elapsed(dt);
+    }
+
+    /// Why a walk on footsteps cannot start now, or the planner's geometry when it can. The
+    /// loop's rule, which `robot.footstepGoal` asks first: networks loaded, on its feet, nothing
+    /// else in flight.
+    fn footsteps_may_start(&mut self) -> Result<PlannerOptions, String> {
+        if !self.policy.has_footsteps() {
+            return Err("no footstep policy is loaded".to_owned());
+        }
+        if !self.footsteps.has_odometry() {
+            return Err("the odometry is not running yet".to_owned());
+        }
+        if let Some(why) = self.move_blocked(EntryPose::Standing) {
+            return Err(why.to_owned());
+        }
+        match self.policy.planner_mut() {
+            Some(planner) => Ok(planner.options().clone()),
+            None => Err("no footstep planner is loaded".to_owned()),
+        }
+    }
+
+    /// The footstep policy's command for this tick, or `None` to let the gait drive — see
+    /// [`Footsteps::command`], which decides everything; this only finds it its planner.
+    fn footstep_command(&mut self, twist: [f64; 3], dt: f64) -> Option<[f64; 3]> {
+        if !self.footsteps.walking() {
+            return None;
+        }
+        let Some(planner) = self.policy.planner_mut() else {
+            self.footsteps.drop("no footstep planner");
+            return None;
+        };
+        let twist_over = twist.iter().map(|v| v * v).sum::<f64>().sqrt()
+            > duck_control::policy::DEFAULT_STANDING_THRESHOLD;
+        self.footsteps.command(planner, twist_over, dt)
+    }
+
+    /// What walking on footsteps is doing, for `robot.state` — see [`Footsteps::state`].
+    pub fn footsteps_state(&self) -> Option<proto::FootstepsState> {
+        self.footsteps.state()
+    }
+
+    /// Take over what `from` has to say about a walk that is over — see [`Footsteps::inherit`].
+    /// For the controller a policy load built, whatever the load changed.
+    pub fn inherit_footsteps(&mut self, from: &Controller) {
+        self.footsteps.inherit(&from.footsteps);
     }
 
     /// The network that drove on the last step, or `None` before there was one.
@@ -423,6 +615,7 @@ impl Controller {
             Net::SitStand if self.sit == Sit::Sitting => Driving::Seated,
             Net::SitStand => Driving::SitStand,
             Net::GroundPick => Driving::GroundPick,
+            Net::Footsteps => Driving::Footsteps,
             Net::Skill(index) => Driving::Skill(
                 self.skills
                     .skills
@@ -479,6 +672,7 @@ impl Controller {
     pub fn stop_moves(&mut self) {
         self.ground_pick = None;
         self.active = None;
+        self.drop_footsteps("the policy was stopped");
         self.sit_settle = 0.0;
         self.auto_rise = false;
         if matches!(self.sit, Sit::Rising { .. }) {
@@ -494,6 +688,7 @@ impl Controller {
         self.reset();
         self.ground_pick = None;
         self.active = None;
+        self.drop_footsteps("torque went away");
         self.sit = Sit::Up;
         self.sit_settle = 0.0;
         self.auto_rise = false;
@@ -844,8 +1039,31 @@ impl Controller {
             };
         }
 
-        let (net, effective, label) = self.route(command, body_active);
+        // A walk on footsteps is outranked by everything a gait is outranked by. Whatever starts
+        // over it takes the robot as it is, like a skill started mid-stride.
+        if self.active.is_some() || self.ground_pick.is_some() || self.sit != Sit::Up {
+            self.drop_footsteps("another move started");
+        } else if body_active {
+            self.drop_footsteps("body-pose mode");
+        }
 
+        // Footsteps sit between the sit/rise and stand-by-magnitude in [`Self::route`]'s chain,
+        // and are decided here because following a plan changes state and `route` changes none:
+        // the drops above have already ended a walk that anything ranked higher took over, so
+        // one still running is the gait's turn. The footstep target rides the twist slots; head,
+        // body and mouth slots stay live, as under the gait.
+        let (net, effective, label) = match self.footstep_command(command.twist, dt) {
+            Some(target) => {
+                let c = Command {
+                    twist: target,
+                    ..*command
+                };
+                (Net::Footsteps, c, "footsteps".into())
+            }
+            None => self.route(command, body_active),
+        };
+
+        let net_before = self.last_net;
         self.last_net = Some(net);
 
         // The layout is the network's, asked of the network about to run, so a legacy gait and a
@@ -872,6 +1090,7 @@ impl Controller {
         // slow twist (the scoot's 0.05) is not a robot standing still, and without this its gain
         // would flip with the speed someone typed and jump at the hand-over either way.
         let seated = self.sit == Sit::Sitting;
+        let footstepping = matches!(net, Net::Footsteps);
         let standing_tuned = matches!(net, Net::Stand)
             || (matches!(net, Net::Skill(_) | Net::SitStand)
                 && !seated
@@ -897,6 +1116,9 @@ impl Controller {
                     self.tuning.gain
                 },
             ),
+            // Never by the magnitude of its command, which is a foot placement, not a speed: a
+            // step in place is inside the standing threshold and is not a robot standing still.
+            Net::Footsteps => (self.tuning.footsteps_action_scale, self.tuning.gain),
             _ if standing_tuned => (
                 self.tuning.standing_action_scale,
                 (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16,
@@ -914,7 +1136,12 @@ impl Controller {
                     targets[joint] = alpha * targets[joint] + (1.0 - alpha) * previous[joint];
                 }
             }
-            if let Some(alpha) = self.tuning.legs_lowpass {
+            let legs_lowpass = if footstepping {
+                self.tuning.footsteps_legs_lowpass
+            } else {
+                self.tuning.legs_lowpass
+            };
+            if let Some(alpha) = legs_lowpass {
                 for (joint, target) in targets.iter_mut().enumerate() {
                     if HEAD_JOINTS.contains(&joint) || joint == MOUTH_INDEX {
                         continue;
@@ -922,6 +1149,47 @@ impl Controller {
                     *target = alpha * *target + (1.0 - alpha) * previous[joint];
                 }
             }
+        }
+        // A change of network, measured: how fast the legs were moving when the robot was handed
+        // over, and how far the new network's first targets are from the old one's last and from
+        // where the legs are. A hand-over made standing still shows a few degrees a second. The
+        // target jump is the new network's own first move, not the switch's: a footstep walk
+        // starts some 40° away on an ankle from any standing robot.
+        if let (Some(before), Some(previous)) = (net_before, self.previous)
+            && before != net
+        {
+            let (joint, jump) = targets
+                .iter()
+                .zip(previous)
+                .enumerate()
+                .filter(|(joint, _)| !HEAD_JOINTS.contains(joint) && *joint != MOUTH_INDEX)
+                .map(|(joint, (now, was))| (joint, (now - was).abs()))
+                .fold((0, 0.0f64), |a, b| if b.1 > a.1 { b } else { a });
+            // The same, against where the legs are: a target is where a joint is sent, and the
+            // old network's last one may not be where it stands.
+            let off = targets
+                .iter()
+                .zip(sensors.positions)
+                .enumerate()
+                .filter(|(joint, _)| !HEAD_JOINTS.contains(joint) && *joint != MOUTH_INDEX)
+                .map(|(_, (now, at))| (now - at).abs())
+                .fold(0.0f64, f64::max);
+            let speed = sensors
+                .velocities
+                .iter()
+                .enumerate()
+                .filter(|(joint, _)| !HEAD_JOINTS.contains(joint) && *joint != MOUTH_INDEX)
+                .map(|(_, v)| v.abs())
+                .fold(0.0f64, f64::max);
+            tracing::info!(
+                from = ?before,
+                to = ?net,
+                leg_jump_deg = (jump.to_degrees() * 100.0).round() / 100.0,
+                joint,
+                from_measured_deg = (off.to_degrees() * 100.0).round() / 100.0,
+                leg_speed_dps = speed.to_degrees().round(),
+                "policy network switched"
+            );
         }
         self.previous = Some(targets);
 
@@ -947,6 +1215,7 @@ impl Controller {
             label,
             gain,
             busy: self.busy(),
+            walking: footstepping,
             drives_mouth,
         })
     }
@@ -992,6 +1261,199 @@ fn feedback(action: &Action, mouth: f64, scale: f64) -> [f32; NUM_JOINTS] {
 mod tests {
     use super::*;
     use duck_control::obs::MouthOwner;
+
+    fn footstep_controller(footsteps: &str) -> Controller {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duck-control/tests/fixtures");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: fixtures.join("feedforward_mouth.onnx"),
+                footsteps: Some(fixtures.join(footsteps)),
+                footstep_planner: Some(fixtures.join("footstepnet.onnx")),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        Controller::new(policy, Tuning::default(), SkillTuning::default())
+    }
+
+    /// Feet side by side at the origin, 95 mm apart, facing +x.
+    const SOLES: [Pose2; 2] = [[0.0, 0.0475, 0.0], [0.0, -0.0475, 0.0]];
+
+    fn footstep_tick(controller: &mut Controller, twist: [f64; 3]) {
+        let command = Command {
+            twist,
+            ..Default::default()
+        };
+        // As the loop does: the clock, then the policy.
+        controller.footsteps_elapsed(0.02);
+        controller
+            .step(
+                &duck_control::Sensors::default(),
+                &command,
+                false,
+                0.02,
+                1.0,
+            )
+            .unwrap();
+    }
+
+    /// A goal runs the footstep net with a target in the twist slot, publishes what the console
+    /// draws, and a touchdown on the goal ends it: the walk a robot test starts with.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_goal_is_walked_on_the_footstep_net_and_ends_at_a_touchdown() {
+        let mut controller = footstep_controller("feedforward_mouth.onnx");
+        assert!(controller.has_footsteps());
+        assert!(
+            controller.footsteps_state().is_none(),
+            "nothing to draw at rest"
+        );
+
+        // One step ahead for the stance: within reach of a single swing and its squaring.
+        controller.set_odometry(Some((0, SOLES, 0.0)));
+        controller
+            .start_goal([0.04, 0.0, 0.0], None, false)
+            .unwrap();
+        footstep_tick(&mut controller, [0.0; 3]);
+        assert!(controller.footstepping());
+        let view = controller.footsteps_state().unwrap();
+        assert_eq!(view.mode, "goal");
+        assert_eq!(view.support, proto::FootSide::Left);
+        assert!(view.goal.is_some() && view.done.is_none());
+        assert!(view.target[0] > 0.0, "the swing foot is sent forward");
+
+        // Land every swing where it was sent. The walk ends, and says so.
+        let mut soles = SOLES;
+        let mut support = 0;
+        for _ in 0..40 {
+            let Some(view) = controller.footsteps_state().filter(|v| v.done.is_none()) else {
+                break;
+            };
+            soles[1 - support] = view.target;
+            support = 1 - support;
+            controller.set_odometry(Some((support, soles, 0.0)));
+            footstep_tick(&mut controller, [0.0; 3]);
+        }
+        assert!(!controller.footstepping());
+        let done = controller.footsteps_state().unwrap().done.unwrap();
+        assert_eq!(done.outcome, "reached");
+        assert!(done.miss_mm.unwrap() < 25.0, "{done:?}");
+        // The heading is read once the trunk has stopped swaying, and the block then goes away.
+        assert!(done.settling);
+        for _ in 0..(crate::footsteps::SETTLE_S / 0.02) as usize + 2 {
+            footstep_tick(&mut controller, [0.0; 3]);
+        }
+        assert!(!controller.footsteps_state().unwrap().done.unwrap().settling);
+        for _ in 0..(crate::footsteps::LINGER_S / 0.02) as usize {
+            footstep_tick(&mut controller, [0.0; 3]);
+        }
+        assert!(controller.footsteps_state().is_none());
+    }
+
+    /// The stick is the way out, and so is losing the estimate: a walk on footsteps never
+    /// outlives either.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_stick_or_a_lost_estimate_ends_the_walk() {
+        let mut controller = footstep_controller("feedforward_mouth.onnx");
+        controller.set_odometry(Some((0, SOLES, 0.0)));
+        controller.start_goal([0.3, 0.0, 0.0], None, false).unwrap();
+        footstep_tick(&mut controller, [0.0; 3]);
+        assert!(controller.footstepping());
+        footstep_tick(&mut controller, [0.2, 0.0, 0.0]);
+        assert!(!controller.footstepping());
+        let done = controller.footsteps_state().unwrap().done.unwrap();
+        assert_eq!(done.outcome, "cancelled");
+
+        controller.start_goal([0.3, 0.0, 0.0], None, false).unwrap();
+        footstep_tick(&mut controller, [0.0; 3]);
+        assert!(controller.footstepping());
+        controller.set_odometry(None);
+        footstep_tick(&mut controller, [0.0; 3]);
+        assert!(!controller.footstepping());
+    }
+
+    /// **An aimed skill and a walk on footsteps, both ways.** A skill asked for with a twist ends
+    /// the walk and runs on that twist — the footstep target that was riding the twist slots is
+    /// not what it reads. A walk asked for while the skill runs is refused. And when the skill is
+    /// over nothing resumes and nothing is left of the aim: the next walk plans its own target.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn an_aimed_skill_ends_a_walk_and_a_walk_never_reads_its_aim() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duck-control/tests/fixtures");
+        let net = fixtures.join("feedforward_mouth.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                skills: vec![net.clone()],
+                footsteps: Some(net),
+                footstep_planner: Some(fixtures.join("footstepnet.onnx")),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let mut c = Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![robotd_params::SkillDef {
+                    name: "object-grasp".into(),
+                    duration: 0.1,
+                    command: STORED,
+                    command_min: Some(RANGE.0),
+                    command_max: Some(RANGE.1),
+                    ..Default::default()
+                }],
+                ..SkillTuning::default()
+            },
+        );
+        c.set_odometry(Some((0, SOLES, 0.0)));
+        c.start_goal([0.3, 0.0, 0.0], None, false).unwrap();
+        footstep_tick(&mut c, [0.0; 3]);
+        assert!(c.footstepping());
+
+        assert_eq!(c.start_skill(0, Some(AIM)), Ok(true));
+        footstep_tick(&mut c, [0.0; 3]);
+        assert!(!c.footstepping(), "the skill took the robot");
+        assert_eq!(
+            c.footsteps_state().unwrap().done.unwrap().outcome,
+            "cancelled"
+        );
+        let (net, fed, _) = c.route(&Command::default(), false);
+        assert_eq!((net, fed.twist), (Net::Skill(0), AIM));
+        assert!(c.start_goal([0.3, 0.0, 0.0], None, false).is_err());
+
+        for _ in 0..10 {
+            footstep_tick(&mut c, [0.0; 3]);
+        }
+        assert!(
+            c.active.is_none() && !c.footstepping(),
+            "the walk does not resume"
+        );
+        c.start_goal([0.3, 0.0, 0.0], None, false).unwrap();
+        footstep_tick(&mut c, [0.0; 3]);
+        assert_eq!(c.last_net, Some(Net::Footsteps));
+        let target = c.footsteps_state().unwrap().target;
+        assert!((target[0] - AIM[0]).abs() > 1e-6 || (target[1] - AIM[1]).abs() > 1e-6);
+        // And the skill, asked for again without a twist, is back on its stored constant.
+        assert_eq!(c.start_skill(0, None), Ok(true));
+        footstep_tick(&mut c, [0.0; 3]);
+        assert_eq!(c.route(&Command::default(), false).1.twist, STORED);
+    }
+
+    /// October's footstep policy is still what the Hub repo serves under the same file name: a
+    /// 61 -> 14 network for the pre-CAD robot. It is refused at load and the robot walks
+    /// without footsteps, rather than run on a body it was not trained for.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_legacy_footstep_policy_is_not_loaded() {
+        let controller = footstep_controller("feedforward.onnx");
+        assert!(!controller.has_footsteps());
+    }
 
     #[test]
     #[ignore = "requires ONNX Runtime >= 1.23"]

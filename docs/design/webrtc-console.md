@@ -316,6 +316,7 @@ around what a person came to do:
 | **drive** | keys and an on-screen stick → `robot.move` at a fixed rate; drag on the video → `robot.look` |
 | **posture** | `robot.enable`, `init`, `relax`, `stop`, `shutdown` — confirm on the last two |
 | **do / sound** | the `Do` and `Sound` enums as menus |
+| **footsteps** | the floor from above while the robot walks on footsteps, from `robot.state`'s `footsteps` block, and a button that stops the walk; absent otherwise. The stream goes to 10 Hz for the walk. What is drawn is [`robotd-design.md`](robotd-design.md) §4.4.1 |
 | **telemetry** | `robot.subscribe` at 2 Hz into a live panel: mode, health |
 | **console** | the raw JSON box, the log, and the two refusal buttons — collapsed, because they prove the route table rather than drive the robot |
 

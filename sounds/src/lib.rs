@@ -41,8 +41,12 @@ pub use synth::SR;
 /// Bump when the synth changes enough that existing banks should re-render on the next
 /// install — the `.seed` marker includes it, so old banks stop matching and regenerate.
 /// v4 was the last Python bank; v5 is the Rust port (new RNG, 48 kHz native); v6 adds `bwep`,
-/// and leaves every other tag as it was.
-pub const BANK_VERSION: u32 = 6;
+/// and leaves every other tag as it was; v7 adds the [`MUFFLED`] takes, and leaves the rest too.
+pub const BANK_VERSION: u32 = 7;
+
+/// The bank's second take of every sound, the beak shut on something, in this directory beside the
+/// tags and laid out as they are.
+pub const MUFFLED: &str = "muffled";
 
 /// A recipe: personality + variant in, f32 mono at [`SR`] out.
 pub type Recipe = fn(&Personality, u32) -> Vec<f32>;
@@ -78,6 +82,39 @@ pub fn render(tag: &str, p: &Personality, variant: u32) -> Result<Vec<f32>> {
         .map(|(_, f)| f)
         .with_context(|| format!("unknown tag {tag:?}"))?;
     Ok(recipe(p, variant))
+}
+
+/// One sound's segments, in playing order, with the beak shut on something. The middle one of
+/// three is a loop. One gain for all, so the levels still meet.
+fn muffled(p: &Personality, segments: &[&[f32]]) -> Vec<Vec<f32>> {
+    // Above the lowest duck's hum: its speaker makes nothing much under 300 Hz. The ride climbs to
+    // about twice the register, and its hum with it.
+    let top = if segments.len() > 1 { 2.6 } else { 1.5 };
+    let cutoff = (top * p.pitch_center_hz).max(500.0);
+    let mut out: Vec<Vec<f32>> = (0..segments.len())
+        .map(|i| {
+            let before = segments[i.min(1).min(segments.len() - 1)];
+            let before = if i == 0 { &[][..] } else { before };
+            synth::muffle(segments[i], before, cutoff)
+        })
+        .collect();
+    let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let was = segments.iter().map(|x| peak(x)).fold(0.0, f32::max);
+    let is = out.iter().map(|x| peak(x)).fold(1e-9, f32::max);
+    for v in out.iter_mut().flatten() {
+        *v *= was / is;
+    }
+    out
+}
+
+/// [`render`], with the beak shut on something.
+pub fn render_muffled(tag: &str, p: &Personality, variant: u32) -> Result<Vec<f32>> {
+    if tag == "wheee" {
+        let (start, loop_seg, end) = voices::wheee_segments(p, variant);
+        let m = muffled(p, &[&start, &loop_seg, &end]);
+        return Ok([&m[0][..], &m[1], &m[1], &m[2]].concat());
+    }
+    Ok(muffled(p, &[&render(tag, p, variant)?]).remove(0))
 }
 
 /// Write a buffer as a 16-bit mono wav at [`SR`].
@@ -138,7 +175,7 @@ pub fn revoice_file(input: &Path, out: &Path, from: &Personality, to: &Personali
 
 /// Render every (tag, variant) pair into `<out_dir>/<tag>/<tag>_<letter>.wav` — the layout
 /// `robotd` plays from. Segmented tags write `<tag>_start_<letter>.wav` / `_loop_` /
-/// `_end_` triads instead.
+/// `_end_` triads instead. Every one again under [`MUFFLED`].
 pub fn render_all(p: &Personality, out_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for (tag, _) in TAGS {
@@ -146,16 +183,32 @@ pub fn render_all(p: &Personality, out_dir: &Path) -> Result<Vec<PathBuf>> {
             let letter = char::from(b'a' + variant as u8);
             if tag == "wheee" {
                 let (start, loop_seg, end) = voices::wheee_segments(p, variant);
-                for (name, buf) in [("start", start), ("loop", loop_seg), ("end", end)] {
-                    let path = out_dir.join(tag).join(format!("{tag}_{name}_{letter}.wav"));
-                    to_wav(&buf, &path)?;
-                    paths.push(path);
+                let names = ["start", "loop", "end"];
+                let shut = muffled(p, &[&start, &loop_seg, &end]);
+                for (dir, bufs) in [
+                    (out_dir.join(tag), [start, loop_seg, end]),
+                    (
+                        out_dir.join(MUFFLED).join(tag),
+                        shut.try_into().expect("three segments in, three out"),
+                    ),
+                ] {
+                    for (name, buf) in names.iter().zip(bufs) {
+                        let path = dir.join(format!("{tag}_{name}_{letter}.wav"));
+                        to_wav(&buf, &path)?;
+                        paths.push(path);
+                    }
                 }
             } else {
                 let buf = render(tag, p, variant)?;
-                let path = out_dir.join(tag).join(format!("{tag}_{letter}.wav"));
-                to_wav(&buf, &path)?;
-                paths.push(path);
+                let shut = muffled(p, &[&buf]).remove(0);
+                for (dir, buf) in [
+                    (out_dir.join(tag), buf),
+                    (out_dir.join(MUFFLED).join(tag), shut),
+                ] {
+                    let path = dir.join(format!("{tag}_{letter}.wav"));
+                    to_wav(&buf, &path)?;
+                    paths.push(path);
+                }
             }
         }
     }
@@ -213,7 +266,9 @@ mod tests {
         let paths = render_all(&p, &dir).unwrap();
         // 7 one-shot tags × their variants + wheee (6 × 3 segments).
         let expected = 10 + 12 + 10 + 10 + 12 + 10 + 6 * 3 + 10;
-        assert_eq!(paths.len(), expected);
+        assert_eq!(paths.len(), 2 * expected, "each with the beak shut too");
+        assert!(dir.join("muffled/chirp/chirp_a.wav").exists());
+        assert!(dir.join("muffled/wheee/wheee_loop_f.wav").exists());
         assert!(dir.join("chirp/chirp_a.wav").exists());
         assert!(dir.join("chirp/chirp_l.wav").exists(), "12 chirp variants");
         assert!(dir.join("wheee/wheee_loop_f.wav").exists());

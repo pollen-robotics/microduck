@@ -504,6 +504,12 @@ fn main() -> ExitCode {
         // V4L2 controls through `ioctl`, so it exists only where a real camera can. Nothing else
         // in this function cares: the other two sources have no sensor to meter.
         #[cfg(target_os = "linux")]
+        if let mediad::pipeline::Source::Camera(camera) = &source
+            && let Some(found) = mediad::pipeline::sensor()
+        {
+            mediad::light::metered_by(camera.device.clone(), found.sensor.exposure);
+        }
+        #[cfg(target_os = "linux")]
         let _exposure = match (&source, args.no_auto_exposure) {
             // The pipeline found the sensor to start at all, so this is always `Some` here.
             (mediad::pipeline::Source::Camera(camera), false) => {
@@ -785,6 +791,29 @@ fn main() -> ExitCode {
                             Ok(seen) => {
                                 if to_peer
                                     .send(mediad::detect::objects_notification(&seen))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+
+            // And what moved, while somebody — `autod`, `robotctl motion-watch` — is looking for it.
+            {
+                let mut motions = laser_hub.motions.subscribe();
+                let to_peer = channel.outbound.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match motions.recv().await {
+                            Ok(seen) => {
+                                if to_peer
+                                    .send(mediad::motion::notification(&seen))
                                     .await
                                     .is_err()
                                 {

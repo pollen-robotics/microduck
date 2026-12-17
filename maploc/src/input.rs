@@ -25,6 +25,8 @@ pub struct Activity {
     /// Seated, or on the way there or back — the sit/stand network is driving.
     pub sitting: bool,
     pub fallen: bool,
+    /// `fallen` is a one-shot skill bending over, feet where they were, not a fall: see [`bending`].
+    pub bent: bool,
     /// The pick-up detector says somebody is holding it. Its legs are in the air, so odometry
     /// position is meaningless until it is put down; the gyro's heading still holds.
     pub picked_up: bool,
@@ -52,6 +54,21 @@ pub struct StateSample {
 const TWIST_DEADBAND_LIN: f64 = 0.02;
 const TWIST_DEADBAND_ANG: f64 = 0.05;
 
+/// Trunk gravity z past which no skill is merely bending: 84° from upright. Measured on a DVT,
+/// the object grasp leaned past the 60° fall verdict on all three tries. Two came back up on
+/// their feet; the one that then tipped over read +0.09.
+const BEND_GRAVITY_Z: f64 = -0.1;
+
+/// A one-shot skill is driving and the trunk is short of horizontal: the lean is the skill's own.
+/// A robot still down when the skill ends is judged then, as `robotd`'s vet book does.
+fn bending(policy: &str, gravity_z: f64) -> bool {
+    let skill = !matches!(
+        policy,
+        "walk" | "stand" | "footsteps" | "sit" | "rise" | "held" | "homing" | "rest" | "skill"
+    ) && !policy.starts_with("limp");
+    skill && gravity_z < BEND_GRAVITY_Z
+}
+
 impl StateSample {
     /// `None` for a frame that cannot place a beam: a `robotd` predating the v24 telemetry, or a
     /// tick before the sensors were first read.
@@ -74,6 +91,7 @@ impl StateSample {
                 commanded,
                 sitting: s.policy == "sit",
                 fallen: s.safety.fallen,
+                bent: bending(&s.policy, s.safety.gravity[2]),
                 picked_up: s.safety.picked_up,
                 unpowered: s.policy == "held",
             },
@@ -250,6 +268,20 @@ mod tests {
             trunk_quat: Quat::from_axis_angle([0.0, 0.0, 1.0], yaw),
             tof_in_trunk: Pose::IDENTITY,
             activity: Activity::default(),
+        }
+    }
+
+    /// The grasps of 2026-12-16 on a DVT: the bend is not a fall, the tip-over is, and so is
+    /// anything outside a skill or after it.
+    #[test]
+    fn a_skill_bending_over_is_not_a_fall() {
+        for z in [-0.447, -0.451, -0.408] {
+            assert!(bending("object-grasp-v2", z), "{z}");
+        }
+        assert!(bending("object-grasp-v2:unwind", -0.45));
+        assert!(!bending("object-grasp-v2", 0.088), "tipped over");
+        for policy in ["walk", "stand", "footsteps", "held", "limp-fall"] {
+            assert!(!bending(policy, -0.45), "{policy}");
         }
     }
 

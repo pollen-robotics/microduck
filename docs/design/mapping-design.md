@@ -169,6 +169,12 @@ same stop: a robot sat down and carried away otherwise spent its first stops on 
 wrong. Every search is
 logged with the gate that refused it (`relocalization search:` in `journalctl -u mapd`).
 
+**A skill bending over is not a fall.** The object grasp leans the trunk past the 60° fall verdict
+with its feet planted: measured on a DVT on 2026-12-16, every grasp did, and the robot was lost after
+each one. While a one-shot skill drives, a trunk short of horizontal (84°) keeps the chain. Past
+that it tipped over, and a robot still down when the skill ends fell; both are falls as usual
+(`maploc/src/input.rs`, `bending`).
+
 **A sit is a kidnap marker.** The pick-up detector watches only while the walking and standing
 networks drive, so a robot sat down, carried across the room and stood up again reports nothing —
 the 2026-10-14 field test kept tracking from where it sat, and drew the new place over the old.

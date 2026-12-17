@@ -142,6 +142,9 @@ const SKILL_BITS: usize = 2;
 /// holding — or stopped existing. The stale hold lands the ride instead of looping forever.
 pub const WHEEE_HOLD_FRESH: Duration = Duration::from_millis(300);
 
+/// How long a request with the beak full colours what plays.
+const MUFFLED_US: u64 = 1_000_000;
+
 /// What the wheee level says, as the loop consumes it. Three states rather than a bool
 /// because the two ways of *not* being held are different sounds: a client that spells out
 /// `hold: false` wants the ride cut where it stands (the prototype's release), while a hold
@@ -192,6 +195,11 @@ pub struct Intents {
     /// A pending laser-tracking switch, with the theremin's encoding: an edge, so the loop's own
     /// `[laser] enabled` at boot is not overridden by a level nobody wrote.
     laser: AtomicU8,
+    /// The newest `robot.object` ask the loop has not taken yet. A slot, not a queue: each ask
+    /// is the whole of what is asked, so only the last one matters.
+    object: Mutex<Option<duck_ipc_proto::ObjectAskParams>>,
+    /// The newest `robot.fetch` the loop has not taken yet: start one, or stop.
+    fetch: Mutex<Option<FetchRequest>>,
     /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
     /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
     /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
@@ -199,6 +207,10 @@ pub struct Intents {
     /// The duck on its own (`robot.autonomous`): a level `autod` obeys. Set at boot from
     /// `[autonomous] enabled`, so the file is only where it starts.
     autonomous: AtomicBool,
+    /// Who has the robot to themselves (`robot.reserve`), and until when.
+    reserved: Mutex<Option<(String, std::time::Instant)>>,
+    /// A reservation just began: the loop ends the emotion playing.
+    interrupt: AtomicBool,
     /// The same, for the chorale.
     chorale: AtomicU8,
     /// The piece pinned by the pending chorale request, 0 for none. Written before the
@@ -248,11 +260,19 @@ pub struct Intents {
     /// lives in the shared params crate that owns the config keys it names, and encoding one as
     /// a number here would only move the parse somewhere with less to check it against.
     policy_change: ArcSwapOption<PolicyChange>,
+    /// A goal to walk to on planned footsteps (`robot.footstepGoal`), or `None`. Last writer
+    /// wins, like `policy_change`: a second goal in the same tick is the one somebody waits for.
+    footstep_goal: ArcSwapOption<duck_ipc_proto::FootstepGoalParams>,
+    /// A footstep pattern to walk (`robot.footsteps`), or `None`. Last writer wins.
+    footsteps: ArcSwapOption<Vec<duck_ipc_proto::Footstep>>,
+    /// `robot.footstepStop`: end the walk on footsteps. Taken once.
+    footstep_stop: AtomicBool,
     /// Pending one-shot sound tags, a bitmask taken once per tick like the skills.
     sounds: std::sync::atomic::AtomicU32,
     /// The wheee hold, as a stamped level: `padd` re-notifies while the trigger is down,
     /// and the loop reads value + age so a dead client's ride decays instead of looping.
     wheee: ArcSwap<Stamped<bool>>,
+    muffled: ArcSwap<Stamped<bool>>,
     /// `robot.rebootMotors`, pending: the ids to reboot (empty = all). A mutex rather than an
     /// atomic because it carries a list; the loop takes it with `try_lock`, so it can never wait.
     reboot_motors: Mutex<Option<Vec<u8>>>,
@@ -288,6 +308,14 @@ pub enum PowerRequest {
     Init,
     /// Torque off. The robot collapses if nothing holds it.
     Relax,
+}
+
+/// What `robot.fetch` asked of the loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FetchRequest {
+    /// Start one, with `[fetch]` as it was read when it was asked.
+    Start(Box<robotd_params::FetchParams>),
+    Stop,
 }
 
 /// What the loop reads at the top of a tick.
@@ -340,8 +368,12 @@ impl Intents {
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
+            object: Mutex::new(None),
+            fetch: Mutex::new(None),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
+            reserved: Mutex::new(None),
+            interrupt: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
             chorale_piece: AtomicU8::new(0),
             chorale_heard: std::sync::Mutex::new(Vec::new()),
@@ -352,8 +384,15 @@ impl Intents {
             rest: AtomicBool::new(false),
             mode_switch: AtomicU8::new(MODE_NONE),
             policy_change: ArcSwapOption::empty(),
+            footstep_goal: ArcSwapOption::empty(),
+            footsteps: ArcSwapOption::empty(),
+            footstep_stop: AtomicBool::new(false),
             sounds: std::sync::atomic::AtomicU32::new(0),
             reboot_motors: Mutex::new(None),
+            muffled: ArcSwap::from_pointee(Stamped {
+                value: false,
+                at_us: 0,
+            }),
             wheee: ArcSwap::from_pointee(Stamped {
                 value: false,
                 at_us: 0,
@@ -489,6 +528,10 @@ impl Intents {
     /// ride).
     pub fn request_sound(&self, params: duck_ipc_proto::SoundParams) {
         use duck_ipc_proto::SoundTag;
+        self.muffled.store(Arc::new(Stamped {
+            value: params.muffled,
+            at_us: self.now_us(),
+        }));
         if params.tag == SoundTag::Wheee {
             self.wheee.store(Arc::new(Stamped {
                 value: params.hold.unwrap_or(true),
@@ -517,6 +560,13 @@ impl Intents {
         .into_iter()
         .filter(|tag| bits & (1u32 << (*tag as u32)) != 0)
         .collect()
+    }
+
+    /// The last sound asked for was one with the beak full, and just now: the robot's own sounds,
+    /// later on, are not.
+    pub fn muffled(&self) -> bool {
+        let last = self.muffled.load();
+        last.value && self.now_us().saturating_sub(last.at_us) < MUFFLED_US
     }
 
     /// The wheee hold as the loop consumes it — see [`WheeeHold`] for why "not held" is
@@ -560,11 +610,52 @@ impl Intents {
         self.policy_change.store(Some(Arc::new(change)));
     }
 
+    /// Queue a reload unless a change is already pending. Every pending change rebuilds the
+    /// controller from the files on disk too, and one a person asked for is not to be replaced.
+    /// Whether this queued one.
+    pub fn request_reload_unless_pending(&self) -> bool {
+        let previous = self.policy_change.compare_and_swap(
+            &None::<Arc<PolicyChange>>,
+            Some(Arc::new(PolicyChange::Reload)),
+        );
+        previous.is_none()
+    }
+
     /// Take a pending policy change. Taken, so the sequence runs once per request.
     pub fn take_policy_change(&self) -> Option<PolicyChange> {
         self.policy_change
             .swap(None)
             .map(|change| PolicyChange::clone(&change))
+    }
+
+    /// Queue a footstep goal for the loop.
+    pub fn request_footstep_goal(&self, goal: duck_ipc_proto::FootstepGoalParams) {
+        self.footstep_goal.store(Some(Arc::new(goal)));
+    }
+
+    /// Take the pending footstep goal, once.
+    pub fn take_footstep_goal(&self) -> Option<duck_ipc_proto::FootstepGoalParams> {
+        self.footstep_goal.swap(None).map(|g| *g)
+    }
+
+    /// Queue a footstep pattern for the loop.
+    pub fn request_footsteps(&self, steps: Vec<duck_ipc_proto::Footstep>) {
+        self.footsteps.store(Some(Arc::new(steps)));
+    }
+
+    /// Take the pending footstep pattern, once.
+    pub fn take_footsteps(&self) -> Option<Arc<Vec<duck_ipc_proto::Footstep>>> {
+        self.footsteps.swap(None)
+    }
+
+    /// Ask for the walk on footsteps to end.
+    pub fn request_footstep_stop(&self) {
+        self.footstep_stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Take the pending footstep stop, once.
+    pub fn take_footstep_stop(&self) -> bool {
+        self.footstep_stop.swap(false, Ordering::Relaxed)
     }
 
     /// Ask for the sit-then-power-off sequence.
@@ -710,6 +801,26 @@ impl Intents {
         }
     }
 
+    /// Ask for the object's position (`robot.object`): the loop takes it on its next tick.
+    pub fn request_object(&self, ask: duck_ipc_proto::ObjectAskParams) {
+        *self.object.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask);
+    }
+
+    /// The pending `robot.object` ask, cleared by the read.
+    pub fn take_object_request(&self) -> Option<duck_ipc_proto::ObjectAskParams> {
+        self.object.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Ask for a fetch to start or stop (`robot.fetch`): the loop takes it on its next tick.
+    pub fn request_fetch(&self, request: FetchRequest) {
+        *self.fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+    }
+
+    /// The pending `robot.fetch`, cleared by the read.
+    pub fn take_fetch(&self) -> Option<FetchRequest> {
+        self.fetch.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.
     pub fn set_soccer(&self, active: bool, autonomous: bool) {
         let bits = match (active, autonomous) {
@@ -727,6 +838,38 @@ impl Intents {
             active: bits & SOCCER_ACTIVE != 0,
             autonomous: bits & SOCCER_AUTONOMOUS != 0,
         }
+    }
+
+    /// Give the robot to `by` for `hold` from now, or take it back when that is zero. True when the
+    /// reservation is a new one rather than a renewal.
+    pub fn reserve(&self, by: &str, hold: std::time::Duration) -> bool {
+        let before = self.reserved();
+        let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        if hold.is_zero() {
+            *reserved = None;
+            return false;
+        }
+        *reserved = Some((by.to_owned(), std::time::Instant::now() + hold));
+        let new = before.as_deref() != Some(by);
+        if new {
+            self.interrupt.store(true, Ordering::Relaxed);
+        }
+        new
+    }
+
+    /// Who has the robot to themselves, until their lease runs out.
+    pub fn reserved(&self) -> Option<String> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(_, until)| std::time::Instant::now() < *until)
+            .map(|(by, _)| by.clone())
+    }
+
+    /// Whether a reservation began since the last read.
+    pub fn take_interrupt(&self) -> bool {
+        self.interrupt.swap(false, Ordering::Relaxed)
     }
 
     /// Switch the duck on its own on or off — `docs/design/autonomous.md`.
@@ -848,6 +991,7 @@ mod tests {
         intents.request_sound(SoundParams {
             tag: SoundTag::Wheee,
             hold: Some(true),
+            muffled: false,
         });
         assert_eq!(intents.wheee_hold(), WheeeHold::Held);
 
@@ -861,6 +1005,7 @@ mod tests {
         intents.request_sound(SoundParams {
             tag: SoundTag::Wheee,
             hold: Some(false),
+            muffled: false,
         });
         assert_eq!(intents.wheee_hold(), WheeeHold::Released);
     }

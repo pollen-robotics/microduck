@@ -114,7 +114,11 @@ impl PadLoss {
 
 /// One of the robot's sounds, as a notification: a cue, not something worth waiting on.
 pub fn sound(tag: proto::SoundTag) -> proto::Call {
-    proto::Call::RobotSound(proto::SoundParams { tag, hold: None })
+    proto::Call::RobotSound(proto::SoundParams {
+        tag,
+        hold: None,
+        muffled: false,
+    })
 }
 
 /// The sit itself. Asked only after [`already_sitting`] says no: `sit_toggle` stands a seated

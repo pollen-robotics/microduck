@@ -62,6 +62,11 @@ fn permits(call: &proto::Call) -> bool {
         // transport". A datachannel is a control transport, so this is the transport those
         // refusals were pointing at.
         RobotMove(_) | RobotHead(_) | RobotLook(_) | RobotPose(_) | RobotMouth(_) => true,
+        // Walking on planned footsteps is started from `robotctl` on the robot; the console only
+        // watches it (`robot.state`'s `footsteps`). Stopping one is another matter: whoever is
+        // watching a walk go wrong is who should be able to end it.
+        RobotFootstepGoal(_) | RobotFootsteps(_) => false,
+        RobotFootstepStop => true,
         // The theremin rides with the sounds: it is one, and a browser that can quack a duck
         // may pick its instrument up too.
         RobotDo(_) | RobotSound(_) | RobotTheremin(_) => true,
@@ -75,6 +80,14 @@ fn permits(call: &proto::Call) -> bool {
         RobotSoccer(_) => true,
         // The duck on its own walks the robot like the ball does, and from the same person.
         RobotAutonomous(_) => true,
+        // Where the object on the floor is: it walks nothing, the most it moves is the head —
+        // which this peer may already pose — and the picture is where its answer is drawn.
+        RobotObject(_) => true,
+        // For a sequence that runs on the robot itself, `nfcd`'s photo.
+        RobotReserve(_) => false,
+        // Fetching the object walks the robot as the ball game does, from the same person, who
+        // is watching it through this peer's picture.
+        RobotFetch(_) => true,
         // Somebody watching through the camera is who wants the room lit.
         RobotFlashlight(_) => true,
 
@@ -263,6 +276,8 @@ fn permits(call: &proto::Call) -> bool {
         // where the authorisation to see the gallery lives; and the pose and countdown are the
         // photo tag's, nothing a peer that may stand the robot up cannot already do.
         PhotoTake => true,
+        // No warning, no pose: the duck's own, never a peer's (`btd`'s route says the same).
+        PhotoSnap(_) => false,
 
         // ── reading the robot's software ─────────────────────────────────────
         //

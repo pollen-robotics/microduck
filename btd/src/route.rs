@@ -261,6 +261,10 @@ fn permits(call: &proto::Call) -> bool {
         // about the stream, not about any one of them.
         RobotMove(_) | RobotHead(_) | RobotLook(_) | RobotPose(_) | RobotMouth(_) => false,
 
+        // Walking on planned footsteps is asked for from `robotctl` on the robot, or by a daemon
+        // there. Nothing a phone does yet.
+        RobotFootstepGoal(_) | RobotFootsteps(_) | RobotFootstepStop => false,
+
         // **Not teleop either, and it sat in that group for the same reason a skill did**: it was
         // next to them in a match arm rather than because anybody argued it belonged. It is one
         // request — start driving, or stop — not fifty a second, so the notification budget and
@@ -312,6 +316,14 @@ fn permits(call: &proto::Call) -> bool {
         // screen is now that: Sing beside Quack, which without this needed the video connection,
         // and so wifi, for an instrument whose whole input is a hand ten centimetres from the beak.
         RobotTheremin(_) => true,
+        // Where the object on the floor is: a measurement somebody reads off a terminal or the
+        // console's picture, and there is neither on this link.
+        RobotObject(_) => false,
+        // For a sequence that runs on the robot itself, `nfcd`'s photo; a phone asks for the photo.
+        RobotReserve(_) => false,
+        // Fetching walks the robot to something and bites it. It is started by somebody watching
+        // it — a terminal, the console — and the app has no screen for it yet.
+        RobotFetch(_) => false,
         // The chorale stays refused: it starts the robot listening for other ducks, and the
         // animation that follows was asked for by none of the people in the room.
         RobotChorale(_) => false,
@@ -587,6 +599,10 @@ fn permits(call: &proto::Call) -> bool {
         // read back over this same link. It moves the robot no more than the photo tag does, and
         // a robot busy with a skill is refused, as the tag leaves it alone.
         PhotoTake => true,
+        // **A picture nobody is warned of is not a phone's to take.** The duck on its own takes
+        // these, on the robot; asked from a phone with no quack and no countdown, it would be a
+        // camera in somebody's home going off unseen.
+        PhotoSnap(_) => false,
         // The map is `mapd`'s, which is not a socket `btd` holds; a grid is tens of kilobytes,
         // which is minutes through a 20-byte pipe. A phone asking where its duck is will be a
         // reason to forward `map.status` — not yet one anybody has.
@@ -837,6 +853,7 @@ mod tests {
         let quack = proto::Call::RobotSound(proto::SoundParams {
             tag: proto::SoundTag::Chirp,
             hold: None,
+            muffled: false,
         });
         assert_eq!(upstream_for(&quack), Some(Upstream::Robot));
     }

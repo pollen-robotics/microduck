@@ -649,7 +649,9 @@ side effects:
 - **Robot stopped.** We assume the app only offers updates while the robot is
   stopped/parked (motors safe). `updaterd` still does a light "safe to restart?"
   query to `robotd` and refuses if not — cheap insurance against restarting
-  motor control mid-motion.
+  motor control mid-motion. "Not safe" covers walking, and a fetch, a walk to a place, a skill
+  or a scripted move in progress (`robotd-design.md` §3.4). The background model refresh asks
+  the same question before it has `robotd` reload, and waits rather than refusing.
 - **No active remote session.** Restarting `robotd`/`mediad` mid-call is a bad
   surprise, so the check refuses while any WebRTC peer is connected, with
   `SESSIONS_CONNECTED` (16) rather than `PREFLIGHT_FAILED` so a client can

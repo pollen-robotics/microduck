@@ -526,17 +526,20 @@ impl Mapper {
             out.push(Out::Notify(proto::Call::RobotSound(proto::SoundParams {
                 tag: proto::SoundTag::Chirp,
                 hold: None,
+                muffled: false,
             })));
         }
         if lt >= SOUND_THRESHOLD {
             out.push(Out::Notify(proto::Call::RobotSound(proto::SoundParams {
                 tag: proto::SoundTag::Wheee,
                 hold: Some(true),
+                muffled: false,
             })));
         } else if self.prev_lt >= SOUND_THRESHOLD {
             out.push(Out::Notify(proto::Call::RobotSound(proto::SoundParams {
                 tag: proto::SoundTag::Wheee,
                 hold: Some(false),
+                muffled: false,
             })));
         }
         self.prev_rt = rt;

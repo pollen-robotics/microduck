@@ -16,3 +16,7 @@ license.workspace = true
 [dependencies]
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 kinematics = { path = "../kinematics" }
+
+[dev-dependencies]
+# The pin test reads the training side's anchor sets (tests/fixtures/odom_anchor_sets.json).
+serde_json = { workspace = true }

@@ -80,3 +80,10 @@ pub mod laser;
 
 /// Finding the purple ball for `robotd`'s autonomous soccer — the laser detector's sibling.
 pub mod ball;
+
+/// How dark it is, from how hard the camera works.
+pub mod light;
+
+/// What moved between one look and the next, for `autod`'s attention. Portable like [`ball`];
+/// its subscription is gated with [`pipeline`].
+pub mod motion;

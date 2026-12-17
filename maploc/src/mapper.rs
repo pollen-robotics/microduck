@@ -636,11 +636,13 @@ impl Mapper {
         if !act.picked_up && self.flags.0 {
             self.put_down(s.t_ns);
         }
-        if act.fallen && !self.flags.1 {
+        // A skill bending over (a grasp) keeps its feet where they were, and the chain with them.
+        let down = act.fallen && !act.bent;
+        if down && !self.flags.1 {
             self.break_chain(LostCause::Fell);
             self.fell_while_lost();
         }
-        self.flags = (act.picked_up, act.fallen);
+        self.flags = (act.picked_up, down);
         // Standing up ends the chain too. A seated robot can be carried anywhere without the
         // pick-up detector noticing — it watches only the walking and standing networks — so the
         // sit itself is the marker, as it was in the first maploc. Unmoved, the next two stops

@@ -111,3 +111,13 @@ def owned(name, source, owner, layout=None):
 owned('mouth_policy_owned', 'feedforward_mouth', 'policy', 'mouth-v1')
 owned('mouth_owner_unknown', 'feedforward_mouth', 'daemon', 'mouth-v1')
 owned('legacy_mouth_policy', 'feedforward', 'policy')
+
+# The training task an export names (`task_id`). The footstep slot takes a Footsteps task and
+# refuses any other, which the shape cannot tell apart: the gait is 65 -> 15 too.
+def tasked(name, source, task):
+    m = onnx.load(ROOT / (source + '.onnx'))
+    m.metadata_props.add(key='layout', value='mouth-v1')
+    m.metadata_props.add(key='task_id', value=task)
+    onnx.save(m, ROOT / (name + '.onnx'))
+tasked('task_footsteps', 'feedforward_mouth', 'Mjlab-Footsteps-Flat-Backlash-MicroDuck')
+tasked('task_velocity', 'feedforward_mouth', 'Mjlab-Velocity-Flat-MicroDuck')

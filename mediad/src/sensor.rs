@@ -81,6 +81,8 @@ pub struct Exposure {
     /// The longest shutter asked for, in lines. Below the frame length on every sensor here, since
     /// a driver answers a longer exposure by stretching the frame rather than clamping.
     pub hard_lines: f64,
+    /// How long one line is, in the pinned mode, microseconds.
+    pub line_us: f64,
     /// The analogue gain register value that means 1x.
     pub unity_gain: u32,
     /// Analogue gain ceiling, in multiples of 1x.
@@ -111,6 +113,7 @@ pub const IMX219: Sensor = Sensor {
         // One line is ~19.05 µs in the pinned mode, which is 1766 lines long.
         soft_lines: 600.0,
         hard_lines: 1200.0,
+        line_us: 19.05,
         unity_gain: 256,
         max_analogue: 11.0,
         start_lines: 600,
@@ -140,6 +143,7 @@ pub const GC2093: Sensor = Sensor {
     exposure: Exposure {
         soft_lines: 385.0,
         hard_lines: 773.0,
+        line_us: 1e6 / 30.0 / 1125.0,
         unity_gain: 64,
         max_analogue: 11.0,
         start_lines: 385,
@@ -419,13 +423,9 @@ mod tests {
     /// frame where the other does not.
     #[test]
     fn the_shutter_caps_buy_the_same_time_on_every_sensor() {
-        let line_us = |sensor: &Sensor| match sensor.id {
-            CameraSensor::Imx219 => 19.05,
-            CameraSensor::Gc2093 => 1e6 / 30.0 / 1125.0,
-        };
         for sensor in SENSORS {
-            let soft_ms = sensor.exposure.soft_lines * line_us(sensor) / 1000.0;
-            let hard_ms = sensor.exposure.hard_lines * line_us(sensor) / 1000.0;
+            let soft_ms = sensor.exposure.soft_lines * sensor.exposure.line_us / 1000.0;
+            let hard_ms = sensor.exposure.hard_lines * sensor.exposure.line_us / 1000.0;
             assert!((soft_ms - 11.4).abs() < 0.1, "{}: {soft_ms}", sensor.name());
             assert!((hard_ms - 22.9).abs() < 0.1, "{}: {hard_ms}", sensor.name());
         }

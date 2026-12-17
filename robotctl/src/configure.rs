@@ -118,7 +118,9 @@ impl Apply {
 fn apply_for(key: &str) -> Option<Apply> {
     let (section, name) = key.split_once('.')?;
     Some(match section {
-        "media" | "duck_detector" | "person_detector" => Apply::Restart("mediad"),
+        "media" | "duck_detector" | "person_detector" | "object_detector" => {
+            Apply::Restart("mediad")
+        }
         // `mapd` reads `[map]` once, at startup; restarting it saves the map on the way down.
         "map" => Apply::Restart("mapd"),
         // `updaterd` reads the board before every check, for the hardware revision a release is
@@ -150,6 +152,8 @@ fn apply_for(key: &str) -> Option<Apply> {
         // an NFC tag, switches it now — and `padd` re-reads `pad_idle_s` with `[pad]`.
         "autonomous" if name == "pad_idle_s" => Apply::Live("padd"),
         "autonomous" => Apply::NextBoot("robotd"),
+        // `autod` reads who the duck is once, when it starts.
+        "personality" => Apply::Restart("autod"),
         // `[policy]` is the one section a running daemon takes back: `PolicyChange::Reload`
         // re-reads it whole and rebuilds the controller from it, which is how `robotctl policy
         // add` lands a skill without a restart. Two keys are not in that promise:
@@ -177,7 +181,9 @@ fn apply_for(key: &str) -> Option<Apply> {
         "laser" => Apply::Live("robotd"),
         // The same, for autonomous soccer's reader and `[soccer]`, and the follower's and
         // `[follow]` — `enabled` switching it there and then, like the laser's.
-        "soccer" | "follow" => Apply::Live("robotd"),
+        "soccer" | "follow" | "object" => Apply::Live("robotd"),
+        // `[fetch]` is read each time a fetch starts: an edit is the next fetch's.
+        "fetch" => Apply::Live("robotd"),
         // The editor writes the mixer as the slider moves, and robotd re-applies the saved level
         // at its next start: nothing to restart for it.
         "audio" if name == "volume" => Apply::Live("the speaker"),

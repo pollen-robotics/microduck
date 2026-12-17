@@ -12,6 +12,9 @@ coos when petting starts.
   (arecord subprocess + event channels).
 - **`pet-detect`** (binary): pipe `arecord -D plughw:aic3104,0 -f S16_LE -r 16000 -c 1 -t raw`
   into it and watch the probability while you scratch the head.
+- **`pet-replay`** (binary): a raw recording (`arecord ... -t raw > take.pcm`) through the
+  worker exactly as `robotd` runs it on the mic — the sound sentry, its gate and the classifier —
+  printing each petting, voice and noise event. How the hearing is tested without a duck.
 - **`pet-features`** (binary): dumps log-mel features of a WAV — the training side of the
   train/infer parity contract.
 - **`models/pet_detect.onnx`**: the trained model, shipped in the release as
