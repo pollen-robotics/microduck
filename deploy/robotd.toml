@@ -1146,3 +1146,13 @@ mode = "walk"
 
 # Seconds of an untouched pad before the duck takes back over.
 # pad_idle_s = 30.0
+
+# Who this duck is: each trait is drawn from its serial, 0 to 1, and one set here replaces it.
+# 0.5 is an ordinary duck. docs/design/autonomous.md says what each one changes.
+# [personality]
+# sociable = 0.5
+# playful = 0.5
+# curious = 0.5
+# energetic = 0.5
+# expressive = 0.5
+# sweet = 0.5

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
+use crate::personality::{Personality, factor};
 use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
 use kinematics::offer::{self, Event as OfferEvent, Jaw};
@@ -972,6 +973,8 @@ pub enum State {
 
 pub struct Brain {
     rng: Rng,
+    /// Who this duck is: shifts the odds and intervals below. The default is the brain as written.
+    persona: Personality,
     state: State,
     /// Time in the current state (s).
     t_state: f64,
@@ -1258,6 +1261,7 @@ impl Brain {
         let next_quack_in = rng.range(4.0, 12.0);
         Self {
             rng,
+            persona: Personality::default(),
             state: State::Chill,
             t_state: 0.0,
             state_dur: 3.0,
@@ -2023,6 +2027,11 @@ impl Brain {
 
     /// Back to a fresh Chill with every latch cleared, after the pad has been driving. The
     /// novelty grid and the energy survive: those are memories, not session state.
+    /// Who this duck is, from here on.
+    pub fn set_personality(&mut self, persona: Personality) {
+        self.persona = persona;
+    }
+
     pub fn reset(&mut self) {
         self.enter(State::Chill);
         // Whoever had the robot, or the fall, had the beak too.
@@ -2152,6 +2161,12 @@ impl Brain {
             State::BallPlay | State::Fetch => -dt / 70.0,
             _ => dt / 240.0,
         };
+        // An energetic duck tires slowly and recovers fast; a low-key one the other way round.
+        let de = if de < 0.0 {
+            de * factor(1.0 - self.persona.energetic, 1.6)
+        } else {
+            de * factor(self.persona.energetic, 1.4)
+        };
         self.energy = (self.energy + de).clamp(0.05, 1.0);
         if self.energy < LASER_TIRED_E {
             self.laser_tired = true;
@@ -2253,7 +2268,9 @@ impl Brain {
         self.next_quack_in -= dt;
         if self.next_quack_in <= 0.0 {
             // Energetic ducks are chattier; tired ones pipe down.
-            self.next_quack_in = self.rng.range(6.0, 20.0) * (1.8 - self.energy);
+            self.next_quack_in = self.rng.range(6.0, 20.0)
+                * (1.8 - self.energy)
+                * factor(1.0 - self.persona.expressive, 2.0);
             self.start_quack_burst();
             sound = Some(Sound::Chirp);
         } else if self.quacks_left > 0 {
@@ -2441,8 +2458,9 @@ impl Brain {
                 if self.retarget_in <= 0.0 {
                     self.retarget_in = self.rng.range(1.2, 3.0);
                     // Tired ducks amble; fresh ones trot.
-                    let pep = 0.65 + 0.35 * self.energy;
-                    self.wander_vx = self.rng.range(0.6 * self.max_speed, self.max_speed) * pep;
+                    let pep = (0.65 + 0.35 * self.energy) * factor(self.persona.energetic, 1.25);
+                    self.wander_vx = (self.rng.range(0.6 * self.max_speed, self.max_speed) * pep)
+                        .min(self.max_speed);
                 }
                 let goal = match self.goal {
                     Some(goal) => goal,
@@ -3137,7 +3155,7 @@ impl Brain {
         self.engaged_s = if engaged { self.engaged_s + dt } else { 0.0 };
         if engaged
             && self.holding.is_none()
-            && self.engaged_s < ENGAGED_MAX_S
+            && self.engaged_s < ENGAGED_MAX_S * factor(self.persona.sociable, 2.0)
             && self.t_state >= self.state_dur - dt
         {
             self.state_dur = self.t_state + 1.0;
@@ -3448,7 +3466,8 @@ impl Brain {
         let news = self.just_appeared(o.xy).is_some();
         let now = self.clock;
         let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
-        self.sniffed.retain(|(_, at)| now - at <= SNIFF_AGAIN_S);
+        let again_s = SNIFF_AGAIN_S / factor(self.persona.curious, 2.0);
+        self.sniffed.retain(|(_, at)| now - at <= again_s);
         let [x, y, yaw] = self.last_pose;
         let bearing = wrap_angle((o.xy[1] - y).atan2(o.xy[0] - x) - yaw);
         let known = self
@@ -3475,7 +3494,9 @@ impl Brain {
         );
         self.appeared = None;
         self.sniff_at = Some(o.xy);
-        self.inspect = self.rng.chance(INSPECT_CHANCE);
+        self.inspect = self
+            .rng
+            .chance((INSPECT_CHANCE * factor(self.persona.curious, 2.0)).min(0.9));
         self.sniff_wait_s = 0.0;
         self.enter(State::Sniff);
     }
@@ -3496,7 +3517,7 @@ impl Brain {
         let (dx, dy) = (at[0] - x, at[1] - y);
         let dist = dx.hypot(dy);
         let bearing = wrap_angle(dy.atan2(dx) - yaw);
-        self.sniff_next = self.clock + SNIFF_EVERY_S;
+        self.sniff_next = self.clock + SNIFF_EVERY_S / factor(self.persona.curious, 2.0);
         let stopped = world
             .obstacle
             .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m < STOP_M && o.drop_m > o.ahead_m);
@@ -3578,7 +3599,7 @@ impl Brain {
     /// A fetch somebody else started is over. One that ended with something in the beak is
     /// carried on with: a quack would drop it.
     pub fn fetched_elsewhere(&mut self, held: bool) {
-        self.fetch_next = self.fetch_next.max(self.clock + FETCH_EVERY_S);
+        self.fetch_next = self.fetch_next.max(self.clock + self.fetch_every());
         if held {
             self.start_carrying(false);
         }
@@ -3588,8 +3609,11 @@ impl Brain {
         if !gift {
             self.fetch_misses = 0;
         }
-        self.fetch_next = self.clock + FETCH_EVERY_S;
-        let runs = gift && self.rng.chance(RUN_CHANCE);
+        self.fetch_next = self.clock + self.fetch_every();
+        let runs = gift
+            && self
+                .rng
+                .chance((RUN_CHANCE * factor(self.persona.playful, 2.0)).min(0.8));
         // Not run off with, half of them go to somebody, as what it fetched does.
         let gift = runs || gift && self.rng.chance(0.5);
         self.holding = Some(Holding {
@@ -3612,7 +3636,7 @@ impl Brain {
     /// The fetch ended with nothing: later, and not there.
     fn fetch_missed(&mut self) {
         self.fetch_misses += 1;
-        self.fetch_next = self.clock + FETCH_EVERY_S;
+        self.fetch_next = self.clock + self.fetch_every();
         if let Some(at) = self.fetch_for.take() {
             self.fetch_avoid.push((at, self.clock));
         }
@@ -4096,7 +4120,9 @@ impl Brain {
                 && if duck {
                     f.hits >= VISIT_HITS
                 } else {
-                    f.label == "person" && self.company < APPROACH_SEEK
+                    f.label == "person"
+                        && self.company
+                            < (APPROACH_SEEK * factor(self.persona.sociable, 1.3)).min(0.95)
                 };
         let seen_at = if duck {
             self.duck_seen_at
@@ -4153,12 +4179,12 @@ impl Brain {
         self.company = if with {
             self.company + dt / COMPANY_FILL_S
         } else if alone {
-            self.company - dt / COMPANY_FADE_S
+            self.company - dt / COMPANY_FADE_S * factor(self.persona.sociable, 2.0)
         } else {
             self.company
         }
         .clamp(0.0, 1.0);
-        let can_call = self.company < LONELY
+        let can_call = self.company < self.lonely()
             && self.clock - self.person_seen_at > CALL_QUIET_S
             && !world.sitting
             && matches!(self.state, State::Chill | State::LookAround | State::Wander);
@@ -4167,7 +4193,8 @@ impl Brain {
         }
         self.call_in -= dt;
         if self.call_in <= 0.0 {
-            self.call_in = self.rng.range(CALL_GAP_S.0, CALL_GAP_S.1) * (0.6 + self.company);
+            self.call_in = self.rng.range(CALL_GAP_S.0, CALL_GAP_S.1) * (0.6 + self.company)
+                / factor(self.persona.sociable, 2.0);
             self.calls += 1;
             tracing::info!(
                 company = format_args!("{:.2}", self.company),
@@ -4232,7 +4259,12 @@ impl Brain {
         } else {
             None
         };
-        self.approach_after = self.clock + if duck { VISIT_COOL_S } else { APPROACH_COOL_S };
+        self.approach_after = self.clock
+            + if duck {
+                VISIT_COOL_S / factor(self.persona.curious, 2.0)
+            } else {
+                APPROACH_COOL_S / factor(self.persona.sociable, 2.0)
+            };
         self.follow_after = self.clock + FOLLOW_COOL_S;
         if dist <= arrive_m || legs || (lost && near) {
             tracing::info!(
@@ -4319,17 +4351,31 @@ impl Brain {
             || self.seated
             || self.holding.is_some()
             || lately
-            || !answers && self.clock - self.felt_at < FEEL_GAP_S
-            || !self.rng.chance(*odds)
+            || !answers
+                && self.clock - self.felt_at < FEEL_GAP_S / factor(self.persona.expressive, 1.5)
+            || !self
+                .rng
+                .chance((odds * factor(self.persona.expressive, 1.6)).min(1.0))
         {
             return false;
         }
-        let total: f64 = stirs.iter().map(|(_, w)| w).sum();
+        // A sweet duck leans to the warm ones, a grumpy one to the cross ones.
+        let weight = |name: &str, w: f64| {
+            w * match name {
+                "excited" | "laugh" | "yes" | "yes_fast" | "mmh" => factor(self.persona.sweet, 2.5),
+                "angry" | "defiant" | "mock" | "impatient" | "no" => {
+                    factor(1.0 - self.persona.sweet, 2.5)
+                }
+                _ => 1.0,
+            }
+        };
+        let total: f64 = stirs.iter().map(|(n, w)| weight(n, *w)).sum();
         let mut x = self.rng.unit() * total;
         let mut name = stirs[0].0;
         for (n, w) in *stirs {
             name = n;
-            if x < *w {
+            let w = weight(n, *w);
+            if x < w {
                 break;
             }
             x -= w;
@@ -4989,7 +5035,7 @@ impl Brain {
                     self.rng.range(20.0, 40.0)
                 } else {
                     self.rng.range(12.0, 25.0)
-                };
+                } * factor(1.0 - self.persona.energetic, 1.5);
                 // Dozing ducks do not quack; the relaxed flavour keeps them.
                 if self.nap_doze {
                     self.next_quack_in = self.next_quack_in.max(dur + 2.0);
@@ -5050,7 +5096,9 @@ impl Brain {
                 self.ball_seen_at = None;
                 self.ball_kicks_from = None;
                 self.ball_kick_goal = self.rng.range(3.0, 9.0) as u32;
-                self.ball_play_s = self.rng.range(60.0, 180.0) * (1.0 - 0.7 * self.ball_boredom);
+                self.ball_play_s = self.rng.range(60.0, 180.0)
+                    * (1.0 - 0.7 * self.ball_boredom)
+                    * factor(self.persona.playful, 1.5);
                 self.ball_play_s + BALL_SEARCH_S + BALL_LOST_S
             }
         };
@@ -5060,24 +5108,42 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
+    /// Below this much company, it is lonely: higher for a sociable duck.
+    fn lonely(&self) -> f64 {
+        (LONELY * factor(self.persona.sociable, 1.6)).min(0.6)
+    }
+
+    /// The least time between two fetches: never under `FETCH_EVERY_S`, longer for a duck that
+    /// plays little.
+    fn fetch_every(&self) -> f64 {
+        FETCH_EVERY_S * factor(1.0 - self.persona.playful, 2.0).max(1.0)
+    }
+
     fn pick_next_state(&mut self, can_zoom: bool, can_nap: bool, can_ball: bool) -> State {
         let r = self.rng.unit();
         match self.state {
             State::Wander => {
-                // Keep exploring more often than settling; a walk often ends with a shake.
-                if r < 0.20 {
-                    State::TurnInPlace
-                } else if r < 0.30 && can_zoom {
-                    State::Zoomies
-                } else if r < 0.50 {
-                    State::Wander
-                } else if r < 0.58 {
-                    State::Ruffle
-                } else if r < 0.80 {
-                    State::LookAround
-                } else {
-                    State::Chill
+                // Keep exploring more often than settling; a walk often ends with a shake. The
+                // same odds as written for an ordinary duck, leaning with who it is.
+                let p = self.persona;
+                let (curious, playful) = (factor(p.curious, 2.0), factor(p.playful, 2.5));
+                let pool = [
+                    (State::TurnInPlace, 0.20 * curious),
+                    (State::Zoomies, if can_zoom { 0.10 * playful } else { 0.0 }),
+                    (State::Wander, 0.20 * curious * factor(p.energetic, 1.6)),
+                    (State::Ruffle, 0.08),
+                    (State::LookAround, 0.22),
+                    (State::Chill, 0.20 / factor(p.energetic, 1.6)),
+                ];
+                let total: f64 = pool.iter().map(|(_, w)| w).sum();
+                let mut x = r * total;
+                for (state, w) in pool {
+                    if x < w {
+                        return state;
+                    }
+                    x -= w;
                 }
+                State::Chill
             }
             State::TurnInPlace => {
                 // A turn is usually a prelude to going somewhere.
@@ -5122,18 +5188,29 @@ impl Brain {
             _ => {
                 let e = self.energy;
                 let lean_ok = !self.wall_behind(REAR_POSE_M);
+                let p = self.persona;
+                let (curious, playful) = (factor(p.curious, 2.0), factor(p.playful, 2.5));
+                let lonely = if self.company < self.lonely() {
+                    0.15 * factor(p.sociable, 2.0)
+                } else {
+                    0.0
+                };
                 let weights: [(State, f64); 9] = [
                     // A lonely duck goes looking for somebody.
+                    (State::Wander, (0.16 + 0.28 * e) * curious + lonely),
+                    (State::TurnInPlace, 0.06 * curious),
                     (
-                        State::Wander,
-                        0.16 + 0.28 * e + if self.company < LONELY { 0.15 } else { 0.0 },
+                        State::Zoomies,
+                        if can_zoom && e > 0.5 {
+                            0.07 * playful
+                        } else {
+                            0.0
+                        },
                     ),
-                    (State::TurnInPlace, 0.06),
-                    (State::Zoomies, if can_zoom && e > 0.5 { 0.07 } else { 0.0 }),
                     (
                         State::Nap,
                         if can_nap {
-                            0.03 + 0.11 * (1.0 - e)
+                            (0.03 + 0.11 * (1.0 - e)) * factor(1.0 - p.energetic, 1.8)
                         } else {
                             0.0
                         },
@@ -5142,20 +5219,27 @@ impl Brain {
                     // close behind.
                     (State::Stretch, if lean_ok { 0.05 } else { 0.0 }),
                     (State::Ruffle, 0.06),
-                    (State::Dance, if e > 0.4 && lean_ok { 0.05 } else { 0.0 }),
+                    (
+                        State::Dance,
+                        if e > 0.4 && lean_ok {
+                            0.05 * playful
+                        } else {
+                            0.0
+                        },
+                    ),
                     (State::Sneeze, 0.03),
                     // A fresh, unbored duck goes looking for the ball fairly often; a bored one
                     // hardly ever.
                     (
                         State::BallPlay,
                         if can_ball {
-                            0.08 * (1.0 - self.ball_boredom) * self.energy
+                            0.08 * (1.0 - self.ball_boredom) * self.energy * playful
                         } else {
                             0.0
                         },
                     ),
                 ];
-                let look = (State::LookAround, 0.12 + 0.06 * (1.0 - e));
+                let look = (State::LookAround, (0.12 + 0.06 * (1.0 - e)) * curious);
                 let total: f64 = weights.iter().map(|(_, w)| w).sum::<f64>() + look.1 + 0.10;
                 let mut x = r * total;
                 for (state, w) in weights.into_iter().chain([look]) {
@@ -5906,6 +5990,81 @@ mod tests {
         ] {
             assert!(seen.contains(&state), "never entered {state:?}");
         }
+    }
+
+    /// Two ducks left alone for half an hour: what they do follows who they are. Over several
+    /// seeds each, so it is the personality and not the dice.
+    #[test]
+    fn who_a_duck_is_shows_in_what_it_does() {
+        #[derive(Default, Debug)]
+        struct Tally {
+            play: usize,
+            naps: usize,
+            quacks: usize,
+            walked_s: f64,
+        }
+        let live = |persona: Personality| {
+            let mut t = Tally::default();
+            for seed in 0..4 {
+                let mut bench = Bench::new(seed);
+                bench.brain.set_personality(persona);
+                let mut was = bench.brain.state();
+                for _ in 0..(30 * 60 * 50) {
+                    let out = bench.tick(|_| {});
+                    let now = bench.brain.state();
+                    if now != was && matches!(now, State::Zoomies | State::Dance) {
+                        t.play += 1;
+                    }
+                    was = now;
+                    t.naps += usize::from(out.sit_toggle && !bench.sitting);
+                    t.quacks += usize::from(out.sound == Some(Sound::Chirp));
+                    if out.cmd[0] > 0.01 {
+                        t.walked_s += 0.02;
+                    }
+                }
+            }
+            t
+        };
+        let lively = live(Personality {
+            playful: 0.9,
+            energetic: 0.9,
+            expressive: 0.9,
+            curious: 0.9,
+            ..Personality::default()
+        });
+        let quiet = live(Personality {
+            playful: 0.1,
+            energetic: 0.1,
+            expressive: 0.1,
+            curious: 0.1,
+            ..Personality::default()
+        });
+        assert!(lively.play > 2 * quiet.play, "{lively:?} vs {quiet:?}");
+        assert!(quiet.naps > lively.naps, "{lively:?} vs {quiet:?}");
+        assert!(lively.quacks > 2 * quiet.quacks, "{lively:?} vs {quiet:?}");
+        assert!(
+            lively.walked_s > 1.3 * quiet.walked_s,
+            "{lively:?} vs {quiet:?}"
+        );
+    }
+
+    /// A sociable duck left alone gets lonely and calls out; an aloof one hardly does.
+    #[test]
+    fn a_sociable_duck_calls_out_more() {
+        let calls = |sociable: f64| {
+            let mut bench = Bench::new(1);
+            bench.brain.set_personality(Personality {
+                sociable,
+                ..Personality::default()
+            });
+            bench.brain.company = 0.5;
+            for _ in 0..(20 * 60 * 50) {
+                bench.tick(|_| {});
+            }
+            bench.brain.calls
+        };
+        let (warm, aloof) = (calls(0.9), calls(0.1));
+        assert!(warm > aloof + 2, "sociable {warm} calls, aloof {aloof}");
     }
 
     /// With odometry believed, a wander bout walks to its goal and stops there — not short of it

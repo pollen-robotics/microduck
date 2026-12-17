@@ -594,6 +594,8 @@ pub struct Params {
     /// The autonomous brain. `autod` reads it, and so does `padd` — the pad stays silent until
     /// touched while it is on.
     pub autonomous: AutonomousParams,
+    /// Who the duck on its own is: `autod` reads it.
+    pub personality: PersonalityParams,
     /// Why the user layer ([`USER_PATH`]) was set aside, when it was — not a key in any file.
     ///
     /// A broken user layer does not stop the robot: it runs on the base alone, and `robotd`
@@ -719,6 +721,26 @@ pub struct AutonomousParams {
     pub enabled: bool,
     /// Seconds of an untouched pad before `padd` goes quiet and the brain takes back over.
     pub pad_idle_s: f64,
+}
+
+/// `[personality]` — any of the duck's traits, set by hand, 0 to 1; 0.5 is the duck as
+/// written. Left out, a trait is the one drawn from the duck's serial. `docs/design/autonomous.md`
+/// says what each one changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PersonalityParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sociable: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playful: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curious: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energetic: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressive: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sweet: Option<f64>,
 }
 
 impl Default for AutonomousParams {

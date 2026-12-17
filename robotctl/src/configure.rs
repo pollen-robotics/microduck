@@ -152,6 +152,8 @@ fn apply_for(key: &str) -> Option<Apply> {
         // an NFC tag, switches it now — and `padd` re-reads `pad_idle_s` with `[pad]`.
         "autonomous" if name == "pad_idle_s" => Apply::Live("padd"),
         "autonomous" => Apply::NextBoot("robotd"),
+        // `autod` reads who the duck is once, when it starts.
+        "personality" => Apply::Restart("autod"),
         // `[policy]` is the one section a running daemon takes back: `PolicyChange::Reload`
         // re-reads it whole and rebuilds the controller from it, which is how `robotctl policy
         // add` lands a skill without a restart. Two keys are not in that promise:
