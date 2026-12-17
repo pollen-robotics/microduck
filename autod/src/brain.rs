@@ -556,11 +556,14 @@ const INSPECT_LIGHT: f64 = 0.6;
 /// In the dark it lights its way, low. Dark is the camera working this hard (ms) for this long, and
 /// light again is under the second: a dark room reads 310 to 390, a dim one 80, a lit one 10, and the
 /// dark one 160 and more with this light on (robot, 2026-12-16). Brighter, its own light would read as
-/// the dim room's.
+/// the dim room's. At 180 for 6 s it lit up in a home in the evening that was not that dark (Antoine,
+/// 17 Dec): the threshold sits just under the dark room now, and wants longer.
 pub const NIGHT_LIGHT: f64 = 0.1;
-const DARK_MS: f64 = 180.0;
+const DARK_MS: f64 = 290.0;
 const DAY_MS: f64 = 60.0;
-const DARK_FOR_S: f64 = 6.0;
+const DARK_FOR_S: f64 = 15.0;
+/// What the camera reads goes in the journal this often, for the next time this is tuned.
+const LIGHT_TOLD_S: f64 = 300.0;
 /// Dark again this soon after the light went off, it was its own light it saw, off something close: the
 /// next time it wants to be surer, this many times longer each time, up to the second.
 const RELIT_S: f64 = 20.0;
@@ -574,6 +577,7 @@ struct Night {
     since: Option<f64>,
     off_at: f64,
     sure_s: f64,
+    told_at: f64,
 }
 
 impl Night {
@@ -583,11 +587,16 @@ impl Night {
             since: None,
             off_at: f64::NEG_INFINITY,
             sure_s: DARK_FOR_S,
+            told_at: f64::NEG_INFINITY,
         }
     }
 
     fn step(&mut self, now: f64, camera_ms: Option<f64>) {
         let Some(ms) = camera_ms else { return };
+        if now - self.told_at >= LIGHT_TOLD_S {
+            self.told_at = now;
+            tracing::info!(camera_ms = ms as u32, dark = self.dark, "how dark it is");
+        }
         let (otherwise, for_s) = if self.dark {
             (ms < DAY_MS, self.sure_s)
         } else {
@@ -5585,11 +5594,13 @@ mod tests {
         };
         assert_eq!(stay(&mut bench, 10.0, 20), None);
         assert_eq!(stay(&mut bench, 80.0, 20), None);
-        assert_eq!(stay(&mut bench, 350.0, 3), None);
+        // A home in the evening, not that dark.
+        assert_eq!(stay(&mut bench, 220.0, 120), None);
+        assert_eq!(stay(&mut bench, 350.0, 10), None);
         assert_eq!(stay(&mut bench, 350.0, 10), Some(NIGHT_LIGHT));
         assert_eq!(stay(&mut bench, 160.0, 60), Some(NIGHT_LIGHT));
-        assert_eq!(stay(&mut bench, 10.0, 10), None);
-        stay(&mut bench, 350.0, 10);
+        assert_eq!(stay(&mut bench, 10.0, 20), None);
+        stay(&mut bench, 350.0, 20);
         bench.brain.enter(State::Nap);
         assert_eq!(bench.tick(|w| w.camera_ms = Some(350.0)).light, None);
     }

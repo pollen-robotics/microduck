@@ -459,8 +459,9 @@ set them by hand.
 says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
 read every 5 s and only while somebody subscribes to `media.motion`, so on the duck's own only in
 autonomous mode. A lit room reads about 10 ms, a dim one 80, a dark one 310 to 390 (measured on one beta,
-16 December 2026). Over 180 for 6 s it lights up; under 60 for 6 s it puts the light out. In between it
-keeps what it had. With its own light at a tenth the dark room still read 160 to 330; at a third and more it
+16 December 2026). Over 290 for 15 s it lights up; under 60 for 15 s it puts the light out. In between it
+keeps what it had: at 180 for 6 s it lit up in a home in the evening that was not that dark. Every 5 minutes
+the reading goes in the journal (`how dark it is`), to tune this from real rooms. With its own light at a tenth the dark room still read 160 to 330; at a third and more it
 read like the dim one, which is why it is kept low. Close to a wall its light can still read as day: dark again
 within 20 s of putting it out, it waits four times longer the next time, up to 5 minutes. The light is off in a nap, and goes off with autonomous mode.
 
