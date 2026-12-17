@@ -108,8 +108,21 @@ Where the state lives, and what survives an update:
 | `/opt/robot/daemon/current` | the symlink that says which release is live |
 | `/run/<service>/identity.json` | what each daemon is actually running, published at startup |
 
-Everything outside `releases/<ver>/` survives both an update and a rollback. That is the
-whole rule, and it is why per-board config is not shipped in the release.
+Everything outside `releases/<ver>/` survives both a daemon update and a rollback, which is why
+per-board config is not shipped in the release.
+
+**Anything a daemon or a tool writes and wants back later goes under `/var/lib/robot`.** It is the
+only tree that survives everything: a reboot, a daemon update, an OS update. On the shipping OS
+image `/` is read-only, and the rest of `/var/lib` is writable but in RAM, so a write beside
+`/var/lib/robot` succeeds, reports nothing and is gone at the next boot. `mapd` lost its map that
+way. The dev image's `/` is writable, so it does not show there. In practice:
+
+- a service that keeps state declares `StateDirectory=robot/<name>`, never `StateDirectory=<name>`,
+  and its default path is `/var/lib/robot/<name>/`;
+- what only matters while the service runs (sockets, `identity.json`) goes in `/run/<name>`, with
+  `RuntimeDirectory=`;
+- nothing writes to `/etc`, `/opt`, `/usr` or a home directory at runtime. Installing a release does,
+  which is why a shipping image takes its daemon from OS updates only.
 
 **An OS update is a second kind of update, and it moves the line.** A robot whose OS updates by
 A/B slots (`microduck_yocto`) has a fresh root filesystem in each slot, so `/etc` is the image's

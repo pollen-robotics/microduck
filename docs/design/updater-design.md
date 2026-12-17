@@ -500,8 +500,9 @@ differently:
 
 Two rules:
 1. Release dirs are **disposable**. Anything that must survive lives in
-   `/etc/robot/` or `/var/lib/robot/`. A rollback must not lose user data or
-   force the client to recalibrate.
+   `/var/lib/robot/` ([`architecture.md`](architecture.md#the-shape-of-it) has
+   the rule, and why not `/etc/robot/`). A rollback must not lose user data or force the
+   client to recalibrate.
 2. **Runtime config lives in a config file, not in the systemd unit.** Units are
    shipped and static; they read a config file the updater never overwrites.
    (The prototype bakes CLI flags into a generated unit at install time, so

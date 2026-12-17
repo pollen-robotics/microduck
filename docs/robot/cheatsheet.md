@@ -615,7 +615,8 @@ points elsewhere.
   back to this robot's own policy, `robotctl health` reports *degraded* and names the file, and
   `policy reset <slot>` clears it. An official policy that will not load is still **unhealthy** —
   that is a broken release, and the update reports it stuck (or rolls it back, with
-  `auto_rollback` on).
+  `auto_rollback` on). A skill you added works the same way: it costs that skill, `policy list`
+  says why, and `policy remove <skill>` clears it.
 
 `none` switches a slot off — every slot except `walk`, which is what the others fall back to and
 cannot be empty. Some policies need that: one that does its own standing wants the standing
@@ -816,11 +817,11 @@ an idle pad sends zero velocities that cancel these.
 
 At 0% `robotd` sits the robot down and powers off by itself; from 2% on the test stops driving so as
 not to fight that, and only logs. Every row is on disk as it is written, so after the reboot the run
-is in `/var/lib/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
+is in `/var/lib/robot/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
 off and draw it on your machine:
 
 ```
-scp -r microduck@<duck>:/var/lib/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
+scp -r microduck@<duck>:/var/lib/robot/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
 ```
 
 `stop` leaves the robot standing. `--dry-run` logs without moving — the idle-drain baseline — and
