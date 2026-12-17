@@ -2087,8 +2087,10 @@ function drawObject(object) {
                     object.px ? "" : "out"].join(" ").trim();
   const sigma = Number.isFinite(object.sigma_m) ? ` ±${(object.sigma_m * 100).toFixed(1)} cm` : "";
   const age = object.seen ? "" : ` · ${((object.age_ms || 0) / 1000).toFixed(1)} s ago`;
+  // The colour the looks agree on (API 89), what the duck's likes and dislikes go by.
+  const colour = object.colour ? ` · ${object.colour}` : "";
   mark.firstElementChild.textContent =
-    `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)}${sigma}${object.in_range ? " · in range" : ""}${age}`;
+    `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)}${sigma}${colour}${object.in_range ? " · in range" : ""}${age}`;
 }
 
 // ── link quality ───────────────────────────────────────────────────────────────
