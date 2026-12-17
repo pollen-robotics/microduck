@@ -541,6 +541,15 @@ impl Intents {
         self.mode_switch.store(code, Ordering::Relaxed);
     }
 
+    /// The pending mode switch, left in place: what the mode is about to be, for a caller that
+    /// sends a switch and then something that depends on it, before the loop has ticked.
+    pub fn pending_mode_switch(&self) -> Option<u8> {
+        match self.mode_switch.load(Ordering::Relaxed) {
+            MODE_NONE => None,
+            code => Some(code),
+        }
+    }
+
     /// Take a pending mode switch. Taken, so the sequence runs once per request.
     pub fn take_mode_switch(&self) -> Option<u8> {
         match self.mode_switch.swap(MODE_NONE, Ordering::Relaxed) {

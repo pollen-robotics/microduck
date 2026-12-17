@@ -226,6 +226,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalPath,
         "Standing policy; unset = this robot's own",
     ),
+    feature(
+        "policy.roller_getup",
+        Kind::Bool,
+        "Roller mode gets up after a fall with the walking gait (velstand); off = it parks",
+    ),
     entry(
         "policy.sitstand",
         Kind::OptionalPath,
@@ -622,6 +627,11 @@ pub const REGISTRY: &[Entry] = &[
         "pickup.resume_threshold",
         Kind::Float,
         "Resume below this p(held), held for 80 ms — higher resumes sooner after a put-down",
+    ),
+    feature(
+        "pickup.roller",
+        Kind::Bool,
+        "Watch in roller mode too — a trial: the model has never seen wheels",
     ),
     // ── [theremin] ───────────────────────────────────────────────────────────
     feature(
@@ -1784,6 +1794,7 @@ mod tests {
                 "bus.battery_voltage_based_pwm_limit",
                 "policy.enabled",
                 "policy.mode",
+                "policy.roller_getup",
                 "policy.voltage_adapt",
                 "policy.allow_community",
                 "safety.battery_empty_shutdown",
@@ -1793,6 +1804,7 @@ mod tests {
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",
+                "pickup.roller",
                 "theremin.enabled",
                 "laser.enabled",
                 "follow.enabled",

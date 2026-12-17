@@ -23,7 +23,8 @@
 //! 5. The frame is saved as a JPEG named for the local time, in the photo directory
 //!    (`/var/lib/robot/photos` on a robot).
 //! 6. [`BEFORE_SIT`] later a standing robot sits; once seated, it opens its beak a little
-//!    ([`TAKE_OPEN`]): enough for the display, and no more.
+//!    ([`TAKE_OPEN`]): enough for the display, and no more. A roller refuses to sit, and opens
+//!    its beak standing, with no wait for a seat.
 //! 7. It waits up to [`EINK_WITHIN`] for an e-ink display in its beak — the reader asked on the
 //!    beak's antenna alone — and closes the beak on it.
 //! 8. It writes the photo to the display ([`crate::eink`]), a step at a time ([`write`]), rolling
@@ -267,10 +268,11 @@ pub fn on_touch(robot: &mut dyn Driver) -> Outcome {
     // Not stopping when it will not sit: the display is taken standing just as well.
     hold(robot, head, BEFORE_SIT);
     if !seated {
-        if let Err(why) = asked("robot.do sit_toggle", robot.sit_toggle()) {
-            tracing::warn!(%why, "not sitting down — waiting for the e-ink standing");
+        // A roller refuses to sit, and is given the display standing — no wait for a seat.
+        match asked("robot.do sit_toggle", robot.sit_toggle()) {
+            Ok(()) => hold(robot, head, SIT),
+            Err(why) => tracing::warn!(%why, "not sitting down — waiting for the e-ink standing"),
         }
-        hold(robot, head, SIT);
     }
     if let Err(why) = robot.mouth(TAKE_OPEN) {
         return Outcome::Failed(format!("robot.mouth: {why}"));
