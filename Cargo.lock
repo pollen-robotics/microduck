@@ -352,6 +352,7 @@ dependencies = [
  "robotd-params",
  "serde",
  "serde_json",
+ "sounds",
  "tracing",
  "tracing-subscriber",
 ]

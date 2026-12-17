@@ -427,6 +427,23 @@ flashlight for 3 s and moves its head round the object. Then it walks up and sme
 as the brain stops asking for it, also when the pad takes over. A board without a flashlight refuses,
 and the duck looks without it.
 
+**Who this duck is.** Two ducks do not behave the same: each has six traits from 0 to 1, drawn once
+from its own seed, the one its voice comes from (the SoC serial hashed, `DUCK_IDENTITY` in the
+simulator), so a duck keeps its character through updates and reflashes. Traits are drawn between 0.1
+and 0.9. At 0.5 a trait changes nothing, so an ordinary duck is the one this page describes; towards
+0 or 1 it scales the odds and times below by up to about half or double. `autod` logs them at start
+(`who this duck is`), and `[personality]` in the config sets any of them by hand (`autod` restarts to
+take it).
+
+| trait | what it shifts |
+|---|---|
+| sociable | how fast company runs out, how lonely it must be to call out and how often, how much company it still wants before walking over to somebody, how long it stays engaged, how soon it goes over again |
+| playful | zoomies, dance and the ball in what it picks next, how long a ball game lasts, how often it fetches (never sooner than 30 s apart), running off with what it was given |
+| curious | walking on and turning to explore rather than stopping, looking around, how often it smells objects and inspects them with the light, how soon it visits another duck again |
+| energetic | how fast it tires and recovers, walking pace, how often and how long it naps |
+| expressive | how often it quacks, how often a feeling turns into an emotion, and how close together |
+| sweet | which emotion it picks: excited, laugh, yes and mmh at 1; angry, defiant, mock, impatient and no at 0 |
+
 **A light in the dark.** When it is dark the duck lights its way with the flashlight at a tenth. `mediad`
 says how dark it is, in each `media.moved` (`camera_ms`): the camera's shutter time multiplied by its gain,
 read every 5 s and only while somebody subscribes to `media.motion`, so on the duck's own only in

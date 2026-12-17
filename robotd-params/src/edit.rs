@@ -2022,7 +2022,8 @@ mod tests {
                 "pad_body",
                 "pad_roller",
                 "netpad",
-                "autonomous"
+                "autonomous",
+                "personality"
             ]
         );
     }

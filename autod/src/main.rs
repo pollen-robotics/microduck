@@ -28,6 +28,7 @@ mod brain;
 mod getup;
 mod map;
 mod obstacle;
+mod personality;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -1185,6 +1186,9 @@ fn drive(
         kinematics::offer::Config::default().leave_m + 0.10,
     ));
     let mut brain = brain::Brain::new(params.pad_drive.vx_max, params.pad_drive.vyaw_max, seed);
+    let persona = personality::Personality::of_this_duck(&params.personality);
+    tracing::info!(%persona, "who this duck is");
+    brain.set_personality(persona);
     let period = Duration::from_secs_f64(1.0 / f64::from(args.hz));
     let mut last_tick = Instant::now();
     // The pad: when its twist was last live, and whether the brain is standing aside for it.

@@ -1878,6 +1878,36 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Seconds of an untouched pad before the duck takes back over",
     ),
+    entry(
+        "personality.sociable",
+        Kind::OptionalFloat,
+        "The duck on its own: how much it seeks people, 0 to 1 (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.playful",
+        Kind::OptionalFloat,
+        "The duck on its own: how much it plays — ball, zoomies, fetch — 0 to 1 (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.curious",
+        Kind::OptionalFloat,
+        "The duck on its own: how much it explores and smells things, 0 to 1 (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.energetic",
+        Kind::OptionalFloat,
+        "The duck on its own: how slowly it tires, 0 to 1 (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.expressive",
+        Kind::OptionalFloat,
+        "The duck on its own: how much it quacks and shows feelings, 0 to 1 (unset: drawn from its serial)",
+    ),
+    entry(
+        "personality.sweet",
+        Kind::OptionalFloat,
+        "The duck on its own: warm feelings at 1, cross ones at 0 (unset: drawn from its serial)",
+    ),
 ];
 
 /// Sections that changed name: `(old, new)`.
