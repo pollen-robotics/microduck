@@ -129,6 +129,14 @@ two cooperating clients and one fact `robotd` reports.
 - **A ball game somebody else started is theirs.** Autonomous soccer switched on by anyone but
   `autod` (the pad's D-pad down in soccer mode) makes `autod` stand aside exactly as for the pad,
   until it is switched off.
+- **A photo has the robot to itself.** For the photo tag, an e-ink display or `photo.take`, `nfcd` takes
+  `robot.reserve`, a lease it renews every second and gives back at the end (4 s, so a crash frees the
+  robot). On the first call `robotd` ends the emotion playing, the fetch, the laser and a ball game the
+  robot plays by itself, and `robot.state.reserved` says who has it. `autod` lets go of the legs, the
+  beak, the body pose and its light once, then sends nothing. A skill under way finishes first: the
+  photo waits up to 8 s for it. Afterwards the brain starts over as after the pad, stands back up if
+  the sequence sat it down, and goes on carrying what is still in its beak. The tag's sequence opens
+  the beak for the display, so what it held falls there.
 
 A pad that is merely connected therefore costs `autod` nothing, and touching it is all it takes
 to drive.

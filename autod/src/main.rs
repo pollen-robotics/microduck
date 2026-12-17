@@ -195,6 +195,8 @@ struct Latest {
     hearing: Option<proto::HearingState>,
     /// `robotd`'s autonomy switch: whether this process should be doing anything at all.
     autonomous: bool,
+    /// Somebody has the robot to themselves (`robot.reserve`).
+    reserved: Option<String>,
     laser: brain::Laser,
     ball: brain::Ball,
     /// Soccer mode is on at all — by hand or playing by itself.
@@ -408,6 +410,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
                 deadman: state.movement.limited_by.iter().any(|l| l == "deadman"),
                 hearing: state.hearing,
                 autonomous: state.autonomous,
+                reserved: state.reserved,
                 laser: brain::Laser {
                     on: state.laser.is_some(),
                     dot: state.laser.as_ref().is_some_and(|l| l.target_m.is_some()),
@@ -1147,6 +1150,22 @@ fn flashlight(level: Option<f64>) -> proto::Call {
     })
 }
 
+/// The beak reads shut further than on anything held.
+fn jaw_empty(state: &Latest, params: &robotd_params::Params) -> bool {
+    state
+        .jaw_rad
+        .is_some_and(|rad| rad.to_degrees() < params.fetch.held_mouth_deg - JAW_EMPTY_BELOW_DEG)
+}
+
+/// How the duck was when somebody reserved the robot, to carry on from there.
+struct Aside {
+    stood: bool,
+    carried: bool,
+}
+
+/// How long the duck may stay labelled seated after it was asked to stand back up.
+const RISE_WITHIN: Duration = Duration::from_secs(2);
+
 /// The tick loop.
 fn drive(
     args: &Args,
@@ -1171,6 +1190,8 @@ fn drive(
     // The pad: when its twist was last live, and whether the brain is standing aside for it.
     let mut pad_at: Option<Instant> = None;
     let mut yielded = false;
+    let mut aside: Option<Aside> = None;
+    let mut rising_until: Option<Instant> = None;
     // What the microphone had counted, and until when what it hears is the duck itself.
     let mut heard_before: Option<proto::HearingState> = None;
     let mut quiet_until = Instant::now();
@@ -1309,6 +1330,69 @@ fn drive(
             }
             was_on = Some(state.autonomous);
         }
+
+        // Somebody has the robot to themselves: the photo. Everything let go of once, then not a word
+        // until they give it back. `robotd` has ended the emotion, the fetch and the games already.
+        if let Some(by) = &state.reserved {
+            if aside.is_none() {
+                tracing::warn!(by = %by, "the robot is reserved — dropping everything");
+                aside = Some(Aside {
+                    stood: !seated(&state.policy),
+                    carried: brain.carries(),
+                });
+                recovery = Recovery::Idle;
+                for call in [
+                    proto::Call::RobotMove(proto::MoveParams::default()),
+                    proto::Call::RobotMouth(proto::MouthParams { open: 0.0 }),
+                    proto::Call::RobotPose(proto::PoseParams {
+                        active: false,
+                        ..Default::default()
+                    }),
+                ] {
+                    commands.write_all(&line_of(&proto::Request::notify(&call))?)?;
+                }
+                if wheee_on {
+                    let quiet = proto::Call::RobotSound(proto::SoundParams {
+                        tag: proto::SoundTag::Wheee,
+                        hold: Some(false),
+                        muffled: false,
+                    });
+                    commands.write_all(&line_of(&proto::Request::notify(&quiet))?)?;
+                }
+                commands.flush()?;
+                wheee_on = false;
+                posing = false;
+                soccer_mine = false;
+                soccer_released = Some(tick);
+                if fetch.ask(false, state.fetch.running, tick).is_some() {
+                    switch(commands, next_id, fetch_switch(false))?;
+                }
+                if lit.take().is_some() {
+                    switch(commands, next_id, flashlight(None))?;
+                }
+            }
+            sleep_rest(period, tick);
+            continue;
+        }
+        if let Some(was) = aside.take() {
+            tracing::warn!("the robot is given back — the duck takes back over");
+            brain.reset();
+            // What the microphone counted was the shutter and the people posing.
+            quiet_until = tick + SELF_AUDIO;
+            if was.carried && !jaw_empty(&state, params) {
+                brain.fetched_elsewhere(true);
+            }
+            // The tag's sequence sits the robot down. Seated, the brain would take a nap.
+            if was.stood && seated(&state.policy) {
+                skill(commands, next_id, "sit_toggle")?;
+                rising_until = Some(tick + RISE_WITHIN);
+            }
+        }
+        if rising_until.is_some_and(|until| tick < until) && seated(&state.policy) {
+            sleep_rest(period, tick);
+            continue;
+        }
+        rising_until = None;
 
         // The pad is driving: say nothing at all, so it has the head, mouth and voice too.
         let pad_live = state.source.as_deref() == Some("padd") && !state.deadman;
@@ -1555,9 +1639,7 @@ fn drive(
             can_fetch: abilities.fetch,
             fetch: state.fetch,
             object: state.object,
-            jaw_empty: state.jaw_rad.is_some_and(|rad| {
-                rad.to_degrees() < params.fetch.held_mouth_deg - JAW_EMPTY_BELOW_DEG
-            }),
+            jaw_empty: jaw_empty(&state, params),
             offer: brain::OfferInput {
                 hand,
                 jaw_rad: state.jaw_rad,

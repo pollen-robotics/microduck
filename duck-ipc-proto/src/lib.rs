@@ -856,7 +856,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// every policy down with it; now it costs its own skill, and this is where `robot.skills` says so.
 /// Absent when the skill is fine. A client from before it, reading a robot with such an entry,
 /// refuses the unknown field, and needs this release to list that robot's skills.
-pub const API_VERSION: u32 = 87;
+///
+/// # v88 — somebody has the robot to themselves
+///
+/// [`method::ROBOT_RESERVE`], a lease `nfcd` takes for the photo sequence, and
+/// [`RobotState::reserved`], which `autod` reads to stand aside. An older `robotd` refuses the method
+/// by name: the photo is taken all the same, with the duck on its own moving through it as before.
+pub const API_VERSION: u32 = 88;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1249,6 +1255,10 @@ pub mod method {
     /// subscribes to the `object` detector while somebody keeps asking and lets go when nobody
     /// does. The estimate is [`ROBOT_STATE`]'s `object` block. See [`ObjectAskParams`]. (v79)
     pub const ROBOT_OBJECT: &str = "robot.object";
+    /// Have the robot to yourself for a while: what it is playing at ends — an emotion, a fetch, the
+    /// laser, a ball game it plays by itself — and the duck on its own stands aside until the lease is
+    /// given back or runs out. It refuses nobody's commands. See [`ReserveParams`]. (v88)
+    pub const ROBOT_RESERVE: &str = "robot.reserve";
     /// Fetch: find the small object on the floor, walk to it on footsteps, place the feet, pick
     /// it up with the grasp skill and check the beak holds it — or, with `stop`, end that now.
     /// Refused at the door, with the reason, when something it needs is missing: the policy not
@@ -1777,6 +1787,8 @@ pub enum Call {
     /// Keep estimating where the object on the floor is. Discrete; the answer is
     /// [`IntentResult`], and the estimate is in [`RobotState::object`].
     RobotObject(ObjectAskParams),
+    /// Have the robot to yourself for a while. Discrete; the answer is [`IntentResult`].
+    RobotReserve(ReserveParams),
     /// Fetch the object on the floor, or stop fetching. Discrete; the answer is
     /// [`IntentResult`], and what it is doing is in [`RobotState::fetch`].
     RobotFetch(FetchParams),
@@ -2030,6 +2042,7 @@ impl Call {
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
             Call::RobotObject(_) => method::ROBOT_OBJECT,
+            Call::RobotReserve(_) => method::ROBOT_RESERVE,
             Call::RobotFetch(_) => method::ROBOT_FETCH,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
@@ -2292,6 +2305,7 @@ impl Call {
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
             | Call::RobotObject(_)
+            | Call::RobotReserve(_)
             | Call::RobotFetch(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
@@ -2449,6 +2463,7 @@ impl Call {
             Call::RobotTheremin(p) => encode(p),
             Call::RobotLaserTrack(p) => encode(p),
             Call::RobotObject(p) => encode(p),
+            Call::RobotReserve(p) => encode(p),
             Call::RobotFetch(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
@@ -2566,6 +2581,7 @@ impl Call {
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
             method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
             method::ROBOT_OBJECT => Call::RobotObject(decode(params)?),
+            method::ROBOT_RESERVE => Call::RobotReserve(decode(params)?),
             method::ROBOT_FETCH => Call::RobotFetch(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
@@ -2819,6 +2835,10 @@ pub mod test_support {
                 truth_m: None,
             }),
             Call::RobotFetch(FetchParams { stop: true }),
+            Call::RobotReserve(ReserveParams {
+                by: "photo".into(),
+                hold_ms: 3000,
+            }),
             Call::RobotMode,
             Call::RobotPolicies,
             Call::RobotModel,
@@ -3555,6 +3575,19 @@ pub struct ObjectAskParams {
     /// [`ObjectState`]. For measuring the estimator, not for using it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truth_m: Option<[f64; 2]>,
+}
+
+/// See [`method::ROBOT_RESERVE`]. (v88)
+///
+/// A lease, renewed while it is needed, so a client that crashes does not leave the duck standing
+/// there. What the robot was playing at ends on the first call, not on each renewal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveParams {
+    /// Who, as a word for the journal and [`RobotState::reserved`]: `photo`.
+    pub by: String,
+    /// For how long from now, milliseconds: at most 60000, and `0` gives the robot back.
+    pub hold_ms: u64,
 }
 
 /// The head modes [`ObjectAskParams::head`] takes.
@@ -6524,6 +6557,9 @@ pub struct RobotState {
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
+    /// Who has the robot to themselves ([`method::ROBOT_RESERVE`]). Absent while nobody does. (v88)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<String>,
     /// What the chorale is doing, when one is running. Absent otherwise, which is the ordinary
     /// state of a duck — see [`ChoraleState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9047,7 +9083,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            102,
+            103,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -10069,6 +10105,7 @@ mod tests {
             follow: None,
             object: None,
             autonomous: false,
+            reserved: None,
             chorale: None,
             t_ns: 0,
             imu: None,
