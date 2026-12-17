@@ -98,8 +98,10 @@ timeout_s = 0.0
 preview_s = 0.2
 
 [glance]
-# Unused: the duck's head turns (the survey) but does not glance down (the adapter's head: glances = False).
-n_frames = 2
+# The look-down, with [adapter] glance_pitch above 0: at START, where a never-seen blind zone stops the duck, and
+# where it stands 1 s with no way forward. 8 frames: an obstacle mapped at full weight by mistake is cleared, and
+# two wrong looks after it do not bring it back.
+n_frames = 8
 settle_s = 0.3
 cooldown_s = 5.0
 moved_m = 0.1
@@ -144,3 +146,5 @@ state_lead_s = 0.021
 # run, turned by the survey. All zero: the head's rest. Remove it to leave the head alone (no head: the survey then
 # maps straight ahead only).
 head_nav = [0.0, 0.0, 0.0, 0.0]
+# Added to head_nav's head_pitch to look down at the ground just ahead ([glance]), rad; 0: never look down.
+glance_pitch = 0.0

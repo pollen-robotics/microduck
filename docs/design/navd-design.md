@@ -117,8 +117,13 @@ the adapter.
     also rolls the camera: 20-33° at 60-75° of yaw with the head 0.48 rad down (measured on Ducky,
     2026-12-16). There the floor model called up to 20 % of the floor an obstacle, against 1-2 %
     straight ahead. `navd` rolls the head back, up to the joint's 25°.
-  - `is_back` reads the measured head yaw.
-  - The head cannot glance down.
+  - **It looks down** by `[adapter] glance_pitch` (rad, on top of `head_nav`; 0 = never, as shipped)
+    at the ground the camera does not see at the navigation pose: at START, where a never-seen blind
+    zone stops the duck, and where the explorer has stood 1 s with no way forward. That last case is
+    for a false obstacle mapped at the picture's bottom edge, which blocks every path from where the
+    duck stands (Ducky, 2026-12-16). Not tried on a duck yet, so no angle is recommended.
+  - `is_back` reads the measured head yaw, and after a look-down the head pitch, against the pitch
+    measured at the end of the look.
 - **The head IMU's "up" settled** by about 0.6° over its first ~10 s with Navette's own filter;
   the chip's fusion that replaced it is not measured. Give a fresh `watch` that long before
   trusting far ranges.

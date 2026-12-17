@@ -10,7 +10,8 @@
 //! - **base**: the legs — `robot.move` to `robotd`, odometry from `robot.state`. `robotd`'s
 //!   deadman zeroes a twist nobody renews.
 //! - **head**: held at the navigation pose (`robot.head` at [`HEAD_HZ`], which also keeps
-//!   `robotd`'s idle look-around off), turned by the survey's sweep. It does not glance down.
+//!   `robotd`'s idle look-around off), turned by the survey's sweep,
+//!   lowered by `glance_pitch` for the runtime's look at the ground just ahead.
 //!
 //! Timing: `robot.state` is stamped ~21 ms earlier than the head IMU for the same motion
 //! (`state_lead_s`), and the looks are on the IMU's timing (`docs/design/navd-design.md`, Timing).
@@ -60,7 +61,7 @@ const TURN_KICK_S: f64 = 0.4;
 pub const HEAD_HZ: f64 = 20.0;
 /// A move back from a 90° sweep under `robotd`'s head smoothing (`[control] head_alpha` 0.2).
 const HEAD_MOVE_S: f64 = 0.8;
-/// Measured head yaw this close to the navigation pose: back.
+/// Measured head yaw and pitch this close to the navigation pose: back.
 const HEAD_BACK_RAD: f64 = 0.05;
 /// The head's roll joint goes 25 degrees each way (`kinematics/assets/alpha/robot_walk.xml`), rad.
 const HEAD_ROLL_MAX: f64 = 0.436;
@@ -84,6 +85,8 @@ pub struct DuckCfg {
     pub camera_roll_deg: f64,
     /// `[neck_pitch, head_pitch, head_yaw, head_roll]`, rad; None leaves the head alone.
     pub head_nav: Option<[f64; 4]>,
+    /// Added to the navigation pose's `head_pitch` to look down, rad; 0: the head never looks down.
+    pub glance_pitch: f64,
     /// Nothing is sent to the legs (`nav.mode watch`). Switchable while running.
     pub dry: Arc<AtomicBool>,
 }
@@ -173,6 +176,7 @@ pub struct State {
     /// Odometry `[x, y, yaw]`.
     pub pose: [f64; 3],
     pub head_yaw: Option<f64>,
+    pub head_pitch: Option<f64>,
     pub policy: String,
     pub autonomous: bool,
     pub fallen: bool,
@@ -186,10 +190,12 @@ impl State {
         if s.t_ns == 0 {
             return None;
         }
-        let head_yaw = proto::JOINT_NAMES
-            .iter()
-            .position(|n| *n == "head_yaw")
-            .and_then(|i| s.joints.get(i).copied());
+        let joint = |name: &str| {
+            proto::JOINT_NAMES
+                .iter()
+                .position(|n| *n == name)
+                .and_then(|i| s.joints.get(i).copied())
+        };
         let m = &s.movement;
         let other_driver = m
             .source
@@ -201,7 +207,8 @@ impl State {
             cam_rot: mul(&qmat(frames.camera.quat), tilt),
             imu_rot: frames.head_imu.as_ref().map(|p| qmat(p.quat)),
             pose: [s.odom.position[0], s.odom.position[1], s.odom.yaw],
-            head_yaw,
+            head_yaw: joint("head_yaw"),
+            head_pitch: joint("head_pitch"),
             policy: s.policy.clone(),
             autonomous: s.autonomous,
             fallen: s.safety.fallen,
@@ -874,16 +881,28 @@ fn level_roll(nav: [f64; 4], yaw: f64) -> f64 {
     (yaw.sin() * down.tan()).atan()
 }
 
-/// The head for the survey's sweep: the navigation pose plus a yaw, resent at [`HEAD_HZ`] by a
-/// thread until the robot is closed.
+/// Where the head is asked to be, from the navigation pose (rad).
+#[derive(Clone, Copy, Debug, Default)]
+struct HeadOffset {
+    yaw: f64,
+    pitch: f64,
+}
+
+/// The head: the navigation pose plus the survey's yaw or the look-down's pitch, resent at
+/// [`HEAD_HZ`] by a thread until the robot is closed.
 pub struct DuckHead {
     states: Arc<States>,
     nav: [f64; 4],
-    yaw: Arc<Mutex<f64>>,
+    glance_pitch: f64,
+    offset: Arc<Mutex<HeadOffset>>,
+    /// The head pitch measured at the end of the look-down: "back" is `glance_pitch` above it.
+    /// Measured, because the encoder's zero is not the command's.
+    pitch_down: Option<f64>,
 }
 
 impl DuckHead {
-    fn target(nav: [f64; 4], yaw: f64) -> proto::Call {
+    fn target(mut nav: [f64; 4], HeadOffset { yaw, pitch }: HeadOffset) -> proto::Call {
+        nav[1] += pitch;
         proto::Call::RobotHead(proto::HeadParams {
             neck_pitch: nav[0],
             head_pitch: nav[1],
@@ -901,26 +920,43 @@ impl Head for DuckHead {
     }
 
     fn look_down(&mut self) {
-        // glances() is false: the runtime never asks.
+        *lock(&self.offset) = HeadOffset {
+            yaw: 0.0,
+            pitch: self.glance_pitch,
+        };
     }
 
     fn look_back(&mut self) {
-        *lock(&self.yaw) = 0.0;
+        let was = std::mem::take(&mut *lock(&self.offset));
+        if was.pitch != 0.0 {
+            self.pitch_down = self.states.latest().and_then(|s| s.head_pitch);
+        }
     }
 
     fn is_back(&mut self) -> bool {
-        self.states
-            .latest()
-            .and_then(|s| s.head_yaw)
+        let Some(s) = self.states.latest() else {
+            return false;
+        };
+        let up = |down: f64| {
+            s.head_pitch
+                .is_some_and(|p| down - p > self.glance_pitch - HEAD_BACK_RAD)
+        };
+        s.head_yaw
             .is_some_and(|y| (y - self.nav[2]).abs() < HEAD_BACK_RAD)
+            && self.pitch_down.is_none_or(up)
     }
 
     fn glances(&self) -> bool {
-        false
+        self.glance_pitch > 0.0
+    }
+
+    /// Lowering the head costs the legs nothing, so also look down when there is no way forward.
+    fn glances_without_path(&self) -> bool {
+        true
     }
 
     fn look_yaw(&mut self, yaw: f64) -> bool {
-        *lock(&self.yaw) = yaw;
+        *lock(&self.offset) = HeadOffset { yaw, pitch: 0.0 };
         true
     }
 }
@@ -1136,16 +1172,16 @@ pub fn open(
     };
     let mut head_thread = None;
     let head = cfg.head_nav.map(|nav| {
-        let yaw = Arc::new(Mutex::new(0.0));
+        let offset = Arc::new(Mutex::new(HeadOffset::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let t = {
-            let (yaw, stop, commands) = (yaw.clone(), stop.clone(), commands.clone());
+            let (offset, stop, commands) = (offset.clone(), stop.clone(), commands.clone());
             std::thread::Builder::new()
                 .name("head".into())
                 .spawn(move || {
                     let mut said = None::<String>;
                     while !stop.load(Ordering::Relaxed) {
-                        match commands.send(&DuckHead::target(nav, *lock(&yaw))) {
+                        match commands.send(&DuckHead::target(nav, *lock(&offset))) {
                             Ok(()) => said = None,
                             Err(e) => {
                                 if said.as_deref() != Some(&e.to_string()) {
@@ -1157,7 +1193,7 @@ pub fn open(
                         std::thread::sleep(Duration::from_secs_f64(1.0 / HEAD_HZ));
                     }
                     // Back to the navigation pose; robotd keeps that last target.
-                    let _ = commands.send(&DuckHead::target(nav, 0.0));
+                    let _ = commands.send(&DuckHead::target(nav, HeadOffset::default()));
                 })
                 .expect("spawn the head thread")
         };
@@ -1165,7 +1201,9 @@ pub fn open(
         Box::new(DuckHead {
             states: states.clone(),
             nav,
-            yaw,
+            glance_pitch: cfg.glance_pitch,
+            offset,
+            pitch_down: None,
         }) as Box<dyn Head>
     });
     let p = states.latest().expect("waited for");
@@ -1178,6 +1216,7 @@ pub fn open(
         "camera_pitch_deg": cfg.camera_pitch_deg,
         "camera_roll_deg": cfg.camera_roll_deg,
         "head_nav": cfg.head_nav,
+        "glance_pitch": cfg.glance_pitch,
         "T_base_cam": p.t_base_cam(),
         "R_cam_imu": p.imu_to_camera(),
     });
@@ -1311,7 +1350,15 @@ pub(crate) mod tests {
                     match req.method.as_str() {
                         "robot.subscribe" => loop {
                             yaw += yaw_step;
-                            let s = state(now_ns(), &lock(&policy), yaw);
+                            let mut s = state(now_ns(), &lock(&policy), yaw);
+                            // the head pitch follows its command, from an encoder zero of its own
+                            let head = lock(&told)
+                                .iter()
+                                .rfind(|(m, _)| m == "robot.head")
+                                .cloned();
+                            let i = proto::JOINT_NAMES.iter().position(|n| *n == "head_pitch");
+                            s.joints[i.unwrap()] =
+                                0.3 + head.map_or(0.0, |(_, p)| p["head_pitch"].as_f64().unwrap());
                             if line(&mut w, &proto::Request::notify_state(&s)).is_err() {
                                 return;
                             }
@@ -1418,6 +1465,7 @@ pub(crate) mod tests {
             camera_pitch_deg: pitch,
             camera_roll_deg: 0.0,
             head_nav: Some([0.0, 0.1, 0.0, 0.0]),
+            glance_pitch: 0.0,
             dry: Arc::new(AtomicBool::new(false)),
         };
         (cfg, policy, told)
@@ -1489,7 +1537,8 @@ pub(crate) mod tests {
             r[2][0].atan2(-r[2][1]).to_degrees() // the picture's right, against the trunk's level
         };
         let sent = |nav, yaw| {
-            let proto::Call::RobotHead(h) = DuckHead::target(nav, yaw) else {
+            let proto::Call::RobotHead(h) = DuckHead::target(nav, HeadOffset { yaw, pitch: 0.0 })
+            else {
                 unreachable!()
             };
             [h.neck_pitch, h.head_pitch, h.head_yaw, h.head_roll]
@@ -1658,6 +1707,40 @@ pub(crate) mod tests {
         assert!(heads.iter().any(|h| h["head_yaw"] == 0.5));
         assert_eq!(heads.last().unwrap()["head_yaw"], 0.0, "back on close");
         assert_eq!(heads[0]["head_pitch"], 0.1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a `glance_pitch` the head looks down by it, and is back once measured back up. A sweep
+    /// is at the navigation pitch.
+    #[test]
+    fn the_head_looks_down_and_back() {
+        let dir = std::env::temp_dir().join(format!("navd-glance-{}", std::process::id()));
+        let (mut cfg, _, t) = duck(&dir, 0.0);
+        cfg.glance_pitch = 0.25;
+        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let wait = || std::thread::sleep(Duration::from_millis(200));
+        let pitch = || told(&t, "robot.head").last().unwrap()["head_pitch"].clone();
+        let head = robot.head.as_mut().unwrap();
+        assert!(head.glances() && head.glances_without_path());
+        head.look_down();
+        wait();
+        assert_eq!(pitch(), 0.35);
+        head.look_back();
+        assert!(!head.is_back(), "asked, not there yet");
+        wait();
+        assert_eq!(pitch(), 0.1);
+        assert!(head.is_back());
+        head.look_back(); // resent: still judged from the same look
+        wait();
+        assert!(head.is_back());
+        head.look_down();
+        head.look_yaw(0.5);
+        wait();
+        assert_eq!(pitch(), 0.1);
+        head.look_down();
+        robot.hooks.close();
+        wait();
+        assert_eq!(pitch(), 0.1, "back on close");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -125,6 +125,10 @@ fn duck_cfg(cfg: &Config, robot_socket: &Path, media_socket: &Path) -> Result<Du
             bail!("[adapter] head_nav = {v}: [neck_pitch, head_pitch, head_yaw, head_roll], rad")
         }
     };
+    let glance_pitch = num("glance_pitch", 0.0)?;
+    if glance_pitch < 0.0 {
+        bail!("[adapter] glance_pitch = {glance_pitch}: 0 (never look down) or more, rad");
+    }
     Ok(DuckCfg {
         robot_socket: robot_socket.to_owned(),
         media_socket: media_socket.to_owned(),
@@ -133,6 +137,7 @@ fn duck_cfg(cfg: &Config, robot_socket: &Path, media_socket: &Path) -> Result<Du
         camera_pitch_deg: num("camera_pitch_deg", 0.0)?,
         camera_roll_deg: num("camera_roll_deg", 0.0)?,
         head_nav,
+        glance_pitch,
         dry: Arc::new(AtomicBool::new(false)),
     })
 }
@@ -161,6 +166,7 @@ mod tests {
         assert_eq!(duck.camera_pitch_deg, 0.0);
         assert_eq!(duck.camera_roll_deg, 0.0);
         assert_eq!(duck.head_nav, Some([0.0; 4]));
+        assert_eq!(duck.glance_pitch, 0.0, "no look-down unless asked");
         assert_eq!(duck.floor_hz, None);
         assert!((duck.state_lead_s - 0.021).abs() < 1e-12);
     }
@@ -195,7 +201,8 @@ mod tests {
             &path,
             BUILT_IN
                 .replace("every_m = 1.5", "every_m = 3.0")
-                .replace("camera_roll_deg = 0.0", "camera_roll_deg = 1.6"),
+                .replace("camera_roll_deg = 0.0", "camera_roll_deg = 1.6")
+                .replace("glance_pitch = 0.0", "glance_pitch = 0.27"),
         )
         .unwrap();
         let nav = NavParams {
@@ -206,6 +213,7 @@ mod tests {
         let (cfg, duck, _) = build(&nav, &r, &m).unwrap();
         assert_eq!(cfg.survey.every_m, 3.0);
         assert_eq!(duck.camera_roll_deg, 1.6);
+        assert_eq!(duck.glance_pitch, 0.27);
         let nav = NavParams {
             config: Some(dir.join("absent.toml").display().to_string()),
             ..NavParams::default()
