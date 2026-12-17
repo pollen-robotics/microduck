@@ -63,6 +63,22 @@ use duck_ble::framing::{self, Reassembler};
 use duck_ble::gatt::{RPC_UUID, SERVICE_UUID};
 use futures::StreamExt;
 
+#[cfg(target_os = "linux")]
+fn vanished_device(error: &btleplug::Error) -> bool {
+    let btleplug::Error::Other(inner) = error else {
+        return false;
+    };
+    matches!(
+        inner.downcast_ref::<bluez_async::BluetoothError>(),
+        Some(bluez_async::BluetoothError::DbusError(err))
+            if err.name() == Some("org.freedesktop.DBus.Error.UnknownObject")
+    )
+}
+
+fn skip_busy(properties: &PeripheralProperties, duck: bool, resolving: bool) -> bool {
+    duck && !resolving && adv::is_busy(&properties.manufacturer_data)
+}
+
 /// How long to look for a robot before giving up.
 ///
 /// Generous, because BLE discovery is genuinely slow and a robot advertises at whatever interval
@@ -2077,8 +2093,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         born.clear();
 
         for peripheral in adapter.peripherals().await? {
-            let Some(properties) = peripheral.properties().await? else {
-                continue;
+            let properties = match peripheral.properties().await {
+                Ok(Some(properties)) => properties,
+                Ok(None) => continue,
+                // BlueZ can expire a device between enumeration and GetAll.
+                #[cfg(target_os = "linux")]
+                Err(err) if vanished_device(&err) => continue,
+                Err(err) => return Err(err.into()),
             };
             // **Not heard during this scan: a cache entry, not a robot.** BlueZ keeps every device
             // it has bonded with, and hands btleplug its *last* advertisement — name, services, and
@@ -2133,6 +2154,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
+            // A busy broadcast still carries an address but cannot accept a connection.
+            if skip_busy(&properties, duck, resolving) {
+                continue;
+            }
             if duck {
                 advertised_raw.push((peripheral, name, address, extended));
             } else if target.wanted().is_some_and(|w| answers_to(&name, w)) {
@@ -4283,6 +4308,35 @@ mod tests {
             !Target::new(None, None).marks(Some("duck-c51b"), Some("duck-c51b")),
             "with no default there is nothing to mark"
         );
+    }
+
+    // A blanket fallback would hide permission and transport failures.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn skip_only_vanished_bluez_objects() {
+        let error = |name| {
+            btleplug::Error::from(bluez_async::BluetoothError::DbusError(
+                dbus::Error::new_custom(name, "GetAll"),
+            ))
+        };
+        assert!(vanished_device(&error(
+            "org.freedesktop.DBus.Error.UnknownObject"
+        )));
+        assert!(!vanished_device(&error("org.bluez.Error.Failed")));
+        assert!(!vanished_device(&btleplug::Error::PermissionDenied));
+    }
+
+    // The manufacturer ID is shared with unrelated peripherals.
+    #[test]
+    fn busy_is_only_skipped_for_robot_connections() {
+        let (busy, _) = advertised(true, &[(adv::COMPANY_ID, adv::busy_address_data(None))]);
+        assert!(skip_busy(&busy, true, false));
+        assert!(!skip_busy(&busy, true, true));
+        assert!(!skip_busy(&busy, false, false));
+        for data in [adv::address_data(None), adv::extended_address_data(None)] {
+            let (ready, _) = advertised(true, &[(adv::COMPANY_ID, data)]);
+            assert!(!skip_busy(&ready, true, false));
+        }
     }
 
     /// One advertisement, as `btleplug` would report it.
