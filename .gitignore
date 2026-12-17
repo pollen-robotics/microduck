@@ -34,5 +34,8 @@ result
 result-*
 .direnv/
 
+# One person's setup and working state, beside the shared page of the same name (SPEC.md).
+*.local.md
+
 # IDE state. The checked-in project is the Cargo workspace, not anyone's editor.
 .idea/
