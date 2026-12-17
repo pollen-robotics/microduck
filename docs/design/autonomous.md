@@ -471,6 +471,12 @@ since Bluetooth discovery is lossy. A **friend** is a duck met three times, or w
 | a friend already around comes closer (signal up 10 dB in 10 s, past -72 dBm) | anticipation: yes_fast or excited |
 | a friend that stayed a minute or more leaves | a sigh (sad) |
 
+**Seen with the camera,** a duck is greeted the same way once it is seen clearly: the same duck in view
+for 3 s, found by at least 8 of its ~12 looks in that time, and in the latest — the duck detector sees
+ducks that are not there a look or two at a time. The camera cannot tell ducks apart, so it is greeted as
+the nearest duck on the radio is (a friend warmly), and as a stranger when none is on the air; at most
+every 2 minutes, and a radio greeting still waiting for that duck is dropped (`a duck seen clearly`).
+
 When the feeling does not come (its odds, or one too lately) it chirps and looks round instead. A duck
 arriving waits up to a minute for the duck to be free to greet it, the rest 10 s; a friend arriving
 wakes it from a nap (not at night), and it says hello once standing. The journal names each one as it

@@ -590,6 +590,13 @@ const REFUSE_CHANCE: f64 = 0.15;
 /// arriving after the longer one, which covers standing up from a nap.
 const DUCK_NEWS_S: f64 = 10.0;
 const DUCK_MET_NEWS_S: f64 = 60.0;
+/// A duck seen clearly: in view this long, seconds, found by this many looks of it in that time
+/// (of about 12, tracking at 4 Hz), and in a look this recent.
+const DUCK_SEEN_S: f64 = 3.0;
+const DUCK_SEEN_LOOKS: u32 = 8;
+const DUCK_SEEN_FRESH_S: f64 = 0.5;
+/// And greeted by sight at most this often, seconds.
+const DUCK_SEEN_AGAIN_S: f64 = 120.0;
 /// How long it looks round for a duck it heard and did not greet with a feeling.
 const DUCK_LOOK_S: f64 = 4.0;
 /// At most one photo of its own this often, seconds, for a duck of middling curiosity.
@@ -1079,6 +1086,10 @@ pub struct Brain {
     ducks: Ducks,
     /// What happened with them that it has not answered yet, and when.
     duck_news: Vec<(DuckEvent, f64)>,
+    /// The duck in view: its track, since when, and its looks then.
+    duck_watch: Option<(u32, f64, u32)>,
+    /// No greeting by sight before this.
+    duck_greeted_after: f64,
     state: State,
     /// Time in the current state (s).
     t_state: f64,
@@ -1380,6 +1391,8 @@ impl Brain {
             persona: Personality::default(),
             ducks: Ducks::default(),
             duck_news: Vec::new(),
+            duck_watch: None,
+            duck_greeted_after: 0.0,
             state: State::Chill,
             t_state: 0.0,
             state_dur: 3.0,
@@ -4293,6 +4306,7 @@ impl Brain {
         self.focus = self.attention.step(dt, self.clock, self.last_pose);
         let Some(f) = self.focus.clone() else {
             self.looked_at = None;
+            self.duck_watch = None;
             return;
         };
         if f.label == "person" {
@@ -4313,6 +4327,7 @@ impl Brain {
         } else if self.looked_at.is_none_or(|(id, _)| id != f.id) {
             self.looked_at = Some((f.id, self.clock));
         }
+        self.greet_seen_duck(&f, sound);
         self.maybe_approach(&f);
         // Somebody new, or walking past: a walk stops to watch them.
         if somebody(&f)
@@ -5371,6 +5386,61 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
+    /// A duck seen clearly — the same one in view for [`DUCK_SEEN_S`], found by most looks of it,
+    /// and in the latest — is greeted as one heard arriving would be: by who is around on the
+    /// radio, the nearest, since the camera cannot tell ducks apart. None on the air is a duck it
+    /// does not know. The duck detector sees ducks that are not there a look or two at a time, which
+    /// is what the window is for.
+    fn greet_seen_duck(&mut self, f: &Focus, sound: &mut Option<Sound>) {
+        if f.label != "duck" {
+            self.duck_watch = None;
+            return;
+        }
+        let (since, hits0) = match self.duck_watch {
+            Some((id, since, hits0)) if id == f.id => (since, hits0),
+            _ => {
+                self.duck_watch = Some((f.id, self.clock, f.hits));
+                return;
+            }
+        };
+        let free = matches!(
+            self.state,
+            State::Chill | State::LookAround | State::Wander | State::TurnInPlace | State::Survey
+        );
+        if self.clock - since < DUCK_SEEN_S
+            || f.hits.saturating_sub(hits0) < DUCK_SEEN_LOOKS
+            || self.clock - self.duck_seen_at > DUCK_SEEN_FRESH_S
+            || self.clock < self.duck_greeted_after
+            || !free
+        {
+            return;
+        }
+        self.duck_greeted_after = self.clock + DUCK_SEEN_AGAIN_S;
+        let near = self.ducks.nearest();
+        let trigger = match near {
+            Some((_, known)) if known.friend() => Trigger::Friend,
+            Some((_, known)) if known.met > 1 => Trigger::DuckKnown,
+            _ => Trigger::DuckNew,
+        };
+        tracing::info!(
+            duck = near
+                .map(|(id, _)| format!("{id:04x}"))
+                .unwrap_or_else(|| "none on the air".into()),
+            ?trigger,
+            "a duck seen clearly"
+        );
+        // Greeted by sight: no second hello when the radio's news comes round.
+        if let Some((id, _)) = near {
+            self.duck_news
+                .retain(|(e, _)| !matches!(e, DuckEvent::Met { id: met, .. } if *met == id));
+        }
+        if !self.feel(trigger, None) {
+            *sound = Some(Sound::Chirp);
+        } else if trigger == Trigger::Friend {
+            self.start_quack_burst();
+        }
+    }
+
     /// A friend arrived and has not been greeted yet.
     fn friend_waiting(&self) -> bool {
         self.duck_news
@@ -6268,6 +6338,73 @@ mod tests {
             states.push(bench.brain.state());
         }
         assert!(!states.contains(&State::Approach), "walked to a glimpse");
+    }
+
+    /// A duck seen clearly for a few seconds is greeted by who is on the air — a friend warmly,
+    /// none on the air as a stranger — and a duck in a look or two, a false sighting, is not.
+    #[test]
+    fn a_duck_seen_clearly_is_greeted() {
+        let duck = vec![Sighting {
+            label: "duck".into(),
+            xy: [1.0, 0.1],
+            z: -0.05,
+            no_foot: false,
+            top: None,
+        }];
+        let friend = ducks::Known {
+            met: ducks::FRIEND_MEETINGS,
+            ..ducks::Known::default()
+        };
+        // Seen at 4 Hz for `secs`, or only in the `glimpses` first looks; the feelings it showed.
+        let run = |on_air: bool, secs: usize, glimpses: usize| {
+            let mut bench = feeling(7);
+            bench.brain.approach_after = 1e9;
+            bench
+                .brain
+                .restore_ducks(std::collections::BTreeMap::from([(1, friend.clone())]));
+            let heard = [ducks::Heard {
+                id: 1,
+                rssi: Some(-60),
+            }];
+            let mut said = Vec::new();
+            for k in 0..secs * 50 {
+                if k % 12 == 0 && k / 12 < glimpses {
+                    bench.brain.see(&duck);
+                }
+                let out = bench.tick(|w| {
+                    w.unix = 10_000_000 + (k / 50) as u64;
+                    if on_air {
+                        w.ducks = heard.to_vec();
+                    }
+                });
+                said.extend(out.emotion.map(|(name, _)| name));
+                // A feeling that did not come is a chirp.
+                if k > 0 && out.sound == Some(Sound::Chirp) && said.is_empty() {
+                    said.push("chirp");
+                }
+            }
+            (said, bench.brain.duck_greeted_after > 0.0)
+        };
+        // A friend on the air is greeted on arrival by radio; seen a moment later, the feeling is
+        // not felt twice (a chirp at most).
+        let (said, by_sight) = run(true, 8, usize::MAX);
+        assert!(by_sight, "seen clearly");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            matches!(said[0], "excited" | "laugh" | "yes_fast"),
+            "{said:?}"
+        );
+        let (said, by_sight) = run(false, 8, usize::MAX);
+        assert!(by_sight);
+        assert!(
+            matches!(said.first(), Some(&("curious" | "mmh" | "chirp"))),
+            "{said:?}"
+        );
+        let (said, by_sight) = run(false, 8, 2);
+        assert!(
+            !by_sight && said.is_empty(),
+            "a glimpse is not a duck: {said:?}"
+        );
     }
 
     /// A walk stops to watch somebody who turns up.

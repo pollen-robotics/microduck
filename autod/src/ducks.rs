@@ -103,6 +103,13 @@ impl Ducks {
         std::mem::take(&mut self.dirty)
     }
 
+    /// The duck around with the strongest signal, and what is known of it.
+    pub fn nearest(&self) -> Option<(u16, &Known)> {
+        let rssi = |h: &Here| h.rssi.back().map_or(i16::MIN, |(_, r)| *r);
+        let (id, _) = self.here.iter().max_by_key(|(_, h)| rssi(h))?;
+        Some((*id, self.known.get(id)?))
+    }
+
     /// Whether a friend is around now.
     pub fn friend_around(&self) -> bool {
         self.here
