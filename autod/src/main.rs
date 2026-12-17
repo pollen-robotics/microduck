@@ -1681,6 +1681,14 @@ fn drive(
                 .filter(|(.., at)| tick.duration_since(*at) < HAND_STALE)
                 .and_then(|(mm, status, _)| hands.track(mm, status, tick))
         };
+        // Read on its own line: the lock in the literal below lives to the end of it, and a second
+        // one there would wait for itself.
+        let held = shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held
+            .filter(|(_, at)| tick.duration_since(*at) < HELD_STALE)
+            .map(|(h, _)| h);
         let world = brain::World {
             busy,
             petting: state.hearing.is_some_and(|h| h.petting),
@@ -1700,12 +1708,7 @@ fn drive(
             can_fetch: abilities.fetch,
             fetch: state.fetch,
             object: state.object,
-            held: shared
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .held
-                .filter(|(_, at)| tick.duration_since(*at) < HELD_STALE)
-                .map(|(h, _)| h),
+            held,
             jaw_empty: jaw_empty(&state, params),
             offer: brain::OfferInput {
                 hand,
