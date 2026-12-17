@@ -586,8 +586,10 @@ const LOOK_BACK_S: f64 = 1.8;
 
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
-/// News of another duck it was too busy to answer is let go after this long, seconds.
+/// News of another duck it was too busy to answer is let go after this long, seconds — a duck
+/// arriving after the longer one, which covers standing up from a nap.
 const DUCK_NEWS_S: f64 = 10.0;
+const DUCK_MET_NEWS_S: f64 = 60.0;
 /// How long it looks round for a duck it heard and did not greet with a feeling.
 const DUCK_LOOK_S: f64 = 4.0;
 /// At most one photo of its own this often, seconds, for a duck of middling curiosity.
@@ -2200,6 +2202,30 @@ impl Brain {
     pub fn step(&mut self, dt: f64, world: &World) -> Step {
         // Who is around is kept whatever the duck is doing; it answers once it is free.
         let news = self.ducks.step(self.clock, world.unix, &world.ducks);
+        for event in &news {
+            // Said when heard, not when answered: a duck asleep or busy still knows.
+            match *event {
+                DuckEvent::Met {
+                    id, first: true, ..
+                } => {
+                    tracing::info!(duck = format_args!("{id:04x}"), "a duck it has never met")
+                }
+                DuckEvent::Met {
+                    id, friend: true, ..
+                } => {
+                    tracing::info!(duck = format_args!("{id:04x}"), "a friend is here")
+                }
+                DuckEvent::Met { id, .. } => {
+                    tracing::info!(duck = format_args!("{id:04x}"), "a duck it has met before")
+                }
+                DuckEvent::Nearing { id } => {
+                    tracing::info!(duck = format_args!("{id:04x}"), "a friend coming closer")
+                }
+                DuckEvent::Left { id, friend } => {
+                    tracing::info!(duck = format_args!("{id:04x}"), friend, "a duck has gone")
+                }
+            }
+        }
         self.duck_news
             .extend(news.into_iter().map(|e| (e, self.clock)));
         let mut sound: Option<Sound> = None;
@@ -2886,6 +2912,19 @@ impl Brain {
                     self.head = [0.0; 4];
                     sit_toggle = true;
                     self.start_quack_burst();
+                    sound = Some(Sound::Chirp);
+                } else if world.sitting
+                    && !self.nap_stand_sent
+                    && !self.night.dark
+                    && self.friend_waiting()
+                {
+                    // A friend arrived: up to say hello, which it does once standing.
+                    tracing::info!("a friend — waking up to say hello");
+                    self.nap_woken = true;
+                    self.nap_stand_sent = true;
+                    self.state_dur = t;
+                    self.head = [0.0; 4];
+                    sit_toggle = true;
                     sound = Some(Sound::Chirp);
                 } else if t < self.state_dur {
                     if t < 2.0 {
@@ -5332,6 +5371,13 @@ impl Brain {
     /// The next state, conditioned on where we are coming from. Wander chains into turns, more
     /// wandering or zoomies so exploration reads as purposeful; picks and stretches only start
     /// from standing, never mid-stride.
+    /// A friend arrived and has not been greeted yet.
+    fn friend_waiting(&self) -> bool {
+        self.duck_news
+            .iter()
+            .any(|(e, _)| matches!(e, DuckEvent::Met { friend: true, .. }))
+    }
+
     /// The ducks it has met, for the file: restored at start, saved now and then.
     pub fn known_ducks(&mut self) -> Option<std::collections::BTreeMap<u16, ducks::Known>> {
         self.ducks.take_dirty().then(|| self.ducks.known().clone())
@@ -5346,7 +5392,15 @@ impl Brain {
     /// anticipation, and a friend leaving a sigh. News it was too busy for goes stale.
     fn answer_ducks(&mut self, world: &World, sound: &mut Option<Sound>) {
         let now = self.clock;
-        self.duck_news.retain(|(_, at)| now - at < DUCK_NEWS_S);
+        // A duck arriving is worth waiting for the duck to be free — or awake; the rest is of the
+        // moment.
+        self.duck_news.retain(|(event, at)| {
+            now - at
+                < match event {
+                    DuckEvent::Met { .. } => DUCK_MET_NEWS_S,
+                    _ => DUCK_NEWS_S,
+                }
+        });
         let free = !world.busy
             && !world.sitting
             && matches!(
@@ -5362,33 +5416,12 @@ impl Brain {
         }
         let (event, _) = self.duck_news.remove(0);
         let (trigger, greets) = match event {
-            DuckEvent::Met {
-                id, first: true, ..
-            } => {
-                tracing::info!(duck = format_args!("{id:04x}"), "a duck it has never met");
-                (Trigger::DuckNew, true)
-            }
-            DuckEvent::Met {
-                id, friend: true, ..
-            } => {
-                tracing::info!(duck = format_args!("{id:04x}"), "a friend is here");
-                (Trigger::Friend, true)
-            }
-            DuckEvent::Met { id, .. } => {
-                tracing::info!(duck = format_args!("{id:04x}"), "a duck it has met before");
-                (Trigger::DuckKnown, true)
-            }
-            DuckEvent::Nearing { id } => {
-                tracing::info!(duck = format_args!("{id:04x}"), "a friend coming closer");
-                (Trigger::FriendNear, true)
-            }
-            DuckEvent::Left { id, friend } => {
-                tracing::info!(duck = format_args!("{id:04x}"), friend, "a duck has gone");
-                if !friend {
-                    return;
-                }
-                (Trigger::FriendLeft, false)
-            }
+            DuckEvent::Met { first: true, .. } => (Trigger::DuckNew, true),
+            DuckEvent::Met { friend: true, .. } => (Trigger::Friend, true),
+            DuckEvent::Met { .. } => (Trigger::DuckKnown, true),
+            DuckEvent::Nearing { .. } => (Trigger::FriendNear, true),
+            DuckEvent::Left { friend: false, .. } => return,
+            DuckEvent::Left { .. } => (Trigger::FriendLeft, false),
         };
         // A greeting looks round for the duck it heard; it cannot tell from where.
         if !self.feel(trigger, greets.then_some(State::Survey)) && greets {
@@ -7145,6 +7178,55 @@ mod tests {
         }
         assert!(chased, "standing, it went after the dot");
         assert!(!bench.sitting);
+    }
+
+    /// A friend arriving wakes a napping duck, which greets it once standing; a duck it does not
+    /// know lets it sleep, and is still greeted if it wakes within the minute.
+    #[test]
+    fn a_friend_wakes_a_napping_duck() {
+        let friend = ducks::Known {
+            met: ducks::FRIEND_MEETINGS,
+            ..ducks::Known::default()
+        };
+        let run = |id: u16| {
+            let mut bench = Bench::new(12);
+            bench.brain.feels = true;
+            bench.brain.energy = 0.5;
+            bench.brain.next_quack_in = 1e9;
+            bench
+                .brain
+                .restore_ducks(std::collections::BTreeMap::from([(1, friend.clone())]));
+            bench.brain.enter(State::Nap);
+            bench.brain.state_dur = 1e9;
+            for _ in 0..50 * 5 {
+                bench.tick(|_| {});
+            }
+            assert!(bench.sitting && bench.brain.state() == State::Nap);
+            let heard = [ducks::Heard {
+                id,
+                rssi: Some(-60),
+            }];
+            let mut woke = false;
+            let mut said = Vec::new();
+            for k in 0..50 * 20 {
+                let out = bench.tick(|w| {
+                    w.unix = 10_000_000 + k / 50;
+                    w.ducks = heard.to_vec();
+                });
+                woke |= out.sit_toggle;
+                said.extend(out.emotion.map(|(name, _)| name));
+            }
+            (woke, said, bench.sitting)
+        };
+        let (woke, said, sitting) = run(1);
+        assert!(woke && !sitting, "up for a friend");
+        assert!(
+            matches!(said.first(), Some(&("excited" | "laugh" | "yes_fast"))),
+            "{said:?}"
+        );
+        let (woke, said, sitting) = run(2);
+        assert!(!woke && sitting, "a stranger lets it sleep");
+        assert!(said.is_empty(), "{said:?}");
     }
 
     /// A grid with a wall along x = 0 (one 10 cm column), seen floor east of it: a duck at x > 0

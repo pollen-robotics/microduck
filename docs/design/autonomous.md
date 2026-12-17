@@ -471,8 +471,10 @@ since Bluetooth discovery is lossy. A **friend** is a duck met three times, or w
 | a friend already around comes closer (signal up 10 dB in 10 s, past -72 dBm) | anticipation: yes_fast or excited |
 | a friend that stayed a minute or more leaves | a sigh (sad) |
 
-When the feeling does not come (its odds, or one too lately) it chirps and looks round instead; news it
-is too busy for is dropped after 10 s. A friend around is company of a kind: it gets lonely at half the
+When the feeling does not come (its odds, or one too lately) it chirps and looks round instead. A duck
+arriving waits up to a minute for the duck to be free to greet it, the rest 10 s; a friend arriving
+wakes it from a nap (not at night), and it says hello once standing. The journal names each one as it
+is heard, asleep or not. A friend around is company of a kind: it gets lonely at half the
 want. The journal says `a duck it has never met duck=138c`, `a friend is here`, `a duck has gone`. Signal
 strength is a rough nearness — walls, bodies and antennas move it as much as distance — and the
 thresholds are not yet measured with real ducks.
