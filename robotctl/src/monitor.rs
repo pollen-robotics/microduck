@@ -5333,6 +5333,7 @@ mod tests {
             follow: None,
             object: None,
             autonomous: false,
+            reserved: None,
             chorale: None,
             t_ns: 0,
             imu: None,

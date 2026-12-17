@@ -319,6 +319,8 @@ fn permits(call: &proto::Call) -> bool {
         // Where the object on the floor is: a measurement somebody reads off a terminal or the
         // console's picture, and there is neither on this link.
         RobotObject(_) => false,
+        // For a sequence that runs on the robot itself, `nfcd`'s photo; a phone asks for the photo.
+        RobotReserve(_) => false,
         // Fetching walks the robot to something and bites it. It is started by somebody watching
         // it — a terminal, the console — and the app has no screen for it yet.
         RobotFetch(_) => false,
