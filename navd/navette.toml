@@ -32,6 +32,9 @@ unseen_m = 0.35
 reverse_max = 0.0
 step = 0.02
 n_speeds = 20
+# true: an obstacle that fills its part of the picture is at its seen distance; false: on the robot itself, which
+# refuses every way forward. Off until tried on the duck with a box in front of a wall it knows.
+no_floor_at_obstacle = false
 
 [perception]
 # A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms (measured
