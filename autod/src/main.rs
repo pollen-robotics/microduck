@@ -128,6 +128,10 @@ const VISITS_EVERY: Duration = Duration::from_secs(60);
 /// for, and twice a second is enough to notice one walk in. Faster while something is in view, so
 /// the gaze keeps up with it.
 const LOOK_FOR: [&str; 2] = ["person", "duck"];
+/// Looks a second at what a hand holds out.
+const HELD_HZ: f64 = 8.0;
+/// What the hand held, seen longer ago than this, is not what it holds now.
+const HELD_STALE: Duration = Duration::from_secs(3);
 const LOOK_SEARCH_HZ: f64 = 2.0;
 const LOOK_TRACK_HZ: f64 = 4.0;
 
@@ -181,6 +185,10 @@ struct Shared {
     camera_ms: Option<f64>,
     /// The brain wants the camera's looks: not while `robotd` has it for a dot or the ball.
     looking: bool,
+    /// A hand is coming to the beak: the camera looks at what it holds.
+    eyeing: bool,
+    /// What the hand held, as the camera last saw it.
+    held: Option<(brain::Held, Instant)>,
 }
 
 /// The fields of a `robot.state` frame the tick loop reads.
@@ -272,6 +280,11 @@ fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
             params.follow.socket.clone(),
             Arc::clone(&shared),
             motion_feed(),
+        );
+        spawn_camera(
+            params.follow.socket.clone(),
+            Arc::clone(&shared),
+            held_feed(),
         );
         let result = drive(
             args,
@@ -539,6 +552,8 @@ struct CameraFeed {
     answer: &'static str,
     /// One answer's params, with the shared state locked: place what it saw.
     take: fn(serde_json::Value, &mut Shared, &kinematics::head::HeadFk, &mut bool),
+    /// Whether the brain wants this feed now.
+    wanted: fn(&Shared) -> bool,
 }
 
 /// Read one camera feed into sightings while the brain wants them — reconnecting while `mediad`
@@ -548,7 +563,7 @@ fn spawn_camera(socket: PathBuf, shared: Arc<Mutex<Shared>>, feed: CameraFeed) {
         let fk = kinematics::head::HeadFk::alpha();
         let mut said = String::new();
         while !ended(&shared) {
-            let looking = shared.lock().map(|s| s.looking).unwrap_or(false);
+            let looking = shared.lock().map(|s| (feed.wanted)(&s)).unwrap_or(false);
             if !looking {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -594,7 +609,7 @@ fn camera_feed(
     loop {
         {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-            if s.ended || !s.looking {
+            if s.ended || !(feed.wanted)(&s) {
                 return Ok(());
             }
         }
@@ -672,7 +687,47 @@ fn detect_feed() -> CameraFeed {
                 s.sightings.extend(placed);
             }
         },
+        wanted: |s| s.looking,
     }
+}
+
+/// What a hand holds out, from `media.detect`'s object detector: only while a hand comes to the
+/// beak, so the detector costs nothing the rest of the time. Read from the picture itself, not
+/// from `robotd`'s estimate, which places a thing on the floor and drops one in the air.
+fn held_feed() -> CameraFeed {
+    CameraFeed {
+        what: "what a hand holds out",
+        method: proto::method::MEDIA_DETECT,
+        params: serde_json::to_value(proto::DetectParams {
+            detectors: vec!["object".to_owned()],
+            search_hz: HELD_HZ,
+            track_hz: HELD_HZ,
+        })
+        .unwrap_or_default(),
+        answer: proto::method::MEDIA_DETECTED,
+        take: |params, s, _, _| {
+            let Ok(seen) = serde_json::from_value::<proto::ObjectsSeen>(params) else {
+                return;
+            };
+            if let Some(held) = seen.objects.iter().find_map(held_of) {
+                s.held = Some((held, Instant::now()));
+            }
+        },
+        wanted: |s| s.looking && s.eyeing,
+    }
+}
+
+/// The colour and the shape of a box `mediad` read one from, as the picture shows them.
+fn held_of(o: &proto::SeenObject) -> Option<brain::Held> {
+    let colour = o.colour.as_deref().and_then(personality::Colour::of);
+    // How long for its width across the picture: the axes' ends are rays, about proportional to
+    // pixels this near the middle.
+    let long = o.axis_rays.and_then(|[a, b, c, d]| {
+        let span = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let (major, minor) = (span(a, b), span(c, d));
+        (minor > 1e-6).then(|| major / minor)
+    });
+    (o.label == "object" && colour.is_some()).then_some(brain::Held { colour, long })
 }
 
 /// What moved, from `media.motion`: only a look the robot was still for counts, since a head that
@@ -699,6 +754,7 @@ fn motion_feed() -> CameraFeed {
                 s.sightings.extend(placed);
             }
         },
+        wanted: |s| s.looking,
     }
 }
 
@@ -1625,6 +1681,14 @@ fn drive(
                 .filter(|(.., at)| tick.duration_since(*at) < HAND_STALE)
                 .and_then(|(mm, status, _)| hands.track(mm, status, tick))
         };
+        // Read on its own line: the lock in the literal below lives to the end of it, and a second
+        // one there would wait for itself.
+        let held = shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held
+            .filter(|(_, at)| tick.duration_since(*at) < HELD_STALE)
+            .map(|(h, _)| h);
         let world = brain::World {
             busy,
             petting: state.hearing.is_some_and(|h| h.petting),
@@ -1644,6 +1708,7 @@ fn drive(
             can_fetch: abilities.fetch,
             fetch: state.fetch,
             object: state.object,
+            held,
             jaw_empty: jaw_empty(&state, params),
             offer: brain::OfferInput {
                 hand,
@@ -1653,7 +1718,14 @@ fn drive(
             },
         };
         let step = brain.step(dt, &world);
-        shared.lock().unwrap_or_else(|p| p.into_inner()).looking = !step.hands_off;
+        {
+            let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            s.looking = !step.hands_off;
+            s.eyeing = step.eyeing;
+            if !step.eyeing {
+                s.held = None;
+            }
+        }
 
         // Before the `busy` below: most of a fetch is busy, and stopping it at an edge cannot wait
         // for it to finish.
