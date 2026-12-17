@@ -7,7 +7,7 @@ launchers, what is pushed) lives in `SPEC.local.md`, which git ignores. Last upd
 ## Goal
 
 Agent Pep (a Pollen Microduck) performs a polite bow on request: from standing, lean the trunk
-forward about 37.5° (between a polite bow and an apology), head turning down towards the bottom of
+forward 50° (a little past an apology; settled on 2026-12-17 after trying 37.5°, 50° and 60°), head turning down towards the bottom of
 the bow, **hold it** while the flag is on, and rise again. It is a trained policy (reinforcement
 learning in simulation), given to the robot as a skill named `bow`.
 
@@ -50,7 +50,12 @@ uv run play Mjlab-PoliteBow-Flat-MicroDuck --checkpoint-file <model_N.pt> --num-
 Runs land in `logs/rsl_rl/polite_bow/<timestamp>_<run-name>/`. The tests need
 `uv run --with pytest pytest tests/...`; pytest is not in the venv.
 
-### Runs so far (1500 iterations each, on the 14-joint robot)
+Headless check of a checkpoint (pitch, height, neck and head, beak height, centre of mass,
+foot tilt, head contact): `uv run python scripts/bow_eval.py <model_N.pt> [none|play|train]`.
+The task's default depth is 50°. `PEP_BOW_PITCH_DEG=37.5` in the environment trains another depth
+without editing the task; set the same variable for `bow_eval.py` on such a run.
+
+### Runs so far (1500 iterations each; v1 to v3 on the 14-joint robot, v4 on the 15-joint one)
 
 | Run | Result |
 |---|---|
@@ -58,8 +63,18 @@ Runs land in `logs/rsl_rl/polite_bow/<timestamp>_<run-name>/`. The tests need
 | bow-v2 | Sign fixed. Learned a *kneeling* bow: 38° tilt but trunk at 36 mm, because standing height was only an additive reward |
 | bow-v3 | Bow rewards gated on standing height (training fork commit `0b508dea`). A standing bow: 37.5°, trunk 113–115 mm, no falls under shoves. Flaw: the head goes down by one full neck swing (−1.58 rad) instead of the neck/head split the reward asks for |
 
-**These checkpoints no longer load.** Upstream gave the robot a 15th actuated joint (the mouth):
-observations went from 61 to 64 and actions from 14 to 15. The bow has to be retrained.
+| bow-v4 | 2026-12-17, first run on the 15-joint robot. Fixes what watching v3 on the twin showed: it leaned back on its heels and rested its head on the floor. New terms: whole-body centre of mass held over the feet, soles flat, beak tip kept 3 cm clear, a head touch costs and ends the episode, and the head-pose reward no longer averages a swung neck away. Result in `bow_eval.py`: 37.4° held, trunk 113 mm, beak 116 mm above the floor, centre of mass within 1 mm of its standing spot, feet within 1° of flat, no head contact, neck 0.26 and head 0.96 rad (targets 0.15 and 0.95). Under training-strength shoves: 37.1°, beak never below 102 mm, no head contact, no falls |
+| bow-v4-50deg | **The bow of record.** The v4 recipe at 50°. Stands: 48.8° held at 114 mm, beak 100 mm clear, centre of mass 2 mm forward, feet within 1.4° of flat, no head contact; under shoves 49.3°, beak never below 92 mm, no falls |
+| bow-v4-60deg | The v4 recipe at 60°. **Did not learn the bow**: it starts down, reaches 20–28°, then settles at about 17° and holds that, upright and stable. Not known whether 60° is out of reach with the weight over the feet at standing height, or whether training simply settled for a compromise |
+
+Upstream gave the robot a 15th actuated joint (the mouth) in December 2026: 65 observations
+and 15 actions, where v1 to v3 had 61 and 14. Old checkpoints still load for `play` and
+`bow_eval.py`, because upstream's loader extends them to the new layout, and an old exported
+ONNX still runs on the twin, where the daemon keeps the mouth at home.
+
+On the merged twin (2026-12-17), `pep do bow` with the 50° export: 52.4° on the twin's own pitch
+reading (it reads about 2.2° standing), held 3 s with the trunk at 113 mm, upright again by 4 s.
+The 37.5° v4 export read 40°, and the v3 export 35.8°.
 
 ## Putting a trained bow on the twin
 
@@ -101,8 +116,11 @@ What this repo adds over upstream: the `pep` CLI, the Nix shell (`flake.nix`), c
 
 ## Next steps
 
-1. Start the merged twin (`pep wake`) and check it stands and walks. `scripts/duck-sim drive`
-   defaults to 0.3 m/s, a number measured on the old simulator; re-check it.
-2. Retrain as bow-v4 on the 15-joint robot, fixing the head/neck split.
-3. Export, add to the twin, check it with `pep`.
-4. Publish to the Hub.
+1. The merged twin stands (checked 2026-12-17). Still to check: walking. `scripts/duck-sim drive`
+   defaults to 0.3 m/s, a number measured on the old simulator. Also: right after `policy add`
+   the robot re-homes, and on the twin it pitched to 80° and recovered; find out whether that
+   is expected.
+2. The bow of record is 50° (`bow-v4-50deg`), chosen 2026-12-17 after watching it beside 37.5°.
+   Open points: at 37.5° the neck settled at 0.26 rad against a 0.15 target, not yet measured
+   at 50°; the depth limit lies somewhere between 50° and 60°, if anyone wants a deeper bow.
+3. Publish to the Hub.
