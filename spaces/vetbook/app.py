@@ -102,7 +102,10 @@ async def fetch(user: str, duck: str) -> tuple[dict, str] | None:
         path = Path(LOCAL) / repo / "vetbook.json"
         if not path.exists():
             return None
-        return json.loads(path.read_text()), str(path.stat().st_mtime_ns)
+        try:
+            return json.loads(path.read_text()), str(path.stat().st_mtime_ns)
+        except (OSError, json.JSONDecodeError):
+            return None
     http: httpx.AsyncClient = state["http"]
     info = await http.get(f"{HUB}/api/datasets/{repo}")
     if info.status_code != 200:
