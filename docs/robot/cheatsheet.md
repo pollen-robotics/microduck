@@ -579,7 +579,8 @@ points elsewhere.
   back to this robot's own policy, `robotctl health` reports *degraded* and names the file, and
   `policy reset <slot>` clears it. An official policy that will not load is still **unhealthy** —
   that is a broken release, and the update reports it stuck (or rolls it back, with
-  `auto_rollback` on).
+  `auto_rollback` on). A skill you added works the same way: it costs that skill, `policy list`
+  says why, and `policy remove <skill>` clears it.
 
 `none` switches a slot off — every slot except `walk`, which is what the others fall back to and
 cannot be empty. Some policies need that: one that does its own standing wants the standing

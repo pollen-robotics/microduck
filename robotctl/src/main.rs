@@ -5697,6 +5697,23 @@ fn render_skills(skills: &proto::SkillsResult) -> String {
         );
     }
 
+    let mut failed = skills
+        .skills
+        .iter()
+        .filter_map(|s| Some((&s.name, s.error.as_deref()?)))
+        .peekable();
+    if failed.peek().is_some() {
+        let _ = writeln!(out);
+        for (name, error) in failed {
+            let _ = writeln!(out, "{name}: would not load — {error}");
+        }
+        let _ = writeln!(
+            out,
+            "Put the file back with `robotctl policy add`, or drop the entry with \
+             `robotctl policy remove <skill>`."
+        );
+    }
+
     let configured = skills.skills.iter().filter(|s| s.overridden).count();
     if configured > 0 {
         let _ = writeln!(
@@ -5753,14 +5770,16 @@ fn run_pad_bindings(
         // What the robot has, so a binding naming something it does not can be marked rather
         // than merely listed. Absent when the robot is down, which is not this command's problem.
         let known = robot_skills(robot_socket);
+        let failed = skill_errors(robot_socket);
         for button in robotd_params::PadParams::BUTTONS {
             let skill = bindings.skill(button).unwrap_or_default();
             let note = match (&known, skill) {
-                (_, "") => "  (nothing)",
-                (Some(known), s) if !known.iter().any(|k| k == s) => {
-                    "  — this robot has no such skill"
-                }
-                _ => "",
+                (_, "") => "  (nothing)".to_owned(),
+                (Some(known), s) if !known.iter().any(|k| k == s) => match failed.get(s) {
+                    Some(error) => format!("  — would not load: {error}"),
+                    None => "  — this robot has no such skill".to_owned(),
+                },
+                _ => String::new(),
             };
             println!("{button:10}  {skill}{note}");
         }
@@ -5849,6 +5868,12 @@ fn run_pad_bindings(
         && let Some(known) = robot_skills(robot_socket)
         && !known.contains(&skill)
     {
+        if let Some(error) = skill_errors(robot_socket).get(&skill) {
+            return Err(Failure::new(
+                exit::USAGE,
+                format!("{skill:?} is configured but its policy would not load: {error}"),
+            ));
+        }
         return Err(Failure::new(
             exit::USAGE,
             format!(
@@ -5895,6 +5920,22 @@ fn robot_skills(robot_socket: &Path) -> Option<Vec<String>> {
         .ok()?;
     let ack: proto::SubscribeResult = result.result_as().ok()?;
     Some(ack.skills)
+}
+
+/// The configured skills the robot left out, and why each would not load. Empty when it is not
+/// answering: this only ever adds a reason to what [`robot_skills`] already said.
+fn skill_errors(robot_socket: &Path) -> std::collections::HashMap<String, String> {
+    let ask = || -> Option<proto::SkillsResult> {
+        let mut client = Client::connect_to("robotd", robot_socket).ok()?;
+        client.hello().ok()?;
+        decode(&result_of(client.call(&proto::Call::RobotSkills).ok()?).ok()?).ok()
+    };
+    ask()
+        .map(|r| r.skills)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| Some((s.name, s.error?)))
+        .collect()
 }
 
 fn run_pad(socket: &Path, config: &Path, command: PadCommand) -> Result<(), Failure> {
@@ -7356,6 +7397,29 @@ mod tests {
             rendered.contains("driven by the robot itself"),
             "{rendered}"
         );
+    }
+
+    /// A configured skill the robot left out is still listed, with why: the listing is where
+    /// somebody looks when `robot do` refuses the name.
+    #[test]
+    fn the_listing_says_which_skill_would_not_load() {
+        let skills = proto::SkillsResult {
+            skills: vec![proto::SkillParams {
+                name: "grasp".to_owned(),
+                path: Some("/srv/grasp.onnx".to_owned()),
+                duration: Some(4.0),
+                overridden: true,
+                error: Some("reading /srv/grasp.onnx: No such file or directory".to_owned()),
+                ..Default::default()
+            }],
+            built_in: Vec::new(),
+        };
+        let rendered = render_skills(&skills);
+        assert!(
+            rendered.contains("grasp: would not load — reading /srv/grasp.onnx"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("policy remove"), "the fix: {rendered}");
     }
 
     /// A robot too old to answer `robot.skills` still gets its slots printed. Refusing the whole
