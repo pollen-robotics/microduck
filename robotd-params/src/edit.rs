@@ -1999,6 +1999,7 @@ mod tests {
                 "person_detector",
                 "object_detector",
                 "chorale",
+                "social",
                 "idle",
                 "pickup",
                 "theremin",

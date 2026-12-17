@@ -5335,6 +5335,7 @@ mod tests {
             autonomous: false,
             reserved: None,
             chorale: None,
+            ducks: Vec::new(),
             t_ns: 0,
             imu: None,
             frames: None,

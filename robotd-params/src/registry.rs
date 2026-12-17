@@ -514,6 +514,12 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalPath,
         "Where downloaded pieces are read; unset = /var/lib/robot/chorale, as updaterd writes them",
     ),
+    // ── [social] ─────────────────────────────────────────────────────────────
+    entry(
+        "social.presence",
+        Kind::TriBool,
+        "On the air for other ducks to know it is around (no singing); unset: while autonomous",
+    ),
     // ── [idle] ───────────────────────────────────────────────────────────────
     feature(
         "idle.enabled",

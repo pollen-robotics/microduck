@@ -456,6 +456,35 @@ little it plays. At -1 or less it will not have it: no fetch, no smell, and a "n
 a metre. Held out to it, the same tastes decide (*Looking at what is held out*, below). `[personality]`
 `loves`, `hates` and `likes` set them by hand.
 
+**Ducks it has met.** While it is on its own the duck is on the air for other ducks (`[social]
+presence`, [cheatsheet](../robot/cheatsheet.md), *The duck chorale*) and hears theirs: each duck by the
+id its beacon carries, the same every day, with the signal's strength. It keeps who it met in
+`/var/lib/robot/autod/ducks.json`: how many times, and how long together. A **meeting** is a duck heard
+after 10 minutes apart, or for the first time; **gone** is 40 s unheard on top of the 20 s `robotd` waits,
+since Bluetooth discovery is lossy. A **friend** is a duck met three times, or with 10 minutes together.
+
+| | what it does |
+|---|---|
+| a duck it has never met | curious, and looks round for it |
+| a duck met before | a yes or a contented mmh, and looks round |
+| a friend arrives | delighted (excited, laugh, yes_fast) and quacks |
+| a friend already around comes closer (signal up 10 dB in 10 s, past -72 dBm) | anticipation: yes_fast or excited |
+| a friend that stayed a minute or more leaves | a sigh (sad) |
+
+**Seen with the camera,** a duck is greeted the same way once it is seen clearly: the same duck in view
+for 3 s, found by at least 8 of its ~12 looks in that time, and in the latest — the duck detector sees
+ducks that are not there a look or two at a time. The camera cannot tell ducks apart, so it is greeted as
+the nearest duck on the radio is (a friend warmly), and as a stranger when none is on the air; at most
+every 2 minutes, and a radio greeting still waiting for that duck is dropped (`a duck seen clearly`).
+
+When the feeling does not come (its odds, or one too lately) it chirps and looks round instead. A duck
+arriving waits up to a minute for the duck to be free to greet it, the rest 10 s; a friend arriving
+wakes it from a nap (not at night), and it says hello once standing. The journal names each one as it
+is heard, asleep or not. A friend around is company of a kind: it gets lonely at half the
+want. The journal says `a duck it has never met duck=138c`, `a friend is here`, `a duck has gone`. Signal
+strength is a rough nearness — walls, bodies and antennas move it as much as distance — and the
+thresholds are not yet measured with real ducks.
+
 **Photos of what caught its eye.** Now and then the duck keeps a picture of a moment: another duck it
 sees or stops to watch, somebody arriving after it had been alone a while, something landing in front of
 it, a thing in its favourite colour it goes to smell. Six of those moments in ten, it waits 1.2 s for

@@ -25,6 +25,7 @@
 
 mod attention;
 mod brain;
+mod ducks;
 mod getup;
 mod map;
 mod obstacle;
@@ -211,6 +212,8 @@ struct Latest {
     autonomous: bool,
     /// Somebody has the robot to themselves (`robot.reserve`).
     reserved: Option<String>,
+    /// Other ducks heard over Bluetooth.
+    ducks: Vec<proto::DuckAround>,
     laser: brain::Laser,
     ball: brain::Ball,
     /// Soccer mode is on at all — by hand or playing by itself.
@@ -430,6 +433,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
                 hearing: state.hearing,
                 autonomous: state.autonomous,
                 reserved: state.reserved,
+                ducks: state.ducks,
                 laser: brain::Laser {
                     on: state.laser.is_some(),
                     dot: state.laser.as_ref().is_some_and(|l| l.target_m.is_some()),
@@ -994,6 +998,29 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The ducks it has met, written through a temporary file like the visits.
+fn save_ducks(path: &Path, known: &std::collections::BTreeMap<u16, ducks::Known>) {
+    let tmp = path.with_extension("tmp");
+    let result = serde_json::to_vec(known)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = result {
+        tracing::debug!(error = %e, path = %path.display(), "ducks not saved");
+    }
+}
+
+/// The ducks it met before, or none: an unreadable file is a duck that has met nobody yet.
+fn load_ducks(path: &Path) -> std::collections::BTreeMap<u16, ducks::Known> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        tracing::warn!(path = %path.display(), "unreadable ducks — it has met nobody");
+        std::collections::BTreeMap::new()
+    })
+}
+
 fn save_visits(path: &Path, visits: Vec<((i32, i32), f32)>) {
     let saved = SavedVisits {
         saved_at: unix_now(),
@@ -1330,6 +1357,12 @@ fn drive(
         );
         brain.restore_visits(restored);
     }
+    let ducks_path = args.state_dir.join("ducks.json");
+    let known = load_ducks(&ducks_path);
+    if !known.is_empty() {
+        tracing::info!(ducks = known.len(), "remembering the ducks it has met");
+    }
+    brain.restore_ducks(known);
     let mut visits_saved = Instant::now();
     // The flashlight, when the brain lit it: how bright, and when it last wanted it.
     let mut lit: Option<(f64, Instant)> = None;
@@ -1709,6 +1742,9 @@ fn drive(
             if let Some(visits) = brain.visits_in_map() {
                 save_visits(&visits_path, visits);
             }
+            if let Some(known) = brain.known_ducks() {
+                save_ducks(&ducks_path, &known);
+            }
         }
         let seen = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).sightings);
         if !seen.is_empty() {
@@ -1751,6 +1787,15 @@ fn drive(
             object: state.object,
             held,
             jaw_empty: jaw_empty(&state, params),
+            ducks: state
+                .ducks
+                .iter()
+                .map(|d| ducks::Heard {
+                    id: d.id,
+                    rssi: d.rssi,
+                })
+                .collect(),
+            unix: unix_now(),
             offer: brain::OfferInput {
                 hand,
                 jaw_rad: state.jaw_rad,

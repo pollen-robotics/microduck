@@ -134,6 +134,8 @@ mod radio {
         pub from: bluer::Address,
         /// When this process saw it. See the module docs for what that is and is not.
         pub at: Instant,
+        /// The signal's strength as BlueZ last reported it for that radio, dBm: a rough nearness.
+        pub rssi: Option<i16>,
     }
 
     /// Put a beacon on the air, on its own advertising instance.
@@ -257,6 +259,7 @@ mod radio {
                         beacon: sighting.beacon,
                         from: sighting.from.to_string(),
                         age_us: sighting.at.elapsed().as_micros() as u64,
+                        rssi: sighting.rssi,
                     };
                     let notify = duck_ipc_proto::Request::notify(
                         &duck_ipc_proto::Call::ChoraleHeard(heard),
@@ -355,6 +358,9 @@ mod radio {
     fn spawn_follow(device: bluer::Device, tx: mpsc::Sender<Sighting>) {
         tokio::spawn(async move {
             let address = device.address();
+            // The strength comes as a property of its own, changing apart from the payload: the
+            // latest one rides with each beacon.
+            let mut rssi = device.rssi().await.ok().flatten();
             // Whatever it was already advertising when it was found — the first beat is otherwise
             // missed while waiting for a change that has already happened.
             if let Ok(Some(data)) = device.manufacturer_data().await
@@ -364,6 +370,7 @@ mod radio {
                         beacon,
                         from: address,
                         at: Instant::now(),
+                        rssi,
                     })
                     .await
                     .is_err()
@@ -374,11 +381,15 @@ mod radio {
                 return;
             };
             while let Some(event) = events.next().await {
-                let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::ManufacturerData(
-                    data,
-                )) = event
-                else {
-                    continue;
+                let data = match event {
+                    bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Rssi(r)) => {
+                        rssi = Some(r);
+                        continue;
+                    }
+                    bluer::DeviceEvent::PropertyChanged(
+                        bluer::DeviceProperty::ManufacturerData(data),
+                    ) => data,
+                    _ => continue,
                 };
                 // Stamped here, as early as this process can: everything after is jitter the phase
                 // average has to absorb.
@@ -391,6 +402,7 @@ mod radio {
                         beacon,
                         from: address,
                         at,
+                        rssi,
                     })
                     .await
                     .is_err()
