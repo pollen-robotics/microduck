@@ -2872,13 +2872,13 @@ impl Default for AudioParams {
 }
 
 impl AudioParams {
-    /// Whether the mic worker runs: what the file says, else while the duck is on its own.
-    pub fn pet_detect_resolved(&self, autonomous: bool) -> bool {
-        // Unset follows autonomous mode, as `social.sing` does. Always on was tried and wore
-        // thin — a coo at every incidental head scratch — but a duck living its own life is
-        // where being petted should be noticed, and where the brain reads the mic's voices
-        // and noises. robotd starts and stops the worker as the mode flips.
-        self.pet_detect.unwrap_or(autonomous)
+    /// Whether the mic worker runs: what the file says, else off.
+    pub fn pet_detect_resolved(&self, _autonomous: bool) -> bool {
+        // Off unless asked for. Unset followed autonomous mode for a day, and the model retrained
+        // on the beta's mic still hears petting that is not there too often for that; it comes
+        // back, `unwrap_or(autonomous)`, with a better model. robotd still starts and stops the
+        // worker as the mode flips, so that is a one-line change.
+        self.pet_detect.unwrap_or(false)
     }
 
     /// The capture PCM for the mic worker: the playback device with subdevice 0. Only

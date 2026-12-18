@@ -345,12 +345,7 @@ impl Model {
                 Some(policy.twist_accel[axis].map_or("none".to_owned(), |a| a.to_string()))
             }
             "media.bitrate" => Some(params.media.bitrate_resolved().to_string()),
-            "audio.pet_detect" => Some(
-                params
-                    .audio
-                    .pet_detect
-                    .map_or_else(|| "while autonomous".to_owned(), |on| on.to_string()),
-            ),
+            "audio.pet_detect" => Some(params.audio.pet_detect.unwrap_or(false).to_string()),
             "audio.pet_model" => path(params.audio.pet_model_resolved()),
             "idle.enabled" => Some(params.idle.enabled_in(params.policy.mode).to_string()),
             _ => None,
@@ -1810,14 +1805,14 @@ mod tests {
         assert_eq!(hint(&m, "policy.legs_lowpass").as_deref(), Some("0.7"));
         assert_eq!(
             hint(&m, "audio.pet_detect").as_deref(),
-            Some("while autonomous"),
-            "unset, petting follows autonomous mode"
+            Some("false"),
+            "unset, petting is off until the model is better"
         );
         // Flip the mode and the hints follow — they are resolved through the pending state.
         m.edit(entry("policy.mode"), "roller").expect("edits");
         assert_eq!(
             hint(&m, "audio.pet_detect").as_deref(),
-            Some("while autonomous"),
+            Some("false"),
             "in every drive mode"
         );
         let crouch = hint(&m, "policy.ground_pick").expect("resolves");
