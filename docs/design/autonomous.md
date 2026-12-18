@@ -711,11 +711,15 @@ Then, for every turn the brain asks for:
 - **Stepping clear** (`stepping clear first`). With an edge within 32 cm of the trunk it walks straight,
   at most 35 cm, until it is 38 cm off, and only then turns. Straight ahead over floor it sees, or
   **straight back, the one time it walks backwards on purpose**: nothing sees behind, so only over the
-  floor it walked on in the last 20 s, and not with a wall the map knows there.
+  floor it walked on in its last 20 s of walking (standing about does not age it), and not with a wall
+  the map knows there. With nothing known behind and the edge in front, as when set down facing the top
+  of the stairs, it steps back blind, once per spot, with no edge known behind and no wall there: as far
+  as the tight turn below needs, 10 to 20 cm, and then that turn is allowed there. The edge ahead is
+  certain, and a ledge behind it never saw is the risk taken.
 - **One tight turn.** Where no step helps, as along an edge, a BackOff still turns toward its way out
   with 25 cm to spare.
 - **Staying put.** With less, it stands 15 s before trying again, and calls, once a minute at most.
-  Set down right at an edge, it waits to be moved.
+  Set down with edges all round, it waits to be moved.
 
 Standing about, it turns only its head there: facing somebody is not worth a foot over the edge. Such an
 edge also counts as one that stopped it, below, so a chase or a game beside it ends.
@@ -738,6 +742,19 @@ forgotten; a new stop for a drop there starts its own 60 s. And any stop there, 
 wall, turns away from the side the spots are on, whatever the ToF says about the sides, unless
 they lie straight ahead or behind, or as much to one side as the other. The 60 s are the brain's
 clock, which stands still while the pad drives.
+
+**Not getting anywhere, it backs off and turns away.** The ToF misses some things — a table or chair
+leg, a wall met at a slant — and the duck then walks into them and pushes. So while it walks forward on
+its own (wandering, sniffing, carrying, running off, zoomies; not a skill, not robotd driving), it
+compares what it asks for with what the contact odometry says it walked, over the last 2.5 s, from a
+second into the walk (the gait spinning up is slow by nature). Under 30 % of at least 10 cm asked is
+stuck (`not getting anywhere — backing off and turning away`, with the ratio): it steps back up to
+20 cm — only over ground this walk crossed, since nothing sees behind, and not to within turning room
+of an edge — then turns away 90–150°, or 180° if stuck again within 30 s. With nothing crossed or an
+edge behind it does not step back; it turns, or near an edge it stops and the edge rules above take
+over. Under 45 % but not stuck is logged at most every 5 s (`walking slower than asked`), to tune
+against: in the simulator a free walk at full speed covers 50–60 % of what it asks, and contact
+odometry is legs and IMU, so feet that slip as they push read as walked.
 
 **A pick-up forgets all of it**: edges, trail, remembered hits and the walk under way. Odometry does not
 know where the duck was set down, and on a table it ran from an edge that was not there at the real
