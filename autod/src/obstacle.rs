@@ -23,6 +23,7 @@
 //! frames.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use duck_ipc_proto as proto;
 use kinematics::tof::{COLS, Posture, ROWS, Reprojector, Zone};
@@ -279,11 +280,11 @@ pub struct Model {
     seen: Option<Seen>,
     /// For [`Ways`]: confirmed hits and drops by cell of the odometry frame, and the directions
     /// looked in, each with when last.
-    around: HashMap<[i32; 2], f64>,
+    around: CellMap<f64>,
     looked: [f64; SECTORS],
     /// For [`Footing`]: by cell of the odometry frame, when the floor there was last judged, and
     /// whether there was none.
-    ground: HashMap<[i32; 2], (f64, bool)>,
+    ground: CellMap<(f64, bool)>,
 }
 
 impl Default for Model {
@@ -295,9 +296,9 @@ impl Default for Model {
             floor_seen: [None; ZONES],
             previous_drop: [false; ZONES],
             seen: None,
-            around: HashMap::new(),
+            around: CellMap::default(),
             looked: [f64::NEG_INFINITY; SECTORS],
-            ground: HashMap::new(),
+            ground: CellMap::default(),
         }
     }
 }
@@ -305,6 +306,36 @@ impl Default for Model {
 fn sector(azimuth: f64) -> usize {
     let turn = azimuth.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
     (turn * SECTORS as f64) as usize % SECTORS
+}
+
+/// A map by grid cell. [`Model::footing`] looks up thousands of cells a tick, and the standard
+/// hasher, built to resist hostile keys, was most of `autod`'s CPU on the board: the keys are two
+/// small integers of our own, and a multiply mixes them well enough.
+type CellMap<V> = HashMap<[i32; 2], V, BuildHasherDefault<CellHasher>>;
+
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
 }
 
 fn cell(xy: [f64; 2]) -> [i32; 2] {
@@ -588,20 +619,38 @@ impl Model {
     /// The floor around the feet from `at`, now.
     pub fn footing(&self, at: &Sample) -> Footing {
         let now = secs(at.t_ns);
-        let count = |body: [f64; 2], reach: i32, void: bool| {
-            let [x, y] = cell(to_world(at.pose, body));
-            (-reach..=reach)
-                .flat_map(|dx| (-reach..=reach).map(move |dy| [x + dx, y + dy]))
-                .filter_map(|c| self.ground.get(&c))
-                .filter(|(t, v)| *v == void && now - t <= GROUND_S)
-                .count()
+        // Floor if there is some within a cell of `body`, none if there is a void within a cell and
+        // another within two — one void alone may be a stray beam — and unknown otherwise. It runs
+        // for some 400 points a tick, so the ring two cells out is only read when a void is near.
+        let judged = |c: [i32; 2]| {
+            self.ground
+                .get(&c)
+                .filter(|(t, _)| now - t <= GROUND_S)
+                .map(|(_, void)| *void)
         };
-        // One void alone may be a stray beam.
         let known = |body: [f64; 2]| {
-            if count(body, 0, true) + count(body, 1, true) > 0 && count(body, 2, true) >= 2 {
+            let [x, y] = cell(to_world(at.pose, body));
+            let (mut voids, mut floor_near) = (0, false);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    match judged([x + dx, y + dy]) {
+                        Some(true) => voids += 1,
+                        Some(false) => floor_near = true,
+                        None => {}
+                    }
+                }
+            }
+            if voids == 1 {
+                voids += (-2..=2)
+                    .flat_map(|dx| [[x + dx, y - 2], [x + dx, y + 2]])
+                    .chain((-1..=1).flat_map(|dy| [[x - 2, y + dy], [x + 2, y + dy]]))
+                    .filter(|c| judged(*c) == Some(true))
+                    .count();
+            }
+            if voids >= 2 {
                 Some(false)
             } else {
-                (count(body, 1, false) > 0).then_some(true)
+                floor_near.then_some(true)
             }
         };
         let mut footing = Footing {
@@ -1179,6 +1228,33 @@ mod tests {
                 "the stop lapsed after {k} frames: ahead {ahead}"
             );
         }
+    }
+
+    /// What a footing costs, on a map of floor a metre round with an edge on one side. Not a check:
+    /// `cargo test --release -p autod footing_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn footing_cost() {
+        let mut model = Model::default();
+        let at = upright(1_000_000_000, [0.0; 3]);
+        let now = secs(at.t_ns);
+        for x in -30..=30 {
+            for y in -30..=30 {
+                model.ground.insert([x, y], (now, x > 12));
+            }
+        }
+        let n = 2000;
+        let start = std::time::Instant::now();
+        let mut edges = 0;
+        for _ in 0..n {
+            edges += std::hint::black_box(model.footing(&at)).edges.len();
+        }
+        let per = start.elapsed().as_secs_f64() / f64::from(n);
+        println!(
+            "footing: {:.1} µs a call, {:.1} % of a core at 50 Hz ({edges})",
+            per * 1e6,
+            per * 50.0 * 100.0
+        );
     }
 
     /// Every zone of a head at `head` returning the flat floor, or nothing where it looks up.
