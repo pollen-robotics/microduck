@@ -713,8 +713,9 @@ Then, for every turn the brain asks for:
   **straight back, the one time it walks backwards on purpose**: nothing sees behind, so only over the
   floor it walked on in its last 20 s of walking (standing about does not age it), and not with a wall
   the map knows there. With nothing known behind and the edge in front, as when set down facing the top
-  of the stairs, it steps back 10 cm blind, once per spot, with no edge known behind and no wall there:
-  the edge ahead is certain, and a ledge behind it never saw is the risk taken.
+  of the stairs, it steps back blind, once per spot, with no edge known behind and no wall there: as far
+  as the tight turn below needs, 10 to 20 cm, and then that turn is allowed there. The edge ahead is
+  certain, and a ledge behind it never saw is the risk taken.
 - **One tight turn.** Where no step helps, as along an edge, a BackOff still turns toward its way out
   with 25 cm to spare.
 - **Staying put.** With less, it stands 15 s before trying again, and calls, once a minute at most.

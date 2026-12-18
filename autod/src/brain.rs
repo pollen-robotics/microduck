@@ -416,9 +416,10 @@ const STEP_TRIES: u32 = 6;
 /// straight back.
 const TROD_S: f64 = 20.0;
 const TROD_WIDE_M: f64 = 0.07;
-/// With nothing known behind and an edge in front, it steps back this far blind
-/// ([`Brain::step_away`]), and not again within this much of where it did.
+/// With nothing known behind and an edge in front, it steps back blind ([`Brain::step_away`]) as
+/// far as a tight turn needs, within these, and not again within [`BLIND_AGAIN_M`] of where it did.
 const BLIND_BACK_M: f64 = 0.10;
+const BLIND_MAX_M: f64 = 0.20;
 const BLIND_AGAIN_M: f64 = 0.30;
 /// The look down before a turn: the head's pitch, and how near the last one still counts.
 const LOOK_DOWN: f64 = -0.55;
@@ -2154,7 +2155,11 @@ impl Brain {
                 self.look_down = None;
                 return false;
             }
-            if sure && edge_m >= TURN_TIGHT_M && self.state == State::BackOff {
+            // Where it stepped back blind, as far as a tight turn needs: the turn it stepped for.
+            let stepped_blind = self
+                .blind_at
+                .is_some_and(|p| (p[0] - x).hypot(p[1] - y) < BLIND_AGAIN_M);
+            if sure && edge_m >= TURN_TIGHT_M && (self.state == State::BackOff || stepped_blind) {
                 // No step helps, as along an edge, and there is room for most turns: this one
                 // leads away.
                 self.cmd[2] = side;
@@ -2211,8 +2216,8 @@ impl Brain {
             self.trodden_behind()
         };
         // Set down facing an edge, or there so long the way it came is forgotten: nothing known
-        // behind, and the edge in front is certain. One short step back blind, once per spot —
-        // a ledge behind it that it never saw is the risk taken.
+        // behind, and the edge in front is certain. One step back blind, once per spot, as far as
+        // a tight turn needs and no further — a ledge behind it that it never saw is the risk taken.
         let [x, y, _] = self.last_pose;
         let facing = f
             .edges
@@ -2226,7 +2231,8 @@ impl Brain {
                 .blind_at
                 .is_none_or(|p| (p[0] - x).hypot(p[1] - y) > BLIND_AGAIN_M);
         if blind {
-            back = BLIND_BACK_M;
+            let need = ((TURN_TIGHT_M + 0.03 - here) / 0.05).ceil() * 0.05;
+            back = need.clamp(BLIND_BACK_M, BLIND_MAX_M);
         }
         let ahead = world
             .obstacle
@@ -8467,33 +8473,39 @@ mod tests {
     /// then it turns away — not standing there for good (the robot, 2026-12-18). Only once there.
     #[test]
     fn set_down_facing_an_edge_it_steps_back_blind_once() {
-        let mut table = Table::new(9, [1.5, 1.5]);
-        table.bench.brain.energy = 0.9;
-        table.bench.pose = [1.5 - 0.24, 0.0, 0.0];
-        table.bench.brain.picked_up();
-        table.bench.brain.enter(State::TurnInPlace);
-        let mut back = 0.0;
-        let mut blind_steps = 0;
-        // Each time it means to turn, as in a long stand there.
-        for round in 0..3 {
+        // 24 cm off: the shortest step. 10 cm off, as on the robot: as far as a tight turn needs.
+        for (edge_m, most) in [(0.24, 0.15), (0.10, 0.22)] {
+            let mut table = Table::new(9, [1.5, 1.5]);
+            table.bench.brain.energy = 0.9;
+            table.bench.pose = [1.5 - edge_m, 0.0, 0.0];
+            table.bench.brain.picked_up();
             table.bench.brain.enter(State::TurnInPlace);
-            let mut turned = 0.0;
-            for _ in 0..(5 * 50) {
-                let was = table.bench.brain.blind_at;
-                let out = table.tick();
-                back += (-out.cmd[0]).max(0.0) * 0.02;
-                turned += out.cmd[2].abs() * 0.02;
-                if table.bench.brain.blind_at != was {
-                    blind_steps += 1;
+            let mut back = 0.0;
+            let mut blind_steps = 0;
+            // Each time it means to turn, as in a long stand there.
+            for round in 0..3 {
+                table.bench.brain.enter(State::TurnInPlace);
+                let mut turned = 0.0;
+                for _ in 0..(5 * 50) {
+                    let was = table.bench.brain.blind_at;
+                    let out = table.tick();
+                    back += (-out.cmd[0]).max(0.0) * 0.02;
+                    turned += out.cmd[2].abs() * 0.02;
+                    if table.bench.brain.blind_at != was {
+                        blind_steps += 1;
+                    }
                 }
+                assert!(
+                    round == 0 || turned > 0.5,
+                    "{edge_m} m off, round {round}: turned {turned:.2} rad"
+                );
             }
+            assert_eq!(blind_steps, 1, "{edge_m} m off");
             assert!(
-                round == 0 || turned > 0.5,
-                "round {round}: turned {turned:.2} rad"
+                (0.07..=most).contains(&back),
+                "{edge_m} m off: backed {back:.2} m"
             );
         }
-        assert_eq!(blind_steps, 1);
-        assert!((0.07..=0.15).contains(&back), "backed {back:.2} m");
 
         // Having walked there itself and stood a minute, the way it came is still known.
         let mut brain = quiet_bench(1, 0.9).brain;
