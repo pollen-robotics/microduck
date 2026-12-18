@@ -1445,6 +1445,7 @@ mod tests {
             axis_rays: None,
             colour: None,
             clipped: false,
+            hand: None,
         }
     }
 

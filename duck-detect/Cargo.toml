@@ -26,3 +26,7 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dy
 [[bin]]
 name = "duck-bench"
 path = "src/bin/duck-bench.rs"
+
+[[bin]]
+name = "hand-bench"
+path = "src/bin/hand-bench.rs"

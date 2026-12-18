@@ -856,6 +856,17 @@ mode = "walk"
 # Unset is the model's own, 0.6 — from the float model on one room's frames, not tuned on a board.
 # threshold = 0.6
 
+[hand_detector]
+# Hands, with 21 landmarks each: MediaPipe's palm detector and hand landmark model, converted for
+# the NPU. No overlay of its own — `enabled` and `hz` are ignored: it runs through `media.detect`,
+# beside a person, when the duck on its own asks for it ([autonomous] hands). Fetched only when
+# asked, from the private pollen-robotics/microduck-hand-detector: `sudo robotctl detector update
+# hand`. `model` names the palm model; the landmark model is hand_landmarks.rknn beside it.
+# model = "/home/microduck/hand_palm.rknn"
+
+# Unset is the model's own, 0.5: the palm detector's score after its sigmoid.
+# threshold = 0.5
+
 [head_imu]
 # The IMU in the robot's head, served as `head_imu.stream`: gyro, acceleration and an
 # orientation. Unset, the board decides:
@@ -1149,6 +1160,11 @@ mode = "walk"
 
 # Seconds of an untouched pad before the duck takes back over.
 # pad_idle_s = 30.0
+
+# Watch people's hands: the hand that reaches out is looked at, and open hands held out low call
+# the duck over (docs/design/autonomous.md, §4 "Hands"). Needs `sudo robotctl detector update hand`
+# once. Off by default while it is new.
+# hands = false
 
 # Who this duck is: each trait is drawn from its serial, 0 to 1, and one set here replaces it.
 # 0.5 is an ordinary duck. docs/design/autonomous.md says what each one changes.

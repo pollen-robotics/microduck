@@ -1993,6 +1993,7 @@ mod tests {
                 "duck_detector",
                 "person_detector",
                 "object_detector",
+                "hand_detector",
                 "chorale",
                 "social",
                 "idle",
