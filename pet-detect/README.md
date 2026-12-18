@@ -6,7 +6,8 @@ mic sits there). ~20 KB CNN over 40-band log-mel windows, sub-millisecond infere
 Ported from `apirrone/microduck_pet_detect`; the arecord worker and the ambient sound
 sentry from the prototype's `pet_worker.rs` live here too, so everything that listens to
 the mic is one crate. `robotd` runs the worker (see `[audio]` in `deploy/robotd.toml`) and
-coos when petting starts.
+coos when petting starts — while the duck is autonomous, unless `audio.pet_detect` says
+otherwise. It logs every classifier score from 0.5 up (`pet score`), the live view when tuning.
 
 - **Library**: `PettingDetector` (streaming, hysteresis) and `worker::PetHandle`
   (arecord subprocess + event channels).
@@ -23,14 +24,20 @@ coos when petting starts.
 ## Retraining
 
 `training/train.py` (PyTorch) extracts features THROUGH the `pet-features` binary — the
-same code path the robot runs, so there is no train/infer drift. Record data on the robot:
+same code path the robot runs, so there is no train/infer drift. Record on the duck's own mic,
+from this machine:
 
 ```bash
-arecord -D plughw:aic3104,0 -f S16_LE -r 16000 -c 1 -d 30 /tmp/petting_01.wav
+DUCK=microduck@192.168.1.22 training/record.sh
 ```
 
-into `data/petting/` and `data/normal/` (walking, motors, ambient — anything that isn't
-petting; the recordings themselves are not vendored here), then:
+a guided session of takes into `data/petting/` and `data/normal/` (quiet, room, walking, its own
+voice, handling, bumps — anything that isn't petting). For lots of data, `training/record.sh
+normal autonomous` records until Ctrl-C in 30 s pieces while the duck lives its life, and
+`training/record.sh petting autonomous` while you pet it the whole time; autod never opens the
+mic. `training/record.sh <label> <name> <seconds>` records one take. A model only knows the mic and shell it was trained on: the shipped
+one dates from the alpha's HAT, so a new board or head means new recordings. The recordings are
+not vendored here. Then:
 
 ```bash
 cargo build --release -p pet-detect --bin pet-features

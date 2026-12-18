@@ -413,8 +413,11 @@ mode = "walk"
 # daemon often enough to be tired of it.
 # greet = true
 
-# Listen for petting on the onboard mic and coo about it. Unset means off — the always-on
-# coo wore thin — so this is an opt-in. The model ships in the release
+# Listen for petting on the onboard mic and coo about it, and count the voices and noises the
+# autonomous brain answers. Unset means while autonomous: robotd starts the mic worker when the
+# duck goes on its own and stops it after (always on wore thin, a coo at every incidental
+# brush). true is always, false never — and false is what recording training clips with
+# pet-detect/training/record.sh needs, since the worker holds the mic. The model ships in the release
 # (models/pet_detect.onnx); thresholds are the classifier's hysteresis (enter above, leave
 # below).
 #

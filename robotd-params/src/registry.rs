@@ -1333,7 +1333,7 @@ pub const REGISTRY: &[Entry] = &[
     feature(
         "audio.pet_detect",
         Kind::TriBool,
-        "Coo when petted; unset means off — an opt-in",
+        "Coo when petted, and hear voices and noises; unset: while autonomous",
     ),
     entry(
         "audio.pet_model",
