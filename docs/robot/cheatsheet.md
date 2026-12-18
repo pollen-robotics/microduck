@@ -1014,10 +1014,10 @@ serial (`sounds ensure-bank`, run by every release install), so the robot that a
 a voice that is only its own — is the one you're SSH'd into. A robot with no voice — audio
 off, or no bank — says so instead of printing 🦆, so silence always means the wrong duck.
 The robot also greets when `robotd` comes up, pecks goodbye before powering off, and — if you
-ask it to — coos when the mic hears its head being scratched. Unset, that runs only while the
-duck is autonomous, which is also when the mic's voices and noises reach the brain
-(`audio.pet_detect = true` is always, `false` never; the classifier ships in the release): the
-always-on version cooed at every incidental brush and wore thin. The startup greet has its own switch, for anyone restarting the daemon all day:
+ask it to — coos when the mic hears its head being scratched. That one is off by default
+(`audio.pet_detect = true` turns it on, and with it the mic's voices and noises reaching the
+autonomous brain; the classifier ships in the release): the model still hears petting that is not
+there too often, and the always-on version cooed at every incidental brush and wore thin. The startup greet has its own switch, for anyone restarting the daemon all day:
 
 ```
 sudo robotctl configure

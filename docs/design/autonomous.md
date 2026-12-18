@@ -422,8 +422,8 @@ below), which turns some down every time and takes others every time.
 looked at. The duck walks over to whoever it sees, whatever its company or the approach cooldown say. Seeing
 nobody, it turns to where it last saw a person, then looks round up to three times with a turn between
 them, and gives up after 25 s. The microphone gives no direction. A voice from a television is a
-call too. The voices and noises are counted by robotd's petting worker, which runs while the duck is
-autonomous unless `audio.pet_detect` says otherwise ([cheatsheet](../robot/cheatsheet.md)).
+call too. The voices and noises are counted by robotd's petting worker, which runs only with
+`audio.pet_detect` on, off by default ([cheatsheet](../robot/cheatsheet.md)).
 
 **Breathing, and eyes that move.** Standing about, the duck breathes: the neck rises by 0.08 rad, the head
 tips back as much, so that the camera keeps its aim, and the body by 6 mm. It rests 1 to 2.6 s between
