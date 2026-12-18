@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Record training clips from a duck's head mic onto this machine.
 #
-#   training/record.sh                       guided session: every take in TAKES, in order
+#   training/record.sh normal autonomous     record until Ctrl-C: <label> <name>
 #   training/record.sh petting scratch 30    one take: <label> <name> <seconds>
+#   training/record.sh                       guided session: every take in TAKES, in order
+#
+# Until Ctrl-C is the way to collect a lot: let the duck run in autonomous mode for a while as
+# `normal`, then run it again as `petting` while you pet it the whole time. It is saved in
+# CHUNK_S pieces (default 30 s), so a dropped connection or Ctrl-C loses at most the piece in
+# progress. Only robotd opens the mic, and only with pet_detect on, so autod running is fine.
 #
 # Clips land in pet-detect/data/<label>/<name>-<time>.wav, which is what train.py reads
 # (`petting` and `normal`). They are not committed. The duck is DUCK (default
@@ -37,7 +43,7 @@ record() {
   local out="$DATA/$label/$name-$(date +%Y%m%d-%H%M%S).wav"
   echo "  recording ${secs}s → ${out#"$DATA"/}"
   # With -d, arecord knows the length and writes a complete WAV header to stdout.
-  ssh -o BatchMode=yes "$DUCK" \
+  ssh -n -o BatchMode=yes "$DUCK" \
     "arecord -q -D $DEVICE -f S16_LE -r 16000 -c 1 -d $secs -t wav -" >"$out.part"
   mv "$out.part" "$out"
 }
@@ -45,6 +51,13 @@ record() {
 if [[ $# -ge 3 ]]; then
   record "$1" "$2" "$3"
   exit 0
+fi
+
+if [[ $# -eq 2 ]]; then
+  chunk=${CHUNK_S:-30}
+  trap 'rm -f "$DATA/$1"/*.part; echo; echo "stopped: $(ls "$DATA/$1" | grep -c "^$2-.*\.wav$") $1/$2 pieces of ${chunk}s"; exit 0' INT
+  echo "Recording $1/$2 in ${chunk}s pieces. Ctrl-C to stop."
+  while true; do record "$1" "$2" "$chunk"; done
 fi
 
 ssh -o BatchMode=yes -o ConnectTimeout=5 "$DUCK" true \

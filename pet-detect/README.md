@@ -31,8 +31,10 @@ DUCK=microduck@192.168.1.22 training/record.sh
 ```
 
 a guided session of takes into `data/petting/` and `data/normal/` (quiet, room, walking, its own
-voice, handling, bumps — anything that isn't petting). `training/record.sh <label> <name>
-<seconds>` records one more. A model only knows the mic and shell it was trained on: the shipped
+voice, handling, bumps — anything that isn't petting). For lots of data, `training/record.sh
+normal autonomous` records until Ctrl-C in 30 s pieces while the duck lives its life, and
+`training/record.sh petting autonomous` while you pet it the whole time; autod never opens the
+mic. `training/record.sh <label> <name> <seconds>` records one take. A model only knows the mic and shell it was trained on: the shipped
 one dates from the alpha's HAT, so a new board or head means new recordings. The recordings are
 not vendored here. Then:
 
