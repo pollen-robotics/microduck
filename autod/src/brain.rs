@@ -479,6 +479,10 @@ enum Trigger {
     Gave,
     /// The hand that petted it has gone.
     Petted,
+    /// It asked for more petting and the hand did not come back.
+    PetCut,
+    /// A long petting, over.
+    PettedLong,
     /// Done with the ball, happily; or it got away.
     BallDone,
     BallGone,
@@ -489,7 +493,7 @@ enum Trigger {
 /// The odds that a trigger stirs something, how long before it can again (s), and what it stirs,
 /// by weight: the duck's temper, all in one place.
 type Feeling = (Trigger, f64, f64, &'static [(&'static str, f64)]);
-const FEELINGS: [Feeling; 19] = [
+const FEELINGS: [Feeling; 21] = [
     (
         Trigger::Sang,
         0.7,
@@ -561,6 +565,18 @@ const FEELINGS: [Feeling; 19] = [
     ),
     (Trigger::Petted, 0.3, 60.0, &[("mmh", 2.0), ("laugh", 1.0)]),
     (
+        Trigger::PetCut,
+        0.8,
+        30.0,
+        &[("impatient", 2.0), ("sad", 1.0), ("mmh", 1.0)],
+    ),
+    (
+        Trigger::PettedLong,
+        0.8,
+        60.0,
+        &[("mmh", 2.0), ("laugh", 2.0), ("yes", 1.0)],
+    ),
+    (
         Trigger::Loved,
         0.9,
         20.0,
@@ -585,6 +601,19 @@ const FEELINGS: [Feeling; 19] = [
         &[("impatient", 1.0), ("sad", 1.0), ("mmh", 1.0)],
     ),
 ];
+/// Petting. The hand counts as gone this long after the last touch the mic heard: the mic hears
+/// a stroking hand in bouts, with gaps of up to 2 s between strokes.
+const PET_LINGER_S: f64 = 2.5;
+/// Petted for less than this, it asks for more when the hand goes...
+const PET_SHORT_S: f64 = 6.0;
+/// ...for this long, before giving up, and out loud once it has been asking this long.
+const PET_ASK_S: f64 = 4.0;
+const PET_ASK_QUIET_S: f64 = 0.8;
+/// A petting this long is a long one: fully melted, and satisfied after.
+const PET_LONG_S: f64 = 20.0;
+/// Petted again within this of the last touch, it starts with the excited wiggle.
+const PET_AGAIN_S: f64 = 45.0;
+
 /// How long each lasts (s), as `robotd/emotions/` has them.
 const EMOTION_S: [(&str, f64); 12] = [
     ("angry", 2.5),
@@ -1260,6 +1289,9 @@ pub struct Brain {
     pet_flavor: u8,
     pet_last_felt: f64,
     pet_coo_in: f64,
+    /// Seconds of hand felt in this petting, and whether it is asking for more.
+    pet_felt_s: f64,
+    pet_asking: bool,
     /// Monotonic behaviour clock: the sum of non-busy dt.
     clock: f64,
     /// Novelty grid: dwell seconds per `CELL_M` cell (odometry frame), decayed over ~15 min.
@@ -1559,6 +1591,8 @@ impl Brain {
             pet_flavor: 0,
             pet_last_felt: -100.0,
             pet_coo_in: 0.0,
+            pet_felt_s: 0.0,
+            pet_asking: false,
             clock: 0.0,
             visits: std::collections::HashMap::new(),
             last_pose: [0.0; 3],
@@ -2775,15 +2809,19 @@ impl Brain {
                 State::Petted | State::Nap | State::Fetch | State::PutDown | State::Offered
             )
         {
-            // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle.
+            // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle; petted again
+            // soon after the last time → straight into the wiggle, "more!".
+            let again = self.clock - self.pet_last_felt < PET_AGAIN_S;
             self.pet_flavor = if self.energy < 0.4 {
                 2
-            } else if self.energy > 0.65 && self.rng.chance(0.5) {
+            } else if again || self.energy > 0.65 && self.rng.chance(0.5) {
                 1
             } else {
                 0
             };
-            tracing::info!(flavor = self.pet_flavor, "being petted");
+            self.pet_felt_s = 0.0;
+            self.pet_asking = false;
+            tracing::info!(flavor = self.pet_flavor, again, "being petted");
             // `robotd` coos by itself when petting starts, so the first coo here waits a while
             // rather than doubling it.
             self.pet_coo_in = 3.0;
@@ -3313,12 +3351,57 @@ impl Brain {
                 let t = self.t_state;
                 if world.petting {
                     self.pet_last_felt = self.clock;
+                    self.pet_felt_s += dt;
+                    if self.pet_asking {
+                        // It asked, and the hand came back: a happy chirp.
+                        self.pet_asking = false;
+                        tracing::info!(felt_s = self.pet_felt_s, "petted some more");
+                        sound = Some(Sound::Chirp);
+                        self.pet_coo_in = self.rng.range(3.0, 5.0);
+                    }
                 }
                 let linger = self.clock - self.pet_last_felt;
-                if linger > 1.2 {
+                // Stopped too soon, and not drowsy: it asks for more for a few seconds — which
+                // also carries it over the gaps between strokes the mic hears as the hand gone.
+                let ask = self.pet_flavor != 2
+                    && self.pet_felt_s < PET_SHORT_S
+                    && linger > PET_LINGER_S
+                    && linger <= PET_LINGER_S + PET_ASK_S;
+                if ask {
+                    // Silent at first: the gaps between strokes last about 1.5 s, and a question
+                    // and a chirp at each one would be a chatter.
+                    if !self.pet_asking && linger > PET_LINGER_S + PET_ASK_QUIET_S {
+                        self.pet_asking = true;
+                        tracing::info!(felt_s = self.pet_felt_s, "asking for more petting");
+                        sound = Some(Sound::Inquire);
+                    }
+                    // Stretched up towards where the hand was, head cocked, a little bob.
+                    head_alpha = 0.25;
+                    self.head = [
+                        0.14,
+                        0.70 + 0.05 * (two_pi * 1.2 * t).sin(),
+                        0.15 * (two_pi * 0.4 * t).sin(),
+                        0.25,
+                    ];
+                    body = [0.004, 0.0, 0.0];
+                    body_active = true;
+                } else if linger > PET_LINGER_S {
                     // The hand is gone for good: exit befitting the mood.
                     let r = self.rng.unit();
-                    if self.pet_flavor != 2 && self.feel(Trigger::Petted, None) {
+                    let how = if self.pet_asking {
+                        Trigger::PetCut
+                    } else if self.pet_felt_s >= PET_LONG_S {
+                        Trigger::PettedLong
+                    } else {
+                        Trigger::Petted
+                    };
+                    tracing::info!(
+                        felt_s = self.pet_felt_s,
+                        asked = self.pet_asking,
+                        "petting over"
+                    );
+                    self.pet_asking = false;
+                    if self.pet_flavor != 2 && self.feel(how, None) {
                     } else if self.pet_flavor == 2
                         && world.can_sit_stand
                         && !world.sitting
@@ -3344,6 +3427,8 @@ impl Brain {
                 } else {
                     body_active = true;
                     let env = (t / 0.6).min(1.0);
+                    // How far into contentment: 0 at the first touch, 1 after a long petting.
+                    let deep = (self.pet_felt_s / PET_LONG_S).min(1.0);
                     self.pet_coo_in -= dt;
                     match self.pet_flavor {
                         1 => {
@@ -3360,7 +3445,7 @@ impl Brain {
                             body = [-0.004 * env, 0.0, 0.12 * env * w];
                             mouth_extra = (0.18 + 0.08 * (two_pi * 1.2 * t).sin()).max(0.0);
                             if self.pet_coo_in <= 0.0 {
-                                self.pet_coo_in = self.rng.range(3.0, 5.0);
+                                self.pet_coo_in = self.rng.range(3.0, 5.0) * (1.0 - 0.4 * deep);
                                 self.start_quack_burst();
                                 sound = Some(Sound::Chirp);
                             }
@@ -3387,7 +3472,8 @@ impl Brain {
                         _ => {
                             // Melt-in: a slow lean into the hand, nuzzling, contented breathing.
                             head_alpha = 0.2;
-                            let lean = 0.45 + 0.08 * (two_pi * 0.5 * t).sin();
+                            // Leans further into the hand the longer it lasts.
+                            let lean = 0.45 + 0.12 * deep + 0.08 * (two_pi * 0.5 * t).sin();
                             self.head = [
                                 env * 0.12 * (two_pi * 0.4 * t).sin(),
                                 env * lean,
@@ -3401,7 +3487,8 @@ impl Brain {
                             ];
                             mouth_extra = (0.12 + 0.07 * (two_pi * 1.0 * t).sin()).max(0.0);
                             if self.pet_coo_in <= 0.0 {
-                                self.pet_coo_in = self.rng.range(3.5, 6.0);
+                                // Coos come closer together as it melts.
+                                self.pet_coo_in = self.rng.range(3.5, 6.0) * (1.0 - 0.4 * deep);
                                 sound = Some(Sound::Coo);
                             }
                         }
@@ -6190,6 +6277,93 @@ mod tests {
         bench.brain.enter(State::Chill);
         bench.brain.state_dur = 1e9;
         bench
+    }
+
+    /// Petted for `secs`, the hand there or not: the sounds it made, and whether it stayed Petted.
+    fn pet_for(bench: &mut Bench, secs: f64, hand: bool) -> (Vec<Sound>, bool) {
+        let mut sounds = Vec::new();
+        let mut stayed = true;
+        for _ in 0..(secs / 0.02).round() as usize {
+            let step = bench.tick(|w| w.petting = hand);
+            sounds.extend(step.sound);
+            stayed &= bench.brain.state == State::Petted;
+        }
+        (sounds, stayed)
+    }
+
+    /// The mic hears petting in bouts with gaps of about 1.5 s between strokes. One petting, not
+    /// several: it stays melted, and says nothing about the gaps.
+    #[test]
+    fn petting_survives_the_gaps_between_strokes() {
+        let mut bench = quiet_bench(3, 0.9);
+        bench.brain.energy = 0.5;
+        pet_for(&mut bench, 0.1, true);
+        assert_eq!(bench.brain.state, State::Petted);
+        for _ in 0..6 {
+            let (_, stayed) = pet_for(&mut bench, 2.5, true);
+            assert!(stayed);
+            let (sounds, stayed) = pet_for(&mut bench, 2.0, false);
+            assert!(stayed, "a gap between strokes ended the petting");
+            assert!(
+                !sounds.contains(&Sound::Inquire),
+                "asked at a gap: {sounds:?}"
+            );
+        }
+    }
+
+    /// Stopped too soon, it asks for more; the hand back, a chirp. Asked and left, it gives up.
+    #[test]
+    fn stopped_too_soon_it_asks_for_more() {
+        let mut bench = quiet_bench(4, 0.9);
+        bench.brain.energy = 0.5;
+        pet_for(&mut bench, 3.0, true);
+        let (sounds, stayed) = pet_for(&mut bench, PET_LINGER_S + PET_ASK_QUIET_S + 0.5, false);
+        assert!(stayed, "it should still be hoping for the hand");
+        assert!(sounds.contains(&Sound::Inquire), "{sounds:?}");
+        let (sounds, stayed) = pet_for(&mut bench, 0.5, true);
+        assert!(stayed);
+        assert!(sounds.contains(&Sound::Chirp), "{sounds:?}");
+
+        // A long petting does not ask: it is satisfied.
+        pet_for(&mut bench, 20.0, true);
+        let (sounds, _) = pet_for(&mut bench, PET_LINGER_S + 1.0, false);
+        assert!(!sounds.contains(&Sound::Inquire), "{sounds:?}");
+        assert_ne!(bench.brain.state, State::Petted);
+
+        // Asked and nobody came: over within the asking time.
+        let mut bench = quiet_bench(5, 0.9);
+        bench.brain.energy = 0.5;
+        pet_for(&mut bench, 2.0, true);
+        pet_for(&mut bench, PET_LINGER_S + PET_ASK_S + 0.2, false);
+        assert_ne!(bench.brain.state, State::Petted);
+        assert!(!bench.brain.pet_asking);
+    }
+
+    /// Drowsy, it does not ask: the hand going is the moment to fall asleep.
+    #[test]
+    fn a_drowsy_duck_does_not_ask() {
+        let mut bench = quiet_bench(6, 0.9);
+        bench.brain.energy = 0.2;
+        pet_for(&mut bench, 3.0, true);
+        assert_eq!(bench.brain.pet_flavor, 2);
+        let (sounds, _) = pet_for(&mut bench, PET_LINGER_S + PET_ASK_S, false);
+        assert!(!sounds.contains(&Sound::Inquire), "{sounds:?}");
+    }
+
+    /// Petted again soon after, it starts with the excited wiggle; long after, as its mood says.
+    #[test]
+    fn petted_again_soon_it_wiggles() {
+        for (wait, wiggles) in [(10.0, true), (60.0, false)] {
+            let mut bench = quiet_bench(7, 0.9);
+            pet_for(&mut bench, 10.0, true);
+            pet_for(&mut bench, wait, false);
+            assert_ne!(bench.brain.state, State::Petted);
+            // Mid energy: no chance wiggle, only the "again" one.
+            bench.brain.energy = 0.5;
+            pet_for(&mut bench, 0.1, true);
+            assert_eq!(bench.brain.state, State::Petted, "wait {wait}");
+            assert_eq!(bench.brain.pet_flavor == 1, wiggles, "wait {wait}");
+        }
     }
 
     /// Pushed while it stands still, it says so a moment later; pushed again, it goes elsewhere.

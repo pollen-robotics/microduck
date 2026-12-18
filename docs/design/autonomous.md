@@ -160,7 +160,7 @@ states come over:
 | Sniff | walks up to an object on the floor, nose down, to smell it (below) |
 | GroundPick | the smelling: `robot.do ground_pick`, then a happy quack, or one time in four a sneeze. Never at nothing |
 | Nap | `sit_toggle`: either a doze (head droops, snaps up, dream twitches) or a seated relax |
-| Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap |
+| Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap; petted again within 45 s, the wiggle. The longer it lasts, the deeper the lean and the closer the coos. The hand counts as gone 2.5 s after the last stroke heard (the mic hears strokes in bouts). Petted under 6 s and not drowsy, it then asks for more for 4 s, stretched up with the head cocked, out loud after 0.8 s, and chirps if the hand comes back |
 | Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
 | Approach | walks over to a person and stops at their feet, looking up — or to another duck, to say hello (company, below) |
@@ -392,6 +392,8 @@ all in one table, `FEELINGS` in `brain.rs`. That table is the duck's temper, and
 | smelled an object | 60 % | curious, mmh, no |
 | gave somebody what it carried | 60 % | excited, laugh, yes |
 | the petting hand has gone | 30 % | mmh, laugh |
+| the hand has gone after 20 s of petting | 80 % | mmh, laugh, yes |
+| it asked for more petting and nobody came | 80 % | impatient, sad, mmh |
 | a ball game ended, or the ball got away | 80 % | excited, laugh; or impatient, sad, mmh |
 
 - **`robotd` has the head, the body and the beak** while one plays, and says nothing of it in
