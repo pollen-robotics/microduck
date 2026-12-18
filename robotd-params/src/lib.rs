@@ -88,6 +88,10 @@ pub struct DetectorKind {
     /// the refresh moves it to [`Self::repo`] rather than leaving it as somebody's fork, so a
     /// model moved to another repo reaches robots with no command typed.
     pub superseded: &'static [&'static str],
+    /// The files a set holds, when they are not the usual `<name>_detect.rknn` and `.onnx`
+    /// alternatives: the hand's two models run one after the other, both needed, NPU only.
+    /// Empty for every one-model detector.
+    pub parts: &'static [&'static str],
 }
 
 impl DetectorKind {
@@ -101,11 +105,15 @@ impl DetectorKind {
         self.root().join("current")
     }
 
-    /// The two files a set holds, NPU first. The `.rknn` is why the detector is cheap; the `.onnx`
-    /// is the CPU fallback for a board whose NPU is switched off in its device tree, which is how
-    /// Armbian ships the Radxa Zero 3. A revision missing either is not ready for robots.
-    pub fn files(&self) -> [String; 2] {
-        [
+    /// The files a set holds. For a one-model detector, two alternatives, NPU first: the `.rknn` is
+    /// why the detector is cheap; the `.onnx` is the CPU fallback for a board whose NPU is switched
+    /// off in its device tree, which is how Armbian ships the Radxa Zero 3. For one with
+    /// [`Self::parts`], those, all needed. A revision missing any is not ready for robots.
+    pub fn files(&self) -> Vec<String> {
+        if !self.parts.is_empty() {
+            return self.parts.iter().map(|p| (*p).to_owned()).collect();
+        }
+        vec![
             format!("{}_detect.rknn", self.name),
             format!("{}_detect.onnx", self.name),
         ]
@@ -129,6 +137,7 @@ pub const DETECTORS: &[DetectorKind] = &[
         threshold: 0.35,
         on_demand: false,
         superseded: &[],
+        parts: &[],
     },
     DetectorKind {
         name: "person",
@@ -138,6 +147,7 @@ pub const DETECTORS: &[DetectorKind] = &[
         threshold: 0.45,
         on_demand: false,
         superseded: &[],
+        parts: &[],
     },
     DetectorKind {
         // One class: a small thing on the floor the duck could pick up — a bottle cap, a pen, a
@@ -153,6 +163,23 @@ pub const DETECTORS: &[DetectorKind] = &[
         on_demand: false,
         // Where v1 was first published; a robot that installed it from there moves to the org's.
         superseded: &["apirrone/microduck-object-detector"],
+        parts: &[],
+    },
+    DetectorKind {
+        // Hands, with 21 landmarks each: MediaPipe's palm detector and hand landmark model,
+        // converted for the NPU (`duck-detect/src/hands.rs`). Run only beside a person, and only
+        // when a subscriber asks (`autod` with `[autonomous] hands`).
+        name: "hand",
+        // Private in the org, like the object's: a robot reads it through its account.
+        repo: "pollen-robotics/microduck-hand-detector",
+        // The palm detector's, after its sigmoid; the landmark model's own presence gates too.
+        threshold: 0.5,
+        // Nothing uses it unless `[autonomous] hands` is on: fetched when asked for
+        // (`robotctl detector update hand`), so a robot that cannot read the repo does not fail
+        // its refresh at every start.
+        on_demand: true,
+        superseded: &[],
+        parts: &["hand_palm.rknn", "hand_landmarks.rknn"],
     },
 ];
 
@@ -568,6 +595,9 @@ pub struct Params {
     pub person_detector: DetectorParams,
     /// `[object_detector]` — the same switches, for small things on the floor. See [`DETECTORS`].
     pub object_detector: DetectorParams,
+    /// `[hand_detector]` — the model and threshold for hands. It has no overlay: `enabled` is
+    /// ignored, and it runs only through `media.detect`. See [`DETECTORS`].
+    pub hand_detector: DetectorParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -723,6 +753,11 @@ pub struct AutonomousParams {
     pub enabled: bool,
     /// Seconds of an untouched pad before `padd` goes quiet and the brain takes back over.
     pub pad_idle_s: f64,
+    /// Watch people's hands while on its own: the hand detector beside the person detector, and
+    /// the head following the hand that shows intent; open hands held out call the duck over.
+    /// Off by default while it is new; needs the `hand` detector installed
+    /// (`sudo robotctl detector update hand`).
+    pub hands: bool,
 }
 
 /// `[social]` — other ducks.
@@ -783,6 +818,7 @@ impl Default for AutonomousParams {
         Self {
             enabled: false,
             pad_idle_s: 30.0,
+            hands: false,
         }
     }
 }
@@ -1509,6 +1545,7 @@ impl Params {
             "duck" => Some(&self.duck_detector),
             "person" => Some(&self.person_detector),
             "object" => Some(&self.object_detector),
+            "hand" => Some(&self.hand_detector),
             _ => None,
         }
     }
@@ -6707,7 +6744,15 @@ mod tests {
                 "[{}_detector] is missing from the registry",
                 kind.name
             );
-            assert_eq!(kind.files()[0], format!("{}_detect.rknn", kind.name));
+            if kind.parts.is_empty() {
+                assert_eq!(kind.files()[0], format!("{}_detect.rknn", kind.name));
+            } else {
+                assert!(
+                    kind.files().iter().all(|f| f.ends_with(".rknn")),
+                    "{}",
+                    kind.name
+                );
+            }
         }
         assert_eq!(params.detector("cat"), None);
         // The overlay is off and the follower's subscription is not: a section off still names
@@ -6739,7 +6784,8 @@ mod tests {
             .filter(|kind| kind.on_demand)
             .map(|kind| kind.name)
             .collect();
-        assert!(on_demand.is_empty(), "{on_demand:?}");
+        // Only the hand, which nothing uses unless `[autonomous] hands` is on.
+        assert_eq!(on_demand, ["hand"]);
         // From the org, and a robot that installed the first copy moves off it on its own.
         assert_eq!(object.repo, "pollen-robotics/microduck-object-detector");
         assert_eq!(object.superseded, ["apirrone/microduck-object-detector"]);

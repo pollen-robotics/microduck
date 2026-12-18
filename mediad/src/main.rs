@@ -559,6 +559,11 @@ fn main() -> ExitCode {
             .iter()
             .filter_map(|kind| {
                 let section = params.detector(kind.name)?;
+                // Hands have no overlay of their own: they run through `media.detect`, beside a
+                // person, and the console draws what that subscription sees.
+                if !kind.parts.is_empty() {
+                    return None;
+                }
                 let models = section.models(kind);
                 if models.is_empty() {
                     tracing::info!(

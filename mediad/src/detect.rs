@@ -364,10 +364,21 @@ pub fn objects_notification(seen: &proto::ObjectsSeen) -> String {
         .objects
         .iter()
         .map(|o| {
-            serde_json::json!({
+            let mut b = serde_json::json!({
                 "x0": o.box_px[0], "y0": o.box_px[1], "x1": o.box_px[2], "y1": o.box_px[3],
                 "score": o.score, "label": o.label,
-            })
+            });
+            // A hand's landmarks and pose, for the console to draw the skeleton (v93).
+            if let Some(hand) = &o.hand {
+                b["pose"] = hand.pose.clone().into();
+                b["points"] = serde_json::json!(
+                    hand.points_px
+                        .iter()
+                        .map(|p| [(p[0] * 10.0).round() / 10.0, (p[1] * 10.0).round() / 10.0])
+                        .collect::<Vec<_>>()
+                );
+            }
+            b
         })
         .collect();
     serde_json::json!({
@@ -428,14 +439,29 @@ struct Loaded {
 
 /// Load what a subscription asked for: the first model of each that will load, and for each that
 /// will not, why — which goes out with every look, so "nothing is ever seen" says its reason.
-fn load(catalog: &Catalog, names: &[String]) -> (Vec<Loaded>, Vec<String>) {
+/// `hand` is not a box detector: its two models load as a [`crate::hands::HandStage`].
+fn load(
+    catalog: &Catalog,
+    names: &[String],
+) -> (Vec<Loaded>, Option<crate::hands::HandStage>, Vec<String>) {
     let mut loaded = Vec::new();
+    let mut hands = None;
     let mut missing = Vec::new();
     for name in names {
         let Some(entry) = catalog.entries.iter().find(|e| e.label == name) else {
             missing.push(format!("{name}: no such detector in this mediad"));
             continue;
         };
+        if entry.label == HANDS {
+            match crate::hands::HandStage::open(&entry.models, entry.threshold) {
+                Ok(stage) => hands = Some(stage),
+                Err(error) => missing.push(format!(
+                    "{name}: the hand models will not load ({error:#}) — \
+                     `sudo robotctl detector update {name}`"
+                )),
+            }
+            continue;
+        }
         let mut why = Vec::new();
         let opened = entry
             .models
@@ -468,8 +494,11 @@ fn load(catalog: &Catalog, names: &[String]) -> (Vec<Loaded>, Vec<String>) {
             threshold: entry.threshold,
         });
     }
-    (loaded, missing)
+    (loaded, hands, missing)
 }
+
+/// The detector that is two models and no boxes of its own: [`crate::hands`].
+const HANDS: &str = "hand";
 
 /// Whether a box reaches the bottom of the picture: its foot is below the frame.
 const CLIPPED_PX: f64 = 2.0;
@@ -484,6 +513,8 @@ struct Looker {
     raw: Vec<f32>,
     /// The shape finder's working memory, kept between looks.
     shapes: uyvy::shape::ShapeFinder,
+    /// Hands, when asked for: run beside a person ([`crate::hands`]).
+    hands: Option<crate::hands::HandStage>,
 }
 
 impl Looker {
@@ -536,6 +567,7 @@ impl Looker {
                     axis_rays: None,
                     colour: None,
                     clipped: y1 >= upright_h as f64 - CLIPPED_PX,
+                    hand: None,
                 });
             }
         }
@@ -553,6 +585,23 @@ impl Looker {
             if let Some((rays, colour)) = self.axes(data, width, height, box_px) {
                 objects[best].axis_rays = Some(rays);
                 objects[best].colour = Some(colour.to_owned());
+            }
+        }
+        // Hands last, from this look's people: a subscriber that did not ask for people gets
+        // them every look.
+        if let Some(stage) = self.hands.as_mut() {
+            let looks_for_people = self.models.iter().any(|m| m.label == "person");
+            let person = objects.iter().any(|o| o.label == "person");
+            if stage.wanted(person || !looks_for_people) {
+                for (score, hand) in stage.look(data, width, height, turn) {
+                    objects.push(crate::hands::seen(
+                        score,
+                        &hand,
+                        &self.geometry,
+                        width,
+                        height,
+                    ));
+                }
             }
         }
         proto::ObjectsSeen {
@@ -621,7 +670,8 @@ where
 {
     tracing::info!(?params, "detect: looking");
     let names = params.detectors.clone();
-    let (models, missing) = tokio::task::spawn_blocking(move || load(&catalog, &names)).await?;
+    let (models, hands, missing) =
+        tokio::task::spawn_blocking(move || load(&catalog, &names)).await?;
     for why in &missing {
         tracing::warn!(
             why,
@@ -649,6 +699,7 @@ where
         square: Vec::new(),
         raw: Vec::new(),
         shapes: uyvy::shape::ShapeFinder::default(),
+        hands,
     };
     crate::laser::serve_looks(
         reader,
