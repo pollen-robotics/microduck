@@ -23,14 +23,18 @@ coos when petting starts.
 ## Retraining
 
 `training/train.py` (PyTorch) extracts features THROUGH the `pet-features` binary — the
-same code path the robot runs, so there is no train/infer drift. Record data on the robot:
+same code path the robot runs, so there is no train/infer drift. Record on the duck's own mic,
+from this machine:
 
 ```bash
-arecord -D plughw:aic3104,0 -f S16_LE -r 16000 -c 1 -d 30 /tmp/petting_01.wav
+DUCK=microduck@192.168.1.22 training/record.sh
 ```
 
-into `data/petting/` and `data/normal/` (walking, motors, ambient — anything that isn't
-petting; the recordings themselves are not vendored here), then:
+a guided session of takes into `data/petting/` and `data/normal/` (quiet, room, walking, its own
+voice, handling, bumps — anything that isn't petting). `training/record.sh <label> <name>
+<seconds>` records one more. A model only knows the mic and shell it was trained on: the shipped
+one dates from the alpha's HAT, so a new board or head means new recordings. The recordings are
+not vendored here. Then:
 
 ```bash
 cargo build --release -p pet-detect --bin pet-features
