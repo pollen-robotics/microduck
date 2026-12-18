@@ -711,11 +711,14 @@ Then, for every turn the brain asks for:
 - **Stepping clear** (`stepping clear first`). With an edge within 32 cm of the trunk it walks straight,
   at most 35 cm, until it is 38 cm off, and only then turns. Straight ahead over floor it sees, or
   **straight back, the one time it walks backwards on purpose**: nothing sees behind, so only over the
-  floor it walked on in the last 20 s, and not with a wall the map knows there.
+  floor it walked on in its last 20 s of walking (standing about does not age it), and not with a wall
+  the map knows there. With nothing known behind and the edge in front, as when set down facing the top
+  of the stairs, it steps back 10 cm blind, once per spot, with no edge known behind and no wall there:
+  the edge ahead is certain, and a ledge behind it never saw is the risk taken.
 - **One tight turn.** Where no step helps, as along an edge, a BackOff still turns toward its way out
   with 25 cm to spare.
 - **Staying put.** With less, it stands 15 s before trying again, and calls, once a minute at most.
-  Set down right at an edge, it waits to be moved.
+  Set down with edges all round, it waits to be moved.
 
 Standing about, it turns only its head there: facing somebody is not worth a foot over the edge. Such an
 edge also counts as one that stopped it, below, so a chase or a game beside it ends.

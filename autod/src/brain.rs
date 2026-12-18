@@ -412,9 +412,14 @@ const STEP_BACK_VX: f64 = 0.22;
 const STEP_BACK_START_VX: f64 = 0.3;
 /// Steps clear in a row before it gives up on them.
 const STEP_TRIES: u32 = 6;
-/// Floor behind is known only where it walked this lately, within this much of straight back.
+/// Floor behind is known only where it walked this many seconds of walking ago, within this much of
+/// straight back.
 const TROD_S: f64 = 20.0;
 const TROD_WIDE_M: f64 = 0.07;
+/// With nothing known behind and an edge in front, it steps back this far blind
+/// ([`Brain::step_away`]), and not again within this much of where it did.
+const BLIND_BACK_M: f64 = 0.10;
+const BLIND_AGAIN_M: f64 = 0.30;
 /// The look down before a turn: the head's pitch, and how near the last one still counts.
 const LOOK_DOWN: f64 = -0.55;
 const LOOKED_DOWN_M: f64 = 0.12;
@@ -1405,6 +1410,11 @@ pub struct Brain {
     look_down: Option<f64>,
     looked_down: Option<[f64; 2]>,
     step_tries: u32,
+    /// Seconds spent on foot: the trail ages by it, not by the clock — floor walked a minute
+    /// ago is still there if the duck has stood since.
+    on_foot_s: f64,
+    /// Where it last backed off blind, never twice near the same spot.
+    blind_at: Option<[f64; 2]>,
     /// When it last called for somebody to lift it off a spot with no way out.
     called_at: f64,
     /// The emotion to ask for, what comes after it, and when each trigger last stirred one.
@@ -1636,6 +1646,8 @@ impl Brain {
             look_down: None,
             looked_down: None,
             step_tries: 0,
+            on_foot_s: 0.0,
+            blind_at: None,
             called_at: f64::NEG_INFINITY,
             emote: None,
             emote_next: None,
@@ -1781,7 +1793,7 @@ impl Brain {
         if step > TRAIL_JUMP_M {
             self.trail.clear();
         }
-        self.trail.push_back(([x, y], self.clock));
+        self.trail.push_back(([x, y], self.on_foot_s));
         if self.trail.len() as f64 > TRAIL_M / TRAIL_STEP_M {
             self.trail.pop_front();
         }
@@ -2193,11 +2205,29 @@ impl Brain {
     fn step_away(&mut self, world: &World) -> bool {
         let f = &world.footing;
         let here = f.clearance([0.0; 2]);
-        let back = if self.wall_behind(STEP_AWAY_M) {
+        let mut back = if self.wall_behind(STEP_AWAY_M) {
             0.0
         } else {
             self.trodden_behind()
         };
+        // Set down facing an edge, or there so long the way it came is forgotten: nothing known
+        // behind, and the edge in front is certain. One short step back blind, once per spot —
+        // a ledge behind it that it never saw is the risk taken.
+        let [x, y, _] = self.last_pose;
+        let facing = f
+            .edges
+            .iter()
+            .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])))
+            .is_some_and(|e| e[1].atan2(e[0]).abs() < EDGE_FACING_RAD);
+        let blind = back < BLIND_BACK_M
+            && facing
+            && !self.wall_behind(BLIND_BACK_M)
+            && self
+                .blind_at
+                .is_none_or(|p| (p[0] - x).hypot(p[1] - y) > BLIND_AGAIN_M);
+        if blind {
+            back = BLIND_BACK_M;
+        }
         let ahead = world
             .obstacle
             .filter(|o| o.age_s <= FRESH_S && !self.toward_edge(0.0))
@@ -2221,8 +2251,13 @@ impl Brain {
             return false;
         };
         self.step_tries += 1;
+        let blind = blind && is_back && far > self.trodden_behind();
+        if blind {
+            self.blind_at = Some([x, y]);
+        }
         tracing::info!(
             back = is_back,
+            blind,
             far_m = format_args!("{far:.2}"),
             edge_m = format_args!("{here:.2}"),
             then_m = format_args!("{clear:.2}"),
@@ -2241,15 +2276,15 @@ impl Brain {
         true
     }
 
-    /// How far straight behind it the floor is known: it walked there [`TROD_S`] ago at most.
-    /// Nothing sees behind.
+    /// How far straight behind it the floor is known: it walked there at most [`TROD_S`] of
+    /// walking ago. Nothing sees behind.
     fn trodden_behind(&self) -> f64 {
         let [x, y, yaw] = self.last_pose;
         let (s, c) = yaw.sin_cos();
         let lately: Vec<[f64; 2]> = self
             .trail
             .iter()
-            .filter(|(_, at)| self.clock - at <= TROD_S)
+            .filter(|(_, at)| self.on_foot_s - at <= TROD_S)
             .map(|(p, _)| (p[0] - x, p[1] - y))
             .map(|(dx, dy)| [c * dx + s * dy, -s * dx + c * dy])
             .collect();
@@ -2420,6 +2455,7 @@ impl Brain {
     pub fn picked_up(&mut self) {
         self.edges.clear();
         self.trail.clear();
+        self.blind_at = None;
         self.back_to = None;
         self.looked_down = None;
         self.look_down = None;
@@ -2596,6 +2632,9 @@ impl Brain {
             self.back_prev = Some(world.pose);
         }
         self.mind_progress(dt, world);
+        if self.cmd.iter().any(|v| v.abs() > 0.01) {
+            self.on_foot_s += dt;
+        }
         self.last_pose = world.pose;
         self.lay_trail();
         self.take_fix(world.map);
@@ -8422,6 +8461,53 @@ mod tests {
             called |= out.sound.is_some();
         }
         assert!(called);
+    }
+
+    /// Set down facing the top of the stairs, nothing known behind: one short step back blind,
+    /// then it turns away — not standing there for good (the robot, 2026-12-18). Only once there.
+    #[test]
+    fn set_down_facing_an_edge_it_steps_back_blind_once() {
+        let mut table = Table::new(9, [1.5, 1.5]);
+        table.bench.brain.energy = 0.9;
+        table.bench.pose = [1.5 - 0.24, 0.0, 0.0];
+        table.bench.brain.picked_up();
+        table.bench.brain.enter(State::TurnInPlace);
+        let mut back = 0.0;
+        let mut blind_steps = 0;
+        // Each time it means to turn, as in a long stand there.
+        for round in 0..3 {
+            table.bench.brain.enter(State::TurnInPlace);
+            let mut turned = 0.0;
+            for _ in 0..(5 * 50) {
+                let was = table.bench.brain.blind_at;
+                let out = table.tick();
+                back += (-out.cmd[0]).max(0.0) * 0.02;
+                turned += out.cmd[2].abs() * 0.02;
+                if table.bench.brain.blind_at != was {
+                    blind_steps += 1;
+                }
+            }
+            assert!(
+                round == 0 || turned > 0.5,
+                "round {round}: turned {turned:.2} rad"
+            );
+        }
+        assert_eq!(blind_steps, 1);
+        assert!((0.07..=0.15).contains(&back), "backed {back:.2} m");
+
+        // Having walked there itself and stood a minute, the way it came is still known.
+        let mut brain = quiet_bench(1, 0.9).brain;
+        for i in 0..25 {
+            brain.last_pose = [f64::from(i) * 0.01, 0.0, 0.0];
+            brain.on_foot_s += 0.1;
+            brain.lay_trail();
+        }
+        brain.clock += 120.0;
+        assert!(
+            brain.trodden_behind() >= 0.2,
+            "{:.2}",
+            brain.trodden_behind()
+        );
     }
 
     /// Where the floor beside it was never seen, it looks down before it turns, once.
