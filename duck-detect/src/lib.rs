@@ -20,6 +20,8 @@
 //! Get one of those wrong and the detector does not fail — it just gets quietly worse, which is the
 //! failure mode this crate is most exposed to.
 
+pub mod bench;
+pub mod hands;
 pub mod onnx;
 pub mod rknn;
 
