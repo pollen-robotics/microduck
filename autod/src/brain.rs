@@ -200,6 +200,9 @@ pub struct Step {
     pub wheee: bool,
     /// Something is in the beak: its voice comes out round it.
     pub muffled: bool,
+    /// `mouth` goes out even though a skill is running: the gentle put-down opening the beak at
+    /// the bottom of its own ground pick. Nothing else is sent while busy.
+    pub mouth_in_skill: bool,
     /// Laser tracking should be switched on: a level, which `main.rs` holds `robotd` to.
     pub laser: bool,
     /// Autonomous soccer should be switched on: a level, likewise.
@@ -479,6 +482,10 @@ enum Trigger {
     Gave,
     /// The hand that petted it has gone.
     Petted,
+    /// It asked for more petting and the hand did not come back.
+    PetCut,
+    /// A long petting, over.
+    PettedLong,
     /// Done with the ball, happily; or it got away.
     BallDone,
     BallGone,
@@ -489,7 +496,7 @@ enum Trigger {
 /// The odds that a trigger stirs something, how long before it can again (s), and what it stirs,
 /// by weight: the duck's temper, all in one place.
 type Feeling = (Trigger, f64, f64, &'static [(&'static str, f64)]);
-const FEELINGS: [Feeling; 19] = [
+const FEELINGS: [Feeling; 21] = [
     (
         Trigger::Sang,
         0.7,
@@ -561,6 +568,18 @@ const FEELINGS: [Feeling; 19] = [
     ),
     (Trigger::Petted, 0.3, 60.0, &[("mmh", 2.0), ("laugh", 1.0)]),
     (
+        Trigger::PetCut,
+        0.8,
+        30.0,
+        &[("impatient", 2.0), ("sad", 1.0), ("mmh", 1.0)],
+    ),
+    (
+        Trigger::PettedLong,
+        0.8,
+        60.0,
+        &[("mmh", 2.0), ("laugh", 2.0), ("yes", 1.0)],
+    ),
+    (
         Trigger::Loved,
         0.9,
         20.0,
@@ -585,6 +604,19 @@ const FEELINGS: [Feeling; 19] = [
         &[("impatient", 1.0), ("sad", 1.0), ("mmh", 1.0)],
     ),
 ];
+/// Petting. The hand counts as gone this long after the last touch the mic heard: the mic hears
+/// a stroking hand in bouts, with gaps of up to 2 s between strokes.
+const PET_LINGER_S: f64 = 2.5;
+/// Petted for less than this, it asks for more when the hand goes...
+const PET_SHORT_S: f64 = 6.0;
+/// ...for this long, before giving up, and out loud once it has been asking this long.
+const PET_ASK_S: f64 = 4.0;
+const PET_ASK_QUIET_S: f64 = 0.8;
+/// A petting this long is a long one: fully melted, and satisfied after.
+const PET_LONG_S: f64 = 20.0;
+/// Petted again within this of the last touch, it starts with the excited wiggle.
+const PET_AGAIN_S: f64 = 45.0;
+
 /// How long each lasts (s), as `robotd/emotions/` has them.
 const EMOTION_S: [(&str, f64); 12] = [
     ("angry", 2.5),
@@ -1002,6 +1034,15 @@ const JAW_EMPTY_S: f64 = 1.0;
 /// Giving it: looking up at their face with it, then the head down, the beak open, and up again.
 const GIVE_SHOW_S: f64 = 1.8;
 const DROP_LOWER_S: f64 = 0.8;
+/// The odds of putting it down gently, with a ground pick, rather than dropping it: for what it
+/// loves, what it is about to smell, somebody's feet, and anything else.
+const GENTLE_LOVED: f64 = 0.9;
+const GENTLE_SMELL: f64 = 0.7;
+const GENTLE_GIVE: f64 = 0.5;
+const GENTLE_ELSE: f64 = 0.2;
+/// Into the ground pick when the beak opens: the head is down at the floor by then (the pick
+/// takes 4 s a cycle and stops at 0.7 of one).
+const GENTLE_OPEN_S: f64 = 1.5;
 const DROP_OPEN_S: f64 = 1.2;
 const DROP_BWEP_S: f64 = 0.3;
 const GIVE_PROUD_S: f64 = 2.8;
@@ -1051,6 +1092,8 @@ struct Holding {
     empty_s: f64,
     /// Taken from a hand: run off with, not brought to anybody.
     gift: bool,
+    /// Its colour or shape is one it loves.
+    loved: bool,
 }
 
 /// Wrap an angle to (-π, π].
@@ -1260,6 +1303,9 @@ pub struct Brain {
     pet_flavor: u8,
     pet_last_felt: f64,
     pet_coo_in: f64,
+    /// Seconds of hand felt in this petting, and whether it is asking for more.
+    pet_felt_s: f64,
+    pet_asking: bool,
     /// Monotonic behaviour clock: the sum of non-busy dt.
     clock: f64,
     /// Novelty grid: dwell seconds per `CELL_M` cell (odometry frame), decayed over ~15 min.
@@ -1474,6 +1520,15 @@ pub struct Brain {
     give_duck: bool,
     give_said: bool,
     give_bwep: bool,
+    /// This put-down lowers it to the floor with a ground pick, the beak opening at the bottom,
+    /// rather than dropping it from standing height.
+    drop_gently: bool,
+    /// The gentle drop's pick: 0 not asked, 1 asked at `drop_pick_t`, 2 ran (busy seen).
+    drop_pick: u8,
+    drop_pick_t: f64,
+    /// Seconds of the pick so far, and when (PutDown's clock) the robot was ours again.
+    drop_busy_s: f64,
+    drop_back_t: Option<f64>,
     give_quacked: bool,
     /// How high above the trunk the last person's face is.
     face_z: f64,
@@ -1559,6 +1614,8 @@ impl Brain {
             pet_flavor: 0,
             pet_last_felt: -100.0,
             pet_coo_in: 0.0,
+            pet_felt_s: 0.0,
+            pet_asking: false,
             clock: 0.0,
             visits: std::collections::HashMap::new(),
             last_pose: [0.0; 3],
@@ -1689,6 +1746,11 @@ impl Brain {
             give_duck: false,
             give_said: false,
             give_bwep: false,
+            drop_gently: false,
+            drop_pick: 0,
+            drop_pick_t: 0.0,
+            drop_busy_s: 0.0,
+            drop_back_t: None,
             give_quacked: false,
             face_z: FACE_Z_M,
             trunk_m: kinematics::Model::alpha().trunk_height_m(),
@@ -2532,6 +2594,20 @@ impl Brain {
             if self.pick_pending {
                 self.pick_seen_busy = true;
             }
+            // A gentle put-down's pick: the beak opens once the head is down at the floor, and
+            // stays open while the pick comes back up.
+            let mut gentle_open = false;
+            if self.state == State::PutDown && self.drop_gently && self.drop_pick >= 1 {
+                self.drop_pick = 2;
+                self.drop_busy_s += dt;
+                if self.drop_busy_s >= GENTLE_OPEN_S {
+                    if self.holding.is_some() {
+                        tracing::info!("let go at the floor");
+                        self.let_go_here();
+                    }
+                    gentle_open = true;
+                }
+            }
             // Most of a fetch is busy — footsteps, the grasp — and the edges are still ours.
             if self.state == State::Fetch {
                 self.last_pose = world.pose;
@@ -2546,7 +2622,8 @@ impl Brain {
                 head_alpha: CALM_HEAD_ALPHA,
                 body: [0.0; 3],
                 body_active: false,
-                mouth: self.mouth_now(),
+                mouth: if gentle_open { 1.0 } else { self.mouth_now() },
+                mouth_in_skill: gentle_open,
                 sound: None,
                 ground_pick: false,
                 sit_toggle: false,
@@ -2775,15 +2852,19 @@ impl Brain {
                 State::Petted | State::Nap | State::Fetch | State::PutDown | State::Offered
             )
         {
-            // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle.
+            // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle; petted again
+            // soon after the last time → straight into the wiggle, "more!".
+            let again = self.clock - self.pet_last_felt < PET_AGAIN_S;
             self.pet_flavor = if self.energy < 0.4 {
                 2
-            } else if self.energy > 0.65 && self.rng.chance(0.5) {
+            } else if again || self.energy > 0.65 && self.rng.chance(0.5) {
                 1
             } else {
                 0
             };
-            tracing::info!(flavor = self.pet_flavor, "being petted");
+            self.pet_felt_s = 0.0;
+            self.pet_asking = false;
+            tracing::info!(flavor = self.pet_flavor, again, "being petted");
             // `robotd` coos by itself when petting starts, so the first coo here waits a while
             // rather than doubling it.
             self.pet_coo_in = 3.0;
@@ -3313,12 +3394,57 @@ impl Brain {
                 let t = self.t_state;
                 if world.petting {
                     self.pet_last_felt = self.clock;
+                    self.pet_felt_s += dt;
+                    if self.pet_asking {
+                        // It asked, and the hand came back: a happy chirp.
+                        self.pet_asking = false;
+                        tracing::info!(felt_s = self.pet_felt_s, "petted some more");
+                        sound = Some(Sound::Chirp);
+                        self.pet_coo_in = self.rng.range(3.0, 5.0);
+                    }
                 }
                 let linger = self.clock - self.pet_last_felt;
-                if linger > 1.2 {
+                // Stopped too soon, and not drowsy: it asks for more for a few seconds — which
+                // also carries it over the gaps between strokes the mic hears as the hand gone.
+                let ask = self.pet_flavor != 2
+                    && self.pet_felt_s < PET_SHORT_S
+                    && linger > PET_LINGER_S
+                    && linger <= PET_LINGER_S + PET_ASK_S;
+                if ask {
+                    // Silent at first: the gaps between strokes last about 1.5 s, and a question
+                    // and a chirp at each one would be a chatter.
+                    if !self.pet_asking && linger > PET_LINGER_S + PET_ASK_QUIET_S {
+                        self.pet_asking = true;
+                        tracing::info!(felt_s = self.pet_felt_s, "asking for more petting");
+                        sound = Some(Sound::Inquire);
+                    }
+                    // Stretched up towards where the hand was, head cocked, a little bob.
+                    head_alpha = 0.25;
+                    self.head = [
+                        0.14,
+                        0.70 + 0.05 * (two_pi * 1.2 * t).sin(),
+                        0.15 * (two_pi * 0.4 * t).sin(),
+                        0.25,
+                    ];
+                    body = [0.004, 0.0, 0.0];
+                    body_active = true;
+                } else if linger > PET_LINGER_S {
                     // The hand is gone for good: exit befitting the mood.
                     let r = self.rng.unit();
-                    if self.pet_flavor != 2 && self.feel(Trigger::Petted, None) {
+                    let how = if self.pet_asking {
+                        Trigger::PetCut
+                    } else if self.pet_felt_s >= PET_LONG_S {
+                        Trigger::PettedLong
+                    } else {
+                        Trigger::Petted
+                    };
+                    tracing::info!(
+                        felt_s = self.pet_felt_s,
+                        asked = self.pet_asking,
+                        "petting over"
+                    );
+                    self.pet_asking = false;
+                    if self.pet_flavor != 2 && self.feel(how, None) {
                     } else if self.pet_flavor == 2
                         && world.can_sit_stand
                         && !world.sitting
@@ -3344,6 +3470,8 @@ impl Brain {
                 } else {
                     body_active = true;
                     let env = (t / 0.6).min(1.0);
+                    // How far into contentment: 0 at the first touch, 1 after a long petting.
+                    let deep = (self.pet_felt_s / PET_LONG_S).min(1.0);
                     self.pet_coo_in -= dt;
                     match self.pet_flavor {
                         1 => {
@@ -3360,7 +3488,7 @@ impl Brain {
                             body = [-0.004 * env, 0.0, 0.12 * env * w];
                             mouth_extra = (0.18 + 0.08 * (two_pi * 1.2 * t).sin()).max(0.0);
                             if self.pet_coo_in <= 0.0 {
-                                self.pet_coo_in = self.rng.range(3.0, 5.0);
+                                self.pet_coo_in = self.rng.range(3.0, 5.0) * (1.0 - 0.4 * deep);
                                 self.start_quack_burst();
                                 sound = Some(Sound::Chirp);
                             }
@@ -3387,7 +3515,8 @@ impl Brain {
                         _ => {
                             // Melt-in: a slow lean into the hand, nuzzling, contented breathing.
                             head_alpha = 0.2;
-                            let lean = 0.45 + 0.08 * (two_pi * 0.5 * t).sin();
+                            // Leans further into the hand the longer it lasts.
+                            let lean = 0.45 + 0.12 * deep + 0.08 * (two_pi * 0.5 * t).sin();
                             self.head = [
                                 env * 0.12 * (two_pi * 0.4 * t).sin(),
                                 env * lean,
@@ -3401,7 +3530,8 @@ impl Brain {
                             ];
                             mouth_extra = (0.12 + 0.07 * (two_pi * 1.0 * t).sin()).max(0.0);
                             if self.pet_coo_in <= 0.0 {
-                                self.pet_coo_in = self.rng.range(3.5, 6.0);
+                                // Coos come closer together as it melts.
+                                self.pet_coo_in = self.rng.range(3.5, 6.0) * (1.0 - 0.4 * deep);
                                 sound = Some(Sound::Coo);
                             }
                         }
@@ -3549,7 +3679,12 @@ impl Brain {
                     self.head = [0.0, 0.15, (0.6 * off).clamp(-0.6, 0.6), 0.0];
                 }
             }
-            State::PutDown => self.put_down(world.can_ground_pick, &mut head_alpha, &mut sound),
+            State::PutDown => self.put_down(
+                world.can_ground_pick,
+                &mut head_alpha,
+                &mut sound,
+                &mut ground_pick,
+            ),
             State::Sing => self.singing(dt, world, &mut sit_toggle),
             State::GroundPick => {
                 self.cmd = [0.0; 3];
@@ -3749,6 +3884,7 @@ impl Brain {
             wheee: self.state == State::Zoomies
                 || self.state == State::RunOff && self.run_since.is_some(),
             muffled: self.holding.is_some(),
+            mouth_in_skill: false,
             laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
             // Asked for only once nothing else is driving: the laser on, a body pose or a twist
@@ -4133,6 +4269,7 @@ impl Brain {
             goes: 0,
             empty_s: 0.0,
             gift,
+            loved,
         });
         if runs {
             tracing::info!("took it — running off with it");
@@ -4452,9 +4589,27 @@ impl Brain {
     }
 
     fn enter_put_down(&mut self, to: Option<[f64; 2]>) {
-        tracing::info!(to_somebody = to.is_some(), "putting it down");
         self.give_to = to;
         self.give_smell = self.holding.is_some_and(|h| h.gift);
+        // Gently, all the way down, for what it loves, for what it is about to smell, and often
+        // for somebody's feet, where it should land where it is put; else a drop from standing.
+        let loved = self.holding.is_some_and(|h| h.loved);
+        let odds = if loved {
+            GENTLE_LOVED
+        } else if self.give_smell {
+            GENTLE_SMELL
+        } else if to.is_some() {
+            GENTLE_GIVE
+        } else {
+            GENTLE_ELSE
+        };
+        self.drop_gently = self.rng.chance(odds);
+        tracing::info!(
+            to_somebody = to.is_some(),
+            gently = self.drop_gently,
+            loved,
+            "putting it down"
+        );
         self.enter(State::PutDown);
     }
 
@@ -4469,8 +4624,17 @@ impl Brain {
     }
 
     fn letting_go(&self) -> bool {
+        if self.state != State::PutDown {
+            return false;
+        }
+        if self.drop_gently {
+            // Open at the floor, until the pick is over and the robot ours again.
+            return self.drop_pick == 2
+                && self.drop_busy_s >= GENTLE_OPEN_S
+                && self.drop_back_t.is_none();
+        }
         let t = self.t_state - self.drop_at();
-        self.state == State::PutDown && (0.0..DROP_OPEN_S).contains(&t)
+        (0.0..DROP_OPEN_S).contains(&t)
     }
 
     /// The beak is not for talking: a quack, a yawn or a breath would drop what is in it, or
@@ -4493,7 +4657,13 @@ impl Brain {
 
     /// One tick of putting it down. For somebody: up at their face and a quack with the beak shut
     /// on it — look what I have — then down at their feet, and up again, quacking.
-    fn put_down(&mut self, can_smell: bool, head_alpha: &mut f64, sound: &mut Option<Sound>) {
+    fn put_down(
+        &mut self,
+        can_pick: bool,
+        head_alpha: &mut f64,
+        sound: &mut Option<Sound>,
+        ground_pick: &mut bool,
+    ) {
         self.cmd = [0.0; 3];
         *head_alpha = 0.2;
         let t = self.t_state;
@@ -4508,22 +4678,90 @@ impl Brain {
             }
             return;
         }
+        if self.drop_gently {
+            match self.drop_pick {
+                0 if !can_pick => {
+                    tracing::info!("no ground pick to put it down with: dropping it");
+                    self.drop_gently = false;
+                    self.t_state = open - DROP_LOWER_S;
+                    return;
+                }
+                0 => {
+                    // The walk's last step comes to rest first, as for a smell.
+                    self.head = [0.0; 4];
+                    if t >= (open - DROP_LOWER_S).max(PICK_STILL_S) {
+                        tracing::info!("putting it down gently");
+                        *ground_pick = true;
+                        self.drop_pick = 1;
+                        self.drop_pick_t = t;
+                    }
+                    return;
+                }
+                1 => {
+                    // Asked, and the robot has not taken it up yet.
+                    self.head = [0.0; 4];
+                    if t - self.drop_pick_t > PICK_ACK_S {
+                        tracing::info!("the ground pick did not run: dropping it");
+                        self.drop_gently = false;
+                        // The drop's own timing from its start: lower, open, shut.
+                        self.t_state = open - DROP_LOWER_S;
+                    }
+                    return;
+                }
+                _ => {
+                    // The pick ran, and let go at the floor (in the busy branch).
+                    let back = *self.drop_back_t.get_or_insert(t);
+                    if self.holding.is_some() {
+                        self.let_go_here();
+                    }
+                    if !std::mem::replace(&mut self.give_bwep, true) {
+                        *sound = Some(Sound::Bwep);
+                    }
+                    // Nosed it on the way down: that was the smell.
+                    if std::mem::take(&mut self.give_smell) && self.feel(Trigger::Smelled, None) {
+                        return;
+                    }
+                    self.after_drop(t - back, false, head_alpha, sound);
+                    return;
+                }
+            }
+        }
         if t < shut {
             self.head = DROP_HEAD;
-            if t >= open && self.holding.take().is_some() {
-                let [x, y, _] = self.last_pose;
-                self.fetch_avoid.push(([x, y], self.clock));
-                self.things.push(([x, y], self.clock));
+            if t >= open && self.holding.is_some() {
+                self.let_go_here();
             }
             if t >= open + DROP_BWEP_S && !std::mem::replace(&mut self.give_bwep, true) {
                 *sound = Some(Sound::Bwep);
             }
             return;
         }
-        let Some(xy) = to else {
+        self.after_drop(t - shut, can_pick, head_alpha, sound);
+    }
+
+    /// What is in the beak is on the floor here now.
+    fn let_go_here(&mut self) {
+        if self.holding.take().is_some() {
+            let [x, y, _] = self.last_pose;
+            self.fetch_avoid.push(([x, y], self.clock));
+            self.things.push(([x, y], self.clock));
+        }
+    }
+
+    /// After the beak let go, `since` seconds ago: a look at it, or a proud look up at whoever
+    /// it was for.
+    fn after_drop(
+        &mut self,
+        since: f64,
+        can_smell: bool,
+        head_alpha: &mut f64,
+        sound: &mut Option<Sound>,
+    ) {
+        *head_alpha = 0.2;
+        let Some(xy) = self.give_to else {
             // A look at it, then on with life.
             self.head = [0.0, -0.4, 0.0, 0.25];
-            if t >= shut + DROP_LOOK_S {
+            if since >= DROP_LOOK_S {
                 if std::mem::take(&mut self.give_smell) && can_smell {
                     self.enter(State::GroundPick);
                     self.smelling = true;
@@ -4534,12 +4772,12 @@ impl Brain {
             return;
         };
         self.head = self.look_up_at(xy, -0.25);
-        if t >= shut + 0.8 && !std::mem::replace(&mut self.give_quacked, true) {
+        if since >= 0.8 && !std::mem::replace(&mut self.give_quacked, true) {
             self.start_quack_burst();
             self.quacks_left = 1;
             *sound = Some(Sound::Chirp);
         }
-        if t >= shut + GIVE_PROUD_S {
+        if since >= GIVE_PROUD_S {
             self.company = (self.company + 0.3).min(1.0);
             if !self.feel(Trigger::Gave, None) {
                 self.enter(State::Chill);
@@ -5651,6 +5889,9 @@ impl Brain {
                 self.give_said = false;
                 self.give_bwep = false;
                 self.give_quacked = false;
+                self.drop_pick = 0;
+                self.drop_busy_s = 0.0;
+                self.drop_back_t = None;
                 // Its own quacks only.
                 self.next_quack_in = self.next_quack_in.max(10.0);
                 self.quacks_left = 0;
@@ -6190,6 +6431,93 @@ mod tests {
         bench.brain.enter(State::Chill);
         bench.brain.state_dur = 1e9;
         bench
+    }
+
+    /// Petted for `secs`, the hand there or not: the sounds it made, and whether it stayed Petted.
+    fn pet_for(bench: &mut Bench, secs: f64, hand: bool) -> (Vec<Sound>, bool) {
+        let mut sounds = Vec::new();
+        let mut stayed = true;
+        for _ in 0..(secs / 0.02).round() as usize {
+            let step = bench.tick(|w| w.petting = hand);
+            sounds.extend(step.sound);
+            stayed &= bench.brain.state == State::Petted;
+        }
+        (sounds, stayed)
+    }
+
+    /// The mic hears petting in bouts with gaps of about 1.5 s between strokes. One petting, not
+    /// several: it stays melted, and says nothing about the gaps.
+    #[test]
+    fn petting_survives_the_gaps_between_strokes() {
+        let mut bench = quiet_bench(3, 0.9);
+        bench.brain.energy = 0.5;
+        pet_for(&mut bench, 0.1, true);
+        assert_eq!(bench.brain.state, State::Petted);
+        for _ in 0..6 {
+            let (_, stayed) = pet_for(&mut bench, 2.5, true);
+            assert!(stayed);
+            let (sounds, stayed) = pet_for(&mut bench, 2.0, false);
+            assert!(stayed, "a gap between strokes ended the petting");
+            assert!(
+                !sounds.contains(&Sound::Inquire),
+                "asked at a gap: {sounds:?}"
+            );
+        }
+    }
+
+    /// Stopped too soon, it asks for more; the hand back, a chirp. Asked and left, it gives up.
+    #[test]
+    fn stopped_too_soon_it_asks_for_more() {
+        let mut bench = quiet_bench(4, 0.9);
+        bench.brain.energy = 0.5;
+        pet_for(&mut bench, 3.0, true);
+        let (sounds, stayed) = pet_for(&mut bench, PET_LINGER_S + PET_ASK_QUIET_S + 0.5, false);
+        assert!(stayed, "it should still be hoping for the hand");
+        assert!(sounds.contains(&Sound::Inquire), "{sounds:?}");
+        let (sounds, stayed) = pet_for(&mut bench, 0.5, true);
+        assert!(stayed);
+        assert!(sounds.contains(&Sound::Chirp), "{sounds:?}");
+
+        // A long petting does not ask: it is satisfied.
+        pet_for(&mut bench, 20.0, true);
+        let (sounds, _) = pet_for(&mut bench, PET_LINGER_S + 1.0, false);
+        assert!(!sounds.contains(&Sound::Inquire), "{sounds:?}");
+        assert_ne!(bench.brain.state, State::Petted);
+
+        // Asked and nobody came: over within the asking time.
+        let mut bench = quiet_bench(5, 0.9);
+        bench.brain.energy = 0.5;
+        pet_for(&mut bench, 2.0, true);
+        pet_for(&mut bench, PET_LINGER_S + PET_ASK_S + 0.2, false);
+        assert_ne!(bench.brain.state, State::Petted);
+        assert!(!bench.brain.pet_asking);
+    }
+
+    /// Drowsy, it does not ask: the hand going is the moment to fall asleep.
+    #[test]
+    fn a_drowsy_duck_does_not_ask() {
+        let mut bench = quiet_bench(6, 0.9);
+        bench.brain.energy = 0.2;
+        pet_for(&mut bench, 3.0, true);
+        assert_eq!(bench.brain.pet_flavor, 2);
+        let (sounds, _) = pet_for(&mut bench, PET_LINGER_S + PET_ASK_S, false);
+        assert!(!sounds.contains(&Sound::Inquire), "{sounds:?}");
+    }
+
+    /// Petted again soon after, it starts with the excited wiggle; long after, as its mood says.
+    #[test]
+    fn petted_again_soon_it_wiggles() {
+        for (wait, wiggles) in [(10.0, true), (60.0, false)] {
+            let mut bench = quiet_bench(7, 0.9);
+            pet_for(&mut bench, 10.0, true);
+            pet_for(&mut bench, wait, false);
+            assert_ne!(bench.brain.state, State::Petted);
+            // Mid energy: no chance wiggle, only the "again" one.
+            bench.brain.energy = 0.5;
+            pet_for(&mut bench, 0.1, true);
+            assert_eq!(bench.brain.state, State::Petted, "wait {wait}");
+            assert_eq!(bench.brain.pet_flavor == 1, wiggles, "wait {wait}");
+        }
     }
 
     /// Pushed while it stands still, it says so a moment later; pushed again, it goes elsewhere.
@@ -9622,8 +9950,10 @@ mod tests {
                     assert!(ran > 2.0, "{ran:.2} m");
                     in_beak = false;
                 }
+                // The smell after the drop, or the gentle drop's own pick, which noses it on the
+                // way down and opens the beak at the floor after.
                 picked |= out.ground_pick;
-                if picked {
+                if picked && !in_beak {
                     break;
                 }
             }
@@ -9690,6 +10020,89 @@ mod tests {
             let far = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
             assert!(far < 2.5, "a little way: {far:.2} m");
         }
+    }
+
+    /// Carried until it puts it down, then told how: `gently`, with or without a ground pick to
+    /// do it with. What it did: asked for a pick, opened the beak while the pick ran, ended free.
+    fn puts_down(seed: u64, gently: bool, can_pick: bool) -> (bool, bool, Bench) {
+        let mut bench = keen(seed);
+        fetches(&mut bench, true);
+        let mut ticks = 0;
+        while bench.brain.state() != State::PutDown {
+            bench.tick(|w| w.can_ground_pick = can_pick);
+            ticks += 1;
+            assert!(ticks < 70 * 50, "never put it down");
+        }
+        bench.brain.drop_gently = gently;
+        let (mut picked, mut open_in_pick) = (false, false);
+        for _ in 0..15 * 50 {
+            let held = bench.brain.holding.is_some();
+            let busy = bench.busy_ticks > 0;
+            let out = bench.tick(|w| w.can_ground_pick = can_pick);
+            picked |= out.ground_pick;
+            // Sent while busy too, or the beak would never open: autod sends nothing else then.
+            open_in_pick |= busy && out.mouth > 0.9 && out.mouth_in_skill;
+            assert!(
+                !held || out.mouth == 0.0 || bench.brain.letting_go(),
+                "the beak opened on its own"
+            );
+            if bench.brain.state() != State::PutDown && bench.brain.holding.is_none() {
+                break;
+            }
+        }
+        (picked, open_in_pick, bench)
+    }
+
+    /// Gently: down with a ground pick, the beak opening at the floor while the pick runs.
+    #[test]
+    fn put_down_gently_it_lets_go_at_the_floor() {
+        for seed in 0..5 {
+            let (picked, open_in_pick, bench) = puts_down(seed, true, true);
+            assert!(picked, "seed {seed}: no ground pick");
+            assert!(
+                open_in_pick,
+                "seed {seed}: the beak never opened at the floor"
+            );
+            assert!(bench.brain.holding.is_none());
+            assert_ne!(bench.brain.state(), State::PutDown, "seed {seed}");
+        }
+    }
+
+    /// No ground pick to do it with, the gentle drop is a drop from standing, and still a drop.
+    #[test]
+    fn with_no_ground_pick_it_drops_it_anyway() {
+        let (picked, open_in_pick, bench) = puts_down(1, true, false);
+        assert!(!picked && !open_in_pick);
+        assert!(bench.brain.holding.is_none());
+        assert_ne!(bench.brain.state(), State::PutDown);
+    }
+
+    /// What it loves, it puts down gently far more often than anything else.
+    #[test]
+    fn what_it_loves_goes_down_gently() {
+        let share = |loved: bool| {
+            let mut bench = keen(3);
+            let mut gently = 0;
+            for _ in 0..400 {
+                bench.brain.holding = Some(Holding {
+                    since: 0.0,
+                    from: [0.0; 2],
+                    carry_m: 1.0,
+                    goes: 0,
+                    empty_s: 0.0,
+                    gift: false,
+                    loved,
+                });
+                bench.brain.enter_put_down(None);
+                gently += usize::from(bench.brain.drop_gently);
+            }
+            gently as f64 / 400.0
+        };
+        let (loved, plain) = (share(true), share(false));
+        assert!(
+            loved > 0.8 && plain < 0.35,
+            "loved {loved:.2}, plain {plain:.2}"
+        );
     }
 
     #[test]
