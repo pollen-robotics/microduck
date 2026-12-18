@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::ducks::{self, Ducks, Event as DuckEvent};
+use crate::hand_attention::{HandAttention, HandFocus, HandSighting};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
 use crate::personality::{Colour, Form, Personality, factor};
@@ -1359,6 +1360,9 @@ pub struct Brain {
     was_posing: bool,
     /// What the duck is looking at (`attention.rs`), and the head's geometry to look at it with.
     attention: Attention,
+    /// Which hand in view to watch, and open hands calling ([`crate::hand_attention`]).
+    hands: HandAttention,
+    hand_focus: Option<HandFocus>,
     fk: HeadFk,
     focus: Option<Focus>,
     /// Turning the body toward somebody: the heading to reach (odometry) and until when.
@@ -1645,6 +1649,8 @@ impl Brain {
             backing_logged: false,
             was_posing: false,
             attention: Attention::default(),
+            hands: HandAttention::default(),
+            hand_focus: None,
             fk: HeadFk::alpha(),
             focus: None,
             face: None,
@@ -1755,6 +1761,11 @@ impl Brain {
             face_z: FACE_Z_M,
             trunk_m: kinematics::Model::alpha().trunk_height_m(),
         }
+    }
+
+    /// A look's hands, placed by `main.rs` (`hand_attention::place`).
+    pub fn see_hands(&mut self, hands: &[HandSighting]) {
+        self.hands.observe(hands, self.clock, self.last_pose);
     }
 
     /// A look's sightings, placed by `main.rs` (`attention::place`).
@@ -2511,6 +2522,8 @@ impl Brain {
         self.reply_in = -1.0;
         self.perk_until = -1.0;
         self.attention.reset();
+        self.hands.reset();
+        self.hand_focus = None;
         self.focus = None;
         self.face = None;
         self.engaged_s = 0.0;
@@ -4820,6 +4833,10 @@ impl Brain {
     /// What to look at this tick, and what seeing it does: a hello for somebody new, the body
     /// turned toward a person far off the nose.
     fn attend(&mut self, dt: f64, sound: &mut Option<Sound>) {
+        self.hand_focus = self.hands.step(dt, self.clock, self.last_pose);
+        if self.hand_focus.as_ref().is_some_and(|h| h.calling) {
+            self.called_by_hands(sound);
+        }
         self.focus = self.attention.step(dt, self.clock, self.last_pose);
         let Some(f) = self.focus.clone() else {
             self.looked_at = None;
@@ -5319,6 +5336,32 @@ impl Brain {
         true
     }
 
+    /// Open hands held out to it: called, as by a voice, but by somebody it can see — so no looking
+    /// for them; `maybe_approach` walks over to the person in view.
+    fn called_by_hands(&mut self, sound: &mut Option<Sound>) {
+        let free = matches!(
+            self.state,
+            State::Chill | State::LookAround | State::Wander | State::TurnInPlace
+        );
+        if !free || self.seated || self.holding.is_some() || self.clock < self.called_after {
+            return;
+        }
+        tracing::info!("open hands — going over");
+        self.called_until = self.clock + CALLED_S;
+        self.called_looks = 0;
+        self.enter(State::LookAround);
+        self.perk_until = self.clock + 1.0;
+        *sound = Some(Sound::Chirp);
+    }
+
+    /// The hand to look at instead of the person it belongs to: only standing about, where the
+    /// head is free to follow it.
+    fn watched_hand(&self) -> Option<&HandFocus> {
+        self.hand_focus
+            .as_ref()
+            .filter(|_| matches!(self.state, State::Chill | State::LookAround))
+    }
+
     /// Called, and not there yet.
     fn called(&self) -> bool {
         self.clock < self.called_until
@@ -5469,6 +5512,17 @@ impl Brain {
         if matches!(self.round, Some(Round::Look(_))) {
             *alpha = alpha.max(0.12);
             return head;
+        }
+        // A hand reaching out is watched over the person it belongs to. Calmer than a glance at
+        // motion: the aim already glides between hands, and the head eases on top of that.
+        if let Some(h) = self.watched_hand() {
+            let neck = head[0];
+            let g = self
+                .fk
+                .look_at(attention::in_trunk(h.xy, h.z, self.last_pose), neck)
+                .joints;
+            *alpha = alpha.max(0.12);
+            return [neck, -g[1], g[2], self.look_cock];
         }
         let Some(f) = &self.focus else {
             return head;
