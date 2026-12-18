@@ -636,6 +636,23 @@ const SING_AGAIN_S: f64 = 180.0;
 /// long at most, whatever the chorale does.
 const SING_WAIT_S: f64 = 30.0;
 const SING_MAX_S: f64 = 300.0;
+/// Not getting anywhere. While it walks forward on its own, the odometry's progress against what it
+/// asked for, over [`STUCK_WINDOW_S`] — after the first [`STUCK_START_S`] of a walk, while the gait
+/// gets going: under [`STUCK_RATIO`] of at least [`STUCK_ASKED_M`] asked is a duck pushing against
+/// something the ToF did not see (a table leg, a wall at a slant). Under [`SLOW_RATIO`] is said, for
+/// tuning: in the simulator a free walk at full speed covers 0.5–0.6 of what it asks.
+const STUCK_MIN_VX: f64 = 0.05;
+const STUCK_START_S: f64 = 1.0;
+const STUCK_WINDOW_S: f64 = 2.5;
+const STUCK_ASKED_M: f64 = 0.10;
+const STUCK_RATIO: f64 = 0.3;
+const SLOW_RATIO: f64 = 0.45;
+/// It then backs this far, the floor behind allowing, and turns away by this much (rad); stuck
+/// again within [`STUCK_AGAIN_S`], it turns further.
+const STUCK_BACK_M: f64 = 0.20;
+const STUCK_TURN_RAD: (f64, f64) = (1.6, 2.6);
+const STUCK_AGAIN_S: f64 = 30.0;
+
 /// A sit that has not happened after this long, seconds, is sung standing.
 const SING_SIT_S: f64 = 3.0;
 
@@ -1149,6 +1166,17 @@ pub struct Brain {
     sing_joined_after: f64,
     sing_rolled: f64,
     sing: SingPhase,
+    /// Walking forward: what was asked and what the odometry says was walked, tick by tick
+    /// (`[clock, asked m, walked m]`), since when, and a turn away still to make after backing off.
+    progress: VecDeque<[f64; 3]>,
+    walking_since: f64,
+    /// Where this walk started: backing off goes no further back than that, the ground it knows.
+    walk_from: [f64; 2],
+    stuck_turn: Option<f64>,
+    /// The last time it found itself stuck, and how many times running; a slow stretch last said.
+    stuck_at: f64,
+    stuck_runs: u32,
+    slow_said: f64,
     /// When a duck was last seen clearly ([`Brain::greet_seen_duck`]): what starts a song.
     duck_clear_at: f64,
     /// The duck in view: its track, since when, and its looks then.
@@ -1443,6 +1471,15 @@ pub struct Brain {
 }
 
 /// A person or another duck: who the duck engages with, as opposed to what merely moved.
+/// How far to back off when stuck: only over the ground this walk just crossed (`came`, metres) —
+/// nothing sees behind — and only as far as the floor allows, no edge within turning room of where
+/// it ends up. None: not at all.
+fn stuck_back_m(footing: &Footing, came: f64) -> Option<f64> {
+    [STUCK_BACK_M, 0.15, 0.10]
+        .into_iter()
+        .find(|d| *d <= came + 0.02 && footing.clearance([-d, 0.0]) >= TURN_CLEAR_M)
+}
+
 fn somebody(f: &Focus) -> bool {
     matches!(f.label.as_str(), "person" | "duck")
 }
@@ -1458,6 +1495,13 @@ impl Brain {
             duck_news: Vec::new(),
             duck_watch: None,
             duck_clear_at: f64::NEG_INFINITY,
+            progress: VecDeque::new(),
+            walking_since: f64::NEG_INFINITY,
+            walk_from: [0.0; 2],
+            stuck_turn: None,
+            stuck_at: f64::NEG_INFINITY,
+            stuck_runs: 0,
+            slow_said: f64::NEG_INFINITY,
             sing_on: false,
             sing_after: SING_FIRST_S,
             sing_joined_after: 0.0,
@@ -1880,6 +1924,10 @@ impl Brain {
             if gone >= s.far || self.clock - s.since > STEP_AWAY_MAX_S {
                 tracing::info!(gone_m = format_args!("{gone:.2}"), "stepped clear");
                 self.step = None;
+                if let Some(turn) = self.stuck_turn.take() {
+                    self.turn_by(turn);
+                    return;
+                }
                 // It is still coming to a stop.
                 self.backing_logged = true;
                 self.cmd = [0.0; 3];
@@ -1925,6 +1973,111 @@ impl Brain {
             return;
         }
         self.cmd = [self.kicked(vx, dt), 0.0, wz];
+    }
+
+    /// Walking forward on its own and not getting anywhere: back off and turn away. See
+    /// [`STUCK_RATIO`].
+    fn mind_progress(&mut self, dt: f64, world: &World) {
+        let walking = self.cmd[0] >= STUCK_MIN_VX
+            && !world.busy
+            && !world.sitting
+            && matches!(
+                self.state,
+                State::Wander | State::Sniff | State::Carry | State::RunOff | State::Zoomies
+            );
+        if !walking {
+            self.progress.clear();
+            self.walking_since = f64::NEG_INFINITY;
+            return;
+        }
+        if self.walking_since == f64::NEG_INFINITY {
+            self.walking_since = self.clock;
+            self.walk_from = [world.pose[0], world.pose[1]];
+        }
+        if self.clock - self.walking_since < STUCK_START_S {
+            return;
+        }
+        let [x, y, yaw] = self.last_pose;
+        let (dx, dy) = (world.pose[0] - x, world.pose[1] - y);
+        // A jump is the odometry being reset or the duck being carried, not a step.
+        let walked = (dx * yaw.cos() + dy * yaw.sin()).clamp(-0.05, 0.05);
+        self.progress
+            .push_back([self.clock, self.cmd[0] * dt, walked]);
+        while self
+            .progress
+            .front()
+            .is_some_and(|p| self.clock - p[0] > STUCK_WINDOW_S)
+        {
+            self.progress.pop_front();
+        }
+        if self.clock - self.walking_since < STUCK_START_S + STUCK_WINDOW_S {
+            return;
+        }
+        let asked: f64 = self.progress.iter().map(|p| p[1]).sum();
+        let walked: f64 = self.progress.iter().map(|p| p[2]).sum();
+        if asked < STUCK_ASKED_M {
+            return;
+        }
+        let ratio = walked / asked;
+        if ratio >= STUCK_RATIO {
+            if ratio < SLOW_RATIO && self.clock - self.slow_said > 5.0 {
+                self.slow_said = self.clock;
+                tracing::info!(
+                    ratio = format_args!("{ratio:.2}"),
+                    asked_m = format_args!("{asked:.2}"),
+                    walked_m = format_args!("{walked:.2}"),
+                    "walking slower than asked"
+                );
+            }
+            return;
+        }
+        self.stuck_runs = if self.clock - self.stuck_at < STUCK_AGAIN_S {
+            self.stuck_runs + 1
+        } else {
+            1
+        };
+        self.stuck_at = self.clock;
+        let side = if self.rng.chance(0.5) { 1.0 } else { -1.0 };
+        let turn = if self.stuck_runs > 1 {
+            std::f64::consts::PI * side
+        } else {
+            self.rng.range(STUCK_TURN_RAD.0, STUCK_TURN_RAD.1) * side
+        };
+        let came = (world.pose[0] - self.walk_from[0]).hypot(world.pose[1] - self.walk_from[1]);
+        let far = stuck_back_m(&world.footing, came);
+        tracing::info!(
+            ratio = format_args!("{ratio:.2}"),
+            asked_m = format_args!("{asked:.2}"),
+            walked_m = format_args!("{walked:.2}"),
+            back_m = format_args!("{:.2}", far.unwrap_or(0.0)),
+            turn_deg = format_args!("{:.0}", turn.to_degrees()),
+            times = self.stuck_runs,
+            "not getting anywhere — backing off and turning away"
+        );
+        self.progress.clear();
+        self.walking_since = f64::NEG_INFINITY;
+        match far {
+            Some(far) => {
+                self.back_to = None;
+                self.enter(State::BackOff);
+                self.step = Some(StepAway {
+                    back: true,
+                    from: world.pose,
+                    far,
+                    since: self.clock,
+                });
+                self.stuck_turn = Some(turn);
+            }
+            None => self.turn_by(turn),
+        }
+    }
+
+    /// A turn on the spot by `rad`, left positive.
+    fn turn_by(&mut self, rad: f64) {
+        self.enter(State::TurnInPlace);
+        let rate = 0.9 * self.max_turn;
+        self.turn_rate = rate * rad.signum();
+        self.state_dur = (rad.abs() / rate.max(1e-3)).clamp(0.8, 4.0);
     }
 
     /// An edge too close to turn by is remembered like one that stopped it.
@@ -2442,6 +2595,7 @@ impl Brain {
             }
             self.back_prev = Some(world.pose);
         }
+        self.mind_progress(dt, world);
         self.last_pose = world.pose;
         self.lay_trail();
         self.take_fix(world.map);
@@ -5322,6 +5476,9 @@ impl Brain {
         if self.state == State::Fetch && next != State::Carry {
             self.fetch_missed();
         }
+        if next != State::BackOff {
+            self.stuck_turn = None;
+        }
         self.state = next;
         if next != State::Sing {
             self.sing_on = false;
@@ -6860,6 +7017,135 @@ mod tests {
             }
             out
         }
+    }
+
+    /// A duck walking in a room whose walls the ToF never sees, its legs taking it `track` of what
+    /// it asks: how long it pushed against a wall at most, how many times it found itself stuck,
+    /// and how far it walked. `walls`: the half-size of the square room, or none.
+    fn walk_blind(seed: u64, track: f64, walls: Option<f64>, secs: usize) -> (f64, u32, f64, u32) {
+        let mut brain = Brain::new(MAX_SPEED, MAX_TURN, seed);
+        brain.enter(State::Wander);
+        let mut pose = [0.0f64; 3];
+        let (mut pinned, mut longest, mut stuck, mut walked) = (0.0f64, 0.0f64, 0u32, 0.0f64);
+        let mut last_stuck = f64::NEG_INFINITY;
+        let mut runs = 0;
+        for _ in 0..secs * 50 {
+            let out = brain.step(0.02, &world(pose));
+            if brain.stuck_at > last_stuck {
+                last_stuck = brain.stuck_at;
+                stuck += 1;
+                runs = runs.max(brain.stuck_runs);
+            }
+            pose[2] = wrap_angle(pose[2] + out.cmd[2] * 0.02);
+            let v = out.cmd[0] * track * 0.02;
+            let next = [pose[0] + v * pose[2].cos(), pose[1] + v * pose[2].sin()];
+            let inside = |p: [f64; 2]| walls.is_none_or(|h| p[0].abs() < h && p[1].abs() < h);
+            if inside(next) {
+                walked += v.abs();
+                pose[0] = next[0];
+                pose[1] = next[1];
+                pinned = 0.0;
+            } else if out.cmd[0] > STUCK_MIN_VX {
+                pinned += 0.02;
+                longest = longest.max(pinned);
+            }
+        }
+        (longest, stuck, walked, runs)
+    }
+
+    /// Walking into what the ToF does not see, the duck notices within a few seconds that it is not
+    /// getting anywhere, every time, and walks on elsewhere.
+    #[test]
+    fn it_notices_it_is_not_getting_anywhere() {
+        for seed in 1..=4 {
+            let (longest, stuck, walked, runs) = walk_blind(seed, 0.8, Some(1.0), 600);
+            eprintln!(
+                "seed {seed}: stuck {stuck}×, pushed {longest:.1} s at most, walked {walked:.0} m, {runs} running"
+            );
+            assert!(stuck >= 3, "seed {seed}: stuck {stuck} times");
+            assert!(
+                longest <= STUCK_START_S + STUCK_WINDOW_S + 1.0,
+                "seed {seed}: pushed against a wall for {longest:.1} s"
+            );
+            assert!(walked > 15.0, "seed {seed}: walked {walked:.1} m");
+        }
+    }
+
+    /// Walking free, even slowly — the legs giving half of what is asked — is never stuck.
+    #[test]
+    fn a_slow_walk_is_not_stuck() {
+        for seed in 1..=4 {
+            let (_, stuck, walked, _) = walk_blind(seed, 0.5, None, 600);
+            assert_eq!(stuck, 0, "seed {seed}");
+            assert!(walked > 10.0, "seed {seed}: walked {walked:.1} m");
+        }
+    }
+
+    /// Stuck, it backs off — over the ground it just walked, as far as the floor behind allows, not
+    /// at all with an edge just behind — then turns away. Stuck from where it stood, it does not
+    /// back into what it has not crossed.
+    #[test]
+    fn stuck_it_backs_off_and_turns_away() {
+        let run = |edge_behind: bool, wall_x: f64| {
+            let mut brain = Brain::new(MAX_SPEED, MAX_TURN, 2);
+            brain.enter(State::Wander);
+            brain.state_dur = 1e9;
+            let mut pose = [0.0f64; 3];
+            let mut states = Vec::new();
+            let mut backed = 0.0f64;
+            // What it set out to do the tick it found itself stuck: a step back, or none.
+            let mut on_stuck = None;
+            for _ in 0..50 * 15 {
+                let mut w = world(pose);
+                if edge_behind {
+                    w.footing.edges = vec![[-0.12, 0.0]];
+                }
+                let was = brain.stuck_at;
+                let out = brain.step(0.02, &w);
+                if brain.stuck_at != was && on_stuck.is_none() {
+                    on_stuck = Some(brain.step.is_some_and(|s| s.back));
+                }
+                if states.last() != Some(&brain.state()) {
+                    states.push(brain.state());
+                }
+                pose[2] = wrap_angle(pose[2] + out.cmd[2] * 0.02);
+                // A wall `wall_x` ahead, unseen: forward goes nowhere past it, back is free.
+                let ahead = pose[0] + out.cmd[0] * 0.02 * pose[2].cos();
+                if out.cmd[0] < 0.0 || ahead < wall_x {
+                    pose[0] += out.cmd[0] * 0.02 * pose[2].cos();
+                    pose[1] += out.cmd[0] * 0.02 * pose[2].sin();
+                    backed -= out.cmd[0].min(0.0) * 0.02;
+                }
+                if states.len() > 1 && !matches!(brain.state(), State::BackOff | State::TurnInPlace)
+                {
+                    break;
+                }
+            }
+            (states, backed, pose[2], on_stuck)
+        };
+        let (states, backed, yaw, on_stuck) = run(false, 0.5);
+        assert_eq!(on_stuck, Some(true), "it set out to step back");
+        let backoff = states.iter().position(|s| *s == State::BackOff);
+        let turn = states.iter().position(|s| *s == State::TurnInPlace);
+        assert!(backoff.is_some() && turn > backoff, "{states:?}");
+        assert!((0.15..0.3).contains(&backed), "backed {backed:.2} m");
+        assert!(yaw.abs() > 1.3, "turned {:.0}°", yaw.to_degrees());
+        // An edge behind: no further back than leaves turning room, none with it just behind.
+        let edge = |x: f64| Footing {
+            edges: vec![[x, 0.0]],
+            ..Footing::default()
+        };
+        assert_eq!(stuck_back_m(&Footing::default(), 1.0), Some(STUCK_BACK_M));
+        assert_eq!(stuck_back_m(&edge(-0.45), 1.0), Some(0.10));
+        assert_eq!(stuck_back_m(&edge(-0.12), 1.0), None);
+        assert_eq!(stuck_back_m(&Footing::default(), 0.12), Some(0.10));
+        assert_eq!(stuck_back_m(&Footing::default(), 0.05), None);
+        // Stuck where it set off: nothing crossed to back over, so it only turns.
+        let (states, backed, yaw, on_stuck) = run(false, 0.0);
+        assert_eq!(on_stuck, Some(false));
+        assert!(!states.contains(&State::BackOff), "{states:?}");
+        assert!(states.contains(&State::TurnInPlace), "{states:?}");
+        assert!(backed < 0.02 && yaw.abs() > 1.3);
     }
 
     /// Ten minutes at 50 Hz: everything stays in range, and the duck actually does things —

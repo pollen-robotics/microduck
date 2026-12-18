@@ -739,6 +739,19 @@ wall, turns away from the side the spots are on, whatever the ToF says about the
 they lie straight ahead or behind, or as much to one side as the other. The 60 s are the brain's
 clock, which stands still while the pad drives.
 
+**Not getting anywhere, it backs off and turns away.** The ToF misses some things — a table or chair
+leg, a wall met at a slant — and the duck then walks into them and pushes. So while it walks forward on
+its own (wandering, sniffing, carrying, running off, zoomies; not a skill, not robotd driving), it
+compares what it asks for with what the contact odometry says it walked, over the last 2.5 s, from a
+second into the walk (the gait spinning up is slow by nature). Under 30 % of at least 10 cm asked is
+stuck (`not getting anywhere — backing off and turning away`, with the ratio): it steps back up to
+20 cm — only over ground this walk crossed, since nothing sees behind, and not to within turning room
+of an edge — then turns away 90–150°, or 180° if stuck again within 30 s. With nothing crossed or an
+edge behind it does not step back; it turns, or near an edge it stops and the edge rules above take
+over. Under 45 % but not stuck is logged at most every 5 s (`walking slower than asked`), to tune
+against: in the simulator a free walk at full speed covers 50–60 % of what it asks, and contact
+odometry is legs and IMU, so feet that slip as they push read as walked.
+
 **A pick-up forgets all of it**: edges, trail, remembered hits and the walk under way. Odometry does not
 know where the duck was set down, and on a table it ran from an edge that was not there at the real
 one.
