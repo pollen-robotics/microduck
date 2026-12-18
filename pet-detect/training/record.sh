@@ -8,8 +8,8 @@
 # Until Ctrl-C is the way to collect a lot: let the duck run in autonomous mode for a while as
 # `normal`, then run it again as `petting` while you pet it the whole time. It is saved in
 # CHUNK_S pieces (default 30 s), so a dropped connection or Ctrl-C loses at most the piece in
-# progress. Only robotd's petting worker opens the mic, and while autonomous it does: set
-# `audio.pet_detect = false` (sudo robotctl configure) for the session, and unset it after.
+# progress. Only robotd's petting worker opens the mic, with `audio.pet_detect` on (off by
+# default): turn it off (sudo robotctl configure) for the session.
 #
 # Clips land in pet-detect/data/<label>/<name>-<time>.wav, which is what train.py reads
 # (`petting` and `normal`). They are not committed. The duck is DUCK (default
