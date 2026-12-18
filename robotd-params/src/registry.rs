@@ -503,6 +503,27 @@ pub const REGISTRY: &[Entry] = &[
         Kind::OptionalFloat,
         "Confidence a detection needs; unset = the model's own",
     ),
+    // ── [hand_detector] ────────────────────────────────────────────────────────
+    entry(
+        "hand_detector.enabled",
+        Kind::Bool,
+        "Ignored: hands have no overlay; they run when autod asks ([autonomous] hands)",
+    ),
+    entry(
+        "hand_detector.model",
+        Kind::OptionalPath,
+        "The palm model to run; unset = the installed set (the landmark model beside it)",
+    ),
+    entry(
+        "hand_detector.hz",
+        Kind::OptionalFloat,
+        "Unused: hands have no overlay",
+    ),
+    entry(
+        "hand_detector.threshold",
+        Kind::OptionalFloat,
+        "Palm score a hand needs; unset = the model's own",
+    ),
     // ── [chorale] ────────────────────────────────────────────────────────────
     feature(
         "chorale.accept",
@@ -1888,6 +1909,11 @@ pub const REGISTRY: &[Entry] = &[
         "autonomous.pad_idle_s",
         Kind::Float,
         "Seconds of an untouched pad before the duck takes back over",
+    ),
+    entry(
+        "autonomous.hands",
+        Kind::Bool,
+        "Watch people's hands while on its own: follow the hand that reaches out; open hands call it over (needs `robotctl detector update hand`)",
     ),
     entry(
         "personality.sociable",
