@@ -523,7 +523,11 @@ fn pump(
         // for tuning (`robotctl logs -f robotd`). Below 0.5 it is the room and stays quiet,
         // or a walking duck would log four lines a second for ever.
         if let Some(p) = p.filter(|p| *p >= PET_LOG_MIN_P) {
-            tracing::info!(p = format_args!("{p:.2}"), petting = detector.is_petting(), "pet score");
+            tracing::info!(
+                p = format_args!("{p:.2}"),
+                petting = detector.is_petting(),
+                "pet score"
+            );
         }
         for ev in events {
             if tx.send(ev).is_err() {
