@@ -165,8 +165,8 @@ mod tests {
         assert_eq!(cfg.controller.v_max, 0.3);
         assert_eq!(duck.camera_pitch_deg, 0.0);
         assert_eq!(duck.camera_roll_deg, 0.0);
-        assert_eq!(duck.head_nav, Some([0.0; 4]));
-        assert_eq!(duck.glance_pitch, 0.0, "no look-down unless asked");
+        assert_eq!(duck.head_nav, Some([0.0, 0.48, 0.0, 0.0]));
+        assert_eq!(duck.glance_pitch, 0.40);
         assert_eq!(duck.floor_hz, None);
         assert!((duck.state_lead_s - 0.021).abs() < 1e-12);
     }
@@ -185,7 +185,7 @@ mod tests {
         let (cfg, duck, said) = build(&nav, &r, &m).unwrap();
         assert_eq!(cfg.safety.v_max, 0.2);
         assert_eq!(cfg.controller.v_max, 0.2);
-        assert_eq!(cfg.controller.w_max, 0.6, "unset: the file's");
+        assert_eq!(cfg.controller.w_max, 1.2, "unset: the file's");
         assert!(cfg.survey.map_moving);
         assert_eq!(duck.camera_pitch_deg, 0.81);
         assert_eq!(duck.floor_hz, Some(5.0));
@@ -200,9 +200,9 @@ mod tests {
         std::fs::write(
             &path,
             BUILT_IN
-                .replace("every_m = 1.5", "every_m = 3.0")
+                .replace("every_m = 1.0", "every_m = 3.0")
                 .replace("camera_roll_deg = 0.0", "camera_roll_deg = 1.6")
-                .replace("glance_pitch = 0.0", "glance_pitch = 0.27"),
+                .replace("glance_pitch = 0.40", "glance_pitch = 0.27"),
         )
         .unwrap();
         let nav = NavParams {

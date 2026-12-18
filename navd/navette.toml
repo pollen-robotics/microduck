@@ -19,7 +19,9 @@ adapter = "navd"
 [footprint]
 # The circle around the trunk that contains the duck, beak to tail; the camera sits 6.5 cm ahead of the trunk,
 # under half of it (the Camera contract's limit).
-radius = 0.15
+# Ducky 2026-12-18: about 19 cm across. 0.15 (+ margin 0.05) asked for 40 cm gaps and closed a doorway it had
+# walked through; the camera then sits more than half the radius ahead, a warning only.
+radius = 0.10
 margin = 0.05
 
 [safety]
@@ -33,11 +35,11 @@ reverse_max = 0.0
 step = 0.02
 n_speeds = 20
 # true: an obstacle that fills its part of the picture is at its seen distance; false: on the robot itself, which
-# refuses every way forward. Off until tried on the duck with a box in front of a wall it knows.
-no_floor_at_obstacle = false
+# refuses every way forward. On since Ducky 2026-12-17 (a box in front of a wall).
+no_floor_at_obstacle = true
 # true: closer than radius + margin to something, the duck turns to where it can walk away from it; false: it refuses
-# every way forward and, unable to walk backwards, stays there. Off until tried on the duck beside a shoe.
-leave_close = false
+# every way forward and, unable to walk backwards, stays there. On since Ducky 2026-12-17 (beside a shoe).
+leave_close = true
 
 [perception]
 # A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms (measured
@@ -52,7 +54,9 @@ near_k = 2
 near_n = 3
 # Odometry at each frame's capture (the adapter dates robot.state on the looks' and IMU's timing).
 pose_at_capture = true
-map_size_m = 24.0
+# 2026-12-18: goto plans over the whole map inside the step; at 24 m a far goal took up to 1 s on the duck and
+# tripped the 0.6 s watchdog (goto4). 12 m: +-6 m around where navigation starts, ~4x less to search.
+map_size_m = 12.0
 
 [camera]
 # The trunk frame's origin above the floor, standing (contact odometry's z on the DVT: 0.119 m). The camera is
@@ -67,8 +71,9 @@ v_set = [0.15, 0.3]
 near_known = true
 spin_flip_deg = 45.0
 spin_lead_s = 0.5
-spin_accel = 0.5
-spin_w_min = 0.3
+# No slowing down at the end of a turn: the gait stops turning below ~0.8-1.0 rad/s.
+spin_accel = 0.0
+spin_w_min = 1.0
 blocked_s = 3.0
 blocked_progress = true
 progress_m = 0.05
@@ -91,7 +96,8 @@ timeout_s = 0.5
 
 [controller]
 v_max = 0.3
-w_max = 0.6
+# Ducky 2026-12-16: turning on the spot, the gait stands still at 0.6 rad/s and turns reliably from 1.0.
+w_max = 1.2
 cmd_hz = 20.0          # robotd's twist dead-man
 start_timeout_s = 10.0
 
@@ -126,13 +132,15 @@ enabled = true
 still_s = 1.0
 still_v = 0.02
 still_w = 0.05
-every_m = 1.5
+# Only looks taken standing still reach the map, so stop and look every metre (0.5 m: 40 % of the time standing).
+every_m = 1.0
 every_deg = 0.0
-yaw_deg = 90.0
+# Past ~60 deg the camera rolls more than the head can roll back.
+yaw_deg = 60.0
 yaw_rate_dps = 60.0
 settle_s = 0.5
-turn_deg = 180.0
-turn_w = 0.6
+turn_deg = 0.0
+turn_w = 1.2
 map_moving = false
 
 [adapter]
@@ -151,6 +159,8 @@ state_lead_s = 0.021
 # The head's navigation pose, [neck_pitch, head_pitch, head_yaw, head_roll] in rad (robot.head): held through the
 # run, turned by the survey. All zero: the head's rest. Remove it to leave the head alone (no head: the survey then
 # maps straight ahead only).
-head_nav = [0.0, 0.0, 0.0, 0.0]
+# Head lowered, the camera ~20-24 deg below the horizon: level, the floor only starts 0.5 m ahead.
+head_nav = [0.0, 0.48, 0.0, 0.0]
 # Added to head_nav's head_pitch to look down at the ground just ahead ([glance]), rad; 0: never look down.
-glance_pitch = 0.0
+# Look down by this much more (rad): camera ~41 deg down, measured standing on Ducky 2026-12-17.
+glance_pitch = 0.40
