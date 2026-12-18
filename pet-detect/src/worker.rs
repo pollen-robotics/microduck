@@ -41,6 +41,9 @@ pub enum SoundEvent {
 /// 32 ms at 16 kHz.
 const SENTRY_FRAME: u32 = 512;
 
+/// Classifier scores at or above this are logged, each one; robotd's own thresholds are higher.
+const PET_LOG_MIN_P: f32 = 0.5;
+
 /// How long a sound keeps the classifier armed after it, in [`SENTRY_FRAME`]s.
 ///
 /// **A whole window, derived rather than written down.** A sound heard now is still inside
@@ -515,7 +518,13 @@ fn pump(
         // inference — see below. Only one of the two can go first, and this is the one whose
         // ordering does not matter.
         let audible = sentry.audible();
-        let (events, _p) = detector.push_samples(&samples, audible)?;
+        let (events, p) = detector.push_samples(&samples, audible)?;
+        // What the classifier thinks, whenever it thinks it might be petting: the live view
+        // for tuning (`robotctl logs -f robotd`). Below 0.5 it is the room and stays quiet,
+        // or a walking duck would log four lines a second for ever.
+        if let Some(p) = p.filter(|p| *p >= PET_LOG_MIN_P) {
+            tracing::info!(p = format_args!("{p:.2}"), petting = detector.is_petting(), "pet score");
+        }
         for ev in events {
             if tx.send(ev).is_err() {
                 // Receiver dropped — the daemon is shutting down.

@@ -4015,7 +4015,7 @@ async fn control_loop<T: RobotIo>(
                                 tracing::debug!("petting detected (ignored: busy or down)");
                             }
                         }
-                        pet_detect::PettingEvent::End => tracing::debug!("petting ended"),
+                        pet_detect::PettingEvent::End => tracing::info!("petting ended"),
                     }
                     hearing.petting = matches!(ev, pet_detect::PettingEvent::Start);
                 }
