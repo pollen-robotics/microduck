@@ -348,8 +348,8 @@ impl Model {
             "audio.pet_detect" => Some(
                 params
                     .audio
-                    .pet_detect_resolved(params.policy.mode)
-                    .to_string(),
+                    .pet_detect
+                    .map_or_else(|| "while autonomous".to_owned(), |on| on.to_string()),
             ),
             "audio.pet_model" => path(params.audio.pet_model_resolved()),
             "idle.enabled" => Some(params.idle.enabled_in(params.policy.mode).to_string()),
@@ -1810,15 +1810,15 @@ mod tests {
         assert_eq!(hint(&m, "policy.legs_lowpass").as_deref(), Some("0.7"));
         assert_eq!(
             hint(&m, "audio.pet_detect").as_deref(),
-            Some("false"),
-            "petting is an opt-in now, in every mode"
+            Some("while autonomous"),
+            "unset, petting follows autonomous mode"
         );
         // Flip the mode and the hints follow — they are resolved through the pending state.
         m.edit(entry("policy.mode"), "roller").expect("edits");
         assert_eq!(
             hint(&m, "audio.pet_detect").as_deref(),
-            Some("false"),
-            "the roller does not"
+            Some("while autonomous"),
+            "in every drive mode"
         );
         let crouch = hint(&m, "policy.ground_pick").expect("resolves");
         assert!(

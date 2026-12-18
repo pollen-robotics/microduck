@@ -3076,11 +3076,13 @@ async fn control_loop<T: RobotIo>(
     if let Some(own) = voice.as_mut().and_then(sound::Sound::personality) {
         state.emotions.revoice(own, emotion::voice_dir(own.seed));
     }
-    let pet: Option<pet_detect::worker::PetHandle> = if params.audio.enabled
-        && params.audio.pet_detect_resolved(params.policy.mode)
-        && let Some(model) = params.audio.pet_model_resolved()
-        && model.exists()
-    {
+    // The mic worker, while `audio.pet_detect` resolves on — unset, that is while autonomous,
+    // so the loop below starts and stops it as the mode flips.
+    let spawn_pet = || -> Option<pet_detect::worker::PetHandle> {
+        let model = params.audio.pet_model_resolved()?;
+        if !model.exists() {
+            return None;
+        }
         match pet_detect::worker::PetHandle::spawn(pet_detect::worker::PetConfig {
             source: pet_detect::worker::AudioSource::Alsa(audio.capture.clone()),
             model_path: model.clone(),
@@ -3098,11 +3100,12 @@ async fn control_loop<T: RobotIo>(
                 None
             }
         }
-    } else {
-        // Configured on but nothing to run: a bench robotd, a board that predates the
-        // model, or audio off. Quietly so on purpose — the mic is optional equipment.
-        None
     };
+    // Configured on but nothing to run — a bench robotd, a board that predates the model, or
+    // audio off — is None, quietly on purpose: the mic is optional equipment.
+    let mut pet_wanted =
+        params.audio.enabled && params.audio.pet_detect_resolved(intents.autonomous());
+    let mut pet = if pet_wanted { spawn_pet() } else { None };
 
     // Pick-up detection (`[pickup]`). Off by default, and then this is `None` and nothing in
     // the loop below loads, scores or pauses anything. A model that will not load is a
@@ -3996,6 +3999,22 @@ async fn control_loop<T: RobotIo>(
             voice.wheee(hold);
             for tag in intents.take_sounds() {
                 voice.play(tag.as_str(), false);
+            }
+
+            // The worker follows autonomous mode when `audio.pet_detect` is unset. Acted on at
+            // the edge only, so a model that will not load is one warning, not one a tick.
+            let want =
+                params.audio.enabled && params.audio.pet_detect_resolved(intents.autonomous());
+            if want != pet_wanted {
+                pet_wanted = want;
+                if want {
+                    pet = spawn_pet();
+                } else if let Some(handle) = pet.take() {
+                    // Joining waits out a read of up to ~128 ms: not on the control loop.
+                    std::thread::spawn(move || handle.shutdown());
+                    hearing.petting = false;
+                    tracing::info!("petting detection off");
+                }
             }
 
             // Petting: coo, exactly when the prototype coos — not fallen, no scripted move

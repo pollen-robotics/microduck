@@ -6,7 +6,8 @@ mic sits there). ~20 KB CNN over 40-band log-mel windows, sub-millisecond infere
 Ported from `apirrone/microduck_pet_detect`; the arecord worker and the ambient sound
 sentry from the prototype's `pet_worker.rs` live here too, so everything that listens to
 the mic is one crate. `robotd` runs the worker (see `[audio]` in `deploy/robotd.toml`) and
-coos when petting starts.
+coos when petting starts — while the duck is autonomous, unless `audio.pet_detect` says
+otherwise. It logs every classifier score from 0.5 up (`pet score`), the live view when tuning.
 
 - **Library**: `PettingDetector` (streaming, hysteresis) and `worker::PetHandle`
   (arecord subprocess + event channels).

@@ -8,13 +8,13 @@
 # Until Ctrl-C is the way to collect a lot: let the duck run in autonomous mode for a while as
 # `normal`, then run it again as `petting` while you pet it the whole time. It is saved in
 # CHUNK_S pieces (default 30 s), so a dropped connection or Ctrl-C loses at most the piece in
-# progress. Only robotd opens the mic, and only with pet_detect on, so autod running is fine.
+# progress. Only robotd's petting worker opens the mic, and while autonomous it does: set
+# `audio.pet_detect = false` (sudo robotctl configure) for the session, and unset it after.
 #
 # Clips land in pet-detect/data/<label>/<name>-<time>.wav, which is what train.py reads
 # (`petting` and `normal`). They are not committed. The duck is DUCK (default
 # microduck@192.168.1.22); its mic is ALSA `default`, the face board's PDM mic on a beta or
-# later board. Nothing else may hold the mic while recording: [audio] pet_detect must be off
-# (it is unless robotd.toml sets it).
+# later board. Nothing else may hold the mic while recording (see above).
 set -euo pipefail
 
 DUCK=${DUCK:-microduck@192.168.1.22}
@@ -44,7 +44,11 @@ record() {
   echo "  recording ${secs}s → ${out#"$DATA"/}"
   # With -d, arecord knows the length and writes a complete WAV header to stdout.
   ssh -n -o BatchMode=yes "$DUCK" \
-    "arecord -q -D $DEVICE -f S16_LE -r 16000 -c 1 -d $secs -t wav -" >"$out.part"
+    "arecord -q -D $DEVICE -f S16_LE -r 16000 -c 1 -d $secs -t wav -" >"$out.part" || {
+    rm -f "$out.part"
+    echo "  arecord failed: is robotd's petting worker holding the mic? Set audio.pet_detect = false."
+    exit 1
+  }
   mv "$out.part" "$out"
 }
 
