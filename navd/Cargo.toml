@@ -19,8 +19,8 @@ duck-ipc-proto = { path = "../duck-ipc-proto" }
 libc = "0.2"
 # Navette's runtime and core, pure Rust. Pinned to a commit: a moved branch would change what the
 # duck does without a change here. No `xfeat` (its ONNX runtime is the SLAM's, off on the duck).
-navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "c27385be1c2e08983bf73a464c0a58098b863067" }
-navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "c27385be1c2e08983bf73a464c0a58098b863067", default-features = false }
+navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "74259ba01bd4ef3a199497cd098b2af10b1a2bf2" }
+navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "74259ba01bd4ef3a199497cd098b2af10b1a2bf2", default-features = false }
 toml = "0.8"
 robotd-params = { path = "../robotd-params" }
 serde = { workspace = true }
