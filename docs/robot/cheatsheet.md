@@ -299,19 +299,25 @@ name one — `--version v1` is how to go back. The robot returns to its home pos
 slot and drives again, and **a slot you loaded yourself is left alone**, because it points
 somewhere else entirely.
 
-#### The detectors (ducks, people, objects)
+#### The detectors (ducks, people, objects, hands)
 
 The models `mediad` finds ducks, people and objects with live on the Hub the same way, one repo
 each (`pollen-robotics/microduck-duck-detector`, `pollen-robotics/microduck-person-detector`,
-`pollen-robotics/microduck-object-detector`), and version on their own lines:
+`pollen-robotics/microduck-object-detector`, `pollen-robotics/microduck-hand-detector`), and
+version on their own lines:
 
 ```
-robotctl detector check [duck|person|object]
+robotctl detector check [duck|person|object|hand]
 ```
 
 ```
-sudo robotctl detector update [duck|person|object]
+sudo robotctl detector update [duck|person|object|hand]
 ```
+
+**Hands are fetched only when asked** (`update hand`, once), and run only for the duck on its own
+with `[autonomous] hands = true` — a palm detector and hand landmarks beside a person, the hand
+that reaches out watched, open hands calling the duck over (`docs/design/autonomous.md`, §4
+"Hands"). The console draws each hand's skeleton and pose while `autod` watches.
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
 is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on

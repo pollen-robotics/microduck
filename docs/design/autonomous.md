@@ -269,6 +269,46 @@ nobody is greeted with one chirp — meeting somebody, not finding them again. A
 duck turned to face them, on the spot. Standing about is held for as long as either holds the
 duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-look.
 
+**Hands.** With `[autonomous] hands` (off by default while it is new), `autod` asks `media.detect`
+for `hand` beside `person` and `duck`, and the duck watches the hand that reaches out to it rather
+than the person it belongs to. The detector is MediaPipe's palm detector and 21-point hand landmark
+model — Google's pretrained weights, converted to INT8 for the NPU (`scripts/hands-to-rknn.py`,
+the private `pollen-robotics/microduck-hand-detector`, fetched with `robotctl detector update
+hand`); nothing of MediaPipe runs on the robot, only the two models, with the anchors, the crop and
+the landmarks transcribed in `duck-detect/src/hands.rs`. `mediad` runs it only on a look that found
+a person, or after one that found a hand: the palm detector on the whole picture, area-averaged
+down to 192 pixels (nearest sampling aliased small hands away: 49 frames of 426 with a hand
+against 77), then the landmark model on each palm's crop, turned wrist-down. A hand found once is
+looked for in the next look at the crop its own landmarks give, with no palm detector, as long as
+the landmark model still says it is there; the palm detector runs only while fewer than two are
+followed. On a duck, 15 ms for the palm and 9 ms a hand, about 10 ms of CPU a look. From a duck's
+viewpoint it finds open hands held out every time and labels thumbs and pointing mostly right, and
+misses small far hands — pointing at the floor from 2 m (first measured 2026-12-18 on 426 frames:
+hands in 77–85 against the float model's 100, none in the hundred empty ones). Each hand comes
+with the pose its fingers make (`open`, `point`, `thumb_up`, `thumb_down`, `fist`, `other`) and its
+landmarks as rays; `autod` places it along the palm's ray at the distance its size gives (a palm is
+about 9 cm), and `hand_attention.rs` picks one:
+
+- **Intent, not presence.** A hand earns intent from what it does: held out low (under 0.3 m above
+  the trunk — a standing person's hanging hands are twice that), coming nearer (full at 0.4 m/s),
+  near (full at 0.4 m, none past 1.6 m), open or pointing, moving. Intent follows that with a 0.6 s
+  time constant, so one look's pose does not move it. A hand resting on a knee earns little, and
+  is not watched.
+- **One at a time, and sticky.** The hand watched keeps the duck unless another shows 1.5× its
+  intent and 0.15 more, for 0.8 s running, and not before it has been watched 1.2 s. The detector
+  misses looks, so a watched hand not seen is waited for 1 s before it is let go: eyes that jump at
+  every miss look broken, not alive.
+- **Eased.** The aim glides toward the watched hand (0.4 s time constant), and the head eases on top
+  of it (alpha 0.12), so a switch between two hands is a turn of the head. It takes the head only
+  standing about (Chill, LookAround); on a walk the person is watched as before.
+- **Open hands call it over.** An open hand held out low within 2.2 m for 1 s (0.6 s with both
+  hands) — the gesture people make to a pet — is a call (`open hands — going over`): a chirp, and
+  the brain does what it does for a voice, walking over to the person in view. Once, then none for
+  20 s.
+
+Not built on it yet: a point at a thing on the floor to have it fetched, a wave back, thumbs as
+praise, a hand reaching for the head before the mic hears it. The Notion tracker has them.
+
 **Company, and going over to somebody.** Company is the first drive beside energy, 0 to 1. It fills
 over 20 s while a person within 1.5 m has been seen in the last 2 s — looked at or not, since
 attention looks away on purpose — and drains over 10 min with nobody in sight. Somebody farther
