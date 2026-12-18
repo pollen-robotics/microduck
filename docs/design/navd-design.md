@@ -60,8 +60,10 @@ the DVT, on 2026-12-04.
   - `goto` walks to `nav.goal`'s point, in the runtime's odometry frame.
 
 The runtime stays up from the first non-`off` mode until `off`, so the map carries over between
-`watch` and runs. The mode is read back from the runtime, not remembered, so a halt, the pad taking
-over and a run that ended all show in `nav.status` as they happen.
+`watch` and runs. Navette keeps the map across a START only with SLAM, which the duck does not run,
+so navd sets the runtime's `keep_map_without_slam`: without it, exploring then `goto` set off with
+an empty map. The mode is read back from the runtime, not remembered, so a halt, the pad taking over
+and a run that ended all show in `nav.status` as they happen.
 
 **No page dead-man.** Navette halts a run when its page goes quiet; the console has no heartbeat,
 so navd's config turns that off (`[page] timeout_s = 0`). The duck's stops are the pad,

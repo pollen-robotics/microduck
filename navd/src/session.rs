@@ -243,6 +243,10 @@ impl Session {
         let mut options = Options::new(&self.runs);
         options.record = Record::Keyframes;
         options.up_filter = Some(chip.filter());
+        // No SLAM on the duck: without this, every START (watch -> explore, explore -> goto) began with an
+        // empty map, and a goto set off with nothing of what the exploration had seen. The whole session is
+        // one odometry frame, so the map stays true until `off`.
+        options.keep_map_without_slam = true;
         options.log = Some(Arc::new(
             |line: &str| tracing::info!(target: "navette", "{line}"),
         ));
