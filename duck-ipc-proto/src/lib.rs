@@ -881,7 +881,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// ([`ChoraleBeacon::present_only`]), on by default while it is on its own. [`RobotState::ducks`]
 /// lists the ducks heard, with [`ChoraleHeard::rssi`] for how near. Additive; an older `btd` sends
 /// no strength and an older `robotd` no list.
-pub const API_VERSION: u32 = 91;
+///
+/// # v92 — ducks sing together on their own
+///
+/// [`DuckAround::willing`]: a duck around that would sing — in a chorale, or waiting for one —
+/// rather than only present. `[social] sing` lets the duck's own brain start or join a chorale
+/// with `robot.chorale` while it is on its own. Additive; an older `robotd` never says willing, and
+/// the duck then never joins one.
+pub const API_VERSION: u32 = 92;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -6764,6 +6771,9 @@ pub struct DuckAround {
     /// It is singing in a chorale, rather than only present.
     #[serde(default, skip_serializing_if = "not")]
     pub singing: bool,
+    /// It would sing: singing, or in a chorale waiting for company — not only present. (v92)
+    #[serde(default, skip_serializing_if = "not")]
+    pub willing: bool,
 }
 
 /// What the duck chorale is doing, in [`RobotState`].

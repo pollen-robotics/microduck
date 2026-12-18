@@ -1152,6 +1152,8 @@ mode = "walk"
 # [social]
 # On the air for other ducks to know it is around, without singing. Unset: while autonomous.
 # presence = false
+# Now and then start or join a song with ducks close by, on its own. Unset: while autonomous.
+# sing = false
 
 # [personality]
 # sociable = 0.5

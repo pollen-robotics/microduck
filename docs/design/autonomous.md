@@ -485,6 +485,20 @@ want. The journal says `a duck it has never met duck=138c`, `a friend is here`, 
 strength is a rough nearness — walls, bodies and antennas move it as much as distance — and the
 thresholds are not yet measured with real ducks.
 
+**Singing together.** Now and then ducks close together sit down and sing one piece of the chorale
+([cheatsheet](../robot/cheatsheet.md), *The duck chorale*), which `[social] sing` allows while the duck
+is on its own (unset: in autonomous mode; `false` never). **Starting** is rare: a duck seen clearly with
+the camera in the last 30 s and one close on the radio (-65 dBm or stronger), not in its first 5 minutes,
+then at most every 20 minutes (shorter for a sociable duck), on a roll of 0.3 once a minute while that
+holds. **Joining** needs no camera: a duck close on the radio that would sing (`ducks[].willing`, API 92)
+is joined at once, unless the duck sang in the last 3 minutes. Either way it sits, asks for the chorale
+(`robot.chorale`), and `robotd`'s chorale elects a conductor and sings; the duck stands up when the piece
+is over (the beat goes back to the next piece's count-in, or stops for 2 s), when nobody has sung after
+30 s, or after 5 minutes whatever happens, and turns the chorale off — only its own. A song sung ends with
+a laugh or a yes now and then. Not while holding something, sitting, busy or in the dark. The journal
+says `singing with the duck close by`, `a duck close by wants to sing — joining`, `the song is over`.
+The radio threshold is not yet measured with real ducks.
+
 **Photos of what caught its eye.** Now and then the duck keeps a picture of a moment: another duck it
 sees or stops to watch, somebody arriving after it had been alone a while, something landing in front of
 it, a thing in its favourite colour it goes to smell. Six of those moments in ten, it waits 1.2 s for

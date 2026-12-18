@@ -170,6 +170,10 @@ pub struct World {
     pub offer: OfferInput,
     /// Other ducks heard over Bluetooth this tick (`robot.state`'s `ducks`).
     pub ducks: Vec<ducks::Heard>,
+    /// `robotd`'s chorale is up, and how far into the piece this duck is singing, in beats
+    /// (negative in the count-in; `None` while waiting for company or a beat).
+    pub chorale_on: bool,
+    pub chorale_beats: Option<f64>,
     /// The wall clock, seconds since the epoch: how long since it last met a duck.
     pub unix: u64,
 }
@@ -216,6 +220,8 @@ pub struct Step {
     /// `cmd` and `head` are zero, and `main.rs` sends them as zero, which `robotd` reads as nobody
     /// asking.
     pub hands_off: bool,
+    /// Wants `robotd`'s chorale on (`robot.chorale`): singing with the ducks around.
+    pub chorale: bool,
 }
 
 /// What the obstacle gate did to a walking command, one tick.
@@ -414,6 +420,25 @@ const LOOK_DOWN: f64 = -0.55;
 const LOOKED_DOWN_M: f64 = 0.12;
 const CALL_EVERY_S: f64 = 60.0;
 
+/// How a song is going, in [`State::Sing`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SingPhase {
+    /// Asked to sit.
+    sat: bool,
+    /// The chorale has sung a part: the song has started.
+    heard: bool,
+    /// The song is over, or never came: chorale off, standing up.
+    done: bool,
+    /// Asked to stand.
+    stood: bool,
+    /// It started the song, rather than joined one.
+    own: bool,
+    /// The furthest beat sung: a smaller one is the next piece, and this one is over.
+    last_beats: f64,
+    /// Seconds without a beat since one was sung.
+    quiet_s: f64,
+}
+
 /// What can stir a feeling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
@@ -451,12 +476,20 @@ enum Trigger {
     /// Done with the ball, happily; or it got away.
     BallDone,
     BallGone,
+    /// A song with other ducks, over.
+    Sang,
 }
 
 /// The odds that a trigger stirs something, how long before it can again (s), and what it stirs,
 /// by weight: the duck's temper, all in one place.
 type Feeling = (Trigger, f64, f64, &'static [(&'static str, f64)]);
-const FEELINGS: [Feeling; 18] = [
+const FEELINGS: [Feeling; 19] = [
+    (
+        Trigger::Sang,
+        0.7,
+        60.0,
+        &[("laugh", 2.0), ("excited", 1.0), ("yes", 1.0)],
+    ),
     (
         Trigger::DuckNew,
         0.9,
@@ -586,6 +619,26 @@ const LOOK_BACK_S: f64 = 1.8;
 
 /// A hand's offer turned down now and then, and any offer left alone for a while after.
 const REFUSE_CHANCE: f64 = 0.15;
+/// Singing together. A duck close on the radio is this strong, dBm — a rough nearness: a room's
+/// walls and bodies move it as much as distance does, to be measured with real ducks.
+const SING_NEAR_DBM: i16 = -65;
+/// Its own song: not before this long after starting, then at most this often (seconds, shorter for
+/// a sociable duck), only with a duck seen with the camera this recently, and with these odds once
+/// a minute while all that holds.
+const SING_FIRST_S: f64 = 300.0;
+const SING_GAP_S: f64 = 1200.0;
+const SING_SEEN_S: f64 = 30.0;
+const SING_ROLL_S: f64 = 60.0;
+const SING_CHANCE: f64 = 0.3;
+/// Joining another's: at most this long after its last song, seconds.
+const SING_AGAIN_S: f64 = 180.0;
+/// Up for a song and nobody singing after this long, seconds, it gives up; and a song lasts this
+/// long at most, whatever the chorale does.
+const SING_WAIT_S: f64 = 30.0;
+const SING_MAX_S: f64 = 300.0;
+/// A sit that has not happened after this long, seconds, is sung standing.
+const SING_SIT_S: f64 = 3.0;
+
 /// News of another duck it was too busy to answer is let go after this long, seconds — a duck
 /// arriving after the longer one, which covers standing up from a nap.
 const DUCK_NEWS_S: f64 = 10.0;
@@ -1076,6 +1129,8 @@ pub enum State {
     /// Putting it down — at somebody's feet with a look up at their face and a quack, or
     /// wherever it got to with nobody around.
     PutDown,
+    /// Singing with the ducks around: sat down, `robotd`'s chorale on for one piece, then up.
+    Sing,
 }
 
 pub struct Brain {
@@ -1086,6 +1141,16 @@ pub struct Brain {
     ducks: Ducks,
     /// What happened with them that it has not answered yet, and when.
     duck_news: Vec<(DuckEvent, f64)>,
+    /// Singing together: the chorale wanted on now, when the next song may start (its own; joining
+    /// waits only for [`SING_AGAIN_S`] after the last), when it last rolled for one, and how the
+    /// song is going.
+    sing_on: bool,
+    sing_after: f64,
+    sing_joined_after: f64,
+    sing_rolled: f64,
+    sing: SingPhase,
+    /// When a duck was last seen clearly ([`Brain::greet_seen_duck`]): what starts a song.
+    duck_clear_at: f64,
     /// The duck in view: its track, since when, and its looks then.
     duck_watch: Option<(u32, f64, u32)>,
     /// No greeting by sight before this.
@@ -1392,6 +1457,12 @@ impl Brain {
             ducks: Ducks::default(),
             duck_news: Vec::new(),
             duck_watch: None,
+            duck_clear_at: f64::NEG_INFINITY,
+            sing_on: false,
+            sing_after: SING_FIRST_S,
+            sing_joined_after: 0.0,
+            sing_rolled: f64::NEG_INFINITY,
+            sing: SingPhase::default(),
             duck_greeted_after: 0.0,
             state: State::Chill,
             t_state: 0.0,
@@ -2296,15 +2367,17 @@ impl Brain {
                 emotion: None,
                 light: self.night.dark.then_some(NIGHT_LIGHT),
                 hands_off: self.state == State::Fetch,
+                chorale: self.sing_on,
             };
         }
 
         self.answer_ducks(world, &mut sound);
+        self.maybe_sing(world);
 
         // Seated without having asked to be: someone sat the robot down from the pad and walked
         // away. Adopt it as a nap, so the brain stands it back up eventually instead of animating
         // a seated duck forever as if it were standing.
-        if world.sitting && self.state != State::Nap {
+        if world.sitting && !matches!(self.state, State::Nap | State::Sing) {
             self.enter(State::Nap);
             self.nap_sit_sent = true;
         }
@@ -3278,6 +3351,7 @@ impl Brain {
                 }
             }
             State::PutDown => self.put_down(world.can_ground_pick, &mut head_alpha, &mut sound),
+            State::Sing => self.singing(dt, world, &mut sit_toggle),
             State::GroundPick => {
                 self.cmd = [0.0; 3];
                 self.head = [0.0; 4];
@@ -3460,12 +3534,17 @@ impl Brain {
                 open
             } else if self.letting_go() {
                 1.0
-            } else if self.beak_shut() {
+            } else if self.beak_shut() || self.state == State::Sing {
                 0.0
             } else {
                 mouth_extra.max(self.mouth_now()).clamp(0.0, 1.0)
             },
-            sound,
+            // Singing, the beak and the voice are the chorale's.
+            sound: if self.state == State::Sing {
+                None
+            } else {
+                sound
+            },
             ground_pick,
             sit_toggle,
             wheee: self.state == State::Zoomies
@@ -3491,6 +3570,7 @@ impl Brain {
                 (self.night.dark && self.state != State::Nap).then_some(NIGHT_LIGHT)
             },
             hands_off: matches!(self.state, State::Laser | State::BallPlay | State::Fetch),
+            chorale: self.sing_on,
         }
     }
 
@@ -5243,6 +5323,9 @@ impl Brain {
             self.fetch_missed();
         }
         self.state = next;
+        if next != State::Sing {
+            self.sing_on = false;
+        }
         self.round = None;
         self.step = None;
         self.rounds_left = ROUNDS;
@@ -5361,6 +5444,7 @@ impl Brain {
                 600.0
             }
             State::Carry => CARRY_LOOK_S,
+            State::Sing => SING_MAX_S + 30.0,
             State::PutDown => {
                 self.give_said = false;
                 self.give_bwep = false;
@@ -5410,9 +5494,11 @@ impl Brain {
         if self.clock - since < DUCK_SEEN_S
             || f.hits.saturating_sub(hits0) < DUCK_SEEN_LOOKS
             || self.clock - self.duck_seen_at > DUCK_SEEN_FRESH_S
-            || self.clock < self.duck_greeted_after
-            || !free
         {
+            return;
+        }
+        self.duck_clear_at = self.clock;
+        if self.clock < self.duck_greeted_after || !free {
             return;
         }
         self.duck_greeted_after = self.clock + DUCK_SEEN_AGAIN_S;
@@ -5439,6 +5525,128 @@ impl Brain {
         } else if trigger == Trigger::Friend {
             self.start_quack_burst();
         }
+    }
+
+    /// Now and then, with a duck close by, a song together. **Joining**: a duck close on the radio
+    /// that would sing (`DuckAround::willing`) is joined, without needing to be seen. **Starting**:
+    /// rarely — a duck seen clearly with the camera lately and one close on the radio, at most every
+    /// [`SING_GAP_S`], on a roll once a minute. The duck that starts puts a willing beacon on the
+    /// air, which is what the others join; `robotd`'s chorale does the rest.
+    fn maybe_sing(&mut self, world: &World) {
+        let free = !world.busy
+            && !world.sitting
+            && self.holding.is_none()
+            && !self.night.dark
+            && matches!(
+                self.state,
+                State::Chill
+                    | State::LookAround
+                    | State::Wander
+                    | State::TurnInPlace
+                    | State::Survey
+            );
+        if !free {
+            return;
+        }
+        let near = |h: &ducks::Heard| h.rssi.is_some_and(|r| r >= SING_NEAR_DBM);
+        if let Some(h) = world.ducks.iter().find(|h| h.willing && near(h)) {
+            if self.clock >= self.sing_joined_after {
+                tracing::info!(
+                    duck = format_args!("{:04x}", h.id),
+                    rssi = h.rssi,
+                    "a duck close by wants to sing — joining"
+                );
+                self.start_singing(false);
+            }
+            return;
+        }
+        if self.clock < self.sing_after
+            || self.clock - self.sing_rolled < SING_ROLL_S
+            || self.clock - self.duck_clear_at > SING_SEEN_S
+            || !world.ducks.iter().any(near)
+        {
+            return;
+        }
+        self.sing_rolled = self.clock;
+        if !self
+            .rng
+            .chance((SING_CHANCE * factor(self.persona.sociable, 1.5)).min(0.9))
+        {
+            return;
+        }
+        tracing::info!("singing with the duck close by");
+        self.start_singing(true);
+    }
+
+    fn start_singing(&mut self, own: bool) {
+        self.enter(State::Sing);
+        self.state_dur = SING_MAX_S + 30.0;
+        self.sing = SingPhase {
+            own,
+            last_beats: f64::NEG_INFINITY,
+            ..SingPhase::default()
+        };
+    }
+
+    /// One tick of a song: sit, the chorale on until one piece is sung (or nobody sings), then up.
+    fn singing(&mut self, dt: f64, world: &World, sit_toggle: &mut bool) {
+        self.cmd = [0.0; 3];
+        self.head = [0.0; 4];
+        let t = self.t_state;
+        let mut ph = self.sing;
+        if !ph.sat {
+            ph.sat = true;
+            *sit_toggle = world.can_sit_stand;
+        }
+        if !ph.done {
+            match world.chorale_beats {
+                Some(b) if b >= 0.0 => {
+                    if ph.heard && b + 1.0 < ph.last_beats {
+                        tracing::info!("the song is over");
+                        ph.done = true;
+                    }
+                    ph.heard = true;
+                    ph.last_beats = ph.last_beats.max(b);
+                    ph.quiet_s = 0.0;
+                }
+                _ if ph.heard => {
+                    ph.quiet_s += dt;
+                    // A piece's next count-in, or the others gone: either way, this one is over.
+                    if ph.quiet_s > 2.0 || !world.chorale_on {
+                        tracing::info!("the song is over");
+                        ph.done = true;
+                    }
+                }
+                _ if t > SING_WAIT_S => {
+                    tracing::info!("nobody sang — standing up");
+                    ph.done = true;
+                }
+                _ => {}
+            }
+            if t > SING_MAX_S {
+                ph.done = true;
+            }
+        }
+        self.sing_on = (world.sitting || t > SING_SIT_S || !world.can_sit_stand) && !ph.done;
+        if ph.done {
+            if world.sitting && !ph.stood {
+                ph.stood = true;
+                *sit_toggle = true;
+            } else if !world.sitting {
+                self.sing_joined_after = self.clock + SING_AGAIN_S;
+                if ph.own || ph.heard {
+                    self.sing_after = self
+                        .sing_after
+                        .max(self.clock + SING_GAP_S / factor(self.persona.sociable, 1.5));
+                }
+                self.sing = ph;
+                if !(ph.heard && self.feel(Trigger::Sang, Some(State::LookAround))) {
+                    self.enter(State::LookAround);
+                }
+                return;
+            }
+        }
+        self.sing = ph;
     }
 
     /// A friend arrived and has not been greeted yet.
@@ -6365,6 +6573,7 @@ mod tests {
             let heard = [ducks::Heard {
                 id: 1,
                 rssi: Some(-60),
+                willing: false,
             }];
             let mut said = Vec::new();
             for k in 0..secs * 50 {
@@ -6405,6 +6614,125 @@ mod tests {
             !by_sight && said.is_empty(),
             "a glimpse is not a duck: {said:?}"
         );
+    }
+
+    /// A duck close by that would sing is joined: sit, the chorale on, one piece, up again — and a
+    /// duck far off, or nobody singing, is no song.
+    #[test]
+    fn it_joins_a_duck_that_sings() {
+        let willing = |rssi: i16| ducks::Heard {
+            id: 9,
+            rssi: Some(rssi),
+            willing: true,
+        };
+        let mut bench = feeling(3);
+        let mut beats: Option<f64> = None;
+        let (mut on_ticks, mut sat, mut over) = (0, false, false);
+        for k in 0..50 * 90 {
+            let chorale_on = bench.brain.sing_on;
+            // The chorale, once up: a 3 s count-in, a 20-beat piece at 2 beats a second, then the
+            // next piece's count-in.
+            if chorale_on {
+                on_ticks += 1;
+                let s = f64::from(on_ticks) / 50.0;
+                beats = Some(if s < 3.0 {
+                    s - 3.0
+                } else if s < 13.0 {
+                    (s - 3.0) * 2.0
+                } else {
+                    -2.0
+                });
+            }
+            let out = bench.tick(|w| {
+                w.ducks = vec![willing(-60)];
+                w.unix = 10_000_000 + k / 50;
+                w.chorale_on = chorale_on;
+                w.chorale_beats = beats.filter(|_| chorale_on);
+            });
+            sat |= bench.sitting && bench.brain.state() == State::Sing;
+            assert!(!out.chorale || bench.brain.state() == State::Sing);
+            if on_ticks > 0 && bench.brain.state() != State::Sing {
+                over = true;
+                break;
+            }
+        }
+        assert!(sat, "it sat down to sing");
+        assert!(
+            on_ticks > 50 * 13,
+            "the chorale was up for the piece: {on_ticks}"
+        );
+        assert!(over && !bench.sitting, "up again after one piece");
+        assert!(!bench.brain.sing_on);
+
+        // Far off: no song. Close but nobody sings: up again after the wait.
+        let mut bench = feeling(3);
+        for k in 0..50 * 20 {
+            bench.tick(|w| {
+                w.ducks = vec![willing(-85)];
+                w.unix = 10_000_000 + k / 50;
+            });
+            assert_ne!(bench.brain.state(), State::Sing, "a far duck is no song");
+        }
+        let mut bench = feeling(3);
+        let mut sang_s = 0.0;
+        for k in 0..50 * 60 {
+            let chorale_on = bench.brain.sing_on;
+            bench.tick(|w| {
+                w.ducks = vec![willing(-60)];
+                w.unix = 10_000_000 + k / 50;
+                w.chorale_on = chorale_on;
+            });
+            if bench.brain.state() == State::Sing {
+                sang_s += 0.02;
+            } else if sang_s > 0.0 {
+                break;
+            }
+        }
+        assert!(
+            (SING_WAIT_S..SING_WAIT_S + 10.0).contains(&sang_s),
+            "gave up after {sang_s:.0} s"
+        );
+    }
+
+    /// Its own song is rare: only with a duck seen clearly lately and one close on the radio, and
+    /// not in its first minutes.
+    #[test]
+    fn it_starts_a_song_only_with_a_duck_close_and_seen() {
+        let duck = vec![Sighting {
+            label: "duck".into(),
+            xy: [1.0, 0.1],
+            z: -0.05,
+            no_foot: false,
+            top: None,
+        }];
+        // Minutes of a duck in view, close or far on the radio: when it first went to sing.
+        let run = |rssi: i16, seen: bool, seed: u64| {
+            let mut bench = feeling(seed);
+            bench.brain.approach_after = 1e9;
+            let heard = [ducks::Heard {
+                id: 4,
+                rssi: Some(rssi),
+                willing: false,
+            }];
+            for k in 0..50 * 60 * 12 {
+                if seen && k % 12 == 0 {
+                    bench.brain.see(&duck);
+                }
+                bench.tick(|w| {
+                    w.unix = 10_000_000 + (k / 50) as u64;
+                    w.ducks = heard.to_vec();
+                });
+                if bench.brain.state() == State::Sing {
+                    return Some(f64::from(k) / 50.0);
+                }
+            }
+            None
+        };
+        let started: Vec<_> = (1..=6).filter_map(|seed| run(-60, true, seed)).collect();
+        assert!(started.len() >= 4, "{started:?}");
+        assert!(started.iter().all(|s| *s >= SING_FIRST_S), "{started:?}");
+        assert_eq!(run(-80, true, 1), None, "a duck far off");
+        assert_eq!(run(-60, false, 1), None, "a duck not seen");
     }
 
     /// A walk stops to watch somebody who turns up.
@@ -6476,6 +6804,8 @@ mod tests {
             held: None,
             jaw_empty: false,
             ducks: Vec::new(),
+            chorale_on: false,
+            chorale_beats: None,
             unix: 0,
             offer: OfferInput::default(),
         }
@@ -7342,6 +7672,7 @@ mod tests {
             let heard = [ducks::Heard {
                 id,
                 rssi: Some(-60),
+                willing: false,
             }];
             let mut woke = false;
             let mut said = Vec::new();
@@ -8417,6 +8748,7 @@ mod tests {
             let heard = [ducks::Heard {
                 id,
                 rssi: Some(-60),
+                willing: false,
             }];
             for k in 0..(stay_s + 60) * 50 {
                 let here = k < stay_s * 50;

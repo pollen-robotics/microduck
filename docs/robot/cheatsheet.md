@@ -1059,6 +1059,11 @@ duck off the air whatever it does. A chorale never counts a present-only duck as
 still needs `accept`. On the air, the robot's other advertisement goes out half as often, so a phone
 finds it a little slower, and the scan takes some airtime from the gamepad.
 
+**Singing on its own** is `[social] sing`: unset, a duck in autonomous mode may start or join a chorale
+with ducks close by now and then (`docs/design/autonomous.md`, *Singing together*), and `robot.chorale` is
+accepted from anyone while it is on its own. `sing = false` never; switching autonomy off silences one it
+started. `accept` is still what a chorale asked for by hand needs outside autonomous mode.
+
 How it works, in the order the questions come up:
 
 - **Nobody is in charge.** Ducks that hear only idle ducks let the lowest id conduct — and if that

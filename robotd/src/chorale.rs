@@ -417,6 +417,7 @@ struct Around {
     at: Instant,
     rssi: Option<i16>,
     singing: bool,
+    willing: bool,
 }
 
 /// Which performance: whose, which of theirs, and what is being sung.
@@ -615,6 +616,7 @@ impl Chorale {
                 rssi: a.rssi,
                 age_ms: now.saturating_duration_since(a.at).as_millis() as u64,
                 singing: a.singing,
+                willing: a.willing,
             })
             .collect();
         ducks.sort_by_key(|d| std::cmp::Reverse(d.rssi.unwrap_or(i16::MIN)));
@@ -669,11 +671,13 @@ impl Chorale {
             .unwrap_or(now);
         let beacon = &heard.beacon;
         let singing = !beacon.present_only() && beacon.piece != proto::ChoraleBeacon::IDLE;
+        let willing = !beacon.present_only();
         match self.around.iter_mut().find(|a| a.id == beacon.id) {
             Some(a) if at >= a.at => {
                 a.at = at;
                 a.rssi = heard.rssi.or(a.rssi);
                 a.singing = singing;
+                a.willing = willing;
             }
             Some(_) => {}
             None => self.around.push(Around {
@@ -681,6 +685,7 @@ impl Chorale {
                 at,
                 rssi: heard.rssi,
                 singing,
+                willing,
             }),
         }
         // Only here, not singing nor willing to: company, not a voice. And nothing of a chorale
@@ -1382,6 +1387,11 @@ mod tests {
             "nearest first"
         );
         assert!(around.iter().all(|d| !d.singing));
+        assert_eq!(
+            around.iter().map(|d| d.willing).collect::<Vec<_>>(),
+            [false, true],
+            "present only, and waiting to sing"
+        );
         assert!(c.peers.is_empty(), "not in a chorale: no singers counted");
 
         // In a chorale, the present duck is still no voice; the willing one is.

@@ -1052,6 +1052,8 @@ struct RobotState {
     /// Whether this robot's config allows it to sing with others. Read once at startup, like the
     /// policies: `[chorale] accept`, false by default.
     chorale_accepted: bool,
+    /// `[social] sing`: a chorale the duck's own brain asks for, accepted while it is on its own.
+    chorale_sing: Option<bool>,
     /// `walk` or `roller`, as `robot.mode` reports it.
     ///
     /// Not constant any more: `robot.setMode` switches it while the robot runs, so this is stored
@@ -1169,6 +1171,7 @@ impl RobotState {
             theremin_on: AtomicBool::new(false),
             theremin_allowed: params.theremin.enabled && params.audio.enabled,
             chorale_accepted: params.chorale.accept,
+            chorale_sing: params.social.sing,
             mode: AtomicU8::new(mode_code(params.policy.mode)),
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
@@ -3181,7 +3184,9 @@ async fn control_loop<T: RobotIo>(
     // means putting nothing on the air rather than declining politely.
     // Built too for `[social] presence`, which puts the duck on the air without singing; a chorale
     // itself is still refused without `accept` (`robot.chorale`).
-    let mut chorale = ((params.chorale.accept || params.social.presence != Some(false))
+    let mut chorale = ((params.chorale.accept
+        || params.social.presence != Some(false)
+        || params.social.sing == Some(true))
         && params.audio.enabled)
         .then(|| {
             let personality = voice.as_mut().and_then(|v| v.personality())?;
@@ -5331,6 +5336,14 @@ async fn control_loop<T: RobotIo>(
         if let Some(ensemble) = chorale.as_mut() {
             if let Some((active, piece_pin)) = intents.take_chorale_request() {
                 ensemble.set_active(active, tick_start, piece_pin);
+            }
+            // A chorale `[social] sing` let in ends with what let it in: autonomy switched off.
+            if ensemble.active()
+                && !params.chorale.accept
+                && !params.social.sing.unwrap_or_else(|| intents.autonomous())
+            {
+                tracing::info!("chorale: no longer on its own — falling silent");
+                ensemble.set_active(false, tick_start, None);
             }
             ensemble.set_present(
                 params
@@ -7831,12 +7844,13 @@ fn dispatch(
         // moves the mouth and the head, so an un-opted-in robot does not merely decline, it never
         // goes on the air at all.
         proto::Call::RobotChorale(p) => {
-            let result = if !state.chorale_accepted {
+            let sing = state.chorale_sing.unwrap_or_else(|| intents.autonomous());
+            let result = if p.active && !state.chorale_accepted && !sing {
                 proto::ChoraleResult {
                     accepted: false,
                     reason: Some(
                         "this robot has not opted in to singing with others (`[chorale] accept` \
-                         in robotd.toml)"
+                         in robotd.toml, or `[social] sing` while it is on its own)"
                             .to_owned(),
                     ),
                 }

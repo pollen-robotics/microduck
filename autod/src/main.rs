@@ -214,6 +214,8 @@ struct Latest {
     reserved: Option<String>,
     /// Other ducks heard over Bluetooth.
     ducks: Vec<proto::DuckAround>,
+    /// `robotd`'s chorale, while it is up.
+    chorale: Option<proto::ChoraleState>,
     laser: brain::Laser,
     ball: brain::Ball,
     /// Soccer mode is on at all — by hand or playing by itself.
@@ -434,6 +436,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
                 autonomous: state.autonomous,
                 reserved: state.reserved,
                 ducks: state.ducks,
+                chorale: state.chorale,
                 laser: brain::Laser {
                     on: state.laser.is_some(),
                     dot: state.laser.as_ref().is_some_and(|l| l.target_m.is_some()),
@@ -1200,6 +1203,13 @@ fn ask_laser(asked: Option<(bool, Instant)>, want: bool, now: Instant) -> bool {
     asked.is_none_or(|(was, at)| was != want || now.duration_since(at) > again)
 }
 
+fn chorale_switch(active: bool) -> proto::Call {
+    proto::Call::RobotChorale(proto::ChoraleParams {
+        active,
+        piece: None,
+    })
+}
+
 fn fetch_switch(on: bool) -> proto::Call {
     proto::Call::RobotFetch(proto::FetchParams { stop: !on })
 }
@@ -1366,6 +1376,9 @@ fn drive(
     let mut visits_saved = Instant::now();
     // The flashlight, when the brain lit it: how bright, and when it last wanted it.
     let mut lit: Option<(f64, Instant)> = None;
+    // A song: whether the chorale up is the brain's own, and when it last asked.
+    let mut chorale_mine = false;
+    let mut chorale_asked: Option<(bool, Instant)> = None;
 
     loop {
         let tick = Instant::now();
@@ -1499,6 +1512,9 @@ fn drive(
                 posing = false;
                 soccer_mine = false;
                 soccer_released = Some(tick);
+                if std::mem::take(&mut chorale_mine) {
+                    switch(commands, next_id, chorale_switch(false))?;
+                }
                 if fetch.ask(false, state.fetch.running, tick).is_some() {
                     switch(commands, next_id, fetch_switch(false))?;
                 }
@@ -1793,8 +1809,11 @@ fn drive(
                 .map(|d| ducks::Heard {
                     id: d.id,
                     rssi: d.rssi,
+                    willing: d.willing,
                 })
                 .collect(),
+            chorale_on: state.chorale.is_some(),
+            chorale_beats: state.chorale.as_ref().and_then(|c| c.beats),
             unix: unix_now(),
             offer: brain::OfferInput {
                 hand,
@@ -1955,6 +1974,25 @@ fn drive(
         }
         if step.sit_toggle {
             skill(commands, next_id, "sit_toggle")?;
+        }
+        // A song: the chorale on while the brain wants it, and off again — only the brain's own:
+        // one somebody started by hand is theirs.
+        let up = state.chorale.is_some();
+        let again = |want: bool| {
+            chorale_asked
+                .is_none_or(|(w, at): (bool, Instant)| w != want || at.elapsed() > SWITCH_RETRY)
+        };
+        if step.chorale && !up && again(true) {
+            switch(commands, next_id, chorale_switch(true))?;
+            chorale_asked = Some((true, tick));
+            chorale_mine = true;
+        } else if !step.chorale && chorale_mine {
+            if !up {
+                chorale_mine = false;
+            } else if again(false) {
+                switch(commands, next_id, chorale_switch(false))?;
+                chorale_asked = Some((false, tick));
+            }
         }
 
         sleep_rest(period, tick);
