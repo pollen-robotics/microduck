@@ -1847,7 +1847,20 @@ fn drive(
         }
 
         if busy {
-            // Something else owns the robot. A head target now would yank it mid-skill.
+            // Something else owns the robot. A head target now would yank it mid-skill. The one
+            // exception is the beak, when the brain's own ground pick is putting something down
+            // gently: robotd keeps the mouth live through a ground pick for exactly this.
+            if step.mouth_in_skill {
+                frame.clear();
+                serde_json::to_writer(
+                    &mut frame,
+                    &proto::Request::notify(&proto::Call::RobotMouth(proto::MouthParams {
+                        open: step.mouth,
+                    })),
+                )?;
+                frame.push(b'\n');
+                commands.write_all(&frame)?;
+            }
             sleep_rest(period, tick);
             continue;
         }

@@ -200,6 +200,9 @@ pub struct Step {
     pub wheee: bool,
     /// Something is in the beak: its voice comes out round it.
     pub muffled: bool,
+    /// `mouth` goes out even though a skill is running: the gentle put-down opening the beak at
+    /// the bottom of its own ground pick. Nothing else is sent while busy.
+    pub mouth_in_skill: bool,
     /// Laser tracking should be switched on: a level, which `main.rs` holds `robotd` to.
     pub laser: bool,
     /// Autonomous soccer should be switched on: a level, likewise.
@@ -2620,6 +2623,7 @@ impl Brain {
                 body: [0.0; 3],
                 body_active: false,
                 mouth: if gentle_open { 1.0 } else { self.mouth_now() },
+                mouth_in_skill: gentle_open,
                 sound: None,
                 ground_pick: false,
                 sit_toggle: false,
@@ -3880,6 +3884,7 @@ impl Brain {
             wheee: self.state == State::Zoomies
                 || self.state == State::RunOff && self.run_since.is_some(),
             muffled: self.holding.is_some(),
+            mouth_in_skill: false,
             laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
             // Asked for only once nothing else is driving: the laser on, a body pose or a twist
@@ -10035,7 +10040,8 @@ mod tests {
             let busy = bench.busy_ticks > 0;
             let out = bench.tick(|w| w.can_ground_pick = can_pick);
             picked |= out.ground_pick;
-            open_in_pick |= busy && out.mouth > 0.9;
+            // Sent while busy too, or the beak would never open: autod sends nothing else then.
+            open_in_pick |= busy && out.mouth > 0.9 && out.mouth_in_skill;
             assert!(
                 !held || out.mouth == 0.0 || bench.brain.letting_go(),
                 "the beak opened on its own"
