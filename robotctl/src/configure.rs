@@ -118,7 +118,7 @@ impl Apply {
 fn apply_for(key: &str) -> Option<Apply> {
     let (section, name) = key.split_once('.')?;
     Some(match section {
-        "media" | "duck_detector" | "person_detector" | "object_detector" => {
+        "media" | "duck_detector" | "person_detector" | "object_detector" | "hand_detector" => {
             Apply::Restart("mediad")
         }
         // `mapd` reads `[map]` once, at startup; restarting it saves the map on the way down.
