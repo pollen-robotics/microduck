@@ -172,7 +172,7 @@ states come over:
 | LookBack | pushed from behind: looks over its shoulder |
 | Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
-| PutDown | puts it down, at somebody's feet with a look up and a quack, or wherever it got to |
+| PutDown | puts it down, dropped from standing or gently to the floor with a ground pick, at somebody's feet with a look up and a quack, or wherever it got to |
 
 Across all states:
 
@@ -358,6 +358,11 @@ got, and how `autod` keeps out of the way.
   puts the object at their feet, then looks up and quacks again. Stopped on three tries to get there,
   it shows it to them from where it is and puts it down. With nobody around it carries the
   object about a metre and puts it down. It never carries anything for more than about a minute.
+- **Two ways to put it down.** A drop from standing: head tipped down, beak open. Or gently, all the
+  way to the floor: a ground pick with the beak opening 1.5 s in, at the bottom, and staying open
+  as the pick comes back up. Gently 9 times in 10 for an object it loves, 7 in 10 for one it is
+  about to smell (the pick down is that smell), half the time at somebody's feet, 1 in 5 otherwise.
+  With no ground-pick policy, or one that does not start within 1.5 s, it drops it from standing.
 - **The beak stays shut** from the start of the fetch until the object is put down. A quack is then
   a sound only: opening would drop the object, or spoil the fetch's own check. It sounds like it, too:
   while the duck holds something, its quacks and its wheee are the voice bank's muffled takes

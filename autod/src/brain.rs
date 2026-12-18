@@ -1031,6 +1031,15 @@ const JAW_EMPTY_S: f64 = 1.0;
 /// Giving it: looking up at their face with it, then the head down, the beak open, and up again.
 const GIVE_SHOW_S: f64 = 1.8;
 const DROP_LOWER_S: f64 = 0.8;
+/// The odds of putting it down gently, with a ground pick, rather than dropping it: for what it
+/// loves, what it is about to smell, somebody's feet, and anything else.
+const GENTLE_LOVED: f64 = 0.9;
+const GENTLE_SMELL: f64 = 0.7;
+const GENTLE_GIVE: f64 = 0.5;
+const GENTLE_ELSE: f64 = 0.2;
+/// Into the ground pick when the beak opens: the head is down at the floor by then (the pick
+/// takes 4 s a cycle and stops at 0.7 of one).
+const GENTLE_OPEN_S: f64 = 1.5;
 const DROP_OPEN_S: f64 = 1.2;
 const DROP_BWEP_S: f64 = 0.3;
 const GIVE_PROUD_S: f64 = 2.8;
@@ -1080,6 +1089,8 @@ struct Holding {
     empty_s: f64,
     /// Taken from a hand: run off with, not brought to anybody.
     gift: bool,
+    /// Its colour or shape is one it loves.
+    loved: bool,
 }
 
 /// Wrap an angle to (-π, π].
@@ -1506,6 +1517,15 @@ pub struct Brain {
     give_duck: bool,
     give_said: bool,
     give_bwep: bool,
+    /// This put-down lowers it to the floor with a ground pick, the beak opening at the bottom,
+    /// rather than dropping it from standing height.
+    drop_gently: bool,
+    /// The gentle drop's pick: 0 not asked, 1 asked at `drop_pick_t`, 2 ran (busy seen).
+    drop_pick: u8,
+    drop_pick_t: f64,
+    /// Seconds of the pick so far, and when (PutDown's clock) the robot was ours again.
+    drop_busy_s: f64,
+    drop_back_t: Option<f64>,
     give_quacked: bool,
     /// How high above the trunk the last person's face is.
     face_z: f64,
@@ -1723,6 +1743,11 @@ impl Brain {
             give_duck: false,
             give_said: false,
             give_bwep: false,
+            drop_gently: false,
+            drop_pick: 0,
+            drop_pick_t: 0.0,
+            drop_busy_s: 0.0,
+            drop_back_t: None,
             give_quacked: false,
             face_z: FACE_Z_M,
             trunk_m: kinematics::Model::alpha().trunk_height_m(),
@@ -2566,6 +2591,20 @@ impl Brain {
             if self.pick_pending {
                 self.pick_seen_busy = true;
             }
+            // A gentle put-down's pick: the beak opens once the head is down at the floor, and
+            // stays open while the pick comes back up.
+            let mut gentle_open = false;
+            if self.state == State::PutDown && self.drop_gently && self.drop_pick >= 1 {
+                self.drop_pick = 2;
+                self.drop_busy_s += dt;
+                if self.drop_busy_s >= GENTLE_OPEN_S {
+                    if self.holding.is_some() {
+                        tracing::info!("let go at the floor");
+                        self.let_go_here();
+                    }
+                    gentle_open = true;
+                }
+            }
             // Most of a fetch is busy — footsteps, the grasp — and the edges are still ours.
             if self.state == State::Fetch {
                 self.last_pose = world.pose;
@@ -2580,7 +2619,7 @@ impl Brain {
                 head_alpha: CALM_HEAD_ALPHA,
                 body: [0.0; 3],
                 body_active: false,
-                mouth: self.mouth_now(),
+                mouth: if gentle_open { 1.0 } else { self.mouth_now() },
                 sound: None,
                 ground_pick: false,
                 sit_toggle: false,
@@ -3636,7 +3675,12 @@ impl Brain {
                     self.head = [0.0, 0.15, (0.6 * off).clamp(-0.6, 0.6), 0.0];
                 }
             }
-            State::PutDown => self.put_down(world.can_ground_pick, &mut head_alpha, &mut sound),
+            State::PutDown => self.put_down(
+                world.can_ground_pick,
+                &mut head_alpha,
+                &mut sound,
+                &mut ground_pick,
+            ),
             State::Sing => self.singing(dt, world, &mut sit_toggle),
             State::GroundPick => {
                 self.cmd = [0.0; 3];
@@ -4220,6 +4264,7 @@ impl Brain {
             goes: 0,
             empty_s: 0.0,
             gift,
+            loved,
         });
         if runs {
             tracing::info!("took it — running off with it");
@@ -4539,9 +4584,27 @@ impl Brain {
     }
 
     fn enter_put_down(&mut self, to: Option<[f64; 2]>) {
-        tracing::info!(to_somebody = to.is_some(), "putting it down");
         self.give_to = to;
         self.give_smell = self.holding.is_some_and(|h| h.gift);
+        // Gently, all the way down, for what it loves, for what it is about to smell, and often
+        // for somebody's feet, where it should land where it is put; else a drop from standing.
+        let loved = self.holding.is_some_and(|h| h.loved);
+        let odds = if loved {
+            GENTLE_LOVED
+        } else if self.give_smell {
+            GENTLE_SMELL
+        } else if to.is_some() {
+            GENTLE_GIVE
+        } else {
+            GENTLE_ELSE
+        };
+        self.drop_gently = self.rng.chance(odds);
+        tracing::info!(
+            to_somebody = to.is_some(),
+            gently = self.drop_gently,
+            loved,
+            "putting it down"
+        );
         self.enter(State::PutDown);
     }
 
@@ -4556,8 +4619,17 @@ impl Brain {
     }
 
     fn letting_go(&self) -> bool {
+        if self.state != State::PutDown {
+            return false;
+        }
+        if self.drop_gently {
+            // Open at the floor, until the pick is over and the robot ours again.
+            return self.drop_pick == 2
+                && self.drop_busy_s >= GENTLE_OPEN_S
+                && self.drop_back_t.is_none();
+        }
         let t = self.t_state - self.drop_at();
-        self.state == State::PutDown && (0.0..DROP_OPEN_S).contains(&t)
+        (0.0..DROP_OPEN_S).contains(&t)
     }
 
     /// The beak is not for talking: a quack, a yawn or a breath would drop what is in it, or
@@ -4580,7 +4652,13 @@ impl Brain {
 
     /// One tick of putting it down. For somebody: up at their face and a quack with the beak shut
     /// on it — look what I have — then down at their feet, and up again, quacking.
-    fn put_down(&mut self, can_smell: bool, head_alpha: &mut f64, sound: &mut Option<Sound>) {
+    fn put_down(
+        &mut self,
+        can_pick: bool,
+        head_alpha: &mut f64,
+        sound: &mut Option<Sound>,
+        ground_pick: &mut bool,
+    ) {
         self.cmd = [0.0; 3];
         *head_alpha = 0.2;
         let t = self.t_state;
@@ -4595,22 +4673,90 @@ impl Brain {
             }
             return;
         }
+        if self.drop_gently {
+            match self.drop_pick {
+                0 if !can_pick => {
+                    tracing::info!("no ground pick to put it down with: dropping it");
+                    self.drop_gently = false;
+                    self.t_state = open - DROP_LOWER_S;
+                    return;
+                }
+                0 => {
+                    // The walk's last step comes to rest first, as for a smell.
+                    self.head = [0.0; 4];
+                    if t >= (open - DROP_LOWER_S).max(PICK_STILL_S) {
+                        tracing::info!("putting it down gently");
+                        *ground_pick = true;
+                        self.drop_pick = 1;
+                        self.drop_pick_t = t;
+                    }
+                    return;
+                }
+                1 => {
+                    // Asked, and the robot has not taken it up yet.
+                    self.head = [0.0; 4];
+                    if t - self.drop_pick_t > PICK_ACK_S {
+                        tracing::info!("the ground pick did not run: dropping it");
+                        self.drop_gently = false;
+                        // The drop's own timing from its start: lower, open, shut.
+                        self.t_state = open - DROP_LOWER_S;
+                    }
+                    return;
+                }
+                _ => {
+                    // The pick ran, and let go at the floor (in the busy branch).
+                    let back = *self.drop_back_t.get_or_insert(t);
+                    if self.holding.is_some() {
+                        self.let_go_here();
+                    }
+                    if !std::mem::replace(&mut self.give_bwep, true) {
+                        *sound = Some(Sound::Bwep);
+                    }
+                    // Nosed it on the way down: that was the smell.
+                    if std::mem::take(&mut self.give_smell) && self.feel(Trigger::Smelled, None) {
+                        return;
+                    }
+                    self.after_drop(t - back, false, head_alpha, sound);
+                    return;
+                }
+            }
+        }
         if t < shut {
             self.head = DROP_HEAD;
-            if t >= open && self.holding.take().is_some() {
-                let [x, y, _] = self.last_pose;
-                self.fetch_avoid.push(([x, y], self.clock));
-                self.things.push(([x, y], self.clock));
+            if t >= open && self.holding.is_some() {
+                self.let_go_here();
             }
             if t >= open + DROP_BWEP_S && !std::mem::replace(&mut self.give_bwep, true) {
                 *sound = Some(Sound::Bwep);
             }
             return;
         }
-        let Some(xy) = to else {
+        self.after_drop(t - shut, can_pick, head_alpha, sound);
+    }
+
+    /// What is in the beak is on the floor here now.
+    fn let_go_here(&mut self) {
+        if self.holding.take().is_some() {
+            let [x, y, _] = self.last_pose;
+            self.fetch_avoid.push(([x, y], self.clock));
+            self.things.push(([x, y], self.clock));
+        }
+    }
+
+    /// After the beak let go, `since` seconds ago: a look at it, or a proud look up at whoever
+    /// it was for.
+    fn after_drop(
+        &mut self,
+        since: f64,
+        can_smell: bool,
+        head_alpha: &mut f64,
+        sound: &mut Option<Sound>,
+    ) {
+        *head_alpha = 0.2;
+        let Some(xy) = self.give_to else {
             // A look at it, then on with life.
             self.head = [0.0, -0.4, 0.0, 0.25];
-            if t >= shut + DROP_LOOK_S {
+            if since >= DROP_LOOK_S {
                 if std::mem::take(&mut self.give_smell) && can_smell {
                     self.enter(State::GroundPick);
                     self.smelling = true;
@@ -4621,12 +4767,12 @@ impl Brain {
             return;
         };
         self.head = self.look_up_at(xy, -0.25);
-        if t >= shut + 0.8 && !std::mem::replace(&mut self.give_quacked, true) {
+        if since >= 0.8 && !std::mem::replace(&mut self.give_quacked, true) {
             self.start_quack_burst();
             self.quacks_left = 1;
             *sound = Some(Sound::Chirp);
         }
-        if t >= shut + GIVE_PROUD_S {
+        if since >= GIVE_PROUD_S {
             self.company = (self.company + 0.3).min(1.0);
             if !self.feel(Trigger::Gave, None) {
                 self.enter(State::Chill);
@@ -5738,6 +5884,9 @@ impl Brain {
                 self.give_said = false;
                 self.give_bwep = false;
                 self.give_quacked = false;
+                self.drop_pick = 0;
+                self.drop_busy_s = 0.0;
+                self.drop_back_t = None;
                 // Its own quacks only.
                 self.next_quack_in = self.next_quack_in.max(10.0);
                 self.quacks_left = 0;
@@ -9796,8 +9945,10 @@ mod tests {
                     assert!(ran > 2.0, "{ran:.2} m");
                     in_beak = false;
                 }
+                // The smell after the drop, or the gentle drop's own pick, which noses it on the
+                // way down and opens the beak at the floor after.
                 picked |= out.ground_pick;
-                if picked {
+                if picked && !in_beak {
                     break;
                 }
             }
@@ -9864,6 +10015,88 @@ mod tests {
             let far = (bench.pose[0] - from[0]).hypot(bench.pose[1] - from[1]);
             assert!(far < 2.5, "a little way: {far:.2} m");
         }
+    }
+
+    /// Carried until it puts it down, then told how: `gently`, with or without a ground pick to
+    /// do it with. What it did: asked for a pick, opened the beak while the pick ran, ended free.
+    fn puts_down(seed: u64, gently: bool, can_pick: bool) -> (bool, bool, Bench) {
+        let mut bench = keen(seed);
+        fetches(&mut bench, true);
+        let mut ticks = 0;
+        while bench.brain.state() != State::PutDown {
+            bench.tick(|w| w.can_ground_pick = can_pick);
+            ticks += 1;
+            assert!(ticks < 70 * 50, "never put it down");
+        }
+        bench.brain.drop_gently = gently;
+        let (mut picked, mut open_in_pick) = (false, false);
+        for _ in 0..15 * 50 {
+            let held = bench.brain.holding.is_some();
+            let busy = bench.busy_ticks > 0;
+            let out = bench.tick(|w| w.can_ground_pick = can_pick);
+            picked |= out.ground_pick;
+            open_in_pick |= busy && out.mouth > 0.9;
+            assert!(
+                !held || out.mouth == 0.0 || bench.brain.letting_go(),
+                "the beak opened on its own"
+            );
+            if bench.brain.state() != State::PutDown && bench.brain.holding.is_none() {
+                break;
+            }
+        }
+        (picked, open_in_pick, bench)
+    }
+
+    /// Gently: down with a ground pick, the beak opening at the floor while the pick runs.
+    #[test]
+    fn put_down_gently_it_lets_go_at_the_floor() {
+        for seed in 0..5 {
+            let (picked, open_in_pick, bench) = puts_down(seed, true, true);
+            assert!(picked, "seed {seed}: no ground pick");
+            assert!(
+                open_in_pick,
+                "seed {seed}: the beak never opened at the floor"
+            );
+            assert!(bench.brain.holding.is_none());
+            assert_ne!(bench.brain.state(), State::PutDown, "seed {seed}");
+        }
+    }
+
+    /// No ground pick to do it with, the gentle drop is a drop from standing, and still a drop.
+    #[test]
+    fn with_no_ground_pick_it_drops_it_anyway() {
+        let (picked, open_in_pick, bench) = puts_down(1, true, false);
+        assert!(!picked && !open_in_pick);
+        assert!(bench.brain.holding.is_none());
+        assert_ne!(bench.brain.state(), State::PutDown);
+    }
+
+    /// What it loves, it puts down gently far more often than anything else.
+    #[test]
+    fn what_it_loves_goes_down_gently() {
+        let share = |loved: bool| {
+            let mut bench = keen(3);
+            let mut gently = 0;
+            for _ in 0..400 {
+                bench.brain.holding = Some(Holding {
+                    since: 0.0,
+                    from: [0.0; 2],
+                    carry_m: 1.0,
+                    goes: 0,
+                    empty_s: 0.0,
+                    gift: false,
+                    loved,
+                });
+                bench.brain.enter_put_down(None);
+                gently += usize::from(bench.brain.drop_gently);
+            }
+            gently as f64 / 400.0
+        };
+        let (loved, plain) = (share(true), share(false));
+        assert!(
+            loved > 0.8 && plain < 0.35,
+            "loved {loved:.2}, plain {plain:.2}"
+        );
     }
 
     #[test]
