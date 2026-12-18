@@ -3081,6 +3081,23 @@ impl Request {
         }
     }
 
+    /// Read a robot-state notification straight from its line, for a reader of the 50 Hz stream:
+    /// the same as parsing a [`Request`] and [`Request::as_state`], without the generic JSON value
+    /// in between, which costs as much again and was a quarter of `autod`'s CPU on the board.
+    /// None for any other line.
+    pub fn parse_state(line: &str) -> Option<RobotState> {
+        #[derive(Deserialize)]
+        struct Frame<'a> {
+            #[serde(borrow)]
+            method: std::borrow::Cow<'a, str>,
+            params: RobotState,
+        }
+        serde_json::from_str::<Frame>(line)
+            .ok()
+            .filter(|f| f.method == method::ROBOT_STATE)
+            .map(|f| f.params)
+    }
+
     /// Read a robot-state notification back.
     pub fn as_state(&self) -> Option<RobotState> {
         if self.method != method::ROBOT_STATE {
@@ -10104,6 +10121,23 @@ mod tests {
         let back: Request = serde_json::from_str(&line).unwrap();
         assert!(back.is_notification(), "state carries no id");
         assert_eq!(back.as_state().unwrap(), state);
+        assert_eq!(Request::parse_state(&line).unwrap(), state);
+    }
+
+    /// The fast read gives what the slow one does, and nothing for any other line.
+    #[test]
+    fn parse_state_reads_what_as_state_reads() {
+        let state = RobotState {
+            policy: "walk".into(),
+            ..a_state()
+        };
+        let line = serde_json::to_string(&Request::notify_state(&state)).unwrap();
+        let slow = serde_json::from_str::<Request>(&line).unwrap().as_state();
+        assert_eq!(Request::parse_state(&line), slow);
+        assert!(slow.is_some());
+        let other = line.replace("\"robot.state\"", "\"robot.other\"");
+        assert_eq!(Request::parse_state(&other), None);
+        assert_eq!(Request::parse_state("not json"), None);
     }
 
     /// Velocity and load must reach the wire under the names the docs promise, and must

@@ -418,10 +418,7 @@ fn subscribe(socket: &Path, shared: &Arc<Mutex<Shared>>, api: u32) -> std::io::R
             if ended(&shared) {
                 return;
             }
-            let Ok(request) = serde_json::from_str::<proto::Request>(&raw) else {
-                continue;
-            };
-            let Some(state) = request.as_state() else {
+            let Some(state) = proto::Request::parse_state(&raw) else {
                 continue;
             };
             let mouth = proto::JOINT_NAMES.iter().position(|n| *n == "mouth");
