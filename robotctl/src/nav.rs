@@ -29,6 +29,10 @@ pub enum NavCommand {
         /// Forget the goal instead.
         #[arg(long, conflicts_with_all = ["x", "y"])]
         clear: bool,
+        /// The heading to turn to once there, degrees, as `nav status` shows it. Without it the
+        /// robot faces the way it came.
+        #[arg(long, requires = "x", allow_negative_numbers = true)]
+        heading: Option<f64>,
     },
     /// Switch navigation off, to watching (map and scan, no motion), exploring, or going to the
     /// goal.
@@ -90,12 +94,18 @@ pub fn run(socket: &Path, feeds: Feeds, command: Option<NavCommand>) -> Result<(
             print!("{}", render_grid(&g));
             return Ok(());
         }
-        NavCommand::Goal { x, y, clear } => {
+        NavCommand::Goal {
+            x,
+            y,
+            clear,
+            heading,
+        } => {
             let goal = match (x, y, clear) {
                 (Some(x), Some(y), false) => Some([x, y]),
                 _ => None,
             };
-            Some(proto::Call::NavGoal(proto::NavGoalParams { goal }))
+            let yaw = heading.map(f64::to_radians);
+            Some(proto::Call::NavGoal(proto::NavGoalParams { goal, yaw }))
         }
         NavCommand::Mode { mode } => Some(proto::Call::NavMode(proto::NavModeParams {
             mode: mode.into(),
@@ -395,6 +405,7 @@ mod tests {
                 x: Some(x),
                 y: Some(y),
                 clear: false,
+                heading: None,
             } => assert_eq!((x, y), (-1.5, 2.0)),
             other => panic!("{other:?}"),
         }
@@ -403,9 +414,20 @@ mod tests {
             NavCommand::Goal {
                 x: None,
                 y: None,
-                clear: true
+                clear: true,
+                heading: None,
             }
         ));
+        match parse(&["goal", "1", "2", "--heading", "-90"]).expect("parses") {
+            NavCommand::Goal {
+                heading: Some(h), ..
+            } => assert_eq!(h, -90.0),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            parse(&["goal", "--heading", "10"]).is_err(),
+            "a heading is not a goal"
+        );
         assert!(parse(&["goal"]).is_err(), "nothing is not a goal");
         assert!(parse(&["goal", "1"]).is_err(), "half a goal is not one");
         assert!(parse(&["goal", "1", "2", "--clear"]).is_err());

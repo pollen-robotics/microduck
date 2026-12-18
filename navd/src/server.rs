@@ -243,7 +243,7 @@ pub async fn connection(stream: UnixStream, ctx: Ctx) -> std::io::Result<()> {
             Ok(proto::Call::NavGoal(p)) => {
                 // Refused switches are said in the status's `why`, as everything else that
                 // stops navigation is.
-                let _ = ctx.blocking(move |s| s.set_goal(p.goal)).await;
+                let _ = ctx.blocking(move |s| s.set_goal(p.goal, p.yaw)).await;
                 proto::Response::ok(id, &ctx.status())
             }
             Ok(proto::Call::NavMode(p)) => {
@@ -360,6 +360,7 @@ mod tests {
 
         let goal = proto::Call::NavGoal(proto::NavGoalParams {
             goal: Some([1.0, 0.0]),
+            yaw: None,
         });
         let status: proto::NavStatusResult = call(&mut c, &goal).await.result_as().unwrap();
         assert_eq!(

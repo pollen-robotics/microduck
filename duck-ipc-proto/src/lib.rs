@@ -732,7 +732,12 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// - A new service, `navd`, on [`socket::NAV`]: [`method::NAV_STATUS`], [`method::NAV_STREAM`],
 ///   [`method::NAV_GRID`], [`method::NAV_GOAL`] and [`method::NAV_MODE`]. A robot without it
 ///   answers nothing on the socket, and a client says so.
-pub const API_VERSION: u32 = 73;
+///
+/// # v74 — a goal's heading
+///
+/// [`NavGoalParams::yaw`]: the heading to turn to once at the goal, in [`NavPose`]'s frame. Absent,
+/// the robot faces the way it came, as before. A v73 `navd` refuses the field by name.
+pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -2715,6 +2720,7 @@ pub mod test_support {
             Call::NavGrid,
             Call::NavGoal(NavGoalParams {
                 goal: Some([1.5, -0.5]),
+                yaw: Some(-1.2),
             }),
             Call::NavMode(NavModeParams {
                 mode: NavMode::Explore,
@@ -6999,6 +7005,10 @@ pub struct NavGoalParams {
     /// switches the mode to [`NavMode::Goto`] unless navigation is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal: Option<[f64; 2]>,
+    /// The heading to turn to once at the goal, radians, in [`NavPose::yaw`]'s frame. Absent: the
+    /// direction from where the goto started to the goal, the way it came. (v74)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaw: Option<f64>,
 }
 
 /// What navigation is doing: [`Call::NavStatus`]'s answer, and each [`method::NAV_STATE`].

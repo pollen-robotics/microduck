@@ -51,6 +51,8 @@ struct Inner {
     /// Why the last attempt to switch on failed, or why the runtime ended on its own.
     why: Option<String>,
     goal: Option<[f64; 2]>,
+    /// The heading to end the goto on (`nav.goal`'s `yaw`); None: the way it came.
+    goal_yaw: Option<f64>,
     /// The newest floor look's capture, `CLOCK_MONOTONIC` ns (0: none yet).
     last_look_ns: Option<Arc<AtomicU64>>,
 }
@@ -176,11 +178,16 @@ impl Session {
             }
             proto::NavMode::Explore => self.start(&h, "explore"),
             proto::NavMode::Goto => {
-                let goal = lock(&self.inner)
-                    .goal
-                    .ok_or("goto: no goal (nav.goal first)")?;
+                let (goal, yaw) = {
+                    let inner = lock(&self.inner);
+                    (
+                        inner.goal.ok_or("goto: no goal (nav.goal first)")?,
+                        inner.goal_yaw,
+                    )
+                };
                 let pose = h.snapshot().run.pose.unwrap_or([0.0; 3]);
-                let theta = (goal[1] - pose[1]).atan2(goal[0] - pose[0]);
+                // Navette turns to this heading once at the goal
+                let theta = yaw.unwrap_or_else(|| (goal[1] - pose[1]).atan2(goal[0] - pose[0]));
                 let r = h.control(Control::Goal {
                     x: goal[0],
                     y: goal[1],
@@ -256,9 +263,13 @@ impl Session {
     }
 
     /// A goal; set while navigation is on, it switches to `goto`.
-    pub fn set_goal(&self, goal: Option<[f64; 2]>) -> Result<(), String> {
-        tracing::warn!(?goal, "nav.goal");
-        lock(&self.inner).goal = goal;
+    pub fn set_goal(&self, goal: Option<[f64; 2]>, yaw: Option<f64>) -> Result<(), String> {
+        tracing::warn!(?goal, ?yaw, "nav.goal");
+        {
+            let mut inner = lock(&self.inner);
+            inner.goal = goal;
+            inner.goal_yaw = goal.and(yaw);
+        }
         if goal.is_some() && self.handle().is_some() {
             return self.set_mode(proto::NavMode::Goto);
         }
