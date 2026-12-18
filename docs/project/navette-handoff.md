@@ -16,6 +16,56 @@ How it works is [`navd-design.md`](../design/navd-design.md)'s; the model on the
 - **The duck maps only while standing still**, because the camera shakes too much when it walks.
 - Nothing is merged: two pull requests are waiting for you on Navette, and the microduck branch has none.
 
+## The prototype, 2026-12-18: branch `navette-proto`
+
+This section supersedes the rest of the page where they disagree.
+
+**What works on Ducky:** explore a room for a few minutes without falling, then **goto** a point on the map
+and back to where it started, arriving within a few centimetres. The map is kept between modes (explore,
+then goto), but not when navigation is switched off or `navd` restarts.
+
+**What it runs:** microduck `navette-proto`, with Navette `microduck-proto` (pinned in `navd/Cargo.toml`).
+Its built-in `navd/navette.toml` holds the settings Ducky ran with, so a duck needs no settings file. Only
+the camera's `camera_pitch_deg` and `camera_roll_deg` are per duck: 0 until measured
+([below](#calibrate-a-camera)).
+
+**Install**, on a dev board: `sudo robotctl update apply daemon --ref navette-proto`. Then:
+
+1. **Switch off pickup detection** while testing navigation:
+   in the `sudo robotctl configure` editor, turn `[pickup] enabled` off. It mistakes a start from standing
+   for being lifted (to-do below), and Navette starts from standing at every stop.
+2. Switch off autonomous mode and the gamepad, stand the duck up, and use the console's navigation
+   panel, or on the duck:
+
+```bash
+robotctl nav mode explore                            # explore; robotctl nav mode off to stop
+robotctl nav goal 1.0 0.5 --heading 90             # x y in metres; then mode goto; --heading optional
+robotctl nav status                                 # mode, pose, and why it isn't driving
+```
+
+**Known limits:**
+
+- **floor_seg** takes some door bottoms and plinths for floor, and sometimes sees a false obstacle at a
+  doorway. A false narrowing on a path not yet walked can still make a goal "unreachable".
+- **No SLAM**: odometry drift goes straight into the map. No relocalisation, no saved map.
+- **Mapping only standing still**: the duck stops to look every metre (about a third of the time).
+- **The ToF is not used.**
+- **A far goto can stop on "watchdog: no navigator output"**: goto plans over the whole map inside the
+  navigation step. The map is 12 m to keep that under the 0.6 s watchdog; the fix is the to-do below.
+- **The final heading** can be ~20° off: Navette stops turning once it is close enough.
+
+**To do, in order:**
+
+1. **Plan goto outside the navigation step**, or bound its search, so a slow plan never trips the watchdog.
+   Then the map can go back to 24 m. In Navette: it helps every robot.
+2. **Pickup detection pauses a duck stepping off from standing.** On 2026-12-16 it fired twice, both
+   0.45 s after navigation started walking a standing Ducky (0.3 m/s plus a turn), paused the policy for
+   0.35 s, and once made it stumble (30° lean, recovered). Recordings `runs-2026-12-16/explore4` (40.3 s)
+   and `explore6` (105.6 s). The classifier needs step-offs from standing in its training.
+3. **SLAM on the duck**, looks taken standing still only: drift correction, saved maps, relocalisation.
+4. **floor_seg** at doors, and **the ToF** for close obstacles.
+5. **Merge `main`** into the branch: the API versions (now 74 here) are renumbered then.
+
 ## Where the code is
 
 ### [pollen-robotics/Navette](https://github.com/pollen-robotics/Navette)
