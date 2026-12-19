@@ -35,9 +35,9 @@ use crate::{Client, Failure, exit};
 
 /// The transient unit the background run lives in. One at a time: two drivers would fight.
 const UNIT: &str = "robotctl-endurance";
-/// Where runs go unless `--out` says otherwise. `/var/lib` because it survives the reboot that
-/// ends every run; `/var/log` is a tmpfs on the Yocto image.
-const RUNS_DIR: &str = "/var/lib/endurance";
+/// Where runs go unless `--out` says otherwise. Under `/var/lib/robot` because it survives
+/// the reboot that ends every run; the rest of `/var/lib` is RAM on the Yocto image.
+const RUNS_DIR: &str = "/var/lib/robot/endurance";
 const THERMAL_ROOT: &str = "/sys/class/thermal";
 const CPUFREQ_ROOT: &str = "/sys/devices/system/cpu/cpufreq";
 
@@ -56,7 +56,7 @@ pub enum EnduranceCommand {
 
 #[derive(Args, Debug, Clone, Serialize)]
 pub struct EnduranceArgs {
-    /// Run directory. Default: /var/lib/endurance/<hostname>-<UTC time>. An existing one is
+    /// Run directory. Default: /var/lib/robot/endurance/<hostname>-<UTC time>. An existing one is
     /// appended to, so a restarted run stays one battery curve.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -1042,6 +1042,7 @@ impl Driver {
         self.hold_still(0.5)?;
         let result = self.call(&proto::Call::RobotDo(proto::DoParams {
             skill: "sit_toggle".into(),
+            command: None,
         }))?;
         if !result.as_ref().is_some_and(|r| r.accepted) {
             self.run.event("sit_refused", &json(&result));
@@ -1071,6 +1072,7 @@ impl Driver {
         self.our_sit = false;
         let result = self.call(&proto::Call::RobotDo(proto::DoParams {
             skill: "sit_toggle".into(),
+            command: None,
         }))?;
         if !result.as_ref().is_some_and(|r| r.accepted) {
             self.run.event("rise_refused", &json(&result));

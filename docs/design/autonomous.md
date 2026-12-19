@@ -33,6 +33,12 @@ read it back (v60). It starts every boot from `[autonomous] enabled` in `robotd.
   into walk. Every other mode tag switches it off (`nfc/src/modes.rs`);
 - nothing else. In particular a pad does not: touching one only takes over for a while (§3).
 
+**Not in roller mode, for now.** The duck on its own was built for walking — its get-up watcher
+(§2), its moves and its games — and has not been tried on wheels. `robot.autonomous` on a roller is
+refused in words, a boot in roller mode leaves it off whatever `[autonomous] enabled` says, and a
+switch to roller turns it off. The tag still works: it asks for walk first, and the switch already
+asked for is the mode that counts.
+
 The switch lives in `robotd` rather than in the file because nothing that reads an NFC tag may
 write `robotd.toml`, and because a switch made with a tag is a decision for now, not for every
 boot. The unit ships and is enabled like every other daemon, because no unit in this repository is
@@ -69,7 +75,7 @@ policy drives. A robot booted sitting rises through `sitstand`, the same way Sta
 Switching it on (a tag, `robotctl autonomous on`) is somebody asking for it now, so the robot
 stands up. The switch already on when `autod` starts is different: that is the boot, an update
 (which restarts `robotd` and `autod` together), or `autod` alone restarting after a crash. Once the
-robot is up, `autod` writes which `robotd` it stood up with to `/var/lib/autod/started`, its
+robot is up, `autod` writes which `robotd` it stood up with to `/var/lib/robot/autod/started`, its
 `StateDirectory`: the kernel's `boot_id` and the second that `robotd` started (`robot.state`'s
 `t_ns − t`). The first time it sees the switch on, it stands the robot up unless that marker names
 the `robotd` running now. (It is not under `/run/autod`: that directory goes away with the unit,
@@ -334,7 +340,7 @@ explores where there is something to discover. The ToF's obstacle gate is unchan
 chooses where to go, never whether the way ahead is clear.
 
 **The novelty grid outlives a reboot.** Once it is in the map's frame, it is written to
-`/var/lib/autod/visits.json` every minute, and read back at start, faded by the time since at the
+`/var/lib/robot/autod/visits.json` every minute, and read back at start, faded by the time since at the
 running rate (3 % per 30 s): yesterday's haunts are new again, the last hour's are not. It is merged
 at the first fix, when the map's frame is known to be the same one.
 

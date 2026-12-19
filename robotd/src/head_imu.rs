@@ -24,6 +24,9 @@
 //! chip's own axes, quaternion scalar-first sensor→world (gravity down, yaw arbitrary — a game
 //! vector has no magnetometer).
 
+// The register map and decoder serve the Linux reader; off Linux only the tests reach them.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::sync::Mutex;
 
 use duck_ipc_proto as proto;

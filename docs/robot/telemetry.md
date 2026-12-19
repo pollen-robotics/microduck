@@ -39,8 +39,8 @@ TLS cannot validate a certificate before then either.
 
 ## Turning it off
 
-The **share anonymous usage data** switch in the console's drawer, or from anything that speaks the
-API — the phone over BLE, `duckctl`, the console over WebRTC:
+The **Share anonymous usage data** row in the phone app's Settings, the same switch in the console's
+drawer, or from anything that speaks the API — `duckctl` over BLE, the console over WebRTC:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"telemetry.set","params":{"enabled":false}}

@@ -284,7 +284,7 @@ async fn real_robotd_answers_every_method_the_engine_calls() {
     );
     assert_eq!(
         client.model_api(t).await,
-        Some(2),
+        Some(3),
         "modelApi must parse; None here means the field name drifted"
     );
 }

@@ -51,7 +51,15 @@ CACHE_SIZE = 256
 GALLERY_TTL = 300
 
 env = Environment(loader=FileSystemLoader(HERE), autoescape=select_autoescape(["html"]))
-STICKER = "data:image/webp;base64," + base64.b64encode((HERE / "sticker.webp").read_bytes()).decode()
+
+
+def webp(path: Path) -> str:
+    return "data:image/webp;base64," + base64.b64encode(path.read_bytes()).decode()
+
+
+STICKER = webp(HERE / "sticker.webp")
+# The head in each shell colour and sticker pattern (`make_heads.py`), by `<colour>-<pattern>`.
+HEADS = {p.stem.removeprefix("head-"): webp(p) for p in HERE.glob("head-*.webp")}
 # The robot's own pixel head (`robotctl vetbook`'s header), plain and in Game Boy greens.
 PIXEL = "data:image/png;base64," + base64.b64encode((HERE / "pixel-head.png").read_bytes()).decode()
 PIXEL_GB = "data:image/png;base64," + base64.b64encode((HERE / "pixel-head-gb.png").read_bytes()).decode()
@@ -109,7 +117,9 @@ async def fetch(user: str, duck: str) -> tuple[dict, str] | None:
 async def render(card: cards.Card, template: str, width: int, height: int) -> bytes:
     html = env.get_template(template).render(
         c=card,
-        sticker=STICKER,
+        # A pattern newer than this Space is left off; a colour it does not know, or a book without
+        # looks, gets the default head.
+        sticker=HEADS.get(f"{card.colour}-{card.pattern}") or HEADS.get(f"{card.colour}-none") or STICKER,
         pixel=PIXEL,
         pixel_gb=PIXEL_GB,
         width=width,
@@ -321,9 +331,9 @@ async def sticker():
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return env.get_template("gallery.html").render(
-        title="Microduck vet book",
+        title="DuckStagram · microduck vet books",
         description="Every microduck keeps a vet book: hours awake, distance walked, cuddles and falls. "
-        "Browse the ducks whose owners shared theirs.",
+        "Browse the ducks whose owners put theirs on DuckStagram.",
         url=PUBLIC_URL,
         ducks=await ducks(),
     )

@@ -54,7 +54,7 @@ struct Args {
     config: PathBuf,
 
     /// Where "the robot was stood up on this boot" is remembered: the unit's `StateDirectory`.
-    #[arg(long, default_value = "/var/lib/autod")]
+    #[arg(long, default_value = "/var/lib/robot/autod")]
     state_dir: PathBuf,
 
     /// Brain ticks per second. The control rate: a target sent faster is never read.
@@ -1169,6 +1169,7 @@ fn sleep_rest(period: Duration, tick: Instant) {
 fn skill(commands: &mut UnixStream, next_id: &mut u64, name: &str) -> std::io::Result<()> {
     let call = proto::Call::RobotDo(proto::DoParams {
         skill: name.to_owned(),
+        command: None,
     });
     request(commands, next_id, &call).map(|_| ())
 }

@@ -9,7 +9,9 @@
 use std::time::Duration;
 
 pub use duck_control::pickup::Edge;
-use duck_control::pickup::{Detector, Latch, Thresholds, features, pause_target};
+use duck_control::pickup::{
+    Detector, Latch, Thresholds, features, home_pause_target, pause_target,
+};
 use duck_control::{NUM_JOINTS, Sensors};
 
 /// The detector and the state around it.
@@ -151,9 +153,14 @@ impl<D: Score> Watch<D> {
         }
     }
 
-    /// What a paused robot is commanded this tick.
-    pub fn target(&self) -> [f64; NUM_JOINTS] {
-        pause_target(&self.pause_from, self.latch.paused_for())
+    /// What a paused robot is commanded this tick. On wheels the pause holds the roller's own
+    /// stance, home, rather than the walking policy's — `[pickup] roller`.
+    pub fn target(&self, roller: bool) -> [f64; NUM_JOINTS] {
+        if roller {
+            home_pause_target(&self.pause_from, self.latch.paused_for())
+        } else {
+            pause_target(&self.pause_from, self.latch.paused_for())
+        }
     }
 
     /// Whether the pause ramp is still travelling.
@@ -214,7 +221,7 @@ mod tests {
 
     fn step(w: &mut Watch<Scripted>, watching: bool, targets: [f64; NUM_JOINTS]) -> Option<Edge> {
         let edge = w.tick(watching, Some(&Sensors::default()), TICK);
-        let commanded = if w.paused() { w.target() } else { targets };
+        let commanded = if w.paused() { w.target(false) } else { targets };
         w.commanded(&commanded);
         edge
     }
@@ -250,7 +257,7 @@ mod tests {
         assert_eq!(edges, vec![Edge::Pause]);
         assert!(w.paused());
         // The pause began within the last 20 ticks, so the ramp starts at the policy's target.
-        assert!(w.target()[2] <= last[2] + 1e-12);
+        assert!(w.target(false)[2] <= last[2] + 1e-12);
         // And once a paused robot's rows are recorded, they say so.
         assert_eq!(w.detector.rows.last().unwrap()[62], 1.0);
     }

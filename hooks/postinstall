@@ -142,6 +142,18 @@ if [ -d systemd/udev ]; then
     fi
 fi
 
+# State that used to sit beside /var/lib/robot and now lives in it. Copied, not moved, so a rollback
+# finds the old release's map where it left it; and only while the new place does not exist, so an
+# old copy never replaces a newer map. Staged and renamed, so an interrupted copy is retried whole.
+# Never fatal: a robot that maps its room again is not worth a rollback.
+for state in mapd autod endurance; do
+    old="/var/lib/${state}" new="/var/lib/robot/${state}"
+    { [ -d "$old" ] && [ ! -e "$new" ]; } || continue
+    { mkdir -p /var/lib/robot && rm -rf "${new}.new" && cp -a "$old" "${new}.new" \
+        && mv "${new}.new" "$new"; } \
+        || echo "postinstall: could not carry ${old} over to ${new}; it starts empty" >&2
+done
+
 # The unit files themselves.
 #
 # Overwritten rather than merged, matching what `install.sh` does: the unit file belongs to the

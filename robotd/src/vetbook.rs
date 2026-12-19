@@ -20,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use duck_control::model::{JOINT_IDS, NUM_JOINTS};
 use duck_ipc_proto::vetbook::{
@@ -53,10 +54,53 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Whether the kernel's clock has been set from the network. The board has no RTC: until NTP
+/// answers, the clock runs from wherever `systemd-timesyncd` last saved it, or systemd's build
+/// epoch on a duck never online. `systemd-timesyncd` clears the kernel's `STA_UNSYNC` once it has
+/// set the time, and leaves `/run/systemd/timesync/synchronized`; either says yes.
+#[cfg(target_os = "linux")]
+fn clock_set() -> bool {
+    if Path::new("/run/systemd/timesync/synchronized").exists() {
+        return true;
+    }
+    // SAFETY: `adjtimex` with `modes` zero only reads; `t` is a plain struct it fills in.
+    let mut t: libc::timex = unsafe { std::mem::zeroed() };
+    let state = unsafe { libc::adjtimex(&mut t) };
+    state != -1 && state != libc::TIME_ERROR && t.status & libc::STA_UNSYNC == 0
+}
+
+/// Elsewhere — a dev machine, the simulator — the clock is the host's, and right.
+#[cfg(not(target_os = "linux"))]
+fn clock_set() -> bool {
+    true
+}
+
+/// Seconds since boot, suspend included; zero if it cannot be read.
+fn uptime() -> u64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map_or(0, |s| s as u64)
+}
+
+/// A jump smaller than this when NTP sets the clock is drift, not an unset clock: left alone.
+const CLOCK_JUMP: u64 = 120;
+
+/// Watching for the clock to be set, while it is not. See [`Book::settle_clock`].
+struct ClockWatch {
+    /// Set: dates written from here on are right. Checked once, then never again this run.
+    set: bool,
+    /// The wall clock at boot, as the unset clock had it: dates from this on were written by it.
+    boot: u64,
+    /// The last wall-clock reading while it was unset, and when it was taken.
+    seen: (u64, Instant),
+}
+
 /// The book, shared between the loop, the IPC side and the saver.
 pub struct Book {
     path: Option<PathBuf>,
     inner: Mutex<Vetbook>,
+    clock: Mutex<ClockWatch>,
 }
 
 impl Book {
@@ -69,6 +113,10 @@ impl Book {
     pub fn open(path: Option<PathBuf>, version: &str) -> Self {
         let book = Self::load(path);
         book.started(version);
+        // Again, now that `started` may have dated an update: on a duck that shipped with a
+        // `robotd` from before the repair, the line this update writes — with the clock the
+        // download left set — is often the book's first real date.
+        book.lock().repair_dates();
         book.save();
         book
     }
@@ -80,9 +128,15 @@ impl Book {
         let loaded = path.as_deref().and_then(|p| load(p, at));
         let mut book = loaded.unwrap_or_else(|| Vetbook::open(at));
         book.repair();
+        book.repair_dates();
         Self {
             path,
             inner: Mutex::new(book),
+            clock: Mutex::new(ClockWatch {
+                set: clock_set(),
+                boot: at.saturating_sub(uptime()),
+                seen: (at, Instant::now()),
+            }),
         }
     }
 
@@ -103,6 +157,55 @@ impl Book {
             book.event(at, "update", text);
         }
         book.last_version = version.to_owned();
+    }
+
+    /// Every few seconds until the clock is set, then never: when NTP sets it, the dates this
+    /// boot wrote with the unset clock are moved by the jump ([`Vetbook::redate`]), and any older
+    /// ones from before [`duck_ipc_proto::vetbook::FIRST_BOOK`] become the first real date
+    /// ([`Vetbook::repair_dates`]). Without it a duck switched on for the first time in a box,
+    /// offline, opens its book on systemd's build date and is "200 days old" on its first walk.
+    /// Saved at once when a date moved. Answers whether the clock is set, so the caller can stop
+    /// asking.
+    pub fn settle_clock(&self) -> bool {
+        if self.clock.lock().unwrap_or_else(|e| e.into_inner()).set {
+            return true;
+        }
+        self.settle_clock_at(now(), clock_set())
+    }
+
+    /// [`Self::settle_clock`], told the time and whether it is set.
+    fn settle_clock_at(&self, wall: u64, set: bool) -> bool {
+        let mut watch = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        if watch.set {
+            return true;
+        }
+        if !set {
+            watch.seen = (wall, Instant::now());
+            return false;
+        }
+        watch.set = true;
+        // Where the unset clock would be now, had it run on: the jump is the difference.
+        let (then, at) = watch.seen;
+        let expected = then + at.elapsed().as_secs();
+        let changed = {
+            let mut book = self.lock();
+            let mut changed = false;
+            if wall > expected + CLOCK_JUMP {
+                let by = wall - expected;
+                tracing::info!(
+                    jump_s = by,
+                    "vet book: the clock was set; re-dating this boot"
+                );
+                book.redate(watch.boot, expected, by);
+                changed = true;
+            }
+            book.repair_dates() || changed
+        };
+        drop(watch);
+        if changed {
+            self.save();
+        }
+        true
     }
 
     /// A copy of the book as it stands.
@@ -275,6 +378,14 @@ const UPSIDE_DOWN_DEG: f64 = 120.0;
 /// so a tilt at the very end of one window still has a whole window to be disowned by a fall.
 const TILT_WINDOW_TICKS: u32 = 100;
 
+/// Within about 26° of upright: standing, for the fall count. Between this and the fall verdict's
+/// 60° is neither, so a robot resting near the verdict's threshold cannot cross back and forth.
+const UPRIGHT_GRAVITY_Z: f64 = -0.9;
+
+/// How long the robot has to stand before a fall can count, seconds. Longer than a get-up attempt
+/// that passes through upright on its way back down.
+const UPRIGHT_S: f64 = 1.0;
+
 /// Personal records and counters gathered between handoffs, typed here and named on the way out
 /// ([`key`]) so the tick touches no map and no string.
 #[derive(Default)]
@@ -357,6 +468,10 @@ pub struct Tracker {
     flashlight: bool,
     beak_open: bool,
     sounds_seen: Option<u64>,
+    /// How long the robot has stood on its own, and whether that was long enough for the next fall
+    /// to count. Spent by the fall, so one tumble is one fall however often the verdict flips.
+    upright_s: f64,
+    can_fall: bool,
     /// Metres walked since the last fall, and in the current second.
     streak_m: f64,
     speed_window_m: f64,
@@ -442,10 +557,30 @@ impl Tracker {
             life.wake_ups += 1;
         }
         self.torqued = f.torqued;
-        if f.fallen && !self.fallen {
+        // **A fall happens to a robot that was standing**, with torque on and nobody holding it.
+        // The verdict alone is only a tilt: it also goes up for a duck turned over in the hand or
+        // laid down limp, and flips while one lies near the threshold.
+        if !f.torqued || f.in_hands {
+            self.upright_s = 0.0;
+            self.can_fall = false;
+        } else if let Some(sensors) = f.fresh {
+            if sensors.imu.gravity[2] < UPRIGHT_GRAVITY_Z {
+                self.upright_s += dt;
+                self.can_fall |= self.upright_s >= UPRIGHT_S;
+            } else {
+                self.upright_s = 0.0;
+            }
+        }
+        // A skill is judged when it ends: a roulade goes over on purpose and comes back up, a kick
+        // that toppled the robot leaves it down.
+        if f.fallen && self.can_fall && !is_skill(f.label) {
             life.falls += 1;
-            // A fall ends the walk streak, and disowns every tilt still waiting to count.
+            self.upright_s = 0.0;
+            self.can_fall = false;
             self.streak_m = 0.0;
+        }
+        if f.fallen && !self.fallen {
+            // Down, for whatever reason: disowns every tilt still waiting to count.
             self.tilt_now = 0.0;
             self.tilt_before = 0.0;
             self.tilt_ticks = 0;
@@ -735,9 +870,82 @@ mod tests {
         s
     }
 
+    /// Long enough on its feet for the next fall to count.
+    fn stand(t: &mut Tracker) {
+        let upright = tilted(0.0);
+        for _ in 0..60 {
+            t.tick(&facts("stand", Some(&upright)));
+        }
+    }
+
+    /// Ticks at `deg`, with the verdict a robot at that tilt would have.
+    fn lie(t: &mut Tracker, label: &str, deg: f64, ticks: usize) {
+        let s = tilted(deg);
+        let mut f = facts(label, Some(&s));
+        f.fallen = deg > 60.0;
+        for _ in 0..ticks {
+            t.tick(&f);
+        }
+    }
+
+    #[test]
+    fn one_tumble_is_one_fall_however_often_the_verdict_flips() {
+        let mut t = Tracker::default();
+        stand(&mut t);
+        for _ in 0..10 {
+            lie(&mut t, "walk", 62.0, 5);
+            lie(&mut t, "walk", 58.0, 5);
+        }
+        // Get-up attempts that pass through upright and go back down.
+        for _ in 0..3 {
+            lie(&mut t, "walk", 5.0, 20);
+            lie(&mut t, "walk", 80.0, 20);
+        }
+        assert_eq!(t.life.falls, 1);
+        stand(&mut t);
+        lie(&mut t, "walk", 80.0, 20);
+        assert_eq!(t.life.falls, 2);
+    }
+
+    #[test]
+    fn a_tilt_in_the_hand_or_limp_or_at_startup_is_not_a_fall() {
+        // Started lying down.
+        let mut t = Tracker::default();
+        lie(&mut t, "walk", 90.0, 100);
+        assert_eq!(t.life.falls, 0);
+
+        let down = tilted(90.0);
+        for (torqued, in_hands) in [(false, false), (true, true)] {
+            let mut t = Tracker::default();
+            stand(&mut t);
+            let mut f = facts("held", Some(&down));
+            f.torqued = torqued;
+            f.in_hands = in_hands;
+            f.fallen = true;
+            t.tick(&f);
+            // Let go of, or torqued, while still down: not a fall either.
+            lie(&mut t, "walk", 90.0, 20);
+            assert_eq!(t.life.falls, 0);
+        }
+    }
+
+    #[test]
+    fn a_skill_counts_a_fall_only_if_it_ends_down() {
+        let mut t = Tracker::default();
+        stand(&mut t);
+        lie(&mut t, "roulade", 150.0, 40);
+        stand(&mut t);
+        assert_eq!(t.life.falls, 0);
+        lie(&mut t, "kick", 90.0, 40);
+        assert_eq!(t.life.falls, 0);
+        lie(&mut t, "walk", 90.0, 40);
+        assert_eq!(t.life.falls, 1);
+    }
+
     #[test]
     fn a_fall_ends_the_walk_streak_but_not_the_record() {
         let mut t = Tracker::default();
+        stand(&mut t);
         let mut f = facts("walk", None);
         t.tick(&f);
         f.odom = ([3.0, 0.0, 0.0], 0.0);
@@ -850,6 +1058,62 @@ mod tests {
         assert_eq!(b.life.tallies[key::GAIT_CHANGES], 1.0);
     }
 
+    /// A duck switched on for the first time, offline: its clock is systemd's build date until NTP
+    /// answers, and the book it opened then must not stay months old.
+    #[test]
+    fn a_book_opened_on_an_unset_clock_is_redated_when_it_is_set() {
+        let bogus = 1_750_000_000;
+        let book = Book::load(None);
+        {
+            let mut b = book.lock();
+            *b = Vetbook::open(bogus + 30);
+            b.event(bogus + 40, "note", "first steps");
+        }
+        {
+            let mut w = book.clock.lock().unwrap();
+            *w = ClockWatch {
+                set: false,
+                boot: bogus,
+                seen: (bogus + 50, Instant::now()),
+            };
+        }
+        assert!(!book.settle_clock_at(bogus + 55, false));
+        let real = duck_ipc_proto::vetbook::FIRST_BOOK + 86_400 * 70;
+        assert!(book.settle_clock_at(real, true));
+        let b = book.snapshot();
+        // The jump is the real time less where the unset clock had got to (bogus + 55).
+        assert_eq!(b.opened, real - 25);
+        assert_eq!(b.events[1].at, real - 15);
+        assert!(b.motors.iter().all(|m| m.installed == real - 25));
+        // Once set, never again.
+        assert!(book.settle_clock_at(real + 10_000_000, true));
+        assert_eq!(book.snapshot().opened, real - 25);
+    }
+
+    /// A duck that shipped before the repair, its book opened on an unset clock and never dated
+    /// right since, is put right by the update that brings the repair: the update's own line is
+    /// the first real date.
+    #[test]
+    fn the_update_that_brings_the_repair_repairs_the_book() {
+        let path = scratch();
+        let bogus = 1_750_000_000;
+        let mut old = Vetbook::open(bogus);
+        old.last_version = "0.24.2".into();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let book = Book::open(Some(path.clone()), "0.25.0");
+        let b = book.snapshot();
+        let update = b.events.iter().find(|e| e.kind == "update").unwrap().at;
+        assert!(
+            update >= duck_ipc_proto::vetbook::FIRST_BOOK,
+            "the test machine's clock is set"
+        );
+        assert_eq!(b.opened, update);
+        assert!(b.motors.iter().all(|m| m.installed == update));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "vetbook-{}-{}",
@@ -915,15 +1179,13 @@ mod tests {
     }
 
     #[test]
-    fn edges_count_falls_and_pickups_once() {
+    fn edges_count_pickups_once() {
         let mut t = Tracker::default();
         let mut f = facts("held", None);
-        for fallen in [false, true, true, false, true] {
-            f.fallen = fallen;
-            f.in_hands = fallen;
+        for in_hands in [false, true, true, false, true] {
+            f.in_hands = in_hands;
             t.tick(&f);
         }
-        assert_eq!(t.life.falls, 2);
         assert_eq!(t.life.pickups, 2);
     }
 

@@ -68,7 +68,8 @@ Origin drives behaviour and not only a label:
 artifact the engine installs is verified against a trusted key, and this is the first exception.
 The argument for it is that a policy is not a binary: `robotd` holds the only write handle to
 the bus behind joint clamps, a fall→limp reflex and an intent deadman
-([`robotd-design.md`](robotd-design.md) §2.4), and the `obs[1,61] → actions[1,14]` gate refuses
+([`robotd-design.md`](robotd-design.md) §2.4), and the shape gate (`obs[1,61] → actions[1,14]` or
+`obs[1,65] → actions[1,15]`, §2.2 there) refuses
 a wrong-shaped graph while the robot is standing still. That sandbox is the boundary, not the
 signature. A daemon binary has no such sandbox, which is why the component path's rule does not
 move.
@@ -172,6 +173,18 @@ The rule that fixes it:
   default and reports **degraded**, naming the file;
 - an **official** policy that fails to load stays **unhealthy**.
 
+A configured **skill** (`[[policy.skill]]`, §10) follows the same rule. One whose file is missing
+or is not a policy is left out, and everything else on the robot loads: a one-shot nobody has
+pressed must not cost the gait. If the entry had replaced a skill the release ships, the shipped one
+runs instead, with its own timing. The exception is the same too. An entry that only retunes a
+shipped skill runs the release's own file, so it is never left out, and that file failing is
+unhealthy. "The release's own" means a file the installed set declares, not any file in its
+directory: an entry naming one the set no longer ships is a stale config line.
+
+The check runs at startup and on every reload, where it runs on the thread that loads the networks
+(§4). It stops without dropping anything when the fault names no file, because a missing ONNX
+Runtime fails every file alike and is evidence against none of them.
+
 This is the distinction `HealthResult::degraded` exists for. A missing override is a property of
 the board, not of the release being gated — reverting the daemon cannot fix it, and would only
 churn the boot counter. A broken official policy genuinely is a broken bundle, and rolling it
@@ -181,6 +194,11 @@ Note this does **not** silently repair the config. The override stays written an
 `robotctl health` says which file could not be loaded, so the state is visible and `policy
 reset <slot>` is the fix. A daemon that quietly rewrote config on a bad boot would be a worse
 surprise than a degraded robot that says why.
+
+For a skill, the reason is also on its entry in `robot.skills` (`error`), which `robotctl policy
+list` prints, and it is the refusal `robot.do`, `pad.bind` and `pad.bindings` give for that name.
+`policy remove <skill>` drops the entry. It works again at the next start or reload once its file
+is back.
 
 ## 6. Versions, and checking for a newer one
 
@@ -276,9 +294,12 @@ updater design).
 Fetching rather than copying is the point: it is the arrangement `setup-board.sh` already uses
 for ONNX Runtime and `setup-gstreamer.sh` for the plugins, which are the other two things a board
 needs and a release has no business carrying. The duck detector followed the same road out of the
-release — `scripts/seed-detector.sh`, `/opt/robot/detector/current`, `robotctl duck-detector
+release — `scripts/seed-detector.sh`, `/opt/robot/detector/<name>/current`, `robotctl detector
 check/update`, a pin in `[workspace.metadata.detector]` — with a fixed file list in place of the
-manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). The pin lives in `[workspace.metadata.policies]`
+manifest, since its two files have fixed names (`docs/project/npu-bringup.md`). Only the duck's is
+seeded, as a floor for a board that has never been online; `updaterd` then moves every detector
+(`robotd_params::DETECTORS`) to the newest version on the Hub at each start, unless it is a fork or
+a hand-loaded model (`Engine::refresh_detectors`). The pin lives in `[workspace.metadata.policies]`
 and as literals in the script, with a test asserting they agree — `setup-gstreamer.sh`'s trap,
 because a script that runs from inside a release cannot read the manifest.
 
@@ -702,6 +723,7 @@ dereferencing the symlinks that repository uses to give stable names to particul
 | `ball_kick_right.onnx` | `ball_kick_right.onnx` | right-leg kick |
 | `roller.onnx` | `BEST_roller.onnx` until set v9; from v10, `pollen-robotics/microduck_rl` `Mjlab-Velocity-Swizzle-MicroDuck` (swizzle skating) | roller-mode locomotion |
 | `roller_crouch.onnx` | `BEST_roller_crounch.onnx` | roller-mode crouch (ground-pick slot) |
+| `roller_stand_up.onnx` | byte-for-byte `velstand.onnx` of set v10 (from set v11) | roller-mode get-up after a fall (standing slot, `roller_getup`); its own name so a velstand retrain does not move it |
 | `roulade.onnx` | `roulade.onnx` | forward roll (Mjlab-Roulade-MicroDuck) |
 
 (`roller_crouch` also fixes the upstream file name's typo.)
@@ -710,7 +732,8 @@ dereferencing the symlinks that repository uses to give stable names to particul
 bump rather than a config change on every robot: swapping which run is "the walking policy" must
 not mean editing `robotd.toml`.
 
-**Only the 61-D family.** The prototype also ships a 51-D one — `3 gyro + 3 gravity + 42 joints +
+**Only the 61-D family and the 65-D mouth family** ([`robotd-design.md`](robotd-design.md) §2.2).
+The prototype also ships a 51-D one — `3 gyro + 3 gravity + 42 joints +
 3 command`, the legacy `[vx, vy, vtheta]` — and `robotd` refuses it at load naming both widths.
 That check turned a wrong-policy mistake into a diagnosis rather than a robot moving in ways
 nobody could explain, and it is now also what catches a truncated download (§9).

@@ -17,8 +17,8 @@ pub trait Bus {
 /// The SPI clock asked for, Hz. The board's device tree allows up to this.
 pub const SPEED_HZ: u32 = 5_000_000;
 
-#[cfg(target_os = "linux")]
 pub struct Spidev {
+    #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,
 }
 
@@ -121,5 +121,24 @@ impl Bus for Spidev {
         );
         rx.copy_from_slice(&back[tx.len()..]);
         Ok(())
+    }
+}
+
+/// Off Linux there is no bus to open: the crate builds, so the suite runs on a Mac, and the
+/// daemon says why it has nothing to watch. As `Serial` does.
+#[cfg(not(target_os = "linux"))]
+impl Spidev {
+    pub fn open(_path: &std::path::Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the NFC reader is only driven on Linux",
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Bus for Spidev {
+    fn transfer(&mut self, _tx: &[u8], _rx: &mut [u8]) -> io::Result<()> {
+        unreachable!("a Spidev cannot be opened off Linux")
     }
 }

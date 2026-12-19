@@ -106,21 +106,23 @@ pub async fn get_bytes_if_found(
     url: &str,
     accept: Option<&str>,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let mut request = client.get(url).timeout(METADATA_TIMEOUT);
-    if let Some(accept) = accept {
-        request = request.header(reqwest::header::ACCEPT, accept);
-    }
-    if let Some(token) = github_token() {
-        // Only sent to github.com; see `github_token`.
-        if url.contains("github.com") {
-            request = request.bearer_auth(token);
+    let send = |credential: Credential| {
+        let mut request = client.get(url).timeout(METADATA_TIMEOUT);
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
         }
-    }
+        async move {
+            authorize(request, url, credential)
+                .send()
+                .await
+                .map_err(|e| Error::Network(format!("GET {url}: {}", describe_error(e))))
+        }
+    };
 
-    let response = request
-        .send()
-        .await
-        .map_err(|e| Error::Network(format!("GET {url}: {}", describe_error(e))))?;
+    let mut response = send(Credential::Any).await?;
+    if rejected_hub_token(url, response.status()) {
+        response = send(Credential::None).await?;
+    }
 
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -225,22 +227,31 @@ async fn attempt_download(
     accept: Option<&str>,
     progress: &ProgressSink,
 ) -> Result<u64, AttemptError> {
-    let mut request = client.get(url);
-    if resume_from > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
-    }
-    if let Some(accept) = accept {
-        request = request.header(reqwest::header::ACCEPT, accept);
-    }
-    if let Some(token) = github_token()
-        && url.contains("github.com")
-    {
-        request = request.bearer_auth(token);
-    }
+    let send = |credential: Credential| {
+        let mut request = client.get(url);
+        if resume_from > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+        }
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
+        }
+        async move {
+            authorize(request, url, credential)
+                .send()
+                .await
+                .map_err(|e| {
+                    AttemptError::transient(Error::Network(format!(
+                        "GET {url}: {}",
+                        describe_error(e)
+                    )))
+                })
+        }
+    };
 
-    let response = request.send().await.map_err(|e| {
-        AttemptError::transient(Error::Network(format!("GET {url}: {}", describe_error(e))))
-    })?;
+    let mut response = send(Credential::Any).await?;
+    if rejected_hub_token(url, response.status()) {
+        response = send(Credential::None).await?;
+    }
 
     let status = response.status();
     if !status.is_success() {
@@ -374,6 +385,87 @@ fn github_token() -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+/// Where the robot's Hugging Face account credential is, once `updaterd` has said.
+///
+/// Unset — in every test, and in any tool that links this crate without being `updaterd` — means
+/// no request ever carries it. Set once at startup from `--token`, so the simulator's credential
+/// is the one used there.
+static HUB_CREDENTIAL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Send the account credential at `path` with every request to the Hub from now on.
+///
+/// This is what lets `policy load` and the policy set reach a **private** repo: the account a
+/// robot is signed in to is the one whose repos it can read (`remote-access-design.md` §2.4).
+pub fn use_hub_credential(path: impl Into<std::path::PathBuf>) {
+    let _ = HUB_CREDENTIAL.set(path.into());
+}
+
+/// The account's access token, if the robot is signed in and it has not expired.
+///
+/// Read on every request rather than cached, so a sign-in, a renewal or a sign-out takes effect
+/// on the next fetch. An expired token is left off rather than sent: Hugging Face answers a bad
+/// token with 401 even for a public repo.
+fn hub_token() -> Option<String> {
+    usable_token_at(HUB_CREDENTIAL.get()?)
+}
+
+fn usable_token_at(path: &Path) -> Option<String> {
+    let stored = hf_robot_account::FileStore::at(path).load()?;
+    (stored.expires_in() > 0 && !stored.access_token.trim().is_empty())
+        .then_some(stored.access_token)
+}
+
+/// Whether `url` is the Hub itself.
+///
+/// By host, exactly. A file on the Hub redirects to a storage host, and the token must not follow
+/// it there — reqwest drops `Authorization` on a redirect to another host, and this check is what
+/// stops it being attached to one in the first place.
+fn is_hub(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("huggingface.co"))
+}
+
+/// Which credential a request may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Credential {
+    /// Whichever one belongs to the host: `GITHUB_TOKEN` for GitHub, the account for the Hub.
+    Any,
+    /// None: the second try after the Hub refused the account's token.
+    None,
+}
+
+fn authorize(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    credential: Credential,
+) -> reqwest::RequestBuilder {
+    if credential == Credential::None {
+        return request;
+    }
+    // Only sent to github.com; see `github_token`.
+    if url.contains("github.com")
+        && let Some(token) = github_token()
+    {
+        return request.bearer_auth(token);
+    }
+    if is_hub(url)
+        && let Some(token) = hub_token()
+    {
+        return request.bearer_auth(token);
+    }
+    request
+}
+
+/// Whether to ask again without the account's token.
+///
+/// A token Hugging Face no longer accepts (revoked on huggingface.co, say, before its expiry) turns
+/// every Hub request into a 401, public repos included. Without the second try, signing in could
+/// stop a robot fetching its own official policy set. A repo that is really private still gets its
+/// 401 on the second try, and that is the error reported.
+fn rejected_hub_token(url: &str, status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED && is_hub(url) && hub_token().is_some()
+}
+
 /// Turn a status code into something diagnosable from a support ticket.
 /// A request that failed before it had a status, with what caused it.
 ///
@@ -398,6 +490,14 @@ fn describe_error(e: reqwest::Error) -> String {
 }
 
 fn describe_failure(url: &str, status: reqwest::StatusCode) -> String {
+    if is_hub(url) && matches!(status.as_u16(), 401 | 403) {
+        let hint = if hub_token().is_some() {
+            "private repo this robot's account cannot read, or rate-limited"
+        } else {
+            "private repo, or rate-limited — sign this robot in with `robotctl account login`?"
+        };
+        return format!("GET {url}: HTTP {status} ({hint})");
+    }
     let hint = match status.as_u16() {
         401 | 403 => " (private repo, or rate-limited — set GITHUB_TOKEN?)",
         // GitHub answers 404 — not 403 — for a private resource the caller cannot see, so
@@ -469,6 +569,59 @@ mod tests {
             1,
             "the URL once, not twice: {msg}"
         );
+    }
+
+    #[test]
+    fn only_the_hub_itself_gets_the_account_token() {
+        assert!(is_hub(
+            "https://huggingface.co/api/models/pollen-robotics/velstand_prod/tree/main"
+        ));
+        assert!(is_hub(
+            "https://huggingface.co/org/repo/resolve/main/policy.onnx"
+        ));
+        // Where a file redirects to, a look-alike, and plain HTTP.
+        assert!(!is_hub("https://cas-bridge.xethub.hf.co/xet-bridge-us/abc"));
+        assert!(!is_hub("https://huggingface.co.example.com/api/models/x/y"));
+        assert!(!is_hub("https://example.com/?u=https://huggingface.co/"));
+        assert!(!is_hub("http://huggingface.co/api/models/x/y"));
+    }
+
+    #[test]
+    fn an_expired_or_missing_account_token_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hf-token");
+        assert_eq!(usable_token_at(&path), None);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"access_token":"hf_live","expires_at":{}}}"#,
+                now + 3600
+            ),
+        )
+        .unwrap();
+        assert_eq!(usable_token_at(&path).as_deref(), Some("hf_live"));
+
+        std::fs::write(
+            &path,
+            format!(r#"{{"access_token":"hf_old","expires_at":{}}}"#, now - 1),
+        )
+        .unwrap();
+        assert_eq!(usable_token_at(&path), None);
+    }
+
+    #[test]
+    fn a_refused_hub_fetch_points_at_the_account_not_github() {
+        let msg = describe_failure(
+            "https://huggingface.co/api/models/o/r/tree/main",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        assert!(!msg.contains("GITHUB_TOKEN"), "{msg}");
+        assert!(msg.contains("robotctl account login"), "{msg}");
     }
 
     #[test]

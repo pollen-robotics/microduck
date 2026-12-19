@@ -61,11 +61,12 @@ StandardError=journal
 # /run/autod/: identity.json for `robotctl health`, removed with the unit like every daemon's.
 RuntimeDirectory=autod
 
-# /var/lib/autod/started: the boot (the kernel's boot_id) on which the robot was stood up. Compared
-# against the running boot's id, so a crash, an update or a `configure` restart of this unit does not
-# stand back up a robot somebody stopped — and the next boot does. Not /run: that directory has to go
-# with the unit, or a stopped autod would leave an identity behind claiming to be running.
-StateDirectory=autod
+# /var/lib/robot/autod/: `visits.json`, where the duck has been, and `started`, the boot (the kernel's
+# boot_id) on which the robot was stood up. That one is compared against the running boot's id, so a
+# crash, an update or a `configure` restart of this unit does not stand back up a robot somebody
+# stopped — and the next boot does. Not /run: that directory has to go with the unit, or a stopped
+# autod would leave an identity behind claiming to be running. Under robot/ for mapd.service's reason.
+StateDirectory=robot/autod
 
 [Install]
 WantedBy=multi-user.target

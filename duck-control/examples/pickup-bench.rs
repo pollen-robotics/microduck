@@ -64,12 +64,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             0.05,
         )?;
+        let family = policy.family(Net::Walk);
         for _ in 0..50 {
-            policy.infer(&Observation::zeroed(), Net::Walk)?;
+            policy.infer(&Observation::zeroed(family), Net::Walk)?;
         }
         let mut times = Vec::with_capacity(ticks);
         for k in 0..ticks {
-            let obs = Observation::from(std::array::from_fn(|i| ((k + i) % 13) as f32 / 13.0));
+            let values: Vec<f32> = (0..family.obs_len())
+                .map(|i| ((k + i) % 13) as f32 / 13.0)
+                .collect();
+            let obs = Observation::try_from(values.as_slice())?;
             let t = Instant::now();
             policy.infer(&obs, Net::Walk)?;
             times.push(t.elapsed().as_secs_f64() * 1e6);

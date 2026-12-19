@@ -23,9 +23,9 @@ pub use duck_ipc_proto::JOINT_NAMES;
 const _: () = assert!(JOINT_NAMES.len() == NUM_JOINTS);
 const _: () = assert!(JOINT_IDS.len() == NUM_JOINTS);
 
-/// The mouth is absent from every alpha policy — they are all 61-D observation, 14-action,
-/// and the action vector skips this index. Named so that omission is deliberate rather
-/// than an off-by-one someone has to rediscover.
+/// The mouth. Policies of the original family (61-D observation, 14 actions) skip this index on
+/// both sides; the mouth family (65-D, 15 actions) does not skip it. Named so that the skip is
+/// deliberate rather than an off-by-one someone has to rediscover — see [`crate::obs::Family`].
 pub const MOUTH_INDEX: usize = 9;
 
 /// Home pose. The trunk sits ~5 mm further forward than the v1.5 pose so the CoM is over
@@ -80,8 +80,9 @@ pub const REST_POSITION: [f64; NUM_JOINTS] = [
 /// Mouth travel, radians: closed and fully open. The alpha reuses the v1.6 range,
 /// −5°..+30°, from `microduck_runtime`'s `variant.rs`.
 ///
-/// The mouth is not part of any policy — every alpha network is 14 actions with this joint
-/// skipped — so these two numbers and [`mouth_target`] are the whole of mouth control.
+/// Under a policy of the original family, which skips the mouth, these two numbers and
+/// [`mouth_target`] are the whole of mouth control. Under the mouth family they are also the
+/// range of the mouth command the policy observes ([`mouth_command`]).
 pub const MOUTH_CLOSED: f64 = -5.0 * std::f64::consts::PI / 180.0;
 pub const MOUTH_OPEN: f64 = 30.0 * std::f64::consts::PI / 180.0;
 
@@ -94,6 +95,24 @@ pub fn mouth_target(open: f64) -> f64 {
         0.0
     };
     MOUTH_CLOSED + open * (MOUTH_OPEN - MOUTH_CLOSED)
+}
+
+/// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target — the
+/// same [`mouth_target`] a legacy policy's mouth servo is sent — clamped to the mouth's travel
+/// ([`MOUTH_CLOSED`]..[`MOUTH_OPEN`], absolute joint angles), then expressed as a delta from the
+/// home pose, in radians. Clamping before the subtraction keeps it right whatever the mouth's
+/// home is (0 today).
+///
+/// Nobody asking is an opening of 0, which is **closed**, −5°, under either family: the beak
+/// squeezes past shut on purpose, so it grips what it holds. A NaN reads as closed too, rather
+/// than reaching the network.
+pub fn mouth_command(target: f64) -> f64 {
+    let absolute = if target.is_finite() {
+        target.clamp(MOUTH_CLOSED, MOUTH_OPEN)
+    } else {
+        MOUTH_CLOSED
+    };
+    absolute - DEFAULT_POSITION[MOUTH_INDEX]
 }
 
 /// The `imu_to_dxl` v2 board's Dynamixel ID. It rides the motor bus and is read in the
@@ -506,6 +525,28 @@ mod tests {
         assert_eq!(mouth_target(-3.0), mouth_target(0.0));
         assert_eq!(mouth_target(7.0), mouth_target(1.0));
         assert_eq!(mouth_target(f64::NAN), mouth_target(0.0));
+    }
+
+    /// The mouth command is the legacy mouth target: closed (−5°, a squeeze) when nobody asks —
+    /// the same as a legacy mouth, not home — and never past the travel a policy was trained on.
+    /// The home pose's mouth is 0, so the delta and the angle are the same number.
+    #[test]
+    fn the_mouth_command_is_the_mouth_target_closed_by_default_and_clamped() {
+        assert_eq!(DEFAULT_POSITION[MOUTH_INDEX], 0.0);
+        assert_eq!(
+            mouth_command(mouth_target(0.0)),
+            MOUTH_CLOSED,
+            "nobody asking is closed"
+        );
+        assert_eq!(mouth_command(f64::NAN), MOUTH_CLOSED);
+        assert_eq!(mouth_command(mouth_target(1.0)), MOUTH_OPEN);
+        assert_eq!(mouth_command(mouth_target(0.5)), mouth_target(0.5));
+        assert_eq!(mouth_command(0.2), 0.2);
+        assert_eq!(mouth_command(-1.0), MOUTH_CLOSED);
+        assert_eq!(mouth_command(2.0), MOUTH_OPEN);
+        // The training side's range: −0.0873 closed, +0.5236 (π/6) fully open.
+        assert!((MOUTH_CLOSED + 0.0873).abs() < 1e-4);
+        assert!((MOUTH_OPEN - std::f64::consts::FRAC_PI_6).abs() < 1e-12);
     }
 
     /// The legs are mirrored: the roll/pitch/ankle pairs are equal and opposite. A sign

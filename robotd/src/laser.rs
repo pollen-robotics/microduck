@@ -307,7 +307,7 @@ fn walk_to(ahead: [f64; 2], p: &LaserParams) -> [f64; 3] {
     [vx, 0.0, vyaw]
 }
 
-fn imu_quat([w, x, y, z]: [f64; 4]) -> Quat {
+pub(crate) fn imu_quat([w, x, y, z]: [f64; 4]) -> Quat {
     Quat::new(w, x, y, z).normalized()
 }
 

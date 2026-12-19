@@ -114,6 +114,14 @@ ExecStopPost=-/bin/sh -c 'cd /sys/class/leds 2>/dev/null || exit 0; for l in fac
 # and webrtcsink do not exist, and the daemon says so and exits.
 Environment=GST_PLUGIN_PATH=/usr/local/lib/gstreamer-1.0
 Environment=RUST_LOG=info
+# Rockchip's MPP library logs two info lines on every bitrate change, and congestion control
+# changes it many times a second: about 30 lines a second, which pushed mediad's own messages out
+# of `robotctl logs mediad` within 15 s — the webrtcsink watch's "deadlocked, exiting" included.
+# 3 is warnings and errors only. MPP also copies every line to stderr (`LOG_PERROR`) on top of
+# syslog; journald files the syslog copy under this unit anyway, so the copy is turned off. Both
+# are read each time an encoder is created (`mpp_create` → `mpp_get_log_level`).
+Environment=mpp_log_level=3
+Environment=mpp_syslog_perror=0
 # The duck detector's CPU fallback loads ONNX Runtime. Versioned name, as in robotd.service.
 Environment=ORT_DYLIB_PATH=libonnxruntime.so.1
 StandardOutput=journal

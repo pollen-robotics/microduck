@@ -423,6 +423,7 @@ impl Mapper {
             }
             out.push(Out::Request(proto::Call::RobotDo(proto::DoParams {
                 skill: skill.to_owned(),
+                command: None,
             })));
         }
 
@@ -463,6 +464,7 @@ impl Mapper {
         {
             out.push(Out::Notify(proto::Call::RobotDo(proto::DoParams {
                 skill: held.to_owned(),
+                command: None,
             })));
         }
 
@@ -1109,7 +1111,8 @@ mod tests {
         assert!(
             skill.is_empty()
                 || out.contains(&Out::Request(proto::Call::RobotDo(proto::DoParams {
-                    skill
+                    skill,
+                    command: None,
                 }))),
             "{out:?}"
         );

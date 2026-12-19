@@ -708,8 +708,8 @@ mod tests {
         let model = model().expect("the baked asset must match FORMAT_VERSION");
         assert_eq!(
             model.bodies.len(),
-            15,
-            "trunk, two legs of five, head of four"
+            16,
+            "trunk, two legs of five, head of four, the jaw"
         );
         assert!(model.parts.len() > 30);
     }

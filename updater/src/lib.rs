@@ -32,6 +32,7 @@
 /// Which Hugging Face account this robot belongs to — the credential a remote session needs
 /// before it can exist. `docs/design/remote-access-design.md` §2.
 pub mod account;
+pub mod chorale;
 pub mod config;
 pub mod engine;
 pub mod faults;
