@@ -115,14 +115,20 @@ impl HandStage {
     ) -> Vec<(f32, Hand)> {
         let (upright_w, upright_h) = turn.upright(width, height);
         let mut found: Vec<(f32, Hand)> = Vec::new();
+        // A look that searched near a lost hand skips the whole-frame search: at most two palm
+        // calls a look whatever happens, and a new hand waits a quarter of a second.
+        let mut searched = false;
         for (score, crop) in std::mem::take(&mut self.tracked) {
             if let Some(hand) = self.landmarks(data, width, height, turn, crop) {
                 push_unless_same(&mut found, score, hand);
-            } else if let Some((score, hand)) = self.near(data, width, height, turn, crop) {
-                push_unless_same(&mut found, score, hand);
+            } else {
+                searched = true;
+                if let Some((score, hand)) = self.near(data, width, height, turn, crop) {
+                    push_unless_same(&mut found, score, hand);
+                }
             }
         }
-        if found.len() < MAX_HANDS {
+        if found.len() < MAX_HANDS && !searched {
             let whole = Crop::whole(upright_w, upright_h);
             for palm in self.palms(data, width, height, turn, whole) {
                 if found.len() >= MAX_HANDS {

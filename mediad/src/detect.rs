@@ -374,7 +374,9 @@ pub fn objects_notification(seen: &proto::ObjectsSeen) -> String {
                 b["points"] = serde_json::json!(
                     hand.points_px
                         .iter()
-                        .map(|p| [(p[0] * 10.0).round() / 10.0, (p[1] * 10.0).round() / 10.0])
+                        // Whole pixels: a skeleton drawn over the video needs no better, and
+                        // it is two hands' worth of numbers on every look.
+                        .map(|p| [p[0].round() as i32, p[1].round() as i32])
                         .collect::<Vec<_>>()
                 );
             }
