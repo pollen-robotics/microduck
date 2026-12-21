@@ -36,6 +36,12 @@ read it back (v60). It starts every boot from `[autonomous] enabled` in `robotd.
   into walk. Every other mode tag switches it off (`nfc/src/modes.rs`);
 - nothing else. In particular a pad does not: touching one only takes over for a while (§3).
 
+**Not in roller mode, for now.** The duck on its own was built for walking — its get-up watcher
+(§2), its moves and its games — and has not been tried on wheels. `robot.autonomous` on a roller is
+refused in words, a boot in roller mode leaves it off whatever `[autonomous] enabled` says, and a
+switch to roller turns it off. The tag still works: it asks for walk first, and the switch already
+asked for is the mode that counts.
+
 The switch lives in `robotd` rather than in the file because nothing that reads an NFC tag may
 write `robotd.toml`, and because a switch made with a tag is a decision for now, not for every
 boot. The unit ships and is enabled like every other daemon, because no unit in this repository is

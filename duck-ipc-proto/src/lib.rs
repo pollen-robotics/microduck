@@ -4943,7 +4943,8 @@ pub struct PolicySlot {
     /// `"walk"`, `"stand"`, …
     pub slot: String,
     /// The file running in it. Absent means the slot is empty, which is a capability this
-    /// robot does not have rather than a fault — roller mode has no standing network.
+    /// robot does not have rather than a fault — a roller with `roller_getup` off has no
+    /// standing network.
     pub path: Option<String>,
     /// `"official"`, `"community"` or `"local"`. Absent when the slot is empty.
     ///

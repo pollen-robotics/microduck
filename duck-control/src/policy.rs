@@ -260,8 +260,8 @@ pub struct Policy {
     skills: Vec<Network>,
     standing_threshold: f64,
     active: Option<Net>,
-    /// Roller mode and fall-recovery mode reserve the standing network (roller has none;
-    /// fall recovery keeps it for getting up), so command magnitude must never select it.
+    /// Roller mode and fall-recovery mode reserve the standing network (both keep it for
+    /// getting up — roller mode's is the walking gait), so command magnitude must never select it.
     standing_disabled: bool,
 }
 
