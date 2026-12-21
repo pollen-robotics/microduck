@@ -1976,7 +1976,7 @@ mod tests {
         // A revision that is missing one file, which is what a half-published set looks like.
         let broken = tmp.path().join("hub-v2");
         fake_hub(&broken, "two");
-        std::fs::remove_file(broken.join("roulade.onnx")).unwrap();
+        std::fs::remove_file(broken.join("ball_kick_right.onnx")).unwrap();
 
         let (link, content) = seed(&root, "v2", Some(&broken));
         assert_ne!(
