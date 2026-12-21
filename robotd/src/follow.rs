@@ -28,6 +28,11 @@
 //! camera sees of the floor: an upper bound on the distance. So a clipped target is turned to but
 //! not walked at, which is the safe side of not knowing.
 //!
+//! **A client switches it** with `robot.follow`, as `robot.laserTrack` switches the laser, and may
+//! ask for a target and for the legs or not while that following lasts ([`Asked`]). That is laid
+//! over `[follow]` rather than written to it: the file stays what following starts with at boot,
+//! and switching off — by the client or by an edit to `enabled` — forgets what was asked.
+//!
 //! **It shares the robot** exactly as the laser does (`main.rs` arbitrates, after the laser and
 //! soccer): a deflected client stick has the legs, a client head pose has the head. While the robot
 //! is not walking, the twist goes nowhere and only the head follows.
@@ -42,7 +47,7 @@ use std::time::{Duration, Instant};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use duck_ipc_proto as proto;
 use kinematics::head::HeadFk;
-use robotd_params::FollowParams;
+use robotd_params::{FollowParams, FollowTarget};
 
 use crate::laser::{Pose, floor_z, imu_quat, in_trunk, project};
 
@@ -84,14 +89,40 @@ struct Sighting {
     seq: u64,
 }
 
+/// What `robot.follow` asked for beyond on: the target, and the legs or not. Nothing asked is the
+/// file's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub target: Option<FollowTarget>,
+    pub walk: Option<bool>,
+}
+
 /// What the reader thread and the loop share.
 struct Shared {
     active: AtomicBool,
     latest: ArcSwapOption<Sighting>,
     /// The camera side, as a line for `robot.state`.
     camera: ArcSwap<String>,
+    /// `[follow]` as the file has it.
     params: ArcSwap<FollowParams>,
+    /// What the client that switched following on asked for, until it is switched off.
+    asked: ArcSwap<Asked>,
     seq: AtomicU64,
+}
+
+impl Shared {
+    /// `[follow]` with what was asked for laid over it: what following runs on.
+    fn effective(&self) -> Arc<FollowParams> {
+        let asked = **self.asked.load();
+        let file = self.params.load_full();
+        if asked == Asked::default() {
+            return file;
+        }
+        let mut params = (*file).clone();
+        params.target = asked.target.unwrap_or(params.target);
+        params.walk = asked.walk.unwrap_or(params.walk);
+        Arc::new(params)
+    }
 }
 
 /// Something a look found, on the floor.
@@ -160,6 +191,7 @@ impl Follow {
                 latest: ArcSwapOption::empty(),
                 camera: ArcSwap::from_pointee("starting".to_owned()),
                 params: ArcSwap::from_pointee(params),
+                asked: ArcSwap::from_pointee(Asked::default()),
                 seq: AtomicU64::new(0),
             }),
             fk: HeadFk::alpha(),
@@ -173,13 +205,28 @@ impl Follow {
         self.shared.active.load(Ordering::Relaxed)
     }
 
+    /// `robot.follow`: on, with what was asked for, or off. Switching on, or to another target,
+    /// drops the lock — the one locked may not be what is now asked for. Asking again for the
+    /// same keeps it, so the request is idempotent. Off forgets what was asked.
+    pub fn set(&mut self, active: bool, asked: Asked) {
+        let was = self.shared.active.swap(active, Ordering::Relaxed);
+        let asked = if active { asked } else { Asked::default() };
+        let before = *self.shared.asked.swap(Arc::new(asked));
+        if active != was || asked != before {
+            tracing::warn!(active, ?asked, "following");
+        }
+        if !active || !was || asked.target != before.target {
+            self.target = None;
+        }
+    }
+
     /// One tick. Never blocks; `None` while following is off.
     pub fn tick(&mut self, pose: &Pose, neck_pitch: f64, now: Instant) -> Option<Drive> {
         if !self.active() {
             self.target = None;
             return None;
         }
-        let params = self.shared.params.load_full();
+        let params = self.shared.effective();
         let sighting = self.shared.latest.load_full();
         let fresh = sighting
             .as_ref()
@@ -438,6 +485,8 @@ fn reload(
                 shared
                     .active
                     .store(params.follow.enabled, Ordering::Relaxed);
+                // Switched by the file, so on the file's own target and legs, not a client's.
+                shared.asked.store(Arc::new(Asked::default()));
             }
             shared.params.store(Arc::new(params.follow));
             true
@@ -457,7 +506,7 @@ fn subscribe(
     stamp: &mut robotd_params::ConfigStamp,
     checked: &mut Instant,
 ) -> String {
-    let params = shared.params.load_full();
+    let params = shared.effective();
     let detect = params.detect();
     let socket = &params.socket;
     let stream = match UnixStream::connect(socket) {
@@ -488,8 +537,15 @@ fn subscribe(
         if !shared.active.load(Ordering::Relaxed) {
             return "off".to_owned();
         }
-        if reload(shared, config, stamp, checked) && shared.params.load().detect() != detect {
-            return "retuning: [follow] changed".to_owned();
+        // A client asking for another target needs other detectors as much as an edit does.
+        let edited = reload(shared, config, stamp, checked);
+        if shared.effective().detect() != detect {
+            return if edited {
+                "retuning: [follow] changed"
+            } else {
+                "retuning: asked for another target"
+            }
+            .to_owned();
         }
         line.clear();
         match reader.read_line(&mut line) {
@@ -768,6 +824,83 @@ mod tests {
         let drive = f.tick(&standing(), 0.0, later).unwrap();
         assert_eq!(drive.twist, None);
         assert_eq!(drive.state.target, None);
+    }
+
+    /// What a client asks for is laid over the file while that following lasts: here people only
+    /// and the head only, on a file that says anything and walking. Switched off, it is forgotten,
+    /// and the file's own are what the next following runs on.
+    #[test]
+    fn what_was_asked_for_lasts_until_switched_off() {
+        let mut f = Follow::new(FollowParams::default());
+        assert!(!f.active(), "the file says off");
+        let duck_and_person = || {
+            vec![
+                object("duck", [500.0, 600.0, 600.0, 700.0], [0.3, 0.3]),
+                object("person", [100.0, 0.0, 300.0, 900.0], [-0.2, 0.3]),
+            ]
+        };
+        f.set(
+            true,
+            Asked {
+                target: Some(FollowTarget::Person),
+                walk: Some(false),
+            },
+        );
+        assert_eq!(
+            f.shared.effective().detect().detectors,
+            ["duck", "person"],
+            "a person target still runs the duck detector, to veto ducks"
+        );
+        push(&f, duck_and_person());
+        let drive = f.tick(&standing(), 0.0, Instant::now()).expect("on");
+        assert_eq!(drive.state.target.as_deref(), Some("person"));
+        assert_eq!(drive.twist, None, "head only, as asked");
+        assert!(drive.head.is_some());
+
+        f.set(false, Asked::default());
+        assert_eq!(f.tick(&standing(), 0.0, Instant::now()), None, "off is off");
+        assert_eq!(**f.shared.asked.load(), Asked::default(), "and forgets");
+
+        f.set(true, Asked::default());
+        push(
+            &f,
+            vec![object("duck", [500.0, 600.0, 600.0, 700.0], [0.3, 0.3])],
+        );
+        let drive = f.tick(&standing(), 0.0, Instant::now()).expect("on");
+        assert_eq!(
+            drive.state.target.as_deref(),
+            Some("duck"),
+            "the file's any"
+        );
+        assert!(drive.twist.is_some(), "and the file's legs");
+    }
+
+    /// Asking again for the same is idempotent: the person being followed stays the one, rather
+    /// than the request dropping the lock and the nearest stranger being taken.
+    #[test]
+    fn asking_again_keeps_the_lock() {
+        let mut f = Follow::new(FollowParams::default());
+        let person = Asked {
+            target: Some(FollowTarget::Person),
+            walk: None,
+        };
+        f.set(true, person);
+        push(
+            &f,
+            vec![object("person", [100.0, 0.0, 300.0, 900.0], [-0.2, 0.3])],
+        );
+        f.tick(&standing(), 0.0, Instant::now()).expect("on");
+        let locked = f.target.as_ref().expect("locked").at;
+        f.set(true, person);
+        assert_eq!(f.target.as_ref().map(|t| t.at), Some(locked));
+        f.set(
+            true,
+            Asked {
+                target: Some(FollowTarget::Duck),
+                walk: None,
+            },
+        );
+        assert!(f.target.is_none(), "another target is a new following");
     }
 
     /// Off is off.

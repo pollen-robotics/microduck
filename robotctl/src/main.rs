@@ -313,6 +313,26 @@ enum Namespace {
         state: Option<String>,
     },
 
+    /// Follow a duck or a person: the head looks at it and the robot walks after it, stopping
+    /// `[follow] duck_stop_m` or `person_stop_m` short of it.
+    ///
+    /// `on` and `off` switch it until the next boot, which starts from `[follow] enabled` again; a
+    /// pad still drives, and wins whenever a stick is pushed. `--target` and `--walk` hold for this
+    /// following only: once it is off, the file's `target` and `walk` are what the next one runs on.
+    /// With no argument, or after `on`, this watches what it sees until Ctrl-C (which leaves
+    /// following as it is).
+    Follow {
+        /// `on` or `off`. Absent: just watch.
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// What to follow. Absent: `[follow] target`.
+        #[arg(long, value_parser = ["any", "duck", "person"], requires = "state")]
+        target: Option<String>,
+        /// Walk after it (`on`) or only turn the head to it (`off`). Absent: `[follow] walk`.
+        #[arg(long, value_parser = ["on", "off"], requires = "state")]
+        walk: Option<String>,
+    },
+
     /// Soccer mode: the pad's bumpers kick, and D-pad down sets the robot playing by itself —
     /// finding the purple ball, walking to it and kicking it.
     ///
@@ -1144,6 +1164,138 @@ fn laser_line(laser: &proto::LaserTrackState) -> String {
         _ => String::new(),
     };
     format!("{dot}  {target:<24} {doing}")
+}
+
+/// `robotctl follow` — switch following, then watch it as `laser-track` watches the dot.
+fn run_follow(
+    socket: &Path,
+    state: Option<&str>,
+    target: Option<&str>,
+    walk: Option<&str>,
+) -> Result<(), Failure> {
+    let mut client = Client::connect_to("robotd", socket)?;
+    client.hello()?;
+    if let Some(state) = state {
+        let active = state == "on";
+        if !active && (target.is_some() || walk.is_some()) {
+            return Err(Failure::new(
+                exit::USAGE,
+                "--target and --walk are for switching on".to_owned(),
+            ));
+        }
+        let target = target.map(|target| match target {
+            "duck" => proto::FollowTarget::Duck,
+            "person" => proto::FollowTarget::Person,
+            _ => proto::FollowTarget::Any,
+        });
+        let outcome: proto::IntentResult = decode(&result_of(client.call(
+            &proto::Call::RobotFollow(proto::FollowParams {
+                active,
+                target,
+                walk: walk.map(|walk| walk == "on"),
+            }),
+        )?)?)?;
+        if !outcome.accepted {
+            let reason = outcome.reason.unwrap_or_else(|| "refused".to_owned());
+            return Err(Failure::new(exit::REFUSED, reason));
+        }
+        if !active {
+            println!("following off");
+            return Ok(());
+        }
+        println!("following on");
+    }
+
+    // SAFETY: as in `run_theremin` — a handler whose whole body is one relaxed atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            note_interrupt as *const () as libc::sighandler_t,
+        );
+    }
+    let mut stream = Client::connect_to("robotd", socket)?;
+    stream.hello()?;
+    stream.send(&proto::Request::call(
+        proto::Id::Number(1),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10) }),
+    ))?;
+    println!("watching · Ctrl-C to stop watching (following stays as it is)");
+
+    let mut line = String::new();
+    let mut said_off = false;
+    while !INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
+        line.clear();
+        match stream.reader.read_line(&mut line) {
+            Err(e) => {
+                return Err(Failure::new(
+                    exit::UNREACHABLE,
+                    format!("the state stream stopped: {e}"),
+                ));
+            }
+            Ok(0) => break,
+            Ok(_) => {}
+        }
+        let Some(state) = serde_json::from_str::<proto::Request>(&line)
+            .ok()
+            .and_then(|r| r.as_state())
+        else {
+            continue;
+        };
+        let Some(follow) = state.follow else {
+            if !said_off {
+                print!("\r\x1b[K  following is off — `robotctl follow on`");
+                let _ = std::io::stdout().flush();
+                said_off = true;
+            }
+            continue;
+        };
+        said_off = false;
+        print!("\r\x1b[K  {}", follow_line(&follow));
+        let _ = std::io::stdout().flush();
+    }
+    println!();
+    Ok(())
+}
+
+/// One readout line for [`run_follow`]: what the camera found, what is followed and where, and
+/// what the robot is doing about it.
+fn follow_line(follow: &proto::FollowState) -> String {
+    let seen = if follow.seen.is_empty() {
+        follow.camera.clone()
+    } else {
+        follow
+            .seen
+            .iter()
+            .map(|(label, n)| format!("{label}×{n}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let target = match (&follow.target, follow.target_m) {
+        (Some(label), Some([x, y])) => format!(
+            "→ {label} {:.2} m {:+4.0}°{}{}",
+            x.hypot(y),
+            y.atan2(x).to_degrees(),
+            if follow.clipped {
+                " (feet out of view)"
+            } else {
+                ""
+            },
+            follow
+                .age_ms
+                .filter(|age| *age > 150)
+                .map(|age| format!(" ({age} ms ago)"))
+                .unwrap_or_default()
+        ),
+        (Some(label), None) => format!("→ {label}"),
+        _ => "searching".to_owned(),
+    };
+    let doing = match (follow.head, follow.walk, follow.twist) {
+        (_, true, Some([vx, _, vyaw])) => format!("walk {vx:.2} m/s {vyaw:+.2} rad/s"),
+        (true, false, _) => "looking".to_owned(),
+        (false, false, Some(_)) => "pad has it".to_owned(),
+        _ => String::new(),
+    };
+    format!("{seen:<24} {target:<40} {doing}")
 }
 
 /// `robotctl autonomous` — switch the duck on its own, or say whether it is on.
@@ -6517,6 +6669,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::LaserTrack { state } => {
             return run_laser_track(&cli.robot_socket, state.as_deref());
         }
+        Namespace::Follow {
+            state,
+            target,
+            walk,
+        } => {
+            return run_follow(
+                &cli.robot_socket,
+                state.as_deref(),
+                target.as_deref(),
+                walk.as_deref(),
+            );
+        }
         Namespace::Soccer { state } => {
             return run_soccer(&cli.robot_socket, state.as_deref());
         }
@@ -6856,6 +7020,58 @@ mod head_imu_tests {
 
 #[cfg(test)]
 mod tests {
+
+    // ── robotctl follow ──────────────────────────────────────────────────
+
+    /// `--target` and `--walk` are said with a switch: alone, they would ask nothing of anyone.
+    #[test]
+    fn follow_parses_a_switch_with_what_to_follow() {
+        let cli = Cli::try_parse_from([
+            "robotctl", "follow", "on", "--target", "person", "--walk", "off",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            cli.namespace,
+            Namespace::Follow {
+                ref state,
+                ref target,
+                ref walk,
+            } if state.as_deref() == Some("on")
+                && target.as_deref() == Some("person")
+                && walk.as_deref() == Some("off")
+        ));
+        assert!(
+            Cli::try_parse_from(["robotctl", "follow"]).is_ok(),
+            "just watch"
+        );
+        assert!(Cli::try_parse_from(["robotctl", "follow", "--target", "duck"]).is_err());
+        assert!(Cli::try_parse_from(["robotctl", "follow", "on", "--target", "cat"]).is_err());
+    }
+
+    /// The readout says who is followed, where, and whether the legs are the follower's.
+    #[test]
+    fn a_follow_line_says_who_where_and_what() {
+        let mut follow = proto::FollowState {
+            camera: "looking at 8 Hz".into(),
+            ..Default::default()
+        };
+        assert!(follow_line(&follow).contains("looking at 8 Hz"));
+        assert!(follow_line(&follow).contains("searching"));
+
+        follow.seen = [("duck".to_owned(), 0), ("person".to_owned(), 1)].into();
+        follow.target = Some("person".into());
+        follow.target_m = Some([1.0, 0.0]);
+        follow.head = true;
+        follow.walk = true;
+        follow.twist = Some([0.12, 0.0, 0.0]);
+        let line = follow_line(&follow);
+        assert!(line.contains("person×1"), "{line}");
+        assert!(line.contains("→ person 1.00 m"), "{line}");
+        assert!(line.contains("walk 0.12 m/s"), "{line}");
+
+        follow.walk = false;
+        assert!(follow_line(&follow).ends_with("looking"));
+    }
 
     // ── robotctl chorale ─────────────────────────────────────────────────
 

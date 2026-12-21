@@ -15,6 +15,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use robotd_params::FollowTarget;
+
+use crate::follow::Asked;
+
 /// "No mode switch pending" in [`Intents::mode_switch`].
 ///
 /// 255 rather than 0, because 0 is a real mode code and a sentinel that collides with a value is
@@ -192,6 +196,11 @@ pub struct Intents {
     /// A pending laser-tracking switch, with the theremin's encoding: an edge, so the loop's own
     /// `[laser] enabled` at boot is not overridden by a level nobody wrote.
     laser: AtomicU8,
+    /// A pending `robot.follow` switch, an edge like the laser's for `[follow] enabled`'s sake.
+    follow: AtomicU8,
+    /// What that switch asked for, packed by [`pack_asked`]. Stored before the switch, so the loop
+    /// that takes the switch sees it.
+    follow_asked: AtomicU8,
     /// Soccer mode's two switches, [`SOCCER_ACTIVE`] and [`SOCCER_AUTONOMOUS`]. Levels, not
     /// edges like the laser's: nothing in the config file starts soccer, so there is no boot
     /// state for a level to override, and `robot.mode` reads them back to the pad daemons.
@@ -340,6 +349,8 @@ impl Intents {
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
+            follow: AtomicU8::new(THEREMIN_NONE),
+            follow_asked: AtomicU8::new(0),
             soccer: AtomicU8::new(0),
             autonomous: AtomicBool::new(false),
             chorale: AtomicU8::new(THEREMIN_NONE),
@@ -719,6 +730,25 @@ impl Intents {
         }
     }
 
+    pub fn request_follow(&self, active: bool, asked: Asked) {
+        self.follow_asked
+            .store(pack_asked(asked), Ordering::Relaxed);
+        self.follow.store(
+            if active { THEREMIN_UP } else { THEREMIN_DOWN },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The pending following switch and what it asked for, cleared by the read.
+    pub fn take_follow_request(&self) -> Option<(bool, Asked)> {
+        let asked = unpack_asked(self.follow_asked.load(Ordering::Relaxed));
+        match self.follow.swap(THEREMIN_NONE, Ordering::Relaxed) {
+            THEREMIN_UP => Some((true, asked)),
+            THEREMIN_DOWN => Some((false, Asked::default())),
+            _ => None,
+        }
+    }
+
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.
     pub fn set_soccer(&self, active: bool, autonomous: bool) {
         let bits = match (active, autonomous) {
@@ -783,6 +813,39 @@ impl Intents {
             pose,
             mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
         }
+    }
+}
+
+/// [`Asked`] in a byte, for [`Intents::request_follow`]: the target in the low two bits (none,
+/// any, duck, person) and the legs in the next two (none, no, yes).
+fn pack_asked(asked: Asked) -> u8 {
+    let target = match asked.target {
+        None => 0,
+        Some(FollowTarget::Any) => 1,
+        Some(FollowTarget::Duck) => 2,
+        Some(FollowTarget::Person) => 3,
+    };
+    let walk = match asked.walk {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    target | walk << 2
+}
+
+fn unpack_asked(bits: u8) -> Asked {
+    Asked {
+        target: match bits & 0b11 {
+            1 => Some(FollowTarget::Any),
+            2 => Some(FollowTarget::Duck),
+            3 => Some(FollowTarget::Person),
+            _ => None,
+        },
+        walk: match bits >> 2 & 0b11 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        },
     }
 }
 

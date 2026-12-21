@@ -639,7 +639,9 @@ mode = "walk"
 
 [follow]
 # Following another duck or a person: the head stays on it, and the legs walk after it to a distance
-# — 20 cm from a duck, 30 cm from a person. Off by default. **Everything here applies live**, `enabled`
+# — 20 cm from a duck, 30 cm from a person. Off by default. Switched live with `robotctl follow on|off`
+# (or `robot.follow`), which does not write this file and may name a target and the legs or not for
+# that following only; `enabled` is whether it starts on. **Everything here applies live**, `enabled`
 # included. While it is on, mediad runs the detectors it needs (no need to enable them below), and
 # `robotctl monitor --json` carries what it sees in its `follow` block.
 #
