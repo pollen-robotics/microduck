@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "duck-footstep-control"
-version = "0.24.2"
+version = "0.25.0"
 dependencies = [
  "serde",
  "serde_json",

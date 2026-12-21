@@ -27,6 +27,7 @@ mod attention;
 mod brain;
 mod ducks;
 mod getup;
+mod hand_attention;
 mod map;
 mod obstacle;
 mod personality;
@@ -108,7 +109,17 @@ const SWITCH_OFF_RETRY: Duration = Duration::from_millis(500);
 /// `robot.object` is a lease: asked again this often while the brain is in the mood for an object,
 /// and left to run out when it is not.
 const OBJECT_ASK: Duration = Duration::from_secs(1);
-const OBJECT_HOLD_MS: u64 = 3000;
+/// Long enough to outlast a survey or a turn between two spells of standing about: the brain
+/// steps in and out of the mood every few seconds, and a lease that lapsed at each step had
+/// `robotd` hang up and `mediad` load the object model onto the NPU again a moment later — a
+/// reload every few seconds beside the camera, for a detector costing 23 ms at 2 Hz to keep on.
+const OBJECT_HOLD_MS: u64 = 10_000;
+
+/// How long a camera feed the brain stopped wanting stays open, in case it wants it back: the
+/// held-object feed follows a hand near the beak, which comes and goes from one tick to the next,
+/// and every new subscription is a model loaded onto the NPU again. A robot hands-off hangs up at
+/// once.
+const FEED_LINGER: Duration = Duration::from_secs(5);
 
 /// A depth frame older than this shows no hand.
 const HAND_STALE: Duration = Duration::from_millis(500);
@@ -134,6 +145,8 @@ const VISITS_EVERY: Duration = Duration::from_secs(60);
 /// for, and twice a second is enough to notice one walk in. Faster while something is in view, so
 /// the gaze keeps up with it.
 const LOOK_FOR: [&str; 2] = ["person", "duck"];
+/// And hands, beside a person, with `[autonomous] hands` (`hand_attention.rs`).
+const HANDS: &str = "hand";
 /// Looks a second at what a hand holds out.
 const HELD_HZ: f64 = 8.0;
 /// What the hand held, seen longer ago than this, is not what it holds now.
@@ -187,6 +200,8 @@ struct Shared {
     grid: Option<(Arc<map::Grid>, u64)>,
     /// People and ducks seen since the loop last looked, placed in the odometry frame.
     sightings: Vec<attention::Sighting>,
+    /// Hands seen since, placed the same way.
+    hand_sightings: Vec<hand_attention::HandSighting>,
     /// How hard the camera works ([`proto::MotionSeen::camera_ms`]), as last read.
     camera_ms: Option<f64>,
     /// The brain wants the camera's looks: not while `robotd` has it for a dot or the ball.
@@ -284,7 +299,7 @@ fn run(args: &Args, params: &robotd_params::Params) -> std::io::Result<()> {
         spawn_camera(
             params.follow.socket.clone(),
             Arc::clone(&shared),
-            detect_feed(),
+            detect_feed(params.autonomous.hands),
         );
         spawn_camera(
             params.follow.socket.clone(),
@@ -615,10 +630,16 @@ fn camera_feed(
     let mut raw = String::new();
     let mut answered = false;
     let mut said = false;
+    let mut unwanted_since: Option<Instant> = None;
     loop {
         {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-            if s.ended || !(feed.wanted)(&s) {
+            if s.ended || !s.looking {
+                return Ok(());
+            }
+            if (feed.wanted)(&s) {
+                unwanted_since = None;
+            } else if unwanted_since.get_or_insert_with(Instant::now).elapsed() >= FEED_LINGER {
                 return Ok(());
             }
         }
@@ -665,13 +686,21 @@ fn camera_feed(
     }
 }
 
-/// People and ducks, from `media.detect`.
-fn detect_feed() -> CameraFeed {
+/// People and ducks, from `media.detect` — and their hands, with `hands`.
+fn detect_feed(hands: bool) -> CameraFeed {
+    let mut detectors: Vec<String> = LOOK_FOR.iter().map(|d| (*d).to_owned()).collect();
+    if hands {
+        detectors.push(HANDS.to_owned());
+    }
     CameraFeed {
-        what: "people and ducks",
+        what: if hands {
+            "people, ducks and hands"
+        } else {
+            "people and ducks"
+        },
         method: proto::method::MEDIA_DETECT,
         params: serde_json::to_value(proto::DetectParams {
-            detectors: LOOK_FOR.iter().map(|d| (*d).to_owned()).collect(),
+            detectors,
             search_hz: LOOK_SEARCH_HZ,
             track_hz: LOOK_TRACK_HZ,
         })
@@ -692,8 +721,14 @@ fn detect_feed() -> CameraFeed {
                 return;
             }
             if let Some((at, _)) = look_taken(s, seen.took_ms, None) {
-                let placed = attention::place(fk, &seen, &at);
+                // Hands are placed by their size, not by a foot on the floor, and are watched
+                // apart from what attention tracks.
+                let hands = hand_attention::place(fk, &seen, &at);
+                let mut rest = seen;
+                rest.objects.retain(|o| o.label != HANDS);
+                let placed = attention::place(fk, &rest, &at);
                 s.sightings.extend(placed);
+                s.hand_sightings.extend(hands);
             }
         },
         wanted: |s| s.looking,
@@ -1762,6 +1797,15 @@ fn drive(
         let seen = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).sightings);
         if !seen.is_empty() {
             brain.see(&seen);
+        }
+        let hands_seen = std::mem::take(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .hand_sightings,
+        );
+        if !hands_seen.is_empty() {
+            brain.see_hands(&hands_seen);
         }
         let hand = {
             let shared = shared.lock().unwrap_or_else(|p| p.into_inner());

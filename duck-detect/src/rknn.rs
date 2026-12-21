@@ -56,6 +56,9 @@ const RKNN_TENSOR_UINT8: c_uint = 3;
 const RKNN_TENSOR_NHWC: c_uint = 1;
 
 const RKNN_MAX_DIMS: usize = 16;
+
+/// The most outputs a model may have here: the hand landmark model's four, with room.
+const MAX_OUTPUTS: c_uint = 8;
 const RKNN_MAX_NAME_LEN: usize = 256;
 
 #[repr(C)]
@@ -135,8 +138,11 @@ pub struct Model {
     /// What the model wants fed to it: `[height, width, channels]`, from the model itself rather
     /// than from a constant that can disagree with it.
     pub input: (usize, usize, usize),
-    /// How many floats come back, so the caller can size its own buffer once.
+    /// How many floats come back from the first output, so the caller can size its own buffer
+    /// once.
     pub output_len: usize,
+    /// How many floats each output carries, in the model's own order.
+    pub outputs: Vec<usize>,
     pub api_version: String,
     pub driver_version: String,
 }
@@ -268,11 +274,14 @@ impl Model {
                 destroy(context);
                 bail!("rknn_query(IN_OUT_NUM) failed ({code})");
             }
-            if counts.n_input != 1 || counts.n_output != 1 {
+            // One input always; one output for the YOLO detectors, several for the hand models
+            // (the palm detector's boxes and scores, the landmark model's points and flags). A
+            // caller that only knows one tensor calls [`Model::infer`], which says so if the model
+            // has more.
+            if counts.n_input != 1 || counts.n_output == 0 || counts.n_output > MAX_OUTPUTS {
                 destroy(context);
                 bail!(
-                    "expected one input and one output, got {} and {} — this decoder only knows \
-                     the single-tensor YOLO head",
+                    "expected one input and 1 to {MAX_OUTPUTS} outputs, got {} and {}",
                     counts.n_input,
                     counts.n_output
                 );
@@ -294,7 +303,9 @@ impl Model {
             };
 
             let input = attr(RKNN_QUERY_INPUT_ATTR, 0)?;
-            let output = attr(RKNN_QUERY_OUTPUT_ATTR, 0)?;
+            let outputs = (0..counts.n_output)
+                .map(|index| attr(RKNN_QUERY_OUTPUT_ATTR, index).map(|a| a.n_elems as usize))
+                .collect::<Result<Vec<_>>>()?;
 
             // NHWC as the model declares it, which is also what the RGA and a JPEG decoder produce
             // — the one layout that needs no transpose on the way in.
@@ -320,7 +331,8 @@ impl Model {
                 outputs_get,
                 outputs_release,
                 input: shape,
-                output_len: output.n_elems as usize,
+                output_len: outputs[0],
+                outputs,
                 api_version: c_str(&version.api_version),
                 driver_version: c_str(&version.drv_version),
                 _library: library,
@@ -334,6 +346,25 @@ impl Model {
     /// [`Model::input`] describes. The runtime does the normalisation the conversion baked in
     /// (mean 0, std 255), so this hands it bytes and gets scores back.
     pub fn infer(&mut self, frame: &[u8], out: &mut Vec<f32>) -> Result<()> {
+        if self.outputs.len() != 1 {
+            bail!(
+                "this model has {} outputs; the single-tensor decoder cannot read it",
+                self.outputs.len()
+            );
+        }
+        self.infer_all(frame, std::slice::from_mut(out))
+    }
+
+    /// One frame in, every output out as floats, in the model's order: `outs` needs one buffer per
+    /// output ([`Model::outputs`]).
+    pub fn infer_all(&mut self, frame: &[u8], outs: &mut [Vec<f32>]) -> Result<()> {
+        if outs.len() != self.outputs.len() {
+            bail!(
+                "{} buffers for a model with {} outputs",
+                outs.len(),
+                self.outputs.len()
+            );
+        }
         let (height, width, channels) = self.input;
         let wanted = height * width * channels;
         if frame.len() != wanted {
@@ -348,16 +379,19 @@ impl Model {
             type_: RKNN_TENSOR_UINT8,
             fmt: RKNN_TENSOR_NHWC,
         };
-        let mut output = RknnOutput {
-            // **Dequantised by the runtime.** A quantised model's output is int8 with a scale and
-            // a zero point; asking for floats here keeps that arithmetic in one place — the vendor's
-            // — instead of in a decoder that would get it wrong once and be believed.
-            want_float: 1,
-            is_prealloc: 0,
-            index: 0,
-            buf: std::ptr::null_mut(),
-            size: 0,
-        };
+        // **Dequantised by the runtime.** A quantised model's output is int8 with a scale and a
+        // zero point; asking for floats here keeps that arithmetic in one place — the vendor's —
+        // instead of in a decoder that would get it wrong once and be believed.
+        let mut output: Vec<RknnOutput> = (0..outs.len())
+            .map(|index| RknnOutput {
+                want_float: 1,
+                is_prealloc: 0,
+                index: index as c_uint,
+                buf: std::ptr::null_mut(),
+                size: 0,
+            })
+            .collect();
+        let n = output.len() as c_uint;
 
         // SAFETY: the context is live, the input buffer outlives the call, and the output buffer is
         // the runtime's own until `outputs_release`.
@@ -370,14 +404,16 @@ impl Model {
             if code != 0 {
                 bail!("rknn_run failed ({code})");
             }
-            let code = (self.outputs_get)(self.context, 1, &mut output, std::ptr::null());
+            let code = (self.outputs_get)(self.context, n, output.as_mut_ptr(), std::ptr::null());
             if code != 0 {
                 bail!("rknn_outputs_get failed ({code})");
             }
-            let count = output.size as usize / std::mem::size_of::<f32>();
-            out.clear();
-            out.extend_from_slice(std::slice::from_raw_parts(output.buf as *const f32, count));
-            (self.outputs_release)(self.context, 1, &mut output);
+            for (out, got) in outs.iter_mut().zip(&output) {
+                let count = got.size as usize / std::mem::size_of::<f32>();
+                out.clear();
+                out.extend_from_slice(std::slice::from_raw_parts(got.buf as *const f32, count));
+            }
+            (self.outputs_release)(self.context, n, output.as_mut_ptr());
         }
         Ok(())
     }

@@ -359,22 +359,57 @@ pub fn notification(sighting: &Sighting) -> String {
 
 /// A subscription's look as the console's overlay reads it: `media.detections`, under the source
 /// `follow`, so what the follower is acting on is drawn beside — not over — the overlay's own.
-pub fn objects_notification(seen: &proto::ObjectsSeen) -> String {
+/// One look of one `media.detect` subscription, as the console's overlay gets it: the look, and
+/// which subscription it came from.
+///
+/// **The source is the subscription's detectors.** Two subscriptions run at once often enough —
+/// `autod` looks for people, ducks and hands at 4 Hz while its held-object feed or `robotd`'s
+/// object tracker looks for objects at up to 8 — and the console keeps one set of boxes per
+/// source. Under one `follow` for all of them, each object look erased the people and hands drawn
+/// a moment before, and the overlay blinked.
+#[derive(Debug, Clone)]
+pub struct Look {
+    /// `follow:` and the detectors asked for, in the subscriber's order: `follow:person,duck,hand`.
+    pub source: String,
+    pub seen: proto::ObjectsSeen,
+}
+
+impl Look {
+    pub fn source_of(detectors: &[String]) -> String {
+        format!("follow:{}", detectors.join(","))
+    }
+}
+
+pub fn objects_notification(look: &Look) -> String {
+    let seen = &look.seen;
     let boxes: Vec<serde_json::Value> = seen
         .objects
         .iter()
         .map(|o| {
-            serde_json::json!({
+            let mut b = serde_json::json!({
                 "x0": o.box_px[0], "y0": o.box_px[1], "x1": o.box_px[2], "y1": o.box_px[3],
                 "score": o.score, "label": o.label,
-            })
+            });
+            // A hand's landmarks and pose, for the console to draw the skeleton (v93).
+            if let Some(hand) = &o.hand {
+                b["pose"] = hand.pose.clone().into();
+                b["points"] = serde_json::json!(
+                    hand.points_px
+                        .iter()
+                        // Whole pixels: a skeleton drawn over the video needs no better, and
+                        // it is two hands' worth of numbers on every look.
+                        .map(|p| [p[0].round() as i32, p[1].round() as i32])
+                        .collect::<Vec<_>>()
+                );
+            }
+            b
         })
         .collect();
     serde_json::json!({
         "jsonrpc": "2.0",
         "method": "media.detections",
         "params": {
-            "source": "follow",
+            "source": look.source,
             "width": seen.frame[0],
             "height": seen.frame[1],
             "took_ms": seen.took_ms,
@@ -428,14 +463,29 @@ struct Loaded {
 
 /// Load what a subscription asked for: the first model of each that will load, and for each that
 /// will not, why — which goes out with every look, so "nothing is ever seen" says its reason.
-fn load(catalog: &Catalog, names: &[String]) -> (Vec<Loaded>, Vec<String>) {
+/// `hand` is not a box detector: its two models load as a [`crate::hands::HandStage`].
+fn load(
+    catalog: &Catalog,
+    names: &[String],
+) -> (Vec<Loaded>, Option<crate::hands::HandStage>, Vec<String>) {
     let mut loaded = Vec::new();
+    let mut hands = None;
     let mut missing = Vec::new();
     for name in names {
         let Some(entry) = catalog.entries.iter().find(|e| e.label == name) else {
             missing.push(format!("{name}: no such detector in this mediad"));
             continue;
         };
+        if entry.label == HANDS {
+            match crate::hands::HandStage::open(&entry.models, entry.threshold) {
+                Ok(stage) => hands = Some(stage),
+                Err(error) => missing.push(format!(
+                    "{name}: the hand models will not load ({error:#}) — \
+                     `sudo robotctl detector update {name}`"
+                )),
+            }
+            continue;
+        }
         let mut why = Vec::new();
         let opened = entry
             .models
@@ -468,8 +518,11 @@ fn load(catalog: &Catalog, names: &[String]) -> (Vec<Loaded>, Vec<String>) {
             threshold: entry.threshold,
         });
     }
-    (loaded, missing)
+    (loaded, hands, missing)
 }
+
+/// The detector that is two models and no boxes of its own: [`crate::hands`].
+const HANDS: &str = "hand";
 
 /// Whether a box reaches the bottom of the picture: its foot is below the frame.
 const CLIPPED_PX: f64 = 2.0;
@@ -484,6 +537,8 @@ struct Looker {
     raw: Vec<f32>,
     /// The shape finder's working memory, kept between looks.
     shapes: uyvy::shape::ShapeFinder,
+    /// Hands, when asked for: run beside a person ([`crate::hands`]).
+    hands: Option<crate::hands::HandStage>,
 }
 
 impl Looker {
@@ -536,6 +591,7 @@ impl Looker {
                     axis_rays: None,
                     colour: None,
                     clipped: y1 >= upright_h as f64 - CLIPPED_PX,
+                    hand: None,
                 });
             }
         }
@@ -553,6 +609,23 @@ impl Looker {
             if let Some((rays, colour)) = self.axes(data, width, height, box_px) {
                 objects[best].axis_rays = Some(rays);
                 objects[best].colour = Some(colour.to_owned());
+            }
+        }
+        // Hands last, from this look's people: a subscriber that did not ask for people gets
+        // them every look.
+        if let Some(stage) = self.hands.as_mut() {
+            let looks_for_people = self.models.iter().any(|m| m.label == "person");
+            let person = objects.iter().any(|o| o.label == "person");
+            if stage.wanted(person || !looks_for_people) {
+                for (score, hand) in stage.look(data, width, height, turn) {
+                    objects.push(crate::hands::seen(
+                        score,
+                        &hand,
+                        &self.geometry,
+                        width,
+                        height,
+                    ));
+                }
             }
         }
         proto::ObjectsSeen {
@@ -614,14 +687,16 @@ pub async fn serve_objects<R>(
     geometry: crate::laser::Geometry,
     params: proto::DetectParams,
     catalog: Catalog,
-    watchers: broadcast::Sender<Arc<proto::ObjectsSeen>>,
+    watchers: broadcast::Sender<Arc<Look>>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     tracing::info!(?params, "detect: looking");
     let names = params.detectors.clone();
-    let (models, missing) = tokio::task::spawn_blocking(move || load(&catalog, &names)).await?;
+    let source = Look::source_of(&params.detectors);
+    let (models, hands, missing) =
+        tokio::task::spawn_blocking(move || load(&catalog, &names)).await?;
     for why in &missing {
         tracing::warn!(
             why,
@@ -632,12 +707,12 @@ where
         name: "detect",
         search_hz: params.search_hz,
         track_hz: params.track_hz,
-        seen: |s: &proto::ObjectsSeen| !s.objects.is_empty(),
-        notification: |s: &proto::ObjectsSeen| {
+        seen: |s: &Look| !s.seen.objects.is_empty(),
+        notification: |s: &Look| {
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": proto::method::MEDIA_DETECTED,
-                "params": s,
+                "params": &s.seen,
             })
             .to_string()
         },
@@ -649,6 +724,7 @@ where
         square: Vec::new(),
         raw: Vec::new(),
         shapes: uyvy::shape::ShapeFinder::default(),
+        hands,
     };
     crate::laser::serve_looks(
         reader,
@@ -656,7 +732,10 @@ where
         frames,
         looks,
         watchers,
-        move |data, w, h, hz| looker.look(data, w, h, hz),
+        move |data, w, h, hz| Look {
+            source: source.clone(),
+            seen: looker.look(data, w, h, hz),
+        },
     )
     .await
 }
@@ -672,6 +751,33 @@ mod tests {
     /// Hand-built JSON, so this is the only thing standing between a working overlay and a page
     /// that silently draws nothing: no id (it streams), boxes in the frame's own pixels, and the
     /// frame's size beside them so the page can scale without knowing anything about the camera.
+    /// Two subscriptions at once draw side by side: each is its own source in the console, so the
+    /// object feed's looks do not erase the people and hands another subscription found.
+    #[test]
+    fn each_subscription_is_its_own_source() {
+        let seen = proto::ObjectsSeen {
+            objects: Vec::new(),
+            frame: [1280, 720],
+            missing: Vec::new(),
+            hz: 4.0,
+            took_ms: 1.0,
+        };
+        let source = |names: &[&str]| {
+            let look = Look {
+                source: Look::source_of(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>()),
+                seen: seen.clone(),
+            };
+            let v: serde_json::Value =
+                serde_json::from_str(&objects_notification(&look)).expect("json");
+            v["params"]["source"].as_str().expect("a source").to_owned()
+        };
+        assert_eq!(
+            source(&["person", "duck", "hand"]),
+            "follow:person,duck,hand"
+        );
+        assert_ne!(source(&["person", "duck", "hand"]), source(&["object"]));
+    }
+
     #[test]
     fn a_sighting_serialises_as_a_notification() {
         let sighting = Sighting {

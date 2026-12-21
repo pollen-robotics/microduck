@@ -109,6 +109,7 @@ mod tests {
         robotd_params::AutonomousParams {
             enabled,
             pad_idle_s: 30.0,
+            hands: false,
         }
     }
 

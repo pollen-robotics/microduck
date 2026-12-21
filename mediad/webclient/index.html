@@ -189,6 +189,11 @@
   #boxes rect.object { stroke: #40c4ff; }
   #boxes text.object { fill: #40c4ff; }
   #boxes rect.follow { stroke-dasharray: 6 4; }
+  #boxes rect.hand { stroke: #ff4081; stroke-dasharray: 2 3; }
+  #boxes text.hand { fill: #ff4081; }
+  #boxes polyline.hand { fill: none; stroke: #ff4081; stroke-width: 2.5; stroke-linejoin: round;
+    vector-effect: non-scaling-stroke; }
+  #boxes circle.hand { fill: #fff; stroke: #ff4081; stroke-width: 1; vector-effect: non-scaling-stroke; }
   /* Where robotd puts the object on the floor (`robot.state`'s `object` block), drawn back into
      the picture: a ring on the floor point, green inside the grasp's range, dashed while it is
      remembered rather than seen. Percent positions, so it needs no viewBox. */
@@ -2338,12 +2343,42 @@ function sizeVideoBox(uw, uh) {
 // to know nothing about the mount rotation, and neither does `aim` below.
 //
 // **One set of boxes per source.** Each detector sends its own `media.detections` (`source`: `duck`,
-// `person`, `object`), and the follower's looks come as `follow`; drawing only the newest message would have
-// each erase the others twice a second. A message without a source is an older mediad's duck.
+// `person`, `object`), and each `media.detect` subscription its looks as `follow:` and the detectors
+// it runs (`follow:person,duck,hand`, `follow:object`); drawing only the newest message would have
+// each erase the others several times a second. A message without a source is an older mediad's
+// duck, and a bare `follow` an older mediad's subscription.
 const detectionSets = new Map();
+const followed = (source) => source === "follow" || source.startsWith("follow:");
 
-// The labels drawn in their own colour (`#boxes rect.<label>`): amber people, blue objects.
-const BOX_CLASSES = new Set(["person", "object"]);
+// The labels drawn in their own colour (`#boxes rect.<label>`): amber people, blue objects, pink
+// hands.
+const BOX_CLASSES = new Set(["person", "object", "hand"]);
+
+// A hand's skeleton, as chains of MediaPipe's landmark numbers: the palm's outline, then each
+// finger from its root. A box carries `points` (21, upright pixels) and `pose` when it is a hand.
+const HAND_CHAINS = [
+  [0, 1, 2, 3, 4], [0, 5, 9, 13, 17, 0], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16],
+  [17, 18, 19, 20],
+];
+
+function drawHand(svg, points, classes) {
+  const ns = "http://www.w3.org/2000/svg";
+  for (const chain of HAND_CHAINS) {
+    const line = document.createElementNS(ns, "polyline");
+    line.setAttribute("points", chain.map((i) => points[i].join(",")).join(" "));
+    line.setAttribute("class", classes);
+    svg.appendChild(line);
+  }
+  // The fingertips, so which finger is out reads at a glance.
+  for (const i of [4, 8, 12, 16, 20]) {
+    const dot = document.createElementNS(ns, "circle");
+    dot.setAttribute("cx", points[i][0]);
+    dot.setAttribute("cy", points[i][1]);
+    dot.setAttribute("r", 3);
+    dot.setAttribute("class", classes);
+    svg.appendChild(dot);
+  }
+}
 
 // **Boxes expire.** At 2 Hz, two and a half seconds of silence means the detector stopped — turned
 // off in `robotctl configure`, or mediad restarted — and the alternative to clearing is the last
@@ -2382,9 +2417,9 @@ function drawDetections() {
     took = Math.max(took, set.took_ms || 0);
     for (const b of set.boxes) {
       const what = b.label || "duck";
-      if (source !== "follow") counts.set(what, (counts.get(what) || 0) + 1);
+      if (!followed(source)) counts.set(what, (counts.get(what) || 0) + 1);
       // A label with its own colour; anything else, the duck's green included, is the default.
-      const classes = [BOX_CLASSES.has(what) ? what : "", source === "follow" ? "follow" : ""]
+      const classes = [BOX_CLASSES.has(what) ? what : "", followed(source) ? "follow" : ""]
         .join(" ").trim();
       const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
       rect.setAttribute("x", b.x0);
@@ -2393,6 +2428,7 @@ function drawDetections() {
       rect.setAttribute("height", Math.max(0, b.y1 - b.y0));
       if (classes) rect.setAttribute("class", classes);
       svg.appendChild(rect);
+      if (Array.isArray(b.points) && b.points.length === 21) drawHand(svg, b.points, classes);
 
       const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
       label.setAttribute("x", b.x0);
@@ -2401,15 +2437,20 @@ function drawDetections() {
       label.setAttribute("y", b.y0 > 16 ? b.y0 - 4 : b.y1 + 14);
       if (classes) label.setAttribute("class", classes);
       // With the score, which is what a threshold is tuned against.
-      label.textContent = Number.isFinite(b.score) ? `${what} ${b.score.toFixed(2)}` : what;
+      // A hand says what its fingers make: "hand open 0.93".
+      const named = b.pose ? `${what} ${b.pose}` : what;
+      label.textContent = Number.isFinite(b.score) ? `${named} ${b.score.toFixed(2)}` : named;
       svg.appendChild(label);
     }
   }
   // The follower's boxes are counted only when nothing else is running: they are the same things.
   if (counts.size === 0) {
-    for (const b of detectionSets.get("follow")?.boxes || []) {
-      const what = b.label || "duck";
-      counts.set(what, (counts.get(what) || 0) + 1);
+    for (const [source, set] of detectionSets) {
+      if (!followed(source)) continue;
+      for (const b of set.boxes) {
+        const what = b.label || "duck";
+        counts.set(what, (counts.get(what) || 0) + 1);
+      }
     }
   }
 

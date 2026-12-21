@@ -888,7 +888,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// rather than only present. `[social] sing` lets the duck's own brain start or join a chorale
 /// with `robot.chorale` while it is on its own. Additive; an older `robotd` never says willing, and
 /// the duck then never joins one.
-pub const API_VERSION: u32 = 92;
+///
+/// # v93 — hands
+///
+/// `media.detect` knows a `hand` detector: a palm detector and 21 landmarks per hand, run on the
+/// NPU beside a person. Its boxes carry [`SeenObject::hand`] — the pose the fingers make and every
+/// landmark as a ray — and their `ray` is the palm's middle. Additive; an older `mediad` names
+/// `hand` in [`ObjectsSeen::missing`] and an older `autod` never asks for it.
+pub const API_VERSION: u32 = 93;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -4420,7 +4427,7 @@ impl Default for DetectParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeenObject {
-    /// Which detector found it: `duck`, `person`.
+    /// Which detector found it: `duck`, `person`, `object`, `hand`.
     pub label: String,
     /// The model's confidence, against that detector's own threshold.
     pub score: f32,
@@ -4451,6 +4458,32 @@ pub struct SeenObject {
     /// it is *nearer* than `foot_ray` lands, never farther.
     #[serde(default, skip_serializing_if = "not")]
     pub clipped: bool,
+    /// For a `hand`: what the landmarks say. Absent for every other detector. (v93)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<SeenHand>,
+}
+
+/// A hand's landmarks, in [`SeenObject::hand`]. (v93)
+///
+/// Its object's `box_px` is the box round the landmarks, `ray` the middle of the palm (between the
+/// wrist and the middle finger's root), `foot_ray` the wrist; `score` is the palm detector's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenHand {
+    /// What the fingers make: `open` (all four out — a palm held out, a wave), `point` (the index
+    /// alone), `thumb_up`, `thumb_down`, `fist`, or `other`. 2D, from straight and curled
+    /// fingers (`duck_detect::hands::Pose`).
+    pub pose: String,
+    /// The landmark model's belief that there is a hand, 0..1.
+    pub presence: f32,
+    /// The 21 landmarks, MediaPipe's order (wrist, then thumb, index, middle, ring, little from
+    /// root to tip), each as a ray like [`SeenObject::ray`]. The palm's angular size — wrist to
+    /// middle root — is how near it is: a palm is about 9 cm.
+    pub rays: Vec<[f64; 2]>,
+    /// Wrist to middle root, upright pixels: the palm's size in the picture.
+    pub palm_px: f64,
+    /// The same 21 landmarks in the upright picture's pixels, for drawing on it.
+    pub points_px: Vec<[f64; 2]>,
 }
 
 /// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v71)
