@@ -26,6 +26,9 @@ use duck_ipc_proto as proto;
 const MAX_HANDS: usize = 2;
 /// The landmark model's presence below which a crop holds no hand.
 const PRESENCE: f32 = 0.5;
+/// How much wider than a lost hand's crop to look for it again ([`HandStage::near`]): its crop is
+/// twice the hand, so this is about three and a half hands across.
+const NEAR: f32 = 1.8;
 /// Two hands whose wrists are nearer than this share of a palm are one hand found twice.
 const SAME_HAND_PALMS: f32 = 0.6;
 /// The landmark model's file, beside the palm model, when `[hand_detector] model` names only the
@@ -115,6 +118,8 @@ impl HandStage {
         for (score, crop) in std::mem::take(&mut self.tracked) {
             if let Some(hand) = self.landmarks(data, width, height, turn, crop) {
                 push_unless_same(&mut found, score, hand);
+            } else if let Some((score, hand)) = self.near(data, width, height, turn, crop) {
+                push_unless_same(&mut found, score, hand);
             }
         }
         if found.len() < MAX_HANDS {
@@ -138,6 +143,33 @@ impl HandStage {
             .map(|(score, h)| (*score, Crop::around_hand(&h.points)))
             .collect();
         found
+    }
+
+    /// A hand that moved out of the crop its last landmarks drew, looked for again around where
+    /// it was: the palm detector on a square [`NEAR`] times that crop, upright, where the hand is
+    /// still a good part of the picture — on the whole frame it is a few pixels at two metres, and
+    /// at four looks a second a waving hand leaves its crop often. One palm call, the cost of the
+    /// whole-frame search it saves.
+    fn near(
+        &mut self,
+        data: &[u8],
+        width: usize,
+        height: usize,
+        turn: uyvy::Turn,
+        lost: Crop,
+    ) -> Option<(f32, Hand)> {
+        let around = Crop {
+            center: lost.center,
+            side: lost.side * NEAR,
+            angle: 0.0,
+        };
+        let palm = self
+            .palms(data, width, height, turn, around)
+            .into_iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))?;
+        let crop = around.around_palm(&palm);
+        let hand = self.landmarks(data, width, height, turn, crop)?;
+        Some((palm.score, hand))
     }
 
     fn palms(
