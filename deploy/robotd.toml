@@ -185,9 +185,18 @@ enabled = true
 # is the prototype launcher's, rebased on the alpha defaults as its installer now is:
 # roller.onnx as the locomotion policy, the crouch on the ground-pick trigger (3.0 s, 0.8),
 # action_scale 0.8 — and everything else as walking has it: sit/stand, kicks, roulade, the
-# trained low-pass. Only the standing network stays out: the prototype loads it in roller
-# mode and then never runs it, standing transitions being skipped on wheels.
+# trained low-pass. The standing slot holds roller_stand_up.onnx — the walking gait, a frozen
+# copy of velstand.onnx — run only to get up after a fall (roller_getup below), never selected
+# by speed, never by body pose.
 mode = "walk"
+
+# Roller mode gets up after a fall with the walking gait, as walking mode does: the roller
+# network was never trained to stand up, and velstand gets a robot on wheels up as it gets one
+# on feet. While it gets up the client's commands are not passed on (velstand asked to move on
+# wheels would try to walk); the roller network takes the robot back, with them, once it has
+# been upright for a second. Off, a fallen roller parks at the home pose until somebody stands
+# it on its feet. Walking mode ignores it.
+# roller_getup = true
 
 # Policy files. Unset means the mode's default in /opt/robot/policies/current, which is
 # deliberately *outside* the release: a gait retrain should not need a daemon release, and a
@@ -452,6 +461,11 @@ mode = "walk"
 # sooner the policy has it back, the less often it does.
 # pause_threshold = 0.8
 # resume_threshold = 0.35
+
+# Watch in roller mode too. **On, and a trial:** the classifier was trained on the
+# walking policy only and has never seen wheels, so it may pause a robot rolling normally or miss
+# one lifted. Paused on wheels, the robot holds its roller stance (home), not the walking one.
+# roller = true
 
 [theremin]
 # The ToF theremin: a hand's distance in front of the beak becomes a note, and the mouth

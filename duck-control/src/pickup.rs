@@ -104,14 +104,28 @@ pub fn features(
 /// A linear ramp from `from` to [`PAUSE_POSE`], then the pose itself. The mouth is not part of
 /// the pose and keeps whatever `from` had.
 pub fn pause_target(from: &[f64; NUM_JOINTS], elapsed: Duration) -> [f64; NUM_JOINTS] {
-    let t = (elapsed.as_secs_f64() / PAUSE_RAMP.as_secs_f64()).clamp(0.0, 1.0);
     let offsets = Observation::scatter_action(&PAUSE_POSE.map(|v| v as f32));
+    ramp(from, elapsed, |i| DEFAULT_POSITION[i] + offsets[i])
+}
+
+/// [`pause_target`] for a robot on wheels: the same ramp, to the home pose rather than
+/// [`PAUSE_POSE`]. Home is the roller's own stance — what its policy rolls in and what the
+/// roller crouch stands back up to — where [`PAUSE_POSE`] is the walking policy's.
+pub fn home_pause_target(from: &[f64; NUM_JOINTS], elapsed: Duration) -> [f64; NUM_JOINTS] {
+    ramp(from, elapsed, |i| DEFAULT_POSITION[i])
+}
+
+fn ramp(
+    from: &[f64; NUM_JOINTS],
+    elapsed: Duration,
+    pose: impl Fn(usize) -> f64,
+) -> [f64; NUM_JOINTS] {
+    let t = (elapsed.as_secs_f64() / PAUSE_RAMP.as_secs_f64()).clamp(0.0, 1.0);
     std::array::from_fn(|i| {
         if i == MOUTH_INDEX {
             from[i]
         } else {
-            let pose = DEFAULT_POSITION[i] + offsets[i];
-            from[i] + (pose - from[i]) * t
+            from[i] + (pose(i) - from[i]) * t
         }
     })
 }
@@ -422,6 +436,26 @@ mod tests {
                 0.3
             } else {
                 DEFAULT_POSITION[i] + offsets[i]
+            };
+            assert!((end[i] - want).abs() < 1e-12, "joint {i}");
+        }
+    }
+
+    /// On wheels the pause ends on home, the roller's stance, mouth still left alone.
+    #[test]
+    fn the_roller_pause_ramp_ends_on_home() {
+        let mut from = DEFAULT_POSITION;
+        from[0] = 0.5;
+        from[MOUTH_INDEX] = 0.3;
+        assert_eq!(home_pause_target(&from, Duration::ZERO), from);
+        let half = home_pause_target(&from, PAUSE_RAMP / 2);
+        assert!((half[0] - (0.5 + DEFAULT_POSITION[0]) / 2.0).abs() < 1e-12);
+        let end = home_pause_target(&from, PAUSE_RAMP * 2);
+        for i in 0..NUM_JOINTS {
+            let want = if i == MOUTH_INDEX {
+                0.3
+            } else {
+                DEFAULT_POSITION[i]
             };
             assert!((end[i] - want).abs() < 1e-12, "joint {i}");
         }
