@@ -1543,6 +1543,7 @@ dependencies = [
 name = "duckctl"
 version = "0.25.1"
 dependencies = [
+ "bluez-async",
  "btleplug",
  "clap",
  "cpal",
