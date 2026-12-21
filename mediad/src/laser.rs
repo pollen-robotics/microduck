@@ -103,14 +103,20 @@ impl Geometry {
     /// The ray for a pixel of the *upright* picture — where a detector's boxes are — given the
     /// delivered frame's size: [`Geometry::ray`] after undoing [`Geometry::upright_px`].
     pub fn ray_upright(&self, ux: f64, uy: f64, width: usize, height: usize) -> [f64; 2] {
-        let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
-        let (u, v) = match self.turn {
-            Turn::None => (ux, uy),
-            Turn::Right => (uy, h - ux),
-            Turn::Half => (w - ux, h - uy),
-            Turn::Left => (w - uy, ux),
-        };
+        let [u, v] = self.source_px(ux, uy, width, height);
         self.ray(u, v)
+    }
+
+    /// Where a pixel of the upright picture is in the delivered frame: [`Self::upright_px`]
+    /// backwards.
+    pub fn source_px(&self, ux: f64, uy: f64, width: usize, height: usize) -> [f64; 2] {
+        let (w, h) = (width as f64 - 1.0, height as f64 - 1.0);
+        match self.turn {
+            Turn::None => [ux, uy],
+            Turn::Right => [uy, h - ux],
+            Turn::Half => [w - ux, h - uy],
+            Turn::Left => [w - uy, ux],
+        }
     }
 
     /// Where a pixel of the delivered frame lands in the upright picture, for a readout.
@@ -546,7 +552,10 @@ pub struct Hub {
     pub dots: tokio::sync::broadcast::Sender<std::sync::Arc<LaserDot>>,
     pub balls: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::BallSeen>>,
     /// `media.detect`'s looks, and what it may run — set by `main` from the config.
-    pub objects: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::ObjectsSeen>>,
+    #[cfg(any(target_os = "linux", feature = "gstreamer"))]
+    pub objects: tokio::sync::broadcast::Sender<std::sync::Arc<crate::detect::Look>>,
+    /// `media.motion`'s looks, for the console's overlay.
+    pub motions: tokio::sync::broadcast::Sender<std::sync::Arc<duck_ipc_proto::MotionSeen>>,
     #[cfg(any(target_os = "linux", feature = "gstreamer"))]
     pub catalog: std::sync::OnceLock<crate::detect::Catalog>,
 }
@@ -558,7 +567,9 @@ impl Default for Hub {
             // A handful: a console that falls behind wants the newest dot, not a queue of old ones.
             dots: tokio::sync::broadcast::channel(4).0,
             balls: tokio::sync::broadcast::channel(4).0,
+            #[cfg(any(target_os = "linux", feature = "gstreamer"))]
             objects: tokio::sync::broadcast::channel(4).0,
+            motions: tokio::sync::broadcast::channel(4).0,
             #[cfg(any(target_os = "linux", feature = "gstreamer"))]
             catalog: std::sync::OnceLock::new(),
         }

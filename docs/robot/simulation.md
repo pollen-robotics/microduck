@@ -16,16 +16,20 @@ policy, safety, fall detection, kinematics, odometry, the whole IPC surface — 
 runs, unchanged and unable to tell. `tofd --sim` gets its 8×8 depth frames from the same simulator;
 `mediad --sim-camera` gets a rendered head-camera image, mounted a quarter turn off like the real one.
 `configd` and `updaterd` run too, unchanged, which is what gives a simulated duck a serial, a name
-and a Hugging Face account it can be reached through from off this network.
+and a Hugging Face account it can be reached through from off this network. Under `up`, `mapd` and
+`autod` run too, idle until autonomy is switched on: `scripts/duck-sim ctl autonomous on` is the
+duck on its own, mapping as it goes, and `~/.cache/duck-sim/duck-a-auto.log` says what its brain
+is doing. autod exits when robotd's or tofd's stream closes, and `up` starts it again 5 s later,
+as systemd does on a robot.
 
 The MuJoCo half lives in [`microduck_rl`](https://github.com/pollen-robotics/microduck_rl) as
 `duck-body`: one process, one window, N duck bodies in one scene, with the BAM actuator models the
 policies were trained against.
 
 **What it is good for:** anything in the daemons and their clients — IPC, `robotctl`, the console,
-the updater, the chorale, policies standing and walking, mapping. **What it cannot tell you:**
-anything in a driver. The Dynamixel bus, the BLE radio, the camera ISP, the NPU and the hardware
-encoder are absent, not modelled; a bug in one of those is only visible on a robot.
+the updater, the chorale, policies standing and walking, mapping, autonomy. **What it cannot tell
+you:** anything in a driver. The Dynamixel bus, the BLE radio, the camera ISP, the NPU and the
+hardware encoder are absent, not modelled; a bug in one of those is only visible on a robot.
 
 ## What you need
 
@@ -152,6 +156,28 @@ Two rules follow from the rendezvous keying a peer by token:
 
 `scripts/duck-sim ctl account logout` takes it back off the listing.
 
+## Leaving the duck on its own for a while
+
+`scripts/autod-soak` switches autonomy on and leaves the duck alone, then scores it against the
+simulator's truth rather than its own estimate: whether it went over an edge, how close its beak
+came, falls, metres walked, the brain's states, and how many stops were for a drop and how many
+for a wall.
+
+```
+scripts/autod-soak --world table --minutes 10 --runs 3
+```
+
+`--world table` is a 1.6 × 1.2 m top with the floor 75 cm below, so the ToF sees nothing past the
+edge. `step` is the same top 20 cm up, so it sees a floor below. `floor` is the plain scene, for
+falls, stalls and how the time is spent. `room` is a 4 × 4 m room with boxes, chair legs and table
+legs, for how far its walks get (`wander_covered_m`). It exits non-zero if any run went over the edge, and
+`--json` keeps every run's summary. Run it before a change to `autod` reaches a robot.
+
+`--top 0.8 0.7` makes the table that size (metres): a small one has an edge near every turn. Walk with
+the policy the robot has: the simulator takes the official set it fetched once, which may be older than
+the robot's. Compare `sha256sum` of the `walk` file in `robotd`'s params on both, and put the robot's
+set in `policies/` if they differ. The gait decides how far a turn slides.
+
 ## Knobs
 
 Environment variables, all optional:
@@ -166,6 +192,11 @@ Environment variables, all optional:
 | `DUCK_SIM_DUCK` | `duck-a` | Which duck `ctl` and `monitor` talk to. |
 | `DUCK_SIM_KEYFRAME` | `SIT` | Where a duck starts: `SIT` folded on the floor (the standing policy rises from it), `HOME`, `STAND`, `FOLD`. |
 | `DUCK_SIM_VIEWER` | `1` | `0` runs MuJoCo headless. |
+| `DUCK_SIM_FOOTSTEPS` | none | A footstep policy file: switches `footstep_control` on, so `duck-sim ctl robot goto 0.3 0 0` walks ([`footsteps.md`](footsteps.md)). Start with `DUCK_SIM_KEYFRAME=STAND`. |
+| `DUCK_SIM_FOOTSTEP_PLANNER` | the test fixture | The FootstepNet planner that goes with it. |
+| `DUCK_SIM_GRASP` | none | An object-grasp policy file: adds the `object-grasp-v2` skill with a command range, and a simulated object in the detector's place, so `duck-sim ctl robot fetch` and `scripts/fetch-sim` run ([`fetch.md`](fetch.md)). Needs `DUCK_SIM_FOOTSTEPS`. |
+| `DUCK_SIM_OBJECT` | `object` in the state directory | The file that says where the simulated object is. |
+| `DUCK_SIM_IMU_ROLL_DEG` | `0` | Mounts every duck's IMU this many degrees off in roll. MuJoCo's is exact; the robots read 2° to 5° standing. |
 | `DUCK_SIM_PORT` | `7801` | The first duck's body port; +1 per duck. |
 | `DUCK_SIM_FRAME_PORT` | `7901` | The first camera's frame port; +1 per camera. |
 
@@ -206,16 +237,28 @@ target/debug/configd --socket /tmp/d/duck-a-config.sock --state-dir /tmp/d/duck-
     --simulated sim-duck-a --fake-net --fake-pads
 target/debug/updaterd --config /tmp/d/updater.toml --socket /tmp/d/duck-a-updater.sock \
     --token /tmp/d/duck-a/hf-token
+# the duck on its own: the map and the brain (systemd makes autod's state directory on a robot)
+mkdir -p /tmp/d/duck-a/autod
+target/debug/mapd --config <params.toml> --map /tmp/d/duck-a/map.json \
+    --socket /tmp/d/duck-a-map.sock --robot-socket /tmp/d/duck-a.sock \
+    --tof-socket /tmp/d/duck-a-tof.sock
+target/debug/autod --socket /tmp/d/duck-a.sock --tof-socket /tmp/d/duck-a-tof.sock \
+    --map-socket /tmp/d/duck-a-map.sock --config <params.toml> --state-dir /tmp/d/duck-a/autod
 # a camera, if duck-body was started with --cameras a
 printf '[media]\nquality = "360p30"\n' > /tmp/d/mediad.toml
 target/debug/mediad --sim-camera 127.0.0.1:7901 --config /tmp/d/mediad.toml \
     --robot-socket /tmp/d/duck-a.sock --tof-socket /tmp/d/duck-a-tof.sock \
     --config-socket /tmp/d/duck-a-config.sock --updater-socket /tmp/d/duck-a-updater.sock \
-    --token /tmp/d/duck-a/hf-token
+    --frame-socket /tmp/d/duck-a-frame.sock --token /tmp/d/duck-a/hf-token
 ```
 
 Off Linux, `mediad` wants building with its pipeline: `cargo build -p mediad --features gstreamer`.
 Without the feature it starts, says so, and exits.
+
+`mediad` answers laser, ball and detector sightings on its `--frame-socket`, and `robotd` finds it
+through `[laser] socket`, `[soccer] socket` and `[follow] socket` in its params: put
+`/tmp/d/duck-a-frame.sock` in all three, as `scripts/duck-sim` does, or they look for the board's
+`/run/mediad/media.sock`.
 
 `--token` names the same file on both daemons — `updaterd` writes the credential there and `mediad`
 reads it. Point them at different files and the duck signs in and never registers.

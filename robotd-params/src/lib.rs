@@ -30,6 +30,7 @@ pub mod serial;
 pub mod pad_axes;
 pub use pad_axes::{PadAxesParams, PadBodyParams, PadHeadParams, PadRollerParams};
 
+use std::f64::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,7 @@ pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
 /// entries — the completeness tests name whichever of the last two is missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectorKind {
-    /// What it finds, and the label on every box: `duck`, `person`.
+    /// What it finds, and the label on every box: `duck`, `person`, `object`.
     pub name: &'static str,
     /// The Hub model repo its sets come from. It holds `<name>_detect.rknn` and `.onnx` under
     /// version tags (`v1`, …); `pollen-robotics/duck_detector`'s `model push` writes them.
@@ -77,6 +78,20 @@ pub struct DetectorKind {
     /// The confidence a detection needs when its section leaves `threshold` unset — a property
     /// of the model, so it lives with the model.
     pub threshold: f32,
+    /// Fetched only when somebody asks (`robotctl detector update <name>`), never by `updaterd`'s
+    /// unattended refresh while it is not installed. For a model not every robot can or should
+    /// have: a robot that cannot read the repo would otherwise fail its refresh at every start,
+    /// and a failed refresh does not restart `mediad` onto the detectors that did move. Once
+    /// installed it follows its repo like the others.
+    pub on_demand: bool,
+    /// Repos this row's model used to come from. A set installed from one of them is still ours:
+    /// the refresh moves it to [`Self::repo`] rather than leaving it as somebody's fork, so a
+    /// model moved to another repo reaches robots with no command typed.
+    pub superseded: &'static [&'static str],
+    /// The files a set holds, when they are not the usual `<name>_detect.rknn` and `.onnx`
+    /// alternatives: the hand's two models run one after the other, both needed, NPU only.
+    /// Empty for every one-model detector.
+    pub parts: &'static [&'static str],
 }
 
 impl DetectorKind {
@@ -90,11 +105,15 @@ impl DetectorKind {
         self.root().join("current")
     }
 
-    /// The two files a set holds, NPU first. The `.rknn` is why the detector is cheap; the `.onnx`
-    /// is the CPU fallback for a board whose NPU is switched off in its device tree, which is how
-    /// Armbian ships the Radxa Zero 3. A revision missing either is not ready for robots.
-    pub fn files(&self) -> [String; 2] {
-        [
+    /// The files a set holds. For a one-model detector, two alternatives, NPU first: the `.rknn` is
+    /// why the detector is cheap; the `.onnx` is the CPU fallback for a board whose NPU is switched
+    /// off in its device tree, which is how Armbian ships the Radxa Zero 3. For one with
+    /// [`Self::parts`], those, all needed. A revision missing any is not ready for robots.
+    pub fn files(&self) -> Vec<String> {
+        if !self.parts.is_empty() {
+            return self.parts.iter().map(|p| (*p).to_owned()).collect();
+        }
+        vec![
             format!("{}_detect.rknn", self.name),
             format!("{}_detect.onnx", self.name),
         ]
@@ -107,7 +126,8 @@ impl DetectorKind {
 /// `[workspace.metadata.detector]`), as a floor for a board that has never been online: the
 /// postinstall hook runs under a timeout the policies already spend most of. Every row is then
 /// kept on its repo's newest version by `updaterd` at each start (`Engine::refresh_detectors`),
-/// which is how the others arrive at all.
+/// which is how the person's and the object's arrive at all. An [`DetectorKind::on_demand`] row
+/// would arrive only when asked for, and be refreshed from then on.
 pub const DETECTORS: &[DetectorKind] = &[
     DetectorKind {
         name: "duck",
@@ -115,6 +135,9 @@ pub const DETECTORS: &[DetectorKind] = &[
         // From v3 the .rknn carries its boxes as fractions of the input and its scores keep
         // their 0..1 range (`docs/project/npu-bringup.md`).
         threshold: 0.35,
+        on_demand: false,
+        superseded: &[],
+        parts: &[],
     },
     DetectorKind {
         name: "person",
@@ -122,6 +145,41 @@ pub const DETECTORS: &[DetectorKind] = &[
         // Higher than the duck's: COCO's person class calls a distant Microduck a person at up
         // to ~0.66, and real people from a duck's height score 0.6–0.9.
         threshold: 0.45,
+        on_demand: false,
+        superseded: &[],
+        parts: &[],
+    },
+    DetectorKind {
+        // One class: a small thing on the floor the duck could pick up — a bottle cap, a pen, a
+        // lighter. What `robot.object` and `robot.fetch` look for (`docs/robot/fetch.md`).
+        name: "object",
+        // Private in the org while the model is a first try (v1, trained in one room): a robot
+        // reads it through the account it is signed in to (`robotctl account login`), like every
+        // private model it follows. Fetched by default, so a fetch needs no setup.
+        repo: "pollen-robotics/microduck-object-detector",
+        // From the float .onnx on a held-out session (P 95 %, R 88 %); not yet tuned on a board
+        // against the quantised .rknn.
+        threshold: 0.6,
+        on_demand: false,
+        // Where v1 was first published; a robot that installed it from there moves to the org's.
+        superseded: &["apirrone/microduck-object-detector"],
+        parts: &[],
+    },
+    DetectorKind {
+        // Hands, with 21 landmarks each: MediaPipe's palm detector and hand landmark model,
+        // converted for the NPU (`duck-detect/src/hands.rs`). Run only beside a person, and only
+        // when a subscriber asks (`autod` with `[autonomous] hands`).
+        name: "hand",
+        // Private in the org, like the object's: a robot reads it through its account.
+        repo: "pollen-robotics/microduck-hand-detector",
+        // The palm detector's, after its sigmoid; the landmark model's own presence gates too.
+        threshold: 0.5,
+        // Nothing uses it unless `[autonomous] hands` is on: fetched when asked for
+        // (`robotctl detector update hand`), so a robot that cannot read the repo does not fail
+        // its refresh at every start.
+        on_demand: true,
+        superseded: &[],
+        parts: &["hand_palm.rknn", "hand_landmarks.rknn"],
     },
 ];
 
@@ -141,6 +199,238 @@ pub fn detector_kind(name: Option<&str>) -> Option<&'static DetectorKind> {
 /// which is what makes the path in `robotd.toml` say where a policy came from without anything
 /// having to look it up. `updater::policy::LIBRARY_ROOT` is the same string on the writing side.
 pub const POLICY_LIBRARY: &str = "/var/lib/robot/policies";
+
+/// The Hub repo `[policy] footstep_control` runs from by default: the footstep policy and its
+/// FootstepNet planner, kept in the library by `updaterd` ([`FOLLOWED_MODELS`],
+/// `docs/robot/footsteps.md`).
+pub const FOOTSTEPS_REPO: &str = "pollen-robotics/microduck-footsteps-v2";
+/// The two files in [`FOOTSTEPS_REPO`]: footstep policy, FootstepNet planner.
+pub const FOOTSTEPS_FILES: [&str; 2] = ["footsteps.onnx", "footstepnet.onnx"];
+
+/// **Integration branch only: not for `main` yet** (Antoine, 2026-12-15). Revert the commit that added
+/// these before `autonomous-object-grasping` is merged there.
+///
+/// The production gait, which walks and stands, and the production sit↔stand: the walking mode's
+/// defaults once `updaterd` has them in the library, with the set's own (`velstand.onnx`,
+/// `alpha_sitstand.onnx`) until then and on a robot that cannot read the private repos.
+pub const WALK_REPO: &str = "pollen-robotics/velstand_prod";
+pub const SITSTAND_REPO: &str = "pollen-robotics/sitstand_prod";
+/// The network's name in [`WALK_REPO`] and [`SITSTAND_REPO`].
+pub const GAIT_FILE: &str = "policy.onnx";
+
+/// The revision a followed model is kept at: the repo's branch, so a push to it reaches robots at
+/// their next update or boot. Also the directory under `<repo>/` it lands in, `policy.fetch`'s
+/// layout, so `robotctl policy fetch <repo>:<file>` writes the same place.
+pub const FOLLOWED_REVISION: &str = "main";
+
+/// Where [`FOOTSTEPS_REPO`]'s `file` lands in the library — `policy.fetch`'s
+/// `<org>/<name>/<revision>/` layout.
+pub fn footsteps_library_path(file: &str) -> PathBuf {
+    library_path(FOOTSTEPS_REPO, file)
+}
+
+/// `<POLICY_LIBRARY>/<repo>/<FOLLOWED_REVISION>/<file>`.
+pub fn library_path(repo: &str, file: &str) -> PathBuf {
+    library_path_in(Path::new(POLICY_LIBRARY), repo, file)
+}
+
+fn library_path_in(library: &Path, repo: &str, file: &str) -> PathBuf {
+    library.join(repo).join(FOLLOWED_REVISION).join(file)
+}
+
+/// A model this build keeps current in the library, from a Hub repo's [`FOLLOWED_REVISION`].
+///
+/// **The library's other half.** `robotctl policy fetch` puts what somebody asks for there; these
+/// are what this build itself needs and nobody should have to ask for. `updaterd` brings each to
+/// its repo's newest commit at every start — after each install of a release and each boot — the
+/// way the detectors follow their repos (`Engine::refresh_library_models`), and tells `robotd` to
+/// reload when one moved. Private org repos are read through the account the robot is signed in
+/// to, like everything `updaterd` fetches from the Hub.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FollowedModel {
+    /// What the journal calls it.
+    pub name: &'static str,
+    pub repo: &'static str,
+    /// Every file of it this build uses. The repo's `manifest.json` comes too when it has one.
+    pub files: &'static [&'static str],
+    /// Repos it used to come from. Their copies in the library are removed once this one is in
+    /// place and `robotd` is not running them, and a skill entry pointing into one gives way to
+    /// the followed copy ([`PolicyParams::resolved_skills_with`]).
+    pub superseded: &'static [&'static str],
+}
+
+impl FollowedModel {
+    /// The directory it is kept in.
+    pub fn dir(&self) -> PathBuf {
+        PathBuf::from(POLICY_LIBRARY)
+            .join(self.repo)
+            .join(FOLLOWED_REVISION)
+    }
+}
+
+/// Every model in [`FollowedModel`]'s sense: the footstep pair, the gait, the sit↔stand and the
+/// object grasps, which is what `robotctl robot fetch` runs on besides the `object` detector
+/// ([`DETECTORS`]).
+pub const FOLLOWED_MODELS: &[FollowedModel] = &[
+    FollowedModel {
+        name: "footsteps",
+        repo: FOOTSTEPS_REPO,
+        files: &FOOTSTEPS_FILES,
+        superseded: &["apirrone/microduck-footsteps-v2"],
+    },
+    FollowedModel {
+        name: "walk",
+        repo: WALK_REPO,
+        files: &[GAIT_FILE],
+        superseded: &[],
+    },
+    FollowedModel {
+        name: "sitstand",
+        repo: SITSTAND_REPO,
+        files: &[GAIT_FILE],
+        superseded: &[],
+    },
+    FollowedModel {
+        name: GRASP_SKILL.name,
+        repo: GRASP_SKILL.repo,
+        files: &[GRASP_SKILL.file],
+        superseded: GRASP_SKILL.superseded,
+    },
+    FollowedModel {
+        name: GRASP_SKILL_V3.name,
+        repo: GRASP_SKILL_V3.repo,
+        files: &[GRASP_SKILL_V3.file],
+        superseded: GRASP_SKILL_V3.superseded,
+    },
+];
+
+/// A skill this build has whenever its followed model is in the library — no `policy add`.
+///
+/// What it is fed and the range a `robot.do` command may take are a property of the network's
+/// training, so they come from the repo's `manifest.json` when it says (`command.default`,
+/// `command.min`, `command.max`, all `[x, y, z]`), and from here when it does not. The rest —
+/// length, entry pose, chain, idle, action scale — is read from the manifest as `policy add`
+/// reads it, with [`Self::duration`] the fallback length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HubSkill {
+    pub name: &'static str,
+    pub repo: &'static str,
+    pub file: &'static str,
+    pub command: [f64; 3],
+    pub command_min: [f64; 3],
+    pub command_max: [f64; 3],
+    pub duration: f64,
+    /// Repos an older copy came from: a configured skill of this name whose file is in one of
+    /// their library directories was the manual setup, and gives way to this one.
+    pub superseded: &'static [&'static str],
+}
+
+/// The object grasp `robot.fetch` triggers (`[fetch] skill`): `[x, y, 0]` is where the object lies,
+/// in metres from the trunk origin in the heading frame. The range is the one it was trained on.
+pub const GRASP_SKILL: HubSkill = HubSkill {
+    name: "object-grasp-v2",
+    repo: "pollen-robotics/microduck-object-grasp-v2",
+    file: "policy.onnx",
+    command: [0.10, 0.0, 0.0],
+    command_min: [0.07, -0.06, 0.0],
+    command_max: [0.13, 0.04, 0.0],
+    duration: 3.0,
+    superseded: &[
+        "apirrone/microduck-object-grasp-v2",
+        "apirrone/microduck-object-grasp",
+    ],
+};
+
+/// The grasp that is also told how a long object lies: `[x, y, angle]`, the angle of its long axis
+/// in radians from the robot's lateral axis, 0 across the beak. Better than [`GRASP_SKILL`] in
+/// simulation and not on the robot (2026-12-15: 8 held of 26, against 20 of 34), so it is followed
+/// for testing, behind `[fetch] skill = "object-grasp-v3"`, and is not the default.
+pub const GRASP_SKILL_V3: HubSkill = HubSkill {
+    name: "object-grasp-v3",
+    repo: "pollen-robotics/microduck-object-grasp-v3",
+    file: "policy.onnx",
+    command: [0.10, 0.0, 0.0],
+    command_min: [0.07, -0.05, -FRAC_PI_2],
+    command_max: [0.13, 0.05, FRAC_PI_2],
+    duration: 3.0,
+    superseded: &[],
+};
+
+/// Every [`HubSkill`].
+pub const HUB_SKILLS: &[HubSkill] = &[GRASP_SKILL, GRASP_SKILL_V3];
+
+/// What a followed skill's `manifest.json` may say, beyond what `policy add` reads.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct HubSkillManifest {
+    duration_s: Option<f64>,
+    chain: bool,
+    entry_pose: Option<String>,
+    unwind_s: Option<f64>,
+    action_scale: Option<f64>,
+    command: Option<HubSkillCommand>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct HubSkillCommand {
+    idle: Option<[f64; 3]>,
+    default: Option<[f64; 3]>,
+    min: Option<[f64; 3]>,
+    max: Option<[f64; 3]>,
+}
+
+impl HubSkill {
+    /// The skill, if its file is in `library` — `None` until `updaterd` has fetched it, so a
+    /// robot never builds a controller around a network that is not there.
+    pub fn definition_in(&self, library: &Path) -> Option<SkillDef> {
+        let path = library_path_in(library, self.repo, self.file);
+        if !path.is_file() {
+            return None;
+        }
+        let manifest: HubSkillManifest =
+            std::fs::read_to_string(library_path_in(library, self.repo, "manifest.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+        let command = manifest.command.unwrap_or_default();
+        // A range comes whole or not at all: a manifest giving one bound keeps both of ours.
+        let (min, max) = match (command.min, command.max) {
+            (Some(min), Some(max)) => (min, max),
+            _ => (self.command_min, self.command_max),
+        };
+        Some(SkillDef {
+            name: self.name.to_owned(),
+            path: Some(path),
+            duration: manifest
+                .duration_s
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(self.duration),
+            chain: manifest.chain,
+            entry_pose: manifest
+                .entry_pose
+                .as_deref()
+                .and_then(EntryPose::from_manifest)
+                .unwrap_or_default(),
+            command: command.default.unwrap_or(self.command),
+            command_min: Some(min),
+            command_max: Some(max),
+            unwind: command.idle.unwrap_or_default(),
+            unwind_s: manifest.unwind_s.unwrap_or(0.0),
+            params: SkillOverrides {
+                action_scale: manifest.action_scale,
+                ..Default::default()
+            },
+        })
+    }
+
+    /// Whether `path` is a copy from a repo this one replaced.
+    fn supersedes(&self, library: &Path, path: &Path) -> bool {
+        self.superseded
+            .iter()
+            .any(|repo| path.starts_with(library.join(repo)))
+    }
+}
 
 /// Where a provisioned robot keeps it, alongside the updater's own config.
 ///
@@ -282,6 +572,12 @@ pub struct Params {
     /// Following another duck or a person: the head on it, and walking after it to a distance.
     /// Re-read live while it is on — see [`FollowParams`].
     pub follow: FollowParams,
+    /// Where the small object on the floor is, for the grasp. Read by `robotd` while somebody is
+    /// asking (`robot.object`), and re-read live — see [`ObjectParams`].
+    pub object: ObjectParams,
+    /// The fetch: find the object, walk to it on footsteps, pick it up. Read by `robotd` each
+    /// time a fetch starts (`robot.fetch`) — see [`FetchParams`].
+    pub fetch: FetchParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
     /// The onboard map. `mapd` reads this, not `robotd`.
@@ -297,6 +593,11 @@ pub struct Params {
     pub duck_detector: DetectorParams,
     /// `[person_detector]` — the same switches, for people. See [`DETECTORS`].
     pub person_detector: DetectorParams,
+    /// `[object_detector]` — the same switches, for small things on the floor. See [`DETECTORS`].
+    pub object_detector: DetectorParams,
+    /// `[hand_detector]` — the model and threshold for hands. It has no overlay: `enabled` is
+    /// ignored, and it runs only through `media.detect`. See [`DETECTORS`].
+    pub hand_detector: DetectorParams,
     /// Which pad button runs which skill. `padd` reads this, not `robotd`.
     pub pad: PadParams,
     /// Posing the head from the pad's own IMU. `padd` reads this too.
@@ -323,6 +624,10 @@ pub struct Params {
     /// The autonomous brain. `autod` reads it, and so does `padd` — the pad stays silent until
     /// touched while it is on.
     pub autonomous: AutonomousParams,
+    /// Who the duck on its own is: `autod` reads it.
+    pub personality: PersonalityParams,
+    /// Other ducks: whether this one is on the air for them to know it is around.
+    pub social: SocialParams,
     /// Why the user layer ([`USER_PATH`]) was set aside, when it was — not a key in any file.
     ///
     /// A broken user layer does not stop the robot: it runs on the base alone, and `robotd`
@@ -448,6 +753,64 @@ pub struct AutonomousParams {
     pub enabled: bool,
     /// Seconds of an untouched pad before `padd` goes quiet and the brain takes back over.
     pub pad_idle_s: f64,
+    /// Watch people's hands while on its own: the hand detector beside the person detector, and
+    /// the head following the hand that shows intent; open hands held out call the duck over.
+    /// Off by default while it is new; needs the `hand` detector installed
+    /// (`sudo robotctl detector update hand`).
+    pub hands: bool,
+}
+
+/// `[social]` — other ducks.
+///
+/// `presence`: on the air for other ducks to know this one is around, and listening for theirs —
+/// an idle beacon that says "here, not singing" (`ChoraleBeacon::present_only`) — so a duck on its
+/// own can greet the ducks it has met. Unset follows the autonomy switch: present while the duck is
+/// on its own, invisible otherwise. `false` is never on the air, whatever the mode; it does not
+/// touch `[chorale] accept`, which a chorale asked for needs as before. On the air, the robot's
+/// other advertisement goes out half as often (a phone finds it a little slower) and the scan takes
+/// some airtime from the gamepad.
+///
+/// `sing`: a chorale this duck's own brain starts or joins now and then, with ducks close by
+/// (`docs/design/autonomous.md`, *Singing together*). Unset follows the autonomy switch: `robot.chorale`
+/// is accepted while the duck is on its own, as `[chorale] accept` would, and dropped when it stops
+/// being. `false` never does; `presence = false` keeps it off the air, so silent too. A chorale
+/// asked for by hand still wants `accept`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SocialParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sing: Option<bool>,
+}
+
+/// `[personality]` — any of the duck's traits, set by hand, 0 to 1; 0.5 is the duck as
+/// written. Left out, a trait is the one drawn from the duck's serial. `docs/design/autonomous.md`
+/// says what each one changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PersonalityParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sociable: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playful: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curious: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energetic: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressive: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sweet: Option<f64>,
+    /// The colour it loves and the one it hates: `red`, `orange`, `yellow`, `green`, `blue`,
+    /// `purple` or `pink`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loves: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hates: Option<String>,
+    /// The shape of thing it likes: `long`, `round`, or `all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub likes: Option<String>,
 }
 
 impl Default for AutonomousParams {
@@ -455,6 +818,7 @@ impl Default for AutonomousParams {
         Self {
             enabled: false,
             pad_idle_s: 30.0,
+            hands: false,
         }
     }
 }
@@ -906,6 +1270,17 @@ pub struct MediaParams {
     pub sensor: MediaSensor,
 }
 
+/// How far left of the head model the camera looks on the production robots (beta family,
+/// `face-board-v1`), degrees: `[object] camera_yaw_deg`'s default.
+///
+/// Measured 2026-12-15 on a 36h11 tag sheet the robot stood on, the tag's AprilTag pose against
+/// head and leg FK in the frame of the feet, 7 head poses per placement: 2.6° (one robot), 2.0°
+/// (another), and 5.5, 3.7 and 5.6° over three placements of a third (4.9°). Placing a robot by
+/// hand repeats within about a degree. The mean is about 3.2°; 3.0 leaves every unit measured
+/// within about 2° of it, 6 mm at grasp distance, where 0 left 6 to 15 mm. The pitch had no
+/// consistent error, so `camera_pitch_deg` stays 0.
+pub const FLEET_CAMERA_YAW_DEG: f64 = 3.0;
+
 /// A camera calibration, as OpenCV's `calibrateCamera` produces one.
 ///
 /// **The resolution it was measured at is part of the record**, because intrinsics are in pixels:
@@ -932,6 +1307,52 @@ pub struct CameraIntrinsics {
 }
 
 impl CameraIntrinsics {
+    /// Where the direction `[x, y]` (of `[x, y, 1]`, cv2 axes) lands, in pixels of the frame
+    /// these were measured at: the distortion model applied forwards, which is exact — the
+    /// inverse of what `mediad` does to turn a pixel into a ray.
+    pub fn pixel_of(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let d = &self.distortion;
+        let (xd, yd) = if d.len() < 4 {
+            (x, y)
+        } else {
+            let (k1, k2, p1, p2) = (d[0], d[1], d[2], d[3]);
+            let k3 = d.get(4).copied().unwrap_or(0.0);
+            let r2 = x * x + y * y;
+            let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+            (
+                x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+                y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+            )
+        };
+        [self.fx * xd + self.cx, self.fy * yd + self.cy]
+    }
+
+    /// How far from the optical axis the model can be turned back into a direction, as the
+    /// radius of `[x, y]`: the distorted radius stops growing there, so past it two directions
+    /// share a pixel. Infinite with no distortion model. On the beta solve this is ~58° off
+    /// axis, which is *inside the picture's corners* — the polynomial was fitted on views that
+    /// did not reach them, and a pixel out there has no trustworthy direction.
+    pub fn invertible_radius(&self) -> f64 {
+        let d = &self.distortion;
+        if d.len() < 4 {
+            return f64::INFINITY;
+        }
+        let (k1, k2) = (d[0], d[1]);
+        let k3 = d.get(4).copied().unwrap_or(0.0);
+        let radius = |r: f64| {
+            let r2 = r * r;
+            r * (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        let mut r = 0.0;
+        while r < 10.0 {
+            if radius(r + 0.01) <= radius(r) {
+                return r;
+            }
+            r += 0.01;
+        }
+        f64::INFINITY
+    }
+
     /// The beta family's camera calibration: the GC2093 on Seeed's main board and its lens, one part across
     /// the family like the alpha's, so one solve is every unit's.
     ///
@@ -1038,7 +1459,7 @@ impl MediaParams {
     }
 }
 
-/// `[duck_detector]`, `[person_detector]` — one neural detector each, running on the camera all
+/// `[duck_detector]`, `[person_detector]`, `[object_detector]` — one neural detector each, running on the camera all
 /// the time so the console can draw what it finds.
 ///
 /// **Read by `mediad`, not by `robotd`**, which is a first for this file: the frames are on
@@ -1123,6 +1544,8 @@ impl Params {
         match name {
             "duck" => Some(&self.duck_detector),
             "person" => Some(&self.person_detector),
+            "object" => Some(&self.object_detector),
+            "hand" => Some(&self.hand_detector),
             _ => None,
         }
     }
@@ -1705,6 +2128,361 @@ impl FollowParams {
     }
 }
 
+/// `[object]` — where the small object on the floor is (`robotd/src/object.rs`).
+///
+/// Nothing here switches it on: it runs while somebody asks (`robot.object`, `robotctl robot
+/// object`) and stops by itself. While it runs, `mediad` runs the `object` detector for it
+/// (`media.detect`) at `search_hz`, and at `track_hz` while one is in sight. Everything applies
+/// live. `docs/design/object-position.md` says what each number is for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ObjectParams {
+    /// `mediad`'s local socket, where `media.detect` is served.
+    pub socket: PathBuf,
+    /// Looks per second while nothing is in sight.
+    pub search_hz: f64,
+    /// Looks per second while an object is in sight.
+    pub track_hz: f64,
+    /// How tall the object is taken to be, metres. The box's bottom edge is projected onto the
+    /// floor, its top edge onto the plane at this height, its sides at half of it.
+    pub height_m: f64,
+    /// The real camera looks this far to the LEFT of where the head model puts it, degrees.
+    ///
+    /// The default, [`FLEET_CAMERA_YAW_DEG`], is the family's: measured on production robots,
+    /// not per unit. A value in the user layer overrides it for one robot
+    /// (`docs/design/object-position.md` §6).
+    pub camera_yaw_deg: f64,
+    /// The real camera looks this far further DOWN than the head model puts it, degrees.
+    pub camera_pitch_deg: f64,
+    /// How old a frame already is when the detector starts on it, milliseconds: exposure,
+    /// readout and the pipeline. The head and trunk pose used for a look are the ones from this
+    /// long, plus the inference time, before the look arrived.
+    pub latency_ms: u64,
+    /// One standard deviation of what is not known about where the camera points, degrees —
+    /// mount, neck backlash, calibration. What `sigma_m` is mostly made of.
+    pub angle_sigma_deg: f64,
+    /// How far from the estimate a box may land and still be the same object, metres (widened by
+    /// the estimate's own uncertainty).
+    pub gate_m: f64,
+    /// How long an object out of sight is remembered, milliseconds.
+    pub memory_ms: u64,
+    /// The same within `close_m` of the trunk, where it goes under the beak and out of the
+    /// picture exactly when the grasp needs it.
+    pub close_memory_ms: u64,
+    /// See `close_memory_ms`, metres.
+    pub close_m: f64,
+    /// Ignore a box that lands farther than this from the trunk, metres.
+    pub max_range_m: f64,
+    /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
+    pub floor_offset_m: f64,
+    /// Head mode `down`: the point of the floor looked at, metres ahead of the trunk.
+    pub down_m: f64,
+    /// Head mode `track` with nothing in sight: the point of the floor looked at, metres ahead.
+    pub search_m: f64,
+    /// An object at least this many times longer than wide, on the floor, is a long one: it
+    /// has a direction (`robot.state.object.angle`), and the fetch stands so that it lies
+    /// across the beak.
+    pub long_min: f64,
+}
+
+impl Default for ObjectParams {
+    fn default() -> Self {
+        let detect = duck_ipc_proto::DetectParams::default();
+        Self {
+            socket: PathBuf::from(duck_ipc_proto::socket::MEDIA),
+            search_hz: detect.search_hz,
+            track_hz: detect.track_hz,
+            height_m: 0.02,
+            camera_yaw_deg: FLEET_CAMERA_YAW_DEG,
+            camera_pitch_deg: 0.0,
+            latency_ms: 60,
+            angle_sigma_deg: 2.0,
+            gate_m: 0.08,
+            memory_ms: 2000,
+            close_memory_ms: 30_000,
+            close_m: 0.30,
+            max_range_m: 1.0,
+            floor_offset_m: 0.0,
+            down_m: 0.10,
+            search_m: 0.35,
+            long_min: 2.0,
+        }
+    }
+}
+
+impl ObjectParams {
+    /// The half of this section `mediad` needs, as the wire carries it.
+    pub fn detect(&self) -> duck_ipc_proto::DetectParams {
+        duck_ipc_proto::DetectParams {
+            detectors: vec!["object".to_owned()],
+            search_hz: self.search_hz,
+            track_hz: self.track_hz,
+        }
+    }
+
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if !positive(self.search_hz) || self.search_hz > 15.0 {
+            return Some(("search_hz", "must be above 0 and at most 15"));
+        }
+        if !positive(self.track_hz) || self.track_hz > 15.0 {
+            return Some(("track_hz", "must be above 0 and at most 15"));
+        }
+        for (key, v) in [
+            ("angle_sigma_deg", self.angle_sigma_deg),
+            ("gate_m", self.gate_m),
+            ("close_m", self.close_m),
+            ("max_range_m", self.max_range_m),
+            ("down_m", self.down_m),
+            ("search_m", self.search_m),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=0.2).contains(&self.height_m) {
+            return Some(("height_m", "must be between 0 and 0.2"));
+        }
+        for (key, v) in [
+            ("camera_yaw_deg", self.camera_yaw_deg),
+            ("camera_pitch_deg", self.camera_pitch_deg),
+        ] {
+            if !(-20.0..=20.0).contains(&v) {
+                return Some((key, "must be between -20 and 20"));
+            }
+        }
+        if self.latency_ms > 500 {
+            return Some(("latency_ms", "must be at most 500"));
+        }
+        if !self.floor_offset_m.is_finite() {
+            return Some(("floor_offset_m", "must be a number"));
+        }
+        None
+    }
+}
+
+/// `[fetch]` — find the small object on the floor, walk to it on footsteps, pick it up
+/// (`robotd/src/fetch.rs`, `docs/robot/fetch.md`).
+///
+/// Nothing here starts it: `robot.fetch` does (`robotctl robot fetch`). The section is read each
+/// time one starts, so an edit applies to the next fetch without a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FetchParams {
+    /// The grasp skill it triggers — a `[[policy.skill]]` entry that declares a command range.
+    pub skill: String,
+    /// Where the object should be when the grasp is triggered: metres ahead of the trunk origin
+    /// and metres to its left. The middle of what the grasp reaches.
+    pub aim_x_m: f64,
+    pub aim_y_m: f64,
+    /// How far from the aim the object may be, along x and along y, and the grasp still be
+    /// triggered, metres. The box is cut to the range the skill declares besides.
+    pub accept_x_m: f64,
+    pub accept_y_m: f64,
+    /// How many times it tries — find, walk, grasp, check — before giving up.
+    pub max_tries: u32,
+    /// How many corrective walks one try may take when the last look finds the object outside
+    /// the box.
+    pub max_corrections: u32,
+    /// The longest single footstep goal of the approach, metres. FootstepNet plans up to 1 m.
+    pub leg_m: f64,
+    /// How long it looks for an object before giving up, milliseconds — head sweep and turns
+    /// included.
+    pub find_timeout_ms: u64,
+    /// How far it turns in place when the head sweep found nothing, degrees. 0 never turns.
+    pub turn_deg: f64,
+    /// How long it stands after a walk before believing a look, milliseconds.
+    pub settle_ms: u64,
+    /// How long the last look waits for fresh sightings, milliseconds: the first half with the
+    /// head tracking, the second with the head down.
+    pub look_ms: u64,
+    /// How many fresh sightings the last look needs.
+    pub looks_min: u32,
+    /// The estimate's uncertainty above which no grasp is triggered, metres.
+    pub sigma_max_m: f64,
+    /// With no fresh sighting at the last look, the remembered estimate is used when it was
+    /// last seen less than this long ago, milliseconds (and is under `sigma_max_m`).
+    pub remembered_max_ms: u64,
+    /// While walking, a new footstep goal is sent when the object's estimate has moved the goal
+    /// by more than this, metres.
+    pub reaim_m: f64,
+    /// How long the head is given to come inside the poses the grasp was trained to start from,
+    /// milliseconds.
+    pub ready_ms: u64,
+    /// The longest a grasp may take before it is given up on, milliseconds.
+    pub grasp_timeout_ms: u64,
+    /// After the grasp, how long the beak and the floor are watched to decide, milliseconds.
+    pub check_ms: u64,
+    /// The beak's opening, degrees, at or above which it is holding something. An empty beak
+    /// closes to about zero; this has to be checked on the robot.
+    pub held_mouth_deg: f64,
+    /// How far the robot steps back before another try, metres, after a grasp that missed:
+    /// the grasp leaves it standing over where the object was, which the camera cannot see.
+    /// 0 for no step back.
+    pub retry_back_m: f64,
+    /// How far from where it will stand the walk is handed from the walking policy to the
+    /// footstep walk, metres. Farther than this the robot walks on its ordinary gait, steered
+    /// by a twist read off the footstep plan; from here one short footstep goal places the
+    /// feet. 0 walks the whole way on footsteps, in legs of `leg_m`.
+    pub handover_m: f64,
+    /// How many planned footsteps ahead the twist looks: the stance's displacement over that
+    /// many steps of the plan, divided by their duration.
+    pub lookahead_steps: u32,
+    /// The duration of one planned step, seconds, that turns a planned displacement into a
+    /// speed: the footstep policy's nominal step time.
+    pub step_period_s: f64,
+    /// The most the approach asks of the walking policy: forward and back (m/s), sideways
+    /// (m/s) and turning (rad/s). Inside what it was trained on (0.4, 0.3, 1.0).
+    pub drive_vx_max: f64,
+    pub drive_vy_max: f64,
+    pub drive_wz_max: f64,
+    /// How fast that twist may change, m/s² (and four times that in rad/s² for the turn).
+    pub drive_accel: f64,
+    /// The object this far off the robot's heading, degrees, and it turns on the spot to face
+    /// it before it walks.
+    pub turn_first_deg: f64,
+    /// A long object ([object] long_min) is stood at so that it lies across the beak, from
+    /// whichever of its two sides is nearer. Off: every object is walked straight at.
+    pub across: bool,
+    /// At the last look, a long object lying more than this far from across the beak, degrees,
+    /// is worth a corrective walk before the grasp.
+    pub across_max_deg: f64,
+    /// How far the soles stay from the object's footprint, metres: the standing place, the
+    /// footsteps planned to it and the way the walking policy is steered there.
+    pub clear_m: f64,
+    /// The longest a whole fetch may take, milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for FetchParams {
+    fn default() -> Self {
+        Self {
+            skill: GRASP_SKILL.name.to_owned(),
+            aim_x_m: 0.10,
+            aim_y_m: 0.0,
+            accept_x_m: 0.015,
+            accept_y_m: 0.03,
+            max_tries: 3,
+            max_corrections: 3,
+            leg_m: 0.6,
+            find_timeout_ms: 30_000,
+            turn_deg: 60.0,
+            settle_ms: 700,
+            look_ms: 2500,
+            looks_min: 3,
+            sigma_max_m: 0.015,
+            remembered_max_ms: 6000,
+            reaim_m: 0.03,
+            ready_ms: 600,
+            grasp_timeout_ms: 10_000,
+            check_ms: 1500,
+            held_mouth_deg: 6.0,
+            retry_back_m: 0.10,
+            handover_m: 0.28,
+            lookahead_steps: 4,
+            step_period_s: 0.25,
+            drive_vx_max: 0.25,
+            drive_vy_max: 0.10,
+            drive_wz_max: 0.8,
+            drive_accel: 0.5,
+            turn_first_deg: 35.0,
+            across: true,
+            across_max_deg: 35.0,
+            clear_m: 0.015,
+            timeout_ms: 120_000,
+        }
+    }
+}
+
+impl FetchParams {
+    fn check(&self) -> Option<(&'static str, &'static str)> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if self.skill.trim().is_empty() {
+            return Some(("skill", "must name a skill"));
+        }
+        if !(self.aim_x_m.is_finite() && self.aim_y_m.is_finite()) {
+            return Some(("aim_x_m", "and aim_y_m must be numbers"));
+        }
+        if !(0.02..=0.3).contains(&self.aim_x_m) || self.aim_y_m.abs() > 0.15 {
+            return Some((
+                "aim_x_m",
+                "must be 0.02 to 0.3 and aim_y_m within 0.15: the beak reaches no farther",
+            ));
+        }
+        for (key, v) in [
+            ("accept_x_m", self.accept_x_m),
+            ("accept_y_m", self.accept_y_m),
+            ("sigma_max_m", self.sigma_max_m),
+            ("reaim_m", self.reaim_m),
+            ("held_mouth_deg", self.held_mouth_deg),
+        ] {
+            if !positive(v) {
+                return Some((key, "must be above 0"));
+            }
+        }
+        if !(0.0..=0.3).contains(&self.retry_back_m) {
+            return Some(("retry_back_m", "must be between 0 and 0.3"));
+        }
+        if self.handover_m != 0.0 && !(0.15..=0.6).contains(&self.handover_m) {
+            return Some(("handover_m", "must be 0, or between 0.15 and 0.6"));
+        }
+        if !(1..=10).contains(&self.lookahead_steps) {
+            return Some(("lookahead_steps", "must be between 1 and 10"));
+        }
+        if !(0.15..=0.6).contains(&self.step_period_s) {
+            return Some(("step_period_s", "must be between 0.15 and 0.6"));
+        }
+        if !(0.05..=0.4).contains(&self.drive_vx_max) {
+            return Some(("drive_vx_max", "must be between 0.05 and 0.4"));
+        }
+        if !(0.0..=0.3).contains(&self.drive_vy_max) {
+            return Some(("drive_vy_max", "must be between 0 and 0.3"));
+        }
+        if !(0.2..=1.0).contains(&self.drive_wz_max) {
+            return Some(("drive_wz_max", "must be between 0.2 and 1.0"));
+        }
+        if !(0.1..=5.0).contains(&self.drive_accel) {
+            return Some(("drive_accel", "must be between 0.1 and 5"));
+        }
+        if !(10.0..=90.0).contains(&self.turn_first_deg) {
+            return Some(("turn_first_deg", "must be between 10 and 90"));
+        }
+        if !(5.0..=90.0).contains(&self.across_max_deg) {
+            return Some(("across_max_deg", "must be between 5 and 90"));
+        }
+        if !(0.0..=0.05).contains(&self.clear_m) {
+            return Some(("clear_m", "must be between 0 and 0.05"));
+        }
+        if !(0.1..=1.0).contains(&self.leg_m) {
+            return Some(("leg_m", "must be 0.1 to 1: FootstepNet plans up to 1 m"));
+        }
+        if !self.turn_deg.is_finite() || self.turn_deg.abs() > 180.0 {
+            return Some(("turn_deg", "must be within 180"));
+        }
+        if !(1..=10).contains(&self.max_tries) {
+            return Some(("max_tries", "must be 1 to 10"));
+        }
+        if self.max_corrections > 10 {
+            return Some(("max_corrections", "must be at most 10"));
+        }
+        if self.looks_min == 0 {
+            return Some(("looks_min", "must be at least 1"));
+        }
+        for (key, v) in [
+            ("find_timeout_ms", self.find_timeout_ms),
+            ("look_ms", self.look_ms),
+            ("grasp_timeout_ms", self.grasp_timeout_ms),
+            ("check_ms", self.check_ms),
+            ("timeout_ms", self.timeout_ms),
+        ] {
+            if v == 0 {
+                return Some((key, "must be above 0"));
+            }
+        }
+        None
+    }
+}
+
 /// `[soccer]` — autonomous soccer: find the purple ball, walk to it, kick it.
 ///
 /// Soccer mode itself is switched with `robot.soccer` (an NFC `soccer_mode` tag, `robotctl
@@ -1712,8 +2490,8 @@ impl FollowParams {
 /// holds only how autonomous soccer sees and moves. **Every key applies live**, for the laser's
 /// reason — tuning it is many small edits with a robot on the floor.
 ///
-/// What it does, in order: no ball known, it turns in place at `search_vyaw` (0 to stand still)
-/// with the head on the idle look-around; a ball farther than `approach_m` is turned to in place
+/// What it does, in order: no ball known, it stands and glances about, turns part of the way
+/// round at about `search_vyaw` (0 to stand still), and looks again; a ball farther than `approach_m` is turned to in place
 /// until within `align_rad`, then walked at; nearer, it picks the foot on the ball's side, turns to
 /// aim that foot at it, and steps until the ball sits at (`kick_x_m`, ±`kick_y_m`) in front of
 /// the trunk, within `tol_x_m`/`tol_y_m`, for `settle_ms`; then it kicks, waits `cooldown_ms`, and
@@ -1760,7 +2538,8 @@ pub struct SoccerParams {
     pub max_range_m: f64,
     /// Added to the floor's height under the trunk, metres, as `[laser] floor_offset_m`.
     pub floor_offset_m: f64,
-    /// Turn rate while no ball is known, rad/s; positive is left. 0 stands still.
+    /// Turn rate while no ball is known, rad/s, about: it turns a part of the way round at a time,
+    /// either way, and looks in between. 0 stands still.
     pub search_vyaw: f64,
     /// Nearer than this, metres, the robot stops walking at the ball and lines its foot up.
     pub approach_m: f64,
@@ -1970,6 +2749,7 @@ impl ThereminParams {
             min_zones: self.min_zones,
             statuses: self.statuses.clone(),
             hold: std::time::Duration::from_millis(self.hold_ms),
+            pick: kinematics::hand::Pick::LowPercentile,
         }
     }
 }
@@ -2135,12 +2915,12 @@ impl Default for AudioParams {
 }
 
 impl AudioParams {
-    /// Whether the mic worker runs, resolved against the drive mode.
-    pub fn pet_detect_resolved(&self, _mode: Mode) -> bool {
-        // Off unless asked for, in either mode. It used to resolve per mode as the prototype's
-        // launcher did (on for walking, off for the roller) — and cooing at every incidental
-        // head scratch turned out to be more annoying than charming in daily use. The mode is
-        // still passed so flipping this back is a one-line change, not a signature change.
+    /// Whether the mic worker runs: what the file says, else off.
+    pub fn pet_detect_resolved(&self, _autonomous: bool) -> bool {
+        // Off unless asked for. Unset followed autonomous mode for a day, and the model retrained
+        // on the beta's mic still hears petting that is not there too often for that; it comes
+        // back, `unwrap_or(autonomous)`, with a better model. robotd still starts and stops the
+        // worker as the mode flips, so that is a one-line change.
         self.pet_detect.unwrap_or(false)
     }
 
@@ -2303,6 +3083,26 @@ pub struct PolicyParams {
     pub head_lowpass: Option<f64>,
     /// Same, for the ten leg joints. Walking default 0.7.
     pub legs_lowpass: Option<f64>,
+    /// Walk on planned footsteps: `robot.footstepGoal` (`robotctl robot goto`) and
+    /// `robot.footsteps`. On by default. On, `robotd` loads the footstep policy and its planner —
+    /// [`FOOTSTEPS_REPO`]'s two files in the library, which `updaterd` keeps there, unless
+    /// `footsteps` / `footstep_planner` name others — and walks without them, saying so, when they
+    /// are not there yet; it loads them when they arrive. Walk mode only.
+    pub footstep_control: bool,
+    /// The footstep policy file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
+    pub footsteps: Option<PathBuf>,
+    /// The FootstepNet planner file. Unset is [`FOOTSTEPS_REPO`]'s, in the library.
+    pub footstep_planner: Option<PathBuf>,
+    /// The footstep policy's output scale. Unset is 1.0, whatever `action_scale` says: the
+    /// policy is trained to be applied whole, and scaled down it lands every step short.
+    pub footsteps_action_scale: Option<f64>,
+    /// Low-pass on the leg targets while the footstep policy drives, `1.0` = pass-through. Unset
+    /// is pass-through, whatever `legs_lowpass` says: the policy is trained on unfiltered actions.
+    pub footsteps_legs_lowpass: Option<f64>,
+    /// Choose the support foot of a footstep walk against the floor, as the robot last stood on
+    /// it, instead of the IMU's vertical: an IMU mounted a few degrees off otherwise hides the
+    /// first steps. `false` is the plain rule. No other policy is concerned.
+    pub footsteps_level_feet: bool,
     /// One ground-pick cycle, seconds. The move ends at the set's `end_phase` (70% of the
     /// cycle, as the prototype does). Absent resolves from the installed set's phase-encoded
     /// entry for this mode, else 4.0 walking, 3.0 roller (the crouch).
@@ -3154,6 +3954,11 @@ pub struct ResolvedPolicy {
     pub gain: u16,
     pub head_lowpass: Option<f64>,
     pub legs_lowpass: Option<f64>,
+    pub footsteps: Option<PathBuf>,
+    pub footstep_planner: Option<PathBuf>,
+    pub footsteps_action_scale: f64,
+    pub footsteps_legs_lowpass: Option<f64>,
+    pub footsteps_level_feet: bool,
     pub ground_pick_period: f64,
     /// Fraction of the cycle at which the ground pick hands back.
     pub ground_pick_end_phase: f64,
@@ -3235,8 +4040,43 @@ impl PolicyParams {
     /// [`Self::resolved_skills`] against a manifest already read — or none, which is the
     /// fallback three.
     pub fn resolved_skills_with(&self, manifest: Option<&SetManifest>) -> Vec<SkillDef> {
+        self.resolved_skills_in(manifest, Path::new(POLICY_LIBRARY))
+    }
+
+    /// [`Self::resolved_skills_with`] against a library somewhere else than the robot's.
+    ///
+    /// Three layers, each over the last: the set's skills, the [`HUB_SKILLS`] whose followed
+    /// file is in `library`, and the config's entries. One exception: a configured skill named
+    /// like a followed one whose file is in a repo it replaced — `policy add object-grasp-v2
+    /// apirrone/…`, the setup before this existed — gives way to the followed copy once that is
+    /// installed, so a robot moves off the old copy with nobody editing its config.
+    pub fn resolved_skills_in(
+        &self,
+        manifest: Option<&SetManifest>,
+        library: &Path,
+    ) -> Vec<SkillDef> {
         let mut resolved = builtin_skills(manifest);
+        for hub in HUB_SKILLS {
+            let Some(skill) = hub.definition_in(library) else {
+                continue;
+            };
+            match resolved.iter_mut().find(|s| s.name == skill.name) {
+                Some(existing) => *existing = skill,
+                None => resolved.push(skill),
+            }
+        }
         for configured in &self.skills {
+            let superseded = HUB_SKILLS.iter().any(|hub| {
+                hub.name == configured.name
+                    && configured
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| hub.supersedes(library, path))
+                    && resolved.iter().any(|s| s.name == hub.name)
+            });
+            if superseded {
+                continue;
+            }
             match resolved.iter_mut().find(|s| s.name == configured.name) {
                 Some(builtin) => *builtin = configured.clone(),
                 None => resolved.push(configured.clone()),
@@ -3304,6 +4144,11 @@ impl PolicyParams {
     /// literals stay as the fallback, and a `[policy]` key still overrides either, because the
     /// file is the list of a person's decisions.
     pub fn resolved_with(&self, manifest: Option<&SetManifest>) -> ResolvedPolicy {
+        self.resolved_in(manifest, Path::new(POLICY_LIBRARY))
+    }
+
+    /// [`Self::resolved_with`], the followed gait and sit↔stand looked up in `library`.
+    fn resolved_in(&self, manifest: Option<&SetManifest>, library: &Path) -> ResolvedPolicy {
         let release = |name: &str| PathBuf::from(POLICY_DIR).join(name);
         let path = |field: &Option<PathBuf>, default: Option<&str>| -> Option<PathBuf> {
             match field {
@@ -3311,6 +4156,11 @@ impl PolicyParams {
                 Some(p) => Some(p.clone()),
                 None => default.map(release),
             }
+        };
+        // The walking mode's followed copy of a slot nobody set, when it is installed.
+        let followed = |field: &Option<PathBuf>, repo: &str| -> Option<PathBuf> {
+            let file = library_path_in(library, repo, GAIT_FILE);
+            (field.is_none() && self.mode == Mode::Walk && file.is_file()).then_some(file)
         };
 
         let (walk_default, stand, sitstand, ground_pick) = match self.mode {
@@ -3342,6 +4192,17 @@ impl PolicyParams {
             ),
         };
 
+        let footstep_path = |field: &Option<PathBuf>, file: &str| -> Option<PathBuf> {
+            if !self.footstep_control || self.mode != Mode::Walk {
+                return None;
+            }
+            match field {
+                Some(p) if is_none_sentinel(p) => None,
+                Some(p) => Some(p.clone()),
+                None => Some(footsteps_library_path(file)),
+            }
+        };
+
         // What each skill slot reports is what the skill of that name will run — derived from the
         // list rather than resolved beside it, so `robot.policies` cannot name a file the robot is
         // not running.
@@ -3371,10 +4232,12 @@ impl PolicyParams {
             // health rule exists to prevent. `robot.loadPolicy` refuses to write it and
             // `drop_unloadable_overrides` clears it at startup and reports degraded; this is the
             // floor under both.
-            walk: path(&self.walk, Some(walk_default))
+            walk: followed(&self.walk, WALK_REPO)
+                .or_else(|| path(&self.walk, Some(walk_default)))
                 .unwrap_or_else(|| PathBuf::from(POLICY_DIR).join(walk_default)),
             stand: path(&self.stand, stand),
-            sitstand: path(&self.sitstand, sitstand),
+            sitstand: followed(&self.sitstand, SITSTAND_REPO)
+                .or_else(|| path(&self.sitstand, sitstand)),
             ground_pick: path(&self.ground_pick, ground_pick),
             kick_left: skill_file("kick_left"),
             kick_right: skill_file("kick_right"),
@@ -3389,6 +4252,13 @@ impl PolicyParams {
             gain: self.gain,
             head_lowpass: Some(self.head_lowpass.unwrap_or(0.5)).filter(|a| *a < 1.0),
             legs_lowpass: Some(self.legs_lowpass.unwrap_or(0.7)).filter(|a| *a < 1.0),
+            // Opt-in, and the roller has no feet to place. Default files: the Hub repo's, in
+            // the library.
+            footsteps: footstep_path(&self.footsteps, FOOTSTEPS_FILES[0]),
+            footstep_planner: footstep_path(&self.footstep_planner, FOOTSTEPS_FILES[1]),
+            footsteps_action_scale: self.footsteps_action_scale.unwrap_or(1.0),
+            footsteps_legs_lowpass: self.footsteps_legs_lowpass.filter(|a| *a < 1.0),
+            footsteps_level_feet: self.footsteps_level_feet,
             ground_pick_period: self
                 .ground_pick_period
                 .or(pick.map(|t| t.period_s))
@@ -3519,6 +4389,12 @@ impl Default for PolicyParams {
             gain: 200,
             head_lowpass: None,
             legs_lowpass: None,
+            footstep_control: true,
+            footsteps: None,
+            footstep_planner: None,
+            footsteps_action_scale: None,
+            footsteps_legs_lowpass: None,
+            footsteps_level_feet: true,
             ground_pick_period: None,
             ground_pick_action_scale: None,
             ground_pick_gain_ratio: 1.0,
@@ -3871,6 +4747,18 @@ pub enum ParamsError {
         key: &'static str,
         reason: &'static str,
     },
+    #[error("{path}: object.{key} {reason}")]
+    Object {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
+    #[error("{path}: fetch.{key} {reason}")]
+    Fetch {
+        path: String,
+        key: &'static str,
+        reason: &'static str,
+    },
     #[error("{path}: idle.{key} {reason}")]
     Idle {
         path: String,
@@ -4068,6 +4956,20 @@ impl Params {
         }
         if let Some((key, reason)) = self.follow.check() {
             return Err(ParamsError::Follow {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.object.check() {
+            return Err(ParamsError::Object {
+                path: path.display().to_string(),
+                key,
+                reason,
+            });
+        }
+        if let Some((key, reason)) = self.fetch.check() {
+            return Err(ParamsError::Fetch {
                 path: path.display().to_string(),
                 key,
                 reason,
@@ -4514,6 +5416,276 @@ pub fn alsa_card_ids(proc_asound_cards: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The camera's yaw ships as the fleet's measured value, and pitch as none: changing either
+    /// is a new fleet measurement, recorded with [`FLEET_CAMERA_YAW_DEG`].
+    #[test]
+    fn the_camera_correction_defaults_to_the_fleet_calibration() {
+        let object = ObjectParams::default();
+        assert_eq!(FLEET_CAMERA_YAW_DEG, 3.0);
+        assert_eq!(object.camera_yaw_deg, 3.0);
+        assert_eq!(object.camera_pitch_deg, 0.0);
+    }
+
+    /// `footstep_control` is the one switch: off is a robot without footsteps whatever the paths
+    /// say; on (the default, so a fetch needs no `configure`) resolves both files to the org
+    /// repo's place in the library, where `updaterd` keeps them; a path overrides; the roller
+    /// never footsteps. And the footstep policy's scale and filter are its own — 1.0 and none —
+    /// not the gait's 0.9 and 0.7, which is what October ran it with.
+    fn followed_grasp(library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
+        followed(&GRASP_SKILL_V3, library, manifest)
+    }
+
+    fn followed(hub: &HubSkill, library: &std::path::Path, manifest: Option<&str>) -> PathBuf {
+        let dir = library.join(hub.repo).join(FOLLOWED_REVISION);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(hub.file), b"onnx").unwrap();
+        match manifest {
+            Some(text) => std::fs::write(dir.join("manifest.json"), text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(dir.join("manifest.json"));
+            }
+        }
+        dir.join(hub.file)
+    }
+
+    /// **The grasp is a skill as soon as `updaterd` has put its file in the library** — no
+    /// `policy add`, and with the range it was trained on. Before that it is not one at all, so a
+    /// controller is never built around a network that is not there. Its manifest's own numbers
+    /// win when it gives them, a range only when it gives both bounds.
+    #[test]
+    fn the_followed_grasp_is_a_skill_once_its_file_is_there() {
+        let library = tempfile::tempdir().unwrap();
+        let p = PolicyParams::default();
+        let grasp = |p: &PolicyParams| {
+            p.resolved_skills_in(None, library.path())
+                .into_iter()
+                .find(|s| s.name == GRASP_SKILL_V3.name)
+        };
+        assert!(grasp(&p).is_none());
+
+        let path = followed_grasp(library.path(), None);
+        let skill = grasp(&p).expect("installed, so a skill");
+        assert_eq!(skill.path.as_deref(), Some(path.as_path()));
+        assert_eq!(skill.command, [0.10, 0.0, 0.0]);
+        assert_eq!(skill.command_min, Some([0.07, -0.05, -FRAC_PI_2]));
+        assert_eq!(skill.command_max, Some([0.13, 0.05, FRAC_PI_2]));
+        assert_eq!(skill.duration, 3.0);
+        assert_eq!(skill.entry_pose, EntryPose::Standing);
+        assert!(skill.command_range().is_ok());
+
+        // A manifest with no machine-readable range: ours.
+        followed_grasp(
+            library.path(),
+            Some(
+                r#"{"name":"object-grasp-v3","kind":"episodic","entry_pose":"standing",
+                    "duration_s":2.5,"action_scale":1.0,"mouth":"policy",
+                    "command":{"encoding":"constant","idle":[0,0,0],"twist":"prose"}}"#,
+            ),
+        );
+        let skill = grasp(&p).unwrap();
+        assert_eq!(skill.duration, 2.5);
+        assert_eq!(skill.params.action_scale, Some(1.0));
+        assert_eq!(skill.command_min, Some([0.07, -0.05, -FRAC_PI_2]));
+
+        // A retrain that declares its range moves the robot's with it.
+        followed_grasp(
+            library.path(),
+            Some(r#"{"command":{"default":[0.11,0,0],"min":[0.08,-0.05,0],"max":[0.14,0.05,0]}}"#),
+        );
+        let skill = grasp(&p).unwrap();
+        assert_eq!(skill.command, [0.11, 0.0, 0.0]);
+        assert_eq!(skill.command_min, Some([0.08, -0.05, 0.0]));
+        assert_eq!(skill.command_max, Some([0.14, 0.05, 0.0]));
+        assert_eq!(skill.duration, GRASP_SKILL_V3.duration);
+
+        // Half a range is not one.
+        followed_grasp(library.path(), Some(r#"{"command":{"min":[0.0,0.0,0.0]}}"#));
+        assert_eq!(
+            grasp(&p).unwrap().command_min,
+            Some([0.07, -0.05, -FRAC_PI_2])
+        );
+
+        // A manifest that does not parse is no manifest, not no skill.
+        followed_grasp(library.path(), Some("{not json"));
+        assert_eq!(grasp(&p).unwrap().duration, GRASP_SKILL_V3.duration);
+    }
+
+    /// **A robot set up by hand moves to the followed grasp with nobody editing its config.** The
+    /// entry `policy add object-grasp-v2 apirrone/…` wrote points into a repo the org's copy
+    /// replaced: it gives way once the org's copy is installed, and runs until then. A file loaded
+    /// from anywhere else is somebody's choice and stays.
+    #[test]
+    fn a_grasp_added_from_the_old_repo_gives_way_to_the_followed_one() {
+        let library = tempfile::tempdir().unwrap();
+        let old = library
+            .path()
+            .join("apirrone/microduck-object-grasp-v2/main/policy.onnx");
+        let configured = |path: PathBuf| PolicyParams {
+            skills: vec![SkillDef {
+                name: GRASP_SKILL.name.to_owned(),
+                path: Some(path),
+                duration: 3.0,
+                command: [0.10, 0.0, 0.0],
+                command_min: Some([0.07, -0.06, 0.0]),
+                command_max: Some([0.13, 0.04, 0.0]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let path_of = |p: &PolicyParams| {
+            p.resolved_skills_in(None, library.path())
+                .into_iter()
+                .filter(|s| s.name == GRASP_SKILL.name)
+                .map(|s| s.path.unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let by_hand = configured(old.clone());
+        assert_eq!(
+            path_of(&by_hand),
+            std::slice::from_ref(&old),
+            "nothing to give way to yet"
+        );
+
+        let followed = followed(&GRASP_SKILL, library.path(), None);
+        assert_eq!(path_of(&by_hand), std::slice::from_ref(&followed));
+
+        let own = PathBuf::from("/home/duck/grasp_og9.onnx");
+        assert_eq!(path_of(&configured(own.clone())), [own]);
+        // The org's copy added by hand is the same file, and stays an entry of its own.
+        assert_eq!(path_of(&configured(followed.clone())), [followed]);
+    }
+
+    /// **A fresh robot walks and sits on the production networks once they are installed**, on the
+    /// set's until then, and a slot somebody set or emptied is theirs. The roller keeps its own.
+    #[test]
+    fn the_followed_gaits_are_the_walking_modes_defaults_once_installed() {
+        let library = tempfile::tempdir().unwrap();
+        let set = |name: &str| PathBuf::from(POLICY_DIR).join(name);
+        let mut p = PolicyParams::default();
+        let before = p.resolved_in(None, library.path());
+        assert_eq!(before.walk, set("velstand.onnx"));
+        assert_eq!(before.sitstand, Some(set("alpha_sitstand.onnx")));
+
+        let install = |repo: &str| {
+            let file = library_path_in(library.path(), repo, GAIT_FILE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"onnx").unwrap();
+            file
+        };
+        let (walk, seat) = (install(WALK_REPO), install(SITSTAND_REPO));
+        let after = p.resolved_in(None, library.path());
+        assert_eq!(after.walk, walk);
+        assert_eq!(after.sitstand, Some(seat));
+        assert_eq!(after.action_scale, before.action_scale);
+        assert_eq!(after.legs_lowpass, before.legs_lowpass);
+
+        p.mode = Mode::Roller;
+        let roller = p.resolved_in(None, library.path());
+        assert_eq!(roller.walk, set("roller.onnx"));
+        assert_eq!(roller.sitstand, Some(set("alpha_sitstand.onnx")));
+
+        p.mode = Mode::Walk;
+        p.walk = Some(PathBuf::from("/home/duck/mine.onnx"));
+        p.sitstand = Some(PathBuf::from("none"));
+        let own = p.resolved_in(None, library.path());
+        assert_eq!(own.walk, PathBuf::from("/home/duck/mine.onnx"));
+        assert_eq!(own.sitstand, None);
+    }
+
+    /// **A fresh robot fetches with a grasp it has.** The default `[fetch] skill` is one `updaterd`
+    /// installs, told no angle; the one that takes the angle is installed too, for `[fetch] skill`.
+    #[test]
+    fn the_default_fetch_skill_is_followed_and_so_is_the_one_told_the_angle() {
+        let skill = FetchParams::default().skill;
+        assert_eq!(skill, GRASP_SKILL.name);
+        assert!(HUB_SKILLS.iter().any(|hub| hub.name == skill));
+        let library = tempfile::tempdir().unwrap();
+        for hub in HUB_SKILLS {
+            followed(hub, library.path(), None);
+        }
+        let skills = PolicyParams::default().resolved_skills_in(None, library.path());
+        let third = |name: &str| {
+            let skill = skills.iter().find(|s| s.name == name).unwrap();
+            [skill.command_min.unwrap()[2], skill.command_max.unwrap()[2]]
+        };
+        assert_eq!(third(GRASP_SKILL_V3.name), [-FRAC_PI_2, FRAC_PI_2]);
+        assert_eq!(third(GRASP_SKILL.name), [0.0, 0.0]);
+    }
+
+    /// Every followed model is the org's, and moves off every repo it names as replaced.
+    #[test]
+    fn every_followed_model_comes_from_the_org() {
+        for model in FOLLOWED_MODELS {
+            assert!(model.repo.starts_with("pollen-robotics/"), "{}", model.repo);
+            assert!(!model.superseded.contains(&model.repo), "{}", model.name);
+            assert!(model.dir().ends_with("main"), "{}", model.dir().display());
+        }
+        for file in FOOTSTEPS_FILES {
+            assert_eq!(
+                footsteps_library_path(file),
+                FOLLOWED_MODELS[0].dir().join(file)
+            );
+        }
+        for hub in HUB_SKILLS {
+            assert!(
+                FOLLOWED_MODELS
+                    .iter()
+                    .any(|m| m.repo == hub.repo && m.files == [hub.file]),
+                "{}",
+                hub.name
+            );
+        }
+    }
+
+    #[test]
+    fn footstep_control_resolves_to_the_library_files() {
+        assert!(PolicyParams::default().footstep_control);
+        assert!(
+            Params::parse("")
+                .expect("an empty file loads")
+                .0
+                .policy
+                .footstep_control,
+            "an empty robotd.toml must leave footstep control on"
+        );
+        let mut p = PolicyParams {
+            footsteps: Some(PathBuf::from("/tmp/f.onnx")),
+            footstep_control: false,
+            ..Default::default()
+        };
+        let off = p.resolved_with(None);
+        assert_eq!((off.footsteps, off.footstep_planner), (None, None));
+
+        p.footstep_control = true;
+        p.footsteps = None;
+        let on = p.resolved_with(None);
+        assert_eq!(
+            on.footsteps.as_deref(),
+            Some(std::path::Path::new(
+                "/var/lib/robot/policies/pollen-robotics/microduck-footsteps-v2/main/footsteps.onnx"
+            ))
+        );
+        assert_eq!(
+            on.footstep_planner,
+            Some(footsteps_library_path("footstepnet.onnx"))
+        );
+        assert_eq!(on.action_scale, 0.9);
+        assert_eq!(on.legs_lowpass, Some(0.7));
+        assert_eq!(on.footsteps_action_scale, 1.0);
+        assert_eq!(on.footsteps_legs_lowpass, None);
+        assert!(on.footsteps_level_feet, "on by default");
+
+        p.footsteps = Some(PathBuf::from("/tmp/f.onnx"));
+        p.footsteps_legs_lowpass = Some(0.7);
+        let overridden = p.resolved_with(None);
+        assert_eq!(overridden.footsteps, Some(PathBuf::from("/tmp/f.onnx")));
+        assert_eq!(overridden.footsteps_legs_lowpass, Some(0.7));
+
+        p.mode = Mode::Roller;
+        assert_eq!(p.resolved_with(None).footsteps, None);
+    }
+
     /// [`Slot::as_str`] must be the *serde key*, because `robotctl policy load` writes
     /// `policy.<slot>` into `robotd.toml` with it. A display name that merely reads well —
     /// `sit_stand`, `groundPick` — would write a key `Params` then ignores as unknown, and the
@@ -5572,7 +6744,15 @@ mod tests {
                 "[{}_detector] is missing from the registry",
                 kind.name
             );
-            assert_eq!(kind.files()[0], format!("{}_detect.rknn", kind.name));
+            if kind.parts.is_empty() {
+                assert_eq!(kind.files()[0], format!("{}_detect.rknn", kind.name));
+            } else {
+                assert!(
+                    kind.files().iter().all(|f| f.ends_with(".rknn")),
+                    "{}",
+                    kind.name
+                );
+            }
         }
         assert_eq!(params.detector("cat"), None);
         // The overlay is off and the follower's subscription is not: a section off still names
@@ -5589,6 +6769,30 @@ mod tests {
                 .threshold(detector_kind(Some("person")).unwrap()),
             0.45
         );
+        // The object detector is a row like the others, off like the others (as an overlay), and
+        // fetched unasked like the others: a fetch needs it, and nobody should have to ask.
+        let object = detector_kind(Some("object")).unwrap();
+        assert!(!params.object_detector.enabled);
+        assert!(params.object_detector.models(object).is_empty());
+        assert_eq!(
+            params.object_detector.models_for(object)[0],
+            PathBuf::from("/opt/robot/detector/object/current/object_detect.rknn")
+        );
+        assert_eq!(params.object_detector.threshold(object), 0.6);
+        let on_demand: Vec<&str> = DETECTORS
+            .iter()
+            .filter(|kind| kind.on_demand)
+            .map(|kind| kind.name)
+            .collect();
+        // Only the hand, which nothing uses unless `[autonomous] hands` is on.
+        assert_eq!(on_demand, ["hand"]);
+        // From the org, and a robot that installed the first copy moves off it on its own.
+        assert_eq!(object.repo, "pollen-robotics/microduck-object-detector");
+        assert_eq!(object.superseded, ["apirrone/microduck-object-detector"]);
+        for kind in DETECTORS {
+            assert!(kind.repo.starts_with("pollen-robotics/"), "{}", kind.repo);
+            assert!(!kind.superseded.contains(&kind.repo), "{}", kind.name);
+        }
     }
 
     fn write(dir: &std::path::Path, body: &str) -> std::path::PathBuf {

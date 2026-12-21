@@ -1,0 +1,586 @@
+//! Hands: which of the hands in view the duck watches, and when open hands call it over.
+//! `docs/design/autonomous.md` §4 "Hands" is the reasoning; this is the mechanism.
+//!
+//! [`crate::attention`] picks what to look at — a person, a duck, something that moved. When a
+//! person shows their hands (`media.detect`'s `hand`, with `[autonomous] hands`), this picks **one**
+//! of them, and the head goes from the person to that hand and back the way an animal's would:
+//!
+//! - **Intent, not presence.** Each hand earns intent from what it does: held out low toward the
+//!   duck, coming nearer, open or pointing, moving. A hand resting on a knee earns little, so the
+//!   duck does not stare at hands for being hands.
+//! - **One at a time, and sticky.** The hand being watched keeps the duck unless another shows
+//!   clearly more intent ([`SWITCH_FACTOR`], [`SWITCH_MARGIN`]) for a while ([`DWELL_S`]), and not
+//!   before it has been watched for [`MIN_HOLD_S`]. A hand lost for a moment is waited for
+//!   ([`LOST_GRACE_S`]): the detector misses frames, and a duck whose eyes jump at every miss looks
+//!   broken, not alive.
+//! - **Eased.** What the head is aimed at glides toward the watched hand ([`GAZE_TAU_S`]), so a
+//!   switch between two hands is a turn of the head, not a cut.
+//! - **A call.** Open hands held out low, near enough, for [`CALL_HOLD_S`] — the gesture people
+//!   make to a pet — is [`HandFocus::calling`], once; the brain goes over as it does to a voice.
+//!
+//! Pure, like the rest of the brain: hands in, a focus out.
+
+use duck_ipc_proto as proto;
+use kinematics::head::HeadFk;
+
+use crate::attention::At;
+
+/// Wrist to middle finger's root on an adult hand, metres: what turns a palm's size in the picture
+/// into a distance.
+const PALM_M: f64 = 0.09;
+/// Nothing is placed nearer or farther than this: a palm that size is a misread.
+const RANGE_M: (f64, f64) = (0.12, 3.5);
+/// A sighting continues a track within this distance, growing while the track is unseen.
+const GATE_M: f64 = 0.25;
+const GATE_PER_S: f64 = 0.6;
+/// A track not seen for this long is gone.
+const FORGET_S: f64 = 1.5;
+/// Intent follows what a hand does with this time constant: a single look's pose does not move it.
+const INTENT_TAU_S: f64 = 0.6;
+/// And drains with this one while the hand is not seen.
+const UNSEEN_TAU_S: f64 = 0.8;
+/// A hand's distance and speed are smoothed with this share of each look.
+const SMOOTH: f64 = 0.5;
+/// Lower than this in the trunk's frame, a hand is held out at the duck's height — reaching to it.
+/// A standing person's hanging hands are ~0.6 m up; resting on a sofa's seat, ~0.35.
+const LOW_Z_M: f64 = 0.3;
+/// Coming nearer at this speed is all the approach intent there is.
+const APPROACH_MPS: f64 = 0.4;
+/// Moving faster than this is a hand doing something — a wave, a beckon.
+const MOVING_MPS: f64 = 0.25;
+/// A hand is looked at once it has been seen this many times and shows this much intent.
+const CONFIRM: u32 = 2;
+const START_INTENT: f64 = 0.35;
+/// Below this the watched hand is let go.
+const MIN_INTENT: f64 = 0.15;
+/// Another hand takes over only with this much more intent, by ratio and by margin, held for
+/// [`DWELL_S`], once the watched one has had [`MIN_HOLD_S`].
+pub const SWITCH_FACTOR: f64 = 1.5;
+pub const SWITCH_MARGIN: f64 = 0.15;
+pub const DWELL_S: f64 = 0.8;
+pub const MIN_HOLD_S: f64 = 1.2;
+/// The watched hand, not seen, is waited for this long before the duck lets it go.
+pub const LOST_GRACE_S: f64 = 1.0;
+/// The aim glides to the watched hand with this time constant.
+pub const GAZE_TAU_S: f64 = 0.4;
+/// Open hands, low, nearer than this, held for this long (shorter with both hands): a call.
+const CALL_MAX_M: f64 = 2.2;
+pub const CALL_HOLD_S: f64 = 1.0;
+const CALL_HOLD_BOTH_S: f64 = 0.6;
+/// A gap in the open hand this short does not restart the hold: the detector misses looks.
+const CALL_GAP_S: f64 = 0.6;
+/// One call, then none for this long.
+pub const CALL_AGAIN_S: f64 = 20.0;
+
+/// What the fingers make, as `mediad` says it ([`proto::SeenHand::pose`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pose {
+    Open,
+    Point,
+    ThumbUp,
+    ThumbDown,
+    Fist,
+    Other,
+}
+
+impl Pose {
+    pub fn of(name: &str) -> Self {
+        match name {
+            "open" => Self::Open,
+            "point" => Self::Point,
+            "thumb_up" => Self::ThumbUp,
+            "thumb_down" => Self::ThumbDown,
+            "fist" => Self::Fist,
+            _ => Self::Other,
+        }
+    }
+
+    /// How much a hand making this shape is addressing somebody.
+    fn intent(self) -> f64 {
+        match self {
+            Self::Point => 0.45,
+            Self::Open => 0.4,
+            Self::ThumbUp | Self::ThumbDown => 0.35,
+            Self::Other => 0.15,
+            Self::Fist => 0.1,
+        }
+    }
+}
+
+/// One hand seen, placed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandSighting {
+    /// Where the palm is, odometry frame `[x, y]`, and how high, trunk frame.
+    pub xy: [f64; 2],
+    pub z: f64,
+    pub pose: Pose,
+}
+
+/// The hand to look at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandFocus {
+    pub id: u32,
+    /// Where to aim: odometry `[x, y]` and trunk-frame height, eased toward the watched hand.
+    pub xy: [f64; 2],
+    pub z: f64,
+    /// The watched hand's intent, 0..~1.
+    pub intent: f64,
+    pub pose: Pose,
+    /// Open hands held out to it: come here. True on the one tick the call is made.
+    pub calling: bool,
+    /// Off the nose, radians, +left, and how far, of the hand itself.
+    pub bearing: f64,
+    pub dist_m: f64,
+}
+
+/// A look's hands, placed from where the head was: the direction of the palm's middle, out to
+/// the distance its size gives.
+pub fn place(fk: &HeadFk, seen: &proto::ObjectsSeen, at: &At) -> Vec<HandSighting> {
+    seen.objects
+        .iter()
+        .filter_map(|o| {
+            let hand = o.hand.as_ref()?;
+            let (wrist, middle) = (hand.rays.first()?, hand.rays.get(9)?);
+            let angle = angle_between(*wrist, *middle);
+            if !(angle.is_finite() && angle > 1e-3) || !o.ray.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let range = (PALM_M / angle).clamp(RANGE_M.0, RANGE_M.1);
+            let (xy, z) = place_at_range(fk, o.ray, range, at);
+            Some(HandSighting {
+                xy,
+                z,
+                pose: Pose::of(&hand.pose),
+            })
+        })
+        .collect()
+}
+
+/// The angle between two camera rays `[x, y]` (`z` = 1).
+fn angle_between(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (na, nb) = (
+        (a[0] * a[0] + a[1] * a[1] + 1.0).sqrt(),
+        (b[0] * b[0] + b[1] * b[1] + 1.0).sqrt(),
+    );
+    let cos = (a[0] * b[0] + a[1] * b[1] + 1.0) / (na * nb);
+    cos.clamp(-1.0, 1.0).acos()
+}
+
+/// A camera ray out to `range_m` along it: odometry `[x, y]` and trunk-frame height.
+fn place_at_range(fk: &HeadFk, ray: [f64; 2], range_m: f64, at: &At) -> ([f64; 2], f64) {
+    let cam = fk.camera_in_trunk_cv2(at.head);
+    let level = kinematics::tof::level_from_gravity(at.gravity);
+    let pos = level.rotate(cam.pos);
+    let v = (level * cam.quat).rotate([ray[0], ray[1], 1.0]);
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let p = [
+        pos[0] + range_m * v[0] / n,
+        pos[1] + range_m * v[1] / n,
+        pos[2] + range_m * v[2] / n,
+    ];
+    let (s, c) = at.pose[2].sin_cos();
+    (
+        [
+            at.pose[0] + c * p[0] - s * p[1],
+            at.pose[1] + s * p[0] + c * p[1],
+        ],
+        p[2],
+    )
+}
+
+#[derive(Debug, Clone)]
+struct Track {
+    id: u32,
+    xy: [f64; 2],
+    z: f64,
+    pose: Pose,
+    seen_s: f64,
+    hits: u32,
+    /// Distance from the duck, smoothed, and how fast it shrinks (m/s, + = coming nearer).
+    dist: f64,
+    closing: f64,
+    /// How fast it moves, smoothed, m/s.
+    speed: f64,
+    intent: f64,
+    /// Since when it has been held out open and low; the last look that said so.
+    open_low_since: Option<f64>,
+    open_low_at: f64,
+}
+
+impl Track {
+    /// What this look says about the hand's intent, before smoothing.
+    fn raw_intent(&self) -> f64 {
+        let mut v = self.pose.intent();
+        if self.z < LOW_Z_M {
+            v += 0.25;
+        }
+        v += 0.3 * (self.closing / APPROACH_MPS).clamp(0.0, 1.0);
+        // Nearer is more: full at 0.4 m, nothing from 1.6 m.
+        v += 0.2 * (1.0 - (self.dist - 0.4) / 1.2).clamp(0.0, 1.0);
+        if self.speed > MOVING_MPS {
+            v += 0.1;
+        }
+        v
+    }
+
+    fn open_low(&self, now: f64) -> bool {
+        self.open_low_since.is_some() && now - self.open_low_at <= CALL_GAP_S
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct HandAttention {
+    tracks: Vec<Track>,
+    focus: Option<u32>,
+    focus_since: f64,
+    /// The hand that would take over, and since when it has.
+    challenger: Option<(u32, f64)>,
+    /// Where the head is aimed: eased toward the watched hand.
+    gaze: Option<([f64; 2], f64)>,
+    next_id: u32,
+    call_after: f64,
+}
+
+impl HandAttention {
+    /// Fold in a look's hands, at behaviour time `now`, the duck at `pose`.
+    pub fn observe(&mut self, sightings: &[HandSighting], now: f64, pose: [f64; 3]) {
+        let dist = |xy: [f64; 2]| (xy[0] - pose[0]).hypot(xy[1] - pose[1]);
+        let mut taken: Vec<u32> = Vec::new();
+        for s in sightings {
+            let best = self
+                .tracks
+                .iter_mut()
+                .filter(|t| !taken.contains(&t.id))
+                .map(|t| {
+                    let d = (t.xy[0] - s.xy[0])
+                        .hypot(t.xy[1] - s.xy[1])
+                        .hypot(t.z - s.z);
+                    (d, t)
+                })
+                .filter(|(d, t)| *d <= GATE_M + GATE_PER_S * (now - t.seen_s).max(0.0))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match best {
+                Some((moved, t)) => {
+                    let dt = (now - t.seen_s).max(1e-3);
+                    let d = dist(s.xy);
+                    t.closing += SMOOTH * ((t.dist - d) / dt - t.closing);
+                    t.speed += SMOOTH * (moved / dt - t.speed);
+                    t.dist += SMOOTH * (d - t.dist);
+                    t.xy = s.xy;
+                    t.z = s.z;
+                    t.pose = s.pose;
+                    t.seen_s = now;
+                    t.hits += 1;
+                    let k = 1.0 - (-dt / INTENT_TAU_S).exp();
+                    t.intent += k * (t.raw_intent() - t.intent);
+                    taken.push(t.id);
+                }
+                None => {
+                    self.next_id += 1;
+                    let mut t = Track {
+                        id: self.next_id,
+                        xy: s.xy,
+                        z: s.z,
+                        pose: s.pose,
+                        seen_s: now,
+                        hits: 1,
+                        dist: dist(s.xy),
+                        closing: 0.0,
+                        speed: 0.0,
+                        intent: 0.0,
+                        open_low_since: None,
+                        open_low_at: f64::NEG_INFINITY,
+                    };
+                    // A new hand starts at half of what it shows: one look is not yet intent.
+                    t.intent = 0.5 * t.raw_intent();
+                    taken.push(t.id);
+                    self.tracks.push(t);
+                }
+            }
+            if let Some(t) = self.tracks.iter_mut().find(|t| Some(&t.id) == taken.last()) {
+                let open_low = t.pose == Pose::Open && t.z < LOW_Z_M && t.dist <= CALL_MAX_M;
+                if open_low {
+                    if !t.open_low(now) {
+                        t.open_low_since = Some(now);
+                    }
+                    t.open_low_at = now;
+                } else if now - t.open_low_at > CALL_GAP_S {
+                    t.open_low_since = None;
+                }
+            }
+        }
+    }
+
+    /// Forget every hand: a new session, or the duck was carried.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Advance by `dt` at behaviour time `now`, from `pose`: the hand to look at, if any.
+    pub fn step(&mut self, dt: f64, now: f64, pose: [f64; 3]) -> Option<HandFocus> {
+        self.tracks.retain(|t| now - t.seen_s <= FORGET_S);
+        for t in &mut self.tracks {
+            if now - t.seen_s > 0.3 {
+                t.intent *= (-dt / UNSEEN_TAU_S).exp();
+            }
+        }
+        // The watched hand, while it is still there or only just lost.
+        let current = self
+            .focus
+            .and_then(|id| self.tracks.iter().find(|t| t.id == id))
+            .filter(|t| now - t.seen_s <= LOST_GRACE_S && t.intent >= MIN_INTENT)
+            .map(|t| (t.id, t.intent));
+        let best = self
+            .tracks
+            .iter()
+            .filter(|t| t.hits >= CONFIRM && Some(t.id) != current.map(|c| c.0))
+            .filter(|t| now - t.seen_s <= 0.5)
+            .map(|t| (t.id, t.intent))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let next = match (current, best) {
+            (Some(cur), Some(b)) => {
+                let clearly = b.1 > SWITCH_FACTOR * cur.1 && b.1 - cur.1 > SWITCH_MARGIN;
+                if clearly {
+                    let since = match self.challenger {
+                        Some((id, since)) if id == b.0 => since,
+                        _ => now,
+                    };
+                    self.challenger = Some((b.0, since));
+                    let dwelt = now - since >= DWELL_S;
+                    let held = now - self.focus_since >= MIN_HOLD_S;
+                    if dwelt && held {
+                        Some(b.0)
+                    } else {
+                        Some(cur.0)
+                    }
+                } else {
+                    self.challenger = None;
+                    Some(cur.0)
+                }
+            }
+            (Some(cur), None) => {
+                self.challenger = None;
+                Some(cur.0)
+            }
+            (None, b) => {
+                self.challenger = None;
+                b.filter(|b| b.1 >= START_INTENT).map(|b| b.0)
+            }
+        };
+        if next != self.focus {
+            self.focus_since = now;
+            self.challenger = None;
+            if next.is_some() && self.focus.is_some() {
+                tracing::debug!(from = ?self.focus, to = ?next, "hands: watching the other hand");
+            }
+        }
+        self.focus = next;
+        let Some(t) = self.tracks.iter().find(|t| Some(t.id) == self.focus) else {
+            self.gaze = None;
+            return None;
+        };
+        // The aim glides; a first hand is looked at from where it is, the brain's head easing
+        // the rest.
+        let k = 1.0 - (-dt / GAZE_TAU_S).exp();
+        let gaze = match self.gaze {
+            Some((xy, z)) => (
+                [xy[0] + k * (t.xy[0] - xy[0]), xy[1] + k * (t.xy[1] - xy[1])],
+                z + k * (t.z - z),
+            ),
+            None => (t.xy, t.z),
+        };
+        self.gaze = Some(gaze);
+        // Both hands held out open count for more than one.
+        let both = self
+            .tracks
+            .iter()
+            .filter(|o| o.open_low(now) && now - o.seen_s <= CALL_GAP_S)
+            .count()
+            >= 2;
+        let hold = if both { CALL_HOLD_BOTH_S } else { CALL_HOLD_S };
+        let calling = now >= self.call_after
+            && t.open_low(now)
+            && t.open_low_since.is_some_and(|since| now - since >= hold);
+        if calling {
+            self.call_after = now + CALL_AGAIN_S;
+        }
+        let (dx, dy) = (t.xy[0] - pose[0], t.xy[1] - pose[1]);
+        Some(HandFocus {
+            id: t.id,
+            xy: gaze.0,
+            z: gaze.1,
+            intent: t.intent,
+            pose: t.pose,
+            calling,
+            bearing: crate::brain::wrap_angle(dy.atan2(dx) - pose[2]),
+            dist_m: dx.hypot(dy),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hand(x: f64, y: f64, z: f64, pose: Pose) -> HandSighting {
+        HandSighting {
+            xy: [x, y],
+            z,
+            pose,
+        }
+    }
+
+    /// `secs` of 50 Hz ticks with a look every 0.2 s (5 Hz) at `sightings(t)`.
+    fn run(
+        a: &mut HandAttention,
+        from: f64,
+        secs: f64,
+        sightings: impl Fn(f64) -> Vec<HandSighting>,
+    ) -> Vec<Option<HandFocus>> {
+        let mut out = Vec::new();
+        for k in 0..(secs * 50.0) as usize {
+            let now = from + k as f64 * 0.02;
+            if k % 10 == 0 {
+                a.observe(&sightings(now), now, [0.0; 3]);
+            }
+            out.push(a.step(0.02, now, [0.0; 3]));
+        }
+        out
+    }
+
+    fn ids(out: &[Option<HandFocus>]) -> Vec<u32> {
+        let mut v: Vec<u32> = out.iter().flatten().map(|f| f.id).collect();
+        v.dedup();
+        v
+    }
+
+    /// Hands at someone's sides earn no look: being a hand is not intent.
+    #[test]
+    fn idle_hands_are_not_watched() {
+        let mut a = HandAttention::default();
+        let out = run(&mut a, 0.0, 4.0, |_| {
+            vec![
+                hand(1.4, 0.3, 0.6, Pose::Other),
+                hand(1.4, -0.3, 0.6, Pose::Fist),
+            ]
+        });
+        assert!(out.iter().all(Option::is_none));
+    }
+
+    /// Two hands showing about the same intent: the duck keeps the one it picked, through the
+    /// detector missing it now and then.
+    #[test]
+    fn it_does_not_jump_between_similar_hands() {
+        let mut a = HandAttention::default();
+        let out = run(&mut a, 0.0, 8.0, |t| {
+            let mut v = Vec::new();
+            // The left one drops out every third look; the right one shows slightly more.
+            if ((t * 5.0).round() as i64) % 3 != 0 {
+                v.push(hand(0.8, 0.25, 0.25, Pose::Open));
+            }
+            v.push(hand(0.8, -0.25, 0.25, Pose::Point));
+            v
+        });
+        assert_eq!(ids(&out).len(), 1, "{:?}", ids(&out));
+    }
+
+    /// A hand that clearly shows more intent takes over — after the dwell, not at once.
+    #[test]
+    fn a_clearly_more_intent_hand_takes_over_after_a_dwell() {
+        let mut a = HandAttention::default();
+        // The left hand alone, open and low, for 3 s.
+        let first = run(&mut a, 0.0, 3.0, |_| vec![hand(1.0, 0.3, 0.25, Pose::Open)]);
+        let left = first.last().unwrap().as_ref().unwrap().id;
+        // Then it sinks to a resting fist, and the right one reaches out, open and low.
+        let rest = |_t: f64| {
+            vec![
+                hand(1.0, 0.3, 0.5, Pose::Fist),
+                hand(0.6, -0.3, 0.2, Pose::Open),
+            ]
+        };
+        let second = run(&mut a, 3.0, 4.0, rest);
+        let switched_at = second
+            .iter()
+            .position(|f| f.as_ref().is_some_and(|f| f.id != left))
+            .expect("the reaching hand is watched");
+        // Not before the intent has built and the dwell has passed.
+        assert!(switched_at as f64 * 0.02 >= DWELL_S, "{switched_at}");
+        assert_eq!(
+            ids(&second).len(),
+            2,
+            "one switch, no flicker: {:?}",
+            ids(&second)
+        );
+    }
+
+    /// A switch is a glide: the aim never jumps from one hand to the other.
+    #[test]
+    fn the_aim_glides_between_hands() {
+        let mut a = HandAttention::default();
+        run(&mut a, 0.0, 3.0, |_| vec![hand(1.0, 0.4, 0.25, Pose::Open)]);
+        let out = run(&mut a, 3.0, 5.0, |_| {
+            vec![
+                hand(1.0, 0.4, 0.6, Pose::Fist),
+                hand(0.6, -0.4, 0.2, Pose::Open),
+            ]
+        });
+        let ys: Vec<f64> = out.iter().flatten().map(|f| f.xy[1]).collect();
+        let biggest = ys
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f64::max);
+        // 0.8 m apart; at 50 Hz with a 0.4 s glide no tick moves more than ~4 cm.
+        assert!(biggest < 0.05, "{biggest}");
+        assert!(ys.last().unwrap() < &-0.35, "{ys:?}");
+    }
+
+    /// A hand lost for a moment is waited for; lost for good, let go.
+    #[test]
+    fn a_lost_hand_is_waited_for_then_let_go() {
+        let mut a = HandAttention::default();
+        run(&mut a, 0.0, 2.0, |_| vec![hand(0.8, 0.0, 0.25, Pose::Open)]);
+        let gone = run(&mut a, 2.0, 3.0, |_| Vec::new());
+        let held = gone.iter().take_while(|f| f.is_some()).count() as f64 * 0.02;
+        assert!(
+            (LOST_GRACE_S - 0.25..=LOST_GRACE_S + 0.05).contains(&held),
+            "{held}"
+        );
+        assert!(gone.last().unwrap().is_none());
+    }
+
+    /// Open hands held out low: a call, once; then not again for a while.
+    #[test]
+    fn open_hands_held_out_low_call_it_over_once() {
+        let mut a = HandAttention::default();
+        let out = run(&mut a, 0.0, 4.0, |_| {
+            vec![
+                hand(1.2, 0.25, 0.2, Pose::Open),
+                hand(1.2, -0.25, 0.2, Pose::Open),
+            ]
+        });
+        let calls: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.as_ref().is_some_and(|f| f.calling))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0] as f64 * 0.02 >= CALL_HOLD_BOTH_S, "{calls:?}");
+
+        // A hand held out high, or pointing, is not a call.
+        let mut b = HandAttention::default();
+        let out = run(&mut b, 0.0, 4.0, |_| vec![hand(1.2, 0.0, 0.6, Pose::Open)]);
+        assert!(out.iter().flatten().all(|f| !f.calling));
+        let out = run(&mut b, 4.0, 4.0, |_| vec![hand(1.2, 0.0, 0.2, Pose::Point)]);
+        assert!(out.iter().flatten().all(|f| !f.calling));
+    }
+
+    /// A palm's size in rays is its distance: 9 cm across at 0.1 rad is 0.9 m.
+    #[test]
+    fn a_palm_size_is_a_distance() {
+        let a = [0.0, 0.0];
+        let b = [0.1f64.tan(), 0.0];
+        assert!((angle_between(a, b) - 0.1).abs() < 1e-9);
+        assert!((PALM_M / angle_between(a, b) - 0.9).abs() < 1e-6);
+    }
+}

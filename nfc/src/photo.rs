@@ -10,8 +10,12 @@
 //!    standing stays standing and a seated one stays seated, which the robot's `robot.state` policy
 //!    says. A robot whose policy is not driving (`held`: limp, or stood up by `robot.init`
 //!    alone) is started with `robot.enable`, the pad's Start, so the tag works with no pad around;
-//!    the sequence waits up to [`START_WITHIN`] for it to stand. A robot busy with something else
-//!    (a skill, a ground pick, a rest) is left alone and the touch ends there.
+//!    the sequence waits up to [`START_WITHIN`] for it to stand. A robot in the middle of a skill
+//!    has [`FREE_WITHIN`] to finish it; one still busy after that (a rest) is left alone and the
+//!    touch ends there.
+//!
+//!    `nfcd` has the robot to itself from the touch to the end (`robot.reserve`): the duck on its
+//!    own drops what it was doing and stands aside, and takes back over after.
 //! 3. The head lifts: `robot.look` at a point ahead and above ([`LOOK_UP`], or [`LOOK_UP_SEATED`]
 //!    higher still, the seated robot being lower than the face it looks at), and the joints it answers
 //!    resent through `robot.head` for as long as the pose must hold, which keeps the idle
@@ -144,6 +148,9 @@ const RISE: Duration = Duration::from_millis(1500);
 /// How long a started robot has to come up standing: from limp it ramps torque on and goes to its
 /// home pose first.
 pub const START_WITHIN: Duration = Duration::from_secs(8);
+/// How long a skill under way when the tag is touched has to finish: a ground pick takes a few
+/// seconds.
+pub const FREE_WITHIN: Duration = Duration::from_secs(8);
 /// How often its policy is read meanwhile.
 const START_POLL: Duration = Duration::from_millis(250);
 /// After `robot.stop`, for the walk to wind down before the pose.
@@ -376,6 +383,16 @@ fn pose_and_shoot(robot: &mut dyn Driver) -> Result<Shot, Outcome> {
         Ok(p) => p,
         Err(why) => return Err(Outcome::Failed(format!("robot.state: {why}"))),
     };
+    // Reserved, the robot starts nothing new; what it was in the middle of ends first.
+    let mut waited = Duration::ZERO;
+    while !may_start(&policy) && waited < FREE_WITHIN {
+        robot.sleep(START_POLL);
+        waited += START_POLL;
+        policy = match robot.policy() {
+            Ok(p) => p,
+            Err(why) => return Err(Outcome::Failed(format!("robot.state: {why}"))),
+        };
+    }
     if matches!(policy.as_str(), "held" | "homing") {
         if let Err(why) = asked("robot.enable", robot.start()) {
             return Err(Outcome::Failed(why));
@@ -707,6 +724,8 @@ mod tests {
 
     struct Fake {
         policy: String,
+        /// How many more times the policy is read before a skill under way is over.
+        busy_for: usize,
         /// What the policy becomes once `robot.enable` is asked; `None` stays where it was.
         started: Option<String>,
         camera: Result<Vec<u8>, String>,
@@ -750,6 +769,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 policy: "stand".into(),
+                busy_for: 0,
                 started: Some("stand".into()),
                 camera: Ok(b"jpeg".to_vec()),
                 no_light: false,
@@ -808,6 +828,10 @@ mod tests {
             Ok(proto::IntentResult::accepted())
         }
         fn policy(&mut self) -> Result<String, String> {
+            if self.busy_for > 0 {
+                self.busy_for -= 1;
+                return Ok("ground_pick".into());
+            }
             Ok(self.policy.clone())
         }
         fn start(&mut self) -> Result<proto::IntentResult, String> {
@@ -1055,8 +1079,18 @@ mod tests {
         assert!(robot.slept >= START_WITHIN);
     }
 
+    /// Touched in the middle of a ground pick: the photo waits for its end, and is taken.
     #[test]
-    fn a_robot_busy_with_a_skill_is_left_alone() {
+    fn a_skill_under_way_is_waited_for() {
+        let mut robot = Fake {
+            busy_for: 8,
+            ..Fake::default()
+        };
+        assert!(matches!(on_touch(&mut robot), Outcome::Taken(_)));
+    }
+
+    #[test]
+    fn a_robot_that_stays_busy_is_left_alone() {
         let mut robot = Fake {
             policy: "skill".into(),
             ..Fake::default()

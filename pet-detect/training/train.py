@@ -20,6 +20,7 @@ Run from the repo root:
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -31,7 +32,10 @@ from torch.utils.data import DataLoader, TensorDataset
 
 REPO = Path(__file__).resolve().parent.parent
 DATA = REPO / "data"
-MODEL_OUT = REPO / "models" / "pet_detect.onnx"
+MODEL_OUT = Path(os.environ.get("PET_MODEL_OUT", REPO / "models" / "pet_detect.onnx"))
+EPOCHS = 300
+# Stop once the held-out loss has not improved for this many epochs.
+PATIENCE = 40
 # The workspace root is two levels up (pet-detect/training/ -> repo).
 FEATURES_BIN = REPO.parent / "target" / "release" / "pet-features"
 
@@ -56,15 +60,27 @@ def extract_blocks(wav: Path) -> np.ndarray:
     return arr
 
 
-def load_class(label_dir: Path, label: int) -> tuple[np.ndarray, np.ndarray]:
+# One file in this many is held out for validation, per label. Held out whole: windows overlap,
+# so splitting windows at random puts near-copies of validation windows in training and the
+# accuracy it reports means nothing.
+VAL_EVERY = 5
+
+
+def load_class(label_dir: Path, label: int):
+    """(train X, train y, val X, val y, val file names) for one label."""
     wavs = sorted(label_dir.glob("*.wav"))
     if not wavs:
         raise RuntimeError(f"no wavs in {label_dir}")
-    feats = [extract_blocks(w) for w in wavs]
-    X = np.concatenate(feats, axis=0)
-    y = np.full(X.shape[0], label, dtype=np.int64)
-    print(f"  {label_dir.name}: {X.shape[0]} windows from {len(wavs)} file(s)")
-    return X, y
+    # Every VAL_EVERY-th file, starting mid-way, so validation spans the session, not one end.
+    val = {w for i, w in enumerate(wavs) if i % VAL_EVERY == VAL_EVERY // 2}
+    tr = [extract_blocks(w) for w in wavs if w not in val]
+    va = [extract_blocks(w) for w in wavs if w in val]
+    Xtr = np.concatenate(tr, axis=0)
+    Xva = np.concatenate(va, axis=0) if va else np.zeros((0, N_MELS, WINDOW_FRAMES), np.float32)
+    print(f"  {label_dir.name}: {Xtr.shape[0]} train / {Xva.shape[0]} val windows "
+          f"from {len(wavs) - len(val)} / {len(val)} file(s)")
+    return (Xtr, np.full(len(Xtr), label, np.int64),
+            Xva, np.full(len(Xva), label, np.int64), sorted(w.name for w in val))
 
 
 class TinyAudioCNN(nn.Module):
@@ -93,24 +109,25 @@ def main() -> None:
         raise SystemExit(f"missing {FEATURES_BIN} — run `cargo build --release -p pet-detect --bin pet-features` first")
 
     print("Extracting features...")
-    Xn, yn = load_class(DATA / "normal", 0)
-    Xp, yp = load_class(DATA / "petting", 1)
-    X = np.concatenate([Xn, Xp], axis=0)[:, None, :, :]  # add channel dim
-    y = np.concatenate([yn, yp], axis=0)
+    Xn, yn, Xnv, ynv, vn = load_class(DATA / "normal", 0)
+    Xp, yp, Xpv, ypv, vp = load_class(DATA / "petting", 1)
+    print(f"  held out: {', '.join(vn + vp)}")
+    Xtr = np.concatenate([Xn, Xp], axis=0)[:, None, :, :]  # add channel dim
+    ytr = np.concatenate([yn, yp], axis=0)
+    Xva = np.concatenate([Xnv, Xpv], axis=0)[:, None, :, :]
+    yva = np.concatenate([ynv, ypv], axis=0)
 
     # Per-dataset mean/std normalization. Stored in the ONNX as a Sub/Div is overkill;
     # since features.rs and detect.rs share lib.rs, we normalize inside training only —
     # the model will learn batch-norm offsets to absorb it. Keep features unnormalized
     # to avoid train/infer drift.
 
-    # Shuffle and split 80/20.
-    rng = np.random.default_rng(42)
-    idx = rng.permutation(X.shape[0])
-    X, y = X[idx], y[idx]
-    split = int(0.8 * X.shape[0])
-    Xtr, ytr = X[:split], y[:split]
-    Xva, yva = X[split:], y[split:]
     print(f"Train: {Xtr.shape[0]}  Val: {Xva.shape[0]}")
+    torch.manual_seed(42)
+    # The labels are rarely balanced (an hour of the duck living, minutes of petting):
+    # weight the loss so each label counts the same.
+    counts = np.bincount(ytr, minlength=2).astype(np.float32)
+    class_w = torch.from_numpy(counts.sum() / (2 * counts))
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = TinyAudioCNN().to(device)
@@ -124,7 +141,9 @@ def main() -> None:
     Xva_t = torch.from_numpy(Xva).to(device)
     yva_t = torch.from_numpy(yva).to(device)
 
-    for epoch in range(1000):
+    class_w = class_w.to(device)
+    best = (float("inf"), None, 0)
+    for epoch in range(EPOCHS):
         model.train()
         total = 0.0
         for xb, yb in tr_loader:
@@ -132,16 +151,32 @@ def main() -> None:
             opt.zero_grad()
             probs = model(xb)
             # CrossEntropy expects logits; our forward applies softmax, so use NLL on log(probs).
-            loss = nn.functional.nll_loss(torch.log(probs + 1e-8), yb)
+            loss = nn.functional.nll_loss(torch.log(probs + 1e-8), yb, weight=class_w)
             loss.backward()
             opt.step()
             total += loss.item() * xb.shape[0]
         model.eval()
         with torch.no_grad():
             va_probs = model(Xva_t)
-            va_pred = va_probs.argmax(dim=1)
-            va_acc = (va_pred == yva_t).float().mean().item()
-        print(f"epoch {epoch:02d}  train_loss={total / len(tr_loader.dataset):.4f}  val_acc={va_acc:.3f}")
+            va_loss = nn.functional.nll_loss(torch.log(va_probs + 1e-8), yva_t, weight=class_w).item()
+        if va_loss < best[0]:
+            best = (va_loss, {k: v.clone() for k, v in model.state_dict().items()}, epoch)
+        if epoch % 10 == 0 or epoch == EPOCHS - 1:
+            print(f"epoch {epoch:03d}  train_loss={total / len(tr_loader.dataset):.4f}  val_loss={va_loss:.4f}")
+        if epoch - best[2] >= PATIENCE:
+            break
+
+    # The epoch that did best on the held-out files, not the last one.
+    model.load_state_dict(best[1])
+    model.eval()
+    with torch.no_grad():
+        p = model(Xva_t)[:, 1].cpu().numpy()
+    yv = yva
+    print(f"best epoch {best[2]}  val_loss={best[0]:.4f}")
+    for t in (0.5, 0.85, 0.95):
+        tpr = (p[yv == 1] > t).mean() if (yv == 1).any() else float("nan")
+        fpr = (p[yv == 0] > t).mean() if (yv == 0).any() else float("nan")
+        print(f"  threshold {t:.2f}: petting windows caught {tpr:6.1%}  normal windows flagged {fpr:6.2%}")
 
     # Export ONNX.
     MODEL_OUT.parent.mkdir(parents=True, exist_ok=True)

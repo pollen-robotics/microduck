@@ -14,6 +14,8 @@
 //! already running rather than a pass of its own. [`Turn`] says why that matters: the pipeline
 //! tried rotating in GStreamer once and it cost the board 22 fps.
 
+pub mod shape;
+
 /// The grey ultralytics pads a letterbox with, and therefore what calibration and training saw.
 pub const PAD: u8 = 114;
 
@@ -221,6 +223,100 @@ pub fn rgb_from_uyvy(
     (out_w, out_h)
 }
 
+/// A square of the upright picture, turned by `angle`, sampled into an `n×n` RGB input: what the
+/// hand models are fed (`duck_detect::hands::Crop` is the same square).
+///
+/// Crop pixel `(u, v)` is upright point `center + side · R(angle) · ((u + ½)/n − ½, (v + ½)/n − ½)`,
+/// and anything outside the picture is black — the padding MediaPipe's models were trained with,
+/// not the letterbox grey.
+///
+/// **Averaged, where [`letterbox_from_uyvy`] is nearest.** A hand is small in the picture — 50
+/// pixels across in 1280 is 7 at the palm detector's 192 — and one sample in seven of it is
+/// aliased noise: on 426 frames from a duck's camera, nearest sampling found hands in 49, this in
+/// 77. Each input pixel is the mean of up to 4×4 samples over its footprint (`taps`²), averaged in
+/// YUV and converted once.
+pub fn crop_from_uyvy(
+    uyvy: &[u8],
+    width: usize,
+    height: usize,
+    turn: Turn,
+    crop: ([f32; 2], f32, f32),
+    n: usize,
+    out: &mut Vec<u8>,
+) {
+    let (center, side, angle) = crop;
+    let (upright_w, upright_h) = turn.upright(width, height);
+    let stride = width * 2;
+    out.clear();
+    out.resize(n * n * 3, 0);
+    if n == 0 || side <= 0.0 {
+        return;
+    }
+    let step = side / n as f32;
+    let taps = (step.round() as usize).clamp(1, 4);
+    let sub = step / taps as f32;
+    let (s, c) = angle.sin_cos();
+    // One sub-sample along the crop's x and y axes, in upright pixels: the loop steps by these.
+    let (dx_u, dy_u) = (sub * c, sub * s);
+    let (dx_v, dy_v) = (-sub * s, sub * c);
+    // The first sub-sample of the crop, its top-left.
+    let half = side / 2.0 - sub / 2.0;
+    let x0 = center[0] - half * c + half * s;
+    let y0 = center[1] - half * s - half * c;
+    let count = (taps * taps) as i32;
+    for v in 0..n {
+        for u in 0..n {
+            let (mut sy, mut su, mut sv) = (0i32, 0i32, 0i32);
+            let (bu, bv) = ((u * taps) as f32, (v * taps) as f32);
+            for j in 0..taps {
+                let jv = bv + j as f32;
+                for i in 0..taps {
+                    let iu = bu + i as f32;
+                    let fx = x0 + iu * dx_u + jv * dx_v;
+                    let fy = y0 + iu * dy_u + jv * dy_v;
+                    if fx < 0.0 || fy < 0.0 {
+                        // Outside: black, which in limited-range YUV is 16, 128, 128.
+                        sy += 16;
+                        su += 128;
+                        sv += 128;
+                        continue;
+                    }
+                    let (ux, uy) = (fx as usize, fy as usize);
+                    if ux >= upright_w || uy >= upright_h {
+                        sy += 16;
+                        su += 128;
+                        sv += 128;
+                        continue;
+                    }
+                    let (source_x, source_y) = turn.source(ux, uy, width, height);
+                    let row = source_y * stride;
+                    if row + stride > uyvy.len() {
+                        sy += 16;
+                        su += 128;
+                        sv += 128;
+                        continue;
+                    }
+                    let pair = row + (source_x / 2) * 4;
+                    sy += uyvy[pair + 1 + 2 * (source_x & 1)] as i32;
+                    su += uyvy[pair] as i32;
+                    sv += uyvy[pair + 2] as i32;
+                }
+            }
+            let luma = sy / count - 16;
+            let cu = su / count - 128;
+            let cv = sv / count - 128;
+            // BT.601 limited range in fixed point, as everywhere here.
+            let r = (298 * luma + 409 * cv + 128) >> 8;
+            let g = (298 * luma - 100 * cu - 208 * cv + 128) >> 8;
+            let b = (298 * luma + 516 * cu + 128) >> 8;
+            let target = (v * n + u) * 3;
+            out[target] = r.clamp(0, 255) as u8;
+            out[target + 1] = g.clamp(0, 255) as u8;
+            out[target + 2] = b.clamp(0, 255) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +445,54 @@ mod tests {
             "the source's bottom row is now the left column"
         );
         assert!(pixel(2, 0) < 60, "and its top row is the right column");
+    }
+
+    /// A crop of the whole frame, unturned, is the picture shrunk; a quarter-turned crop of it is
+    /// the picture turned; outside the frame is black.
+    #[test]
+    fn a_crop_samples_its_square_and_pads_with_black() {
+        // 8x8 UYVY, grey, with a white top-left 2x2.
+        let (width, height) = (8usize, 8usize);
+        let mut uyvy = [128u8, 128, 128, 128].repeat(width * height / 2);
+        for y in 0..2 {
+            uyvy[y * width * 2 + 1] = 235;
+            uyvy[y * width * 2 + 3] = 235;
+        }
+        let mut out = Vec::new();
+        // The whole frame into 4x4: each input pixel averages 2x2 frame pixels.
+        crop_from_uyvy(
+            &uyvy,
+            width,
+            height,
+            Turn::None,
+            ([4.0, 4.0], 8.0, 0.0),
+            4,
+            &mut out,
+        );
+        assert!(out[0] > 230, "top-left is the white block: {}", out[0]);
+        assert!(out[3] < 160, "its neighbour is grey: {}", out[3]);
+        // A quarter turn: the crop's x axis is the picture's y, so the white corner, at the
+        // picture's top-left, is at the crop's bottom-left (u = 0, v = last).
+        crop_from_uyvy(
+            &uyvy,
+            width,
+            height,
+            Turn::None,
+            ([4.0, 4.0], 8.0, std::f32::consts::FRAC_PI_2),
+            4,
+            &mut out,
+        );
+        assert!(out[(3 * 4) * 3] > 230, "{:?}", &out[..]);
+        // Twice the frame's size: the border is black.
+        crop_from_uyvy(
+            &uyvy,
+            width,
+            height,
+            Turn::None,
+            ([4.0, 4.0], 16.0, 0.0),
+            8,
+            &mut out,
+        );
+        assert!(out[0] < 10, "outside is black: {}", out[0]);
     }
 }

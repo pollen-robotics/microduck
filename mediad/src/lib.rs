@@ -78,5 +78,16 @@ pub mod frame;
 /// and tested anywhere; the subscription that feeds it frames is gated with [`pipeline`].
 pub mod laser;
 
+/// Hands and their landmarks, the `hand` detector of `media.detect`. Portable like [`laser`]; the
+/// subscription that feeds it frames is gated with [`pipeline`].
+pub mod hands;
+
 /// Finding the purple ball for `robotd`'s autonomous soccer — the laser detector's sibling.
 pub mod ball;
+
+/// How dark it is, from how hard the camera works.
+pub mod light;
+
+/// What moved between one look and the next, for `autod`'s attention. Portable like [`ball`];
+/// its subscription is gated with [`pipeline`].
+pub mod motion;

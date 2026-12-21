@@ -1406,7 +1406,7 @@ mod tests {
         (link, content)
     }
 
-    fn duck_files() -> [String; 2] {
+    fn duck_files() -> Vec<String> {
         robotd_params::detector_kind(Some("duck"))
             .expect("a duck row")
             .files()

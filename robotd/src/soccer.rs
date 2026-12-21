@@ -17,7 +17,7 @@
 //!
 //! | | twist | head |
 //! |---|---|---|
-//! | no ball known | turn in place at `search_vyaw` | the loop's own |
+//! | no ball known | look about standing still, turn part of the way round, look again ([`Search`]) | glances about, then leads the turn |
 //! | ball beyond `approach_m` | turn in place to face it, then walk straight at it | on the ball |
 //! | nearer | turn in place to aim the kicking foot at it, then step until it sits at (`kick_x_m`, ±`kick_y_m`) | on the ball |
 //! | there, for `settle_ms` | still | on the ball |
@@ -68,6 +68,113 @@ const RELOAD: Duration = Duration::from_secs(1);
 /// A look older than this is a stalled connection, not news — as the laser's `DOT_STALE`.
 const SEEN_STALE: Duration = Duration::from_millis(2500);
 const SUBSCRIBE_ID: u64 = 1;
+
+/// Looking for the ball: stand and glance about, turn part of the way round with the head going
+/// first, stand and look again. Turning on the spot without a stop found it as well, and looked like
+/// a lighthouse. No step forward: nothing here watches for an edge or a wall.
+struct Search {
+    glances: [[f64; 2]; 3],
+    /// Standing, since when; or turning, from where, how far and since when.
+    turn: Option<(f64, f64)>,
+    since: Instant,
+    last: Instant,
+    head: [f64; 4],
+    side: f64,
+    seed: u64,
+}
+
+/// How long each glance holds, and how fast the head goes to it (rad/s).
+const GLANCE: Duration = Duration::from_millis(750);
+const GLANCE_RATE: f64 = 3.0;
+/// A turn that has not got there by now met something, or slipped.
+const SEARCH_TURN_MAX: Duration = Duration::from_secs(5);
+
+impl Search {
+    fn new(now: Instant) -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64)
+            | 1;
+        let mut search = Self {
+            glances: [[0.0; 2]; 3],
+            turn: None,
+            since: now,
+            last: now,
+            head: [0.0; 4],
+            side: 1.0,
+            seed,
+        };
+        search.side = if search.unit() < 0.5 { -1.0 } else { 1.0 };
+        search.look(now);
+        search
+    }
+
+    /// 0 to 1, xorshift: variety, nothing more.
+    fn unit(&mut self) -> f64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn look(&mut self, now: Instant) {
+        self.turn = None;
+        self.since = now;
+        let side = self.side;
+        // Where it is going, then the other way, then close by: a ball sits at the feet too.
+        self.glances = [
+            [side * (0.4 + 0.4 * self.unit()), 0.05 + 0.1 * self.unit()],
+            [-side * (0.5 + 0.4 * self.unit()), 0.1 * self.unit()],
+            [side * 0.4 * self.unit(), 0.35 + 0.15 * self.unit()],
+        ];
+    }
+
+    /// The head, and the yaw rate at `rate`, whose sign is the way round it goes first.
+    fn tick(&mut self, yaw: f64, rate: f64, now: Instant) -> ([f64; 4], f64) {
+        let dt = now
+            .saturating_duration_since(self.last)
+            .as_secs_f64()
+            .min(0.1);
+        self.last = now;
+        let spent = now.saturating_duration_since(self.since);
+        let mut vyaw = 0.0;
+        let to = match self.turn {
+            None => {
+                let i = (spent.as_millis() / GLANCE.as_millis()) as usize;
+                if i >= self.glances.len() {
+                    if rate == 0.0 {
+                        self.side = -self.side;
+                        self.look(now);
+                    } else {
+                        // Mostly on round the same way, or it never sees all of the room.
+                        let far = 0.9 + 0.7 * self.unit();
+                        self.turn = Some((yaw, far));
+                        self.since = now;
+                    }
+                }
+                self.glances[i.min(self.glances.len() - 1)]
+            }
+            Some((from, far)) => {
+                let gone = wrap(yaw - from).abs();
+                if gone >= far || spent > SEARCH_TURN_MAX {
+                    self.look(now);
+                }
+                // Fast enough to read as going somewhere, and easing into the stop.
+                vyaw =
+                    self.side * (rate.abs() * 1.6).min(1.0) * ((far - gone) / 0.3).clamp(0.5, 1.0);
+                [self.side * 0.6, 0.1]
+            }
+        };
+        let step = GLANCE_RATE * dt;
+        self.head[1] += (to[1] - self.head[1]).clamp(-step, step);
+        self.head[2] += (to[0] - self.head[2]).clamp(-step, step);
+        (self.head, vyaw)
+    }
+}
+
+fn wrap(a: f64) -> f64 {
+    (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+}
 
 /// The ball's diameter over its apparent width is its distance; this is the diameter.
 fn diameter(params: &SoccerParams) -> f64 {
@@ -162,6 +269,8 @@ pub struct Soccer {
     /// while the kick runs.
     kicked: Option<(Instant, [f64; 2])>,
     kicks: u32,
+    /// Looking for the ball, while none is known.
+    search: Option<Search>,
 }
 
 impl Soccer {
@@ -196,6 +305,7 @@ impl Soccer {
             aligned: false,
             settled: None,
             in_spot: false,
+            search: None,
             near: None,
             ready: None,
             asked: None,
@@ -343,19 +453,23 @@ impl Soccer {
 
         let Some((world, _)) = self.target else {
             state.phase = "searching".into();
-            let twist = (params.walk && params.search_vyaw != 0.0).then_some([
-                0.0,
-                0.0,
-                params.search_vyaw,
-            ]);
+            let turns = params.walk && params.search_vyaw != 0.0;
+            let (head, vyaw) = self.search.get_or_insert_with(|| Search::new(now)).tick(
+                pose.yaw,
+                if turns { params.search_vyaw } else { 0.0 },
+                now,
+            );
+            let twist = turns.then_some([0.0, 0.0, vyaw]);
             state.twist = twist;
             return Some(Drive {
-                head: None,
+                head: params.head.then_some(head),
                 twist,
                 kick: None,
                 state,
             });
         };
+
+        self.search = None;
 
         // The ball in the robot's heading frame, as the laser's dot.
         let (wx, wy) = (world[0] - pose.odom[0], world[1] - pose.odom[1]);
@@ -725,14 +839,30 @@ mod tests {
         assert_eq!(s.tick(&standing(), 0.0, true, Instant::now()), None);
     }
 
-    /// No ball known: turn in place, look wherever the loop looks.
+    /// No ball known: it stands and looks both ways, turns on, and has been all the way round in
+    /// half a minute, never walking.
     #[test]
-    fn no_ball_searches_by_turning() {
+    fn no_ball_looks_about_then_turns_on() {
         let mut s = soccer();
-        let drive = s.tick(&standing(), 0.0, true, Instant::now()).unwrap();
-        assert_eq!(drive.state.phase, "searching");
-        assert_eq!(drive.twist, Some([0.0, 0.0, 0.5]));
-        assert_eq!(drive.head, None);
+        let mut pose = standing();
+        let start = Instant::now();
+        let (mut still, mut turned, mut left, mut right) = (0, 0.0f64, 0.0f64, 0.0f64);
+        for i in 0..(30 * 50) {
+            let now = start + Duration::from_millis(20 * i);
+            let drive = s.tick(&pose, 0.0, true, now).unwrap();
+            assert_eq!(drive.state.phase, "searching");
+            let [vx, vy, vyaw] = drive.twist.unwrap();
+            assert_eq!([vx, vy], [0.0; 2]);
+            let head = drive.head.unwrap();
+            left = left.max(head[2]);
+            right = right.min(head[2]);
+            still += usize::from(vyaw == 0.0);
+            turned += vyaw * 0.02;
+            pose.yaw = wrap(pose.yaw + vyaw * 0.02);
+        }
+        assert!(left > 0.4 && right < -0.4, "{left:.1} {right:.1}");
+        assert!(turned.abs() > std::f64::consts::TAU, "{turned:.1} rad");
+        assert!((10 * 50..25 * 50).contains(&still), "{still} ticks still");
     }
 
     /// A ball seen down and to the right is a place ahead and to the right, which the robot turns

@@ -285,6 +285,7 @@ fn honk() -> Result<(), String> {
     let call = proto::Call::RobotSound(proto::SoundParams {
         tag: proto::SoundTag::Alarm,
         hold: None,
+        muffled: false,
     });
     let mut line = serde_json::to_vec(&proto::Request::call(proto::Id::Number(1), &call))
         .map_err(|e| e.to_string())?;

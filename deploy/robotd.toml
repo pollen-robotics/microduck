@@ -422,8 +422,11 @@ mode = "walk"
 # daemon often enough to be tired of it.
 # greet = true
 
-# Listen for petting on the onboard mic and coo about it. Unset means off — the always-on
-# coo wore thin — so this is an opt-in. The model ships in the release
+# Listen for petting on the onboard mic and coo about it, and count the voices and noises the
+# autonomous brain answers. Unset means off: the model still hears petting that is not there too
+# often (always on also wore thin, a coo at every incidental brush). true is always — and off is
+# what recording training clips with pet-detect/training/record.sh needs, since the worker holds
+# the mic. The model ships in the release
 # (models/pet_detect.onnx); thresholds are the classifier's hysteresis (enter above, leave
 # below).
 #
@@ -685,6 +688,134 @@ mode = "walk"
 # floor_offset_m = 0.0
 # socket = "/run/mediad/media.sock"
 
+[object]
+# Where the small object on the floor is, in the frame the grasp is asked in: x ahead of the trunk
+# origin, y to its left, metres. **Nothing here switches it on**: it runs while somebody asks
+# (`robotctl robot object`, the console) and stops a few seconds after. While it runs, mediad runs
+# the `object` detector for it — `sudo robotctl detector update object` fetches that once.
+# **Everything here applies live.** docs/design/object-position.md says what each number is for,
+# and how to measure the two that matter on a robot.
+
+# Where the real camera points, against the head model: degrees to the LEFT, and degrees further
+# DOWN. The defaults are the production fleet's, measured (docs/design/object-position.md §6);
+# set them here only for a unit measured on its own. One degree is 3 mm on the floor at grasp
+# distance.
+# camera_yaw_deg = 3.0
+# camera_pitch_deg = 0.0
+
+# How tall the object is taken to be, metres.
+# height_m = 0.02
+
+# Looks per second, with nothing in sight and with an object in sight.
+# search_hz = 2.0
+# track_hz = 8.0
+
+# How old a frame already is when the detector starts on it, milliseconds. Matters only while the
+# head or the robot moves.
+# latency_ms = 60
+
+# What is not known about where the camera points, degrees, one standard deviation. It sets the
+# uncertainty printed, not the position.
+# angle_sigma_deg = 2.0
+
+# How far a box may be from the tracked object and still be it, metres (on top of both
+# uncertainties); how long an object out of sight is remembered, milliseconds — longer when it is
+# within close_m, where it goes under the beak and cannot be seen at all.
+# gate_m = 0.08
+# memory_ms = 2000
+# close_memory_ms = 30000
+# close_m = 0.30
+# max_range_m = 1.0
+
+# Where `--head down` and `--head track` (with nothing in sight) look, metres ahead on the floor.
+# down_m = 0.10
+# search_m = 0.35
+
+# Raises the floor under the trunk, metres.
+# floor_offset_m = 0.0
+
+# An object at least this many times longer than wide, on the floor, is a long one: its direction
+# is published (robot.state.object.angle) and the fetch stands so that it lies across the beak.
+# long_min = 2.0
+# socket = "/run/mediad/media.sock"
+
+[fetch]
+# Fetch: `robotctl robot fetch` finds the small object on the floor, walks to it on footsteps,
+# places the feet, picks it up with the grasp skill and checks the beak holds it. Nothing here
+# starts it. It needs [policy] footstep_control (on by default) with its two networks, the
+# `object` detector and the grasp skill — all three fetched and kept current by `updaterd`
+# (docs/robot/fetch.md, "What it needs"). Read each time a fetch starts.
+
+# The grasp skill, by name. `updaterd` keeps two current, with their command ranges:
+# `object-grasp-v2`, and `object-grasp-v3`, told how a long object lies, for testing; another needs `robotctl policy add NAME ... --command-min ... --command-max ...`. The
+# fetch never sends it a position outside the range it declares.
+# skill = "object-grasp-v2"
+
+# Where the object should be when the grasp is triggered, metres ahead of the trunk origin and to
+# its left, and how far from there, along each, the grasp is still triggered.
+# aim_x_m = 0.10
+# aim_y_m = 0.0
+# accept_x_m = 0.015
+# accept_y_m = 0.03
+
+# Tries before giving up; corrective walks within one try; the longest footstep goal, metres.
+# max_tries = 3
+# max_corrections = 3
+# leg_m = 0.6
+
+# Looking for an object: how long before giving up, and the turn in place when the head sweep
+# found nothing (0 never turns).
+# find_timeout_ms = 30000
+# turn_deg = 60.0
+
+# The last look, standing in front of the object: the wait after the walk, how long it waits for
+# fresh sightings and how many it needs, the uncertainty above which nothing is triggered, and
+# how old a remembered place may be when the object cannot be seen any more.
+# settle_ms = 700
+# look_ms = 2500
+# looks_min = 3
+# sigma_max_m = 0.015
+# remembered_max_ms = 6000
+
+# While walking, re-aim when the estimate has moved the goal by more than this, metres.
+# reaim_m = 0.03
+
+# Time for the head to reach a pose the grasp starts from; the longest a grasp may take; how long
+# the beak and the floor are watched after it; the beak opening that means "holding", degrees.
+# ready_ms = 600
+# grasp_timeout_ms = 10000
+# check_ms = 1500
+# held_mouth_deg = 6.0
+
+# After a grasp that missed, the step back before the next try, metres: the grasp leaves the
+# robot standing over where the object was, which the camera cannot see. 0 for none.
+# retry_back_m = 0.10
+
+# The approach. Farther than handover_m from where it will stand, the robot walks on its
+# ordinary gait, steered by a twist read off the footstep plan: the stance's displacement over
+# the next lookahead_steps planned steps, divided by their duration (step_period_s each),
+# kept inside drive_*_max and changed no faster than drive_accel. From handover_m one short
+# footstep goal places the feet. handover_m = 0 walks the whole way on footsteps.
+# handover_m = 0.28
+# lookahead_steps = 4
+# step_period_s = 0.25
+# drive_vx_max = 0.25
+# drive_vy_max = 0.10
+# drive_wz_max = 0.8
+# drive_accel = 0.5
+# turn_first_deg = 35.0
+
+# A long object — at least [object] long_min times longer than wide — is stood at so that it lies
+# across the beak, from whichever of its two sides is nearer; one that still lies more than
+# across_max_deg from across at the last look gets a corrective walk. clear_m is how far the soles
+# stay from the object: where the robot stands, the footsteps planned there, the way it is walked.
+# across = true
+# across_max_deg = 35.0
+# clear_m = 0.015
+
+# The longest a whole fetch may take, milliseconds.
+# timeout_ms = 120000
+
 [duck_detector]
 # Finding other Microducks in the head camera, all the time, for the console's overlay. Read by
 # `mediad`, not `robotd` — the frames are on `mediad`'s pipeline and perception belongs next to the
@@ -724,6 +855,31 @@ mode = "walk"
 
 # Unset is the model's own, 0.45: a distant duck scores up to ~0.66 as a person, real people 0.6-0.9.
 # threshold = 0.45
+
+[object_detector]
+# The same, for small things on the floor the duck could pick up (a bottle cap, a pen, a lighter):
+# one class, `object`. `robot object` and `robot fetch` ask for it whatever this says; enabled, it
+# runs all the time and its boxes are drawn in the console. Not in the release: `updaterd` fetches
+# it and keeps it on the newest version like the others, from the private
+# pollen-robotics/microduck-object-detector, so the robot must be signed in to a Hugging Face
+# account in the org (`robotctl account`). Off by default.
+# enabled = true
+# model = "/home/microduck/my_object_detector.rknn"
+# hz = 2.0
+
+# Unset is the model's own, 0.6 — from the float model on one room's frames, not tuned on a board.
+# threshold = 0.6
+
+[hand_detector]
+# Hands, with 21 landmarks each: MediaPipe's palm detector and hand landmark model, converted for
+# the NPU. No overlay of its own — `enabled` and `hz` are ignored: it runs through `media.detect`,
+# beside a person, when the duck on its own asks for it ([autonomous] hands). Fetched only when
+# asked, from the private pollen-robotics/microduck-hand-detector: `sudo robotctl detector update
+# hand`. `model` names the palm model; the landmark model is hand_landmarks.rknn beside it.
+# model = "/home/microduck/hand_palm.rknn"
+
+# Unset is the model's own, 0.5: the palm detector's score after its sigmoid.
+# threshold = 0.5
 
 [head_imu]
 # The IMU in the robot's head, served as `head_imu.stream`: gyro, acceleration and an
@@ -1018,3 +1174,29 @@ mode = "walk"
 
 # Seconds of an untouched pad before the duck takes back over.
 # pad_idle_s = 30.0
+
+# Watch people's hands: the hand that reaches out is looked at, and open hands held out low call
+# the duck over (docs/design/autonomous.md, §4 "Hands"). Needs `sudo robotctl detector update hand`
+# once. Off by default while it is new.
+# hands = false
+
+# Who this duck is: each trait is drawn from its serial, 0 to 1, and one set here replaces it.
+# 0.5 is an ordinary duck. docs/design/autonomous.md says what each one changes.
+# [social]
+# On the air for other ducks to know it is around, without singing. Unset: while autonomous.
+# presence = false
+# Now and then start or join a song with ducks close by, on its own. Unset: while autonomous.
+# sing = false
+
+# [personality]
+# sociable = 0.5
+# playful = 0.5
+# curious = 0.5
+# energetic = 0.5
+# expressive = 0.5
+# sweet = 0.5
+# The colour it loves and the one it hates: red, orange, yellow, green, blue, purple or pink.
+# loves = "yellow"
+# hates = "purple"
+# The shape it likes: long, round or all.
+# likes = "all"

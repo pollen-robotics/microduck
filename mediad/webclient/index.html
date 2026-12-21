@@ -165,13 +165,46 @@
   /* `inset: 0` on the wrapper, which *is* the upright picture — and the viewBox is the upright
      frame's own pixels, so a box lands where the duck is with no arithmetic on this side. */
   #videobox > svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #steps path { fill: none; stroke: #fff; stroke-width: 1.5; vector-effect: non-scaling-stroke;
+                stroke-linejoin: round; }
+  #steps .sole { stroke: #fff; fill: rgba(255, 255, 255, .12); }
+  #steps .plan { stroke: #40c4ff; stroke-opacity: .8; }
+  #steps .target { stroke: #40c4ff; stroke-width: 2.5; fill: rgba(64, 196, 255, .2); }
+  #steps .goal, #steps .stand { stroke: #00e676; stroke-width: 2; fill: rgba(0, 230, 118, .12); }
+  #steps .stand { stroke-dasharray: 5 4; }
+  #steps .route { stroke: #40c4ff; stroke-dasharray: 2 4; }
+  #steps .dot { stroke: #40c4ff; fill: #40c4ff; }
+  #steps .ahead { stroke: #ffb300; stroke-width: 2.5; fill: rgba(255, 179, 0, .25); }
+  #steps .reach { stroke: #00e676; stroke-dasharray: 3 3; }
+  #steps .object { stroke: #ffb300; }
+  #steps .thing { stroke: #ffb300; stroke-width: 2.5; fill: rgba(255, 179, 0, .25); }
+  #steps .keep { stroke: #ff5252; stroke-dasharray: 3 4; }
+  #steps .via { stroke: #ffb300; stroke-dasharray: 2 4; }
   #boxes rect { fill: none; stroke: #00e676; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #boxes text { fill: #00e676; font: 600 11px ui-monospace, monospace; }
   /* People in amber, so a duck and a person are told apart at a glance; what the follower is
      acting on is dashed, drawn over the overlay's own boxes rather than instead of them. */
   #boxes rect.person { stroke: #ffb300; }
   #boxes text.person { fill: #ffb300; }
+  #boxes rect.object { stroke: #40c4ff; }
+  #boxes text.object { fill: #40c4ff; }
   #boxes rect.follow { stroke-dasharray: 6 4; }
+  #boxes rect.hand { stroke: #ff4081; stroke-dasharray: 2 3; }
+  #boxes text.hand { fill: #ff4081; }
+  #boxes polyline.hand { fill: none; stroke: #ff4081; stroke-width: 2.5; stroke-linejoin: round;
+    vector-effect: non-scaling-stroke; }
+  #boxes circle.hand { fill: #fff; stroke: #ff4081; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  /* Where robotd puts the object on the floor (`robot.state`'s `object` block), drawn back into
+     the picture: a ring on the floor point, green inside the grasp's range, dashed while it is
+     remembered rather than seen. Percent positions, so it needs no viewBox. */
+  #objectmark { position: absolute; display: none; width: 16px; height: 16px; margin: -8px 0 0 -8px;
+                box-sizing: border-box; border: 2px solid #40c4ff; border-radius: 50%;
+                color: #40c4ff; pointer-events: none; }
+  #objectmark.inrange { border-color: #00e676; color: #00e676; }
+  #objectmark.remembered { border-style: dashed; }
+  #objectmark.out { border: none; }
+  #objectmark > span { position: absolute; left: 20px; top: 0; white-space: nowrap; line-height: 1;
+                       font: 600 11px ui-monospace, monospace; text-shadow: 0 0 3px #000; }
   /* The laser dot: solid when it passed, dashed amber on the best rejected candidate. */
   #laser circle, #laser line { fill: none; stroke: #ff1744; stroke-width: 2; vector-effect: non-scaling-stroke; }
   #laser .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
@@ -182,6 +215,10 @@
   #ball .miss { stroke: #ffab00; stroke-dasharray: 4 3; }
   #ball text { fill: #d500f9; font: 600 11px ui-monospace, monospace; }
   #ball text.miss { fill: #ffab00; stroke: none; }
+  /* What moved: dashed cyan boxes, the biggest first and solid — the one a watcher turns to. */
+  #motion rect { fill: none; stroke: #18ffff; stroke-width: 2; stroke-dasharray: 5 3; vector-effect: non-scaling-stroke; }
+  #motion rect.first { stroke-dasharray: none; }
+  #motion text { fill: #18ffff; font: 600 11px ui-monospace, monospace; }
   .stats { margin-top: .5rem; font: 12px/1.4 ui-monospace, monospace; gap: .75rem; }
   .stats b { font-weight: 600; opacity: .55; font-size: 11px; text-transform: uppercase; }
 
@@ -200,6 +237,49 @@
   th { text-align: left; font-weight: 600; opacity: .55; text-transform: uppercase;
        font-size: 11px; letter-spacing: .04em; padding-right: .75rem; white-space: nowrap; }
   td { text-align: right; }
+
+  /* **The floor, from above.** Everything is drawn in `currentColor` and the four accents, so it
+     follows the scheme with no rule of its own. A foot is told from the other by its letter and a
+     landing from a plan by its outline, never by colour alone. */
+  #s-footsteps[hidden] { display: none; }
+  #floor { display: block; width: 100%; max-width: 26rem; margin: 0 auto; aspect-ratio: 1;
+           border-radius: 4px; background: var(--fill); }
+  #floor text { font: 10px ui-monospace, monospace; fill: currentColor; text-anchor: middle;
+                dominant-baseline: central; }
+  #floor .grid { stroke: currentColor; stroke-opacity: .08; }
+  #floor .sole { fill: none; stroke: currentColor; stroke-width: 1.5; }
+  #floor .sole.support { fill: color-mix(in srgb, currentColor 30%, transparent); }
+  #floor .target { fill: color-mix(in srgb, var(--out) 18%, transparent); stroke: var(--out);
+                   stroke-width: 1.5; stroke-dasharray: 4 3; }
+  #floor .plan { fill: none; stroke: var(--out); stroke-opacity: .5; }
+  #floor .path { fill: none; stroke: var(--out); stroke-opacity: .35; stroke-dasharray: 2 3; }
+  #floor .path.route { stroke-opacity: .7; stroke-dasharray: none; }
+  #floor circle.route { fill: var(--out); fill-opacity: .7; stroke: none; }
+  #floor .ahead { fill: color-mix(in srgb, var(--warn) 30%, transparent); stroke: var(--warn);
+                  stroke-width: 1.5; }
+  #floor .goal { fill: color-mix(in srgb, var(--in) 14%, transparent); stroke: var(--in);
+                 stroke-width: 2; }
+  #floor .landed { fill: currentColor; fill-opacity: .5; }
+  #floor .aimed { fill: none; stroke: currentColor; stroke-opacity: .25; }
+  #floor .miss { stroke: var(--warn); stroke-width: 1.5; }
+  #floor .miss.far { stroke: var(--bad); }
+  #floor .shuffle { opacity: .35; }
+  #floor .object { fill: none; stroke: var(--warn); stroke-width: 2; }
+  #floor .reach { fill: color-mix(in srgb, var(--warn) 12%, transparent); stroke: var(--warn);
+                  stroke-width: 1.5; }
+  #floor .reach.has { fill: color-mix(in srgb, var(--in) 25%, transparent); stroke: var(--in); }
+  #floor .stand { fill: none; stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 3 3; }
+  #floor .thing { fill: color-mix(in srgb, var(--warn) 35%, transparent); stroke: var(--warn); stroke-width: 1.5; }
+  #floor .keep { fill: none; stroke: var(--bad, #e53935); stroke-width: 1; stroke-dasharray: 2 3; }
+  #floor .via { fill: none; stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 1 3; }
+  .key { display: flex; gap: .25rem .75rem; flex-wrap: wrap; font-size: 12px; margin-top: .4rem; }
+  .key i { display: inline-block; width: .8em; height: .8em; margin-right: .3em;
+           vertical-align: -1px; border: 1.5px solid currentColor; border-radius: 2px; }
+  .key .k-support { background: color-mix(in srgb, currentColor 30%, transparent); }
+  .key .k-target { border-color: var(--out); border-style: dashed; }
+  .key .k-plan { border-color: color-mix(in srgb, var(--out) 50%, transparent); border-width: 1px; }
+  .key .k-goal { border-color: var(--in); }
+  .key .k-miss { border: 0; height: 0; border-top: 2px solid var(--warn); vertical-align: .3em; }
 
   details { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
   summary { cursor: pointer; font-size: .75rem; text-transform: uppercase; letter-spacing: .05em;
@@ -246,21 +326,32 @@
       <!-- The boxes, on an SVG whose viewBox is the *upright frame's* own pixels — so the browser
            does the scaling, and neither a resize nor a change of mount rotation needs any code. -->
       <svg id="boxes" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <!-- The planned footsteps, on the floor of the picture: the same frame's pixels, projected
+           on this side from the camera pose `robot.state` carries. -->
+      <svg id="steps" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div id="objectmark" aria-hidden="true"><span></span></div>
       <!-- The laser detector's dot, the same way: the upright frame's pixels, scaled by the browser.
            Only while laser tracking is on, since that is the only time anything looks. -->
       <svg id="laser" preserveAspectRatio="none" aria-hidden="true"></svg>
       <!-- And the ball, while the robot plays soccer by itself. -->
       <svg id="ball" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <svg id="motion" preserveAspectRatio="none" aria-hidden="true"></svg>
     </div>
     <div class="row stats">
       <span><b>bitrate</b> <span id="bitrate">–</span></span>
       <span><b>seen</b> <span id="detections">–</span></span>
       <span><b>laser</b> <span id="laserdot">–</span></span>
       <span><b>ball</b> <span id="ballseen">–</span></span>
+      <span><b>motion</b> <span id="moved">–</span></span>
       <span><b>fps</b> <span id="fps">–</span></span>
       <span><b>loss</b> <span id="loss">–</span></span>
       <span><b>rtt</b> <span id="rtt">–</span></span>
       <span id="gaze" class="pill dim" hidden>gaze clamped</span>
+    </div>
+    <div class="row stats">
+      <label><input type="checkbox" id="steps-on" checked> footsteps on the video</label>
+      <label title="How long before a frame is sent the camera took it: the footsteps are drawn through the head as it was then. Raise it if they lag the picture when the head moves, lower it if they lead.">
+        camera to network <input type="number" id="steps-delay" min="0" max="500" step="10" value="60" style="width:4.5em"> ms</label>
     </div>
     <p class="hint">Drag on the picture to look at a point. The robot solves the IK and says when a
       point is out of reach.</p>
@@ -338,6 +429,52 @@
       <p class="hint"><b class="gate-hint">Connect to a robot to use these.</b>
         One request is one skill; holding <b>play</b> on <b>wheee</b> keeps the ride
         going, and letting go releases it.</p>
+    </section>
+    <!-- The fetch: one button, and what `robot.state.fetch` says while one runs and for a few
+         seconds after. Where it will stand and the box it grasps in are drawn on the floor below. -->
+    <section id="s-fetch">
+      <h2>fetch</h2>
+      <div class="row">
+        <button data-needs-channel data-call="robot.fetch">fetch</button>
+        <button data-needs-channel data-call="robot.fetch" data-params='{"stop":true}'>stop</button>
+      </div>
+      <table id="fetch-table" hidden>
+        <tr><th>phase</th><td id="fe-phase">–</td></tr>
+        <tr><th>try</th><td id="fe-try">–</td></tr>
+        <tr><th>walking on</th><td id="fe-gait">–</td></tr>
+        <tr><th>object</th><td id="fe-object">–</td></tr>
+        <tr><th>grasp at</th><td id="fe-command">–</td></tr>
+        <tr><th>last reason</th><td id="fe-reason">–</td></tr>
+      </table>
+      <p class="hint"><b class="gate-hint">Connect to a robot to use these.</b>
+        Finds the small object on the floor, walks to it and picks it up
+        (<code>robotctl robot fetch</code>). A stick, a stop or anything else that takes the
+        robot ends it.</p>
+    </section>
+    <!-- Hidden until the robot walks on footsteps: `robot.state` carries a `footsteps` block only
+         then, and for a few seconds after, so a robot that never does shows nothing here. -->
+    <section id="s-footsteps" hidden>
+      <h2>footsteps</h2>
+      <svg id="floor" viewBox="0 0 320 320" role="img"
+           aria-label="The robot's feet and its planned footsteps, seen from above"></svg>
+      <div class="key" aria-hidden="true">
+        <span><i class="k-support"></i>support foot</span>
+        <span><i></i>swing foot</span>
+        <span><i class="k-target"></i>where it is going</span>
+        <span><i class="k-plan"></i>planned</span>
+        <span><i class="k-goal"></i>goal</span>
+        <span><i class="k-miss"></i>aimed → landed</span>
+      </div>
+      <table>
+        <tr><th>walk</th><td id="f-walk">–</td></tr>
+        <tr><th>landings</th><td id="f-landings">–</td></tr>
+      </table>
+      <div class="row" style="margin-top:.5rem">
+        <button data-needs-channel data-call="robot.footstepStop">stop the walk</button>
+      </div>
+      <p class="hint">Seen from above in the robot's odometry frame, forward up, one grid square
+        10 cm. A walk is started with <code>robotctl robot goto X Y THETA</code>; this only watches
+        it, and can stop it. Faint landings are changes of support too short to be steps.</p>
     </section>
     <section id="s-telemetry">
       <h2>telemetry</h2>
@@ -1337,6 +1474,8 @@ function onControl(data) {
     if (msg.method === "media.laserDot") { onLaserDot(msg.params); return; }
     // The ball detector, likewise, while autonomous soccer is on.
     if (msg.method === "media.ballSeen") { onBallSeen(msg.params); return; }
+    // The motion detector, while `autod` or `robotctl motion-watch` is looking for motion.
+    if (msg.method === "media.moved") { onMoved(msg.params); return; }
     log("in", "control ←", data.slice(0, 400));
     return;
   }
@@ -1411,6 +1550,7 @@ function startTelemetry() {
   // 2 Hz: enough to watch a robot, and decimation is server-side and per-subscriber, so this costs
   // the robot a twenty-fifth of what a digital twin at 50 Hz would.
   call("robot.subscribe", { hz: 2 }, true).catch(() => {});
+  stateHz = 2;
   call("robot.policies", {}, true).then(onPolicies).catch(() => {});
   poll();
   healthTimer = setInterval(poll, 2000);
@@ -1501,6 +1641,461 @@ function onState(state) {
   const limited = (move.limited_by || []).join(", ");
   $("t-applied").textContent = limited ? `${twist(move.applied)} — ${limited}` : twist(move.applied);
   $("t-applied").className = limited ? "warn" : "";
+  onFetch(state.fetch);
+  // A fetch stands still between its walks: the floor stays up, with the last walk's feet, so
+  // that the box it grasps in can be seen while it looks.
+  const fetching = state.fetch && state.fetch.running;
+  if (state.footsteps) lastFootsteps = state.footsteps;
+  else if (!fetching) lastFootsteps = null;
+  // On the walking policy — the fetch's approach — there is no footsteps block: the floor is
+  // drawn from the soles the fetch publishes, with the last walk's landings left where they were.
+  let floor = state.footsteps || lastFootsteps;
+  if (!state.footsteps && fetching && state.fetch.soles) {
+    floor = { plan: [], trail: [], target: state.fetch.soles[0], ...(floor || {}),
+              soles: state.fetch.soles, standing: true };
+  }
+  onFootsteps(floor, state.fetch);
+  onFloorView(state, floor);
+  drawObject(state.object);
+}
+
+// ── the fetch ──────────────────────────────────────────────────────────────────
+//
+// `state.fetch` is there while a fetch runs and for ten seconds after it ended; the phase of an
+// ended one is its outcome (`held`, `failed`, `aborted`).
+let lastFootsteps = null;
+
+function onFetch(fetch) {
+  $("fetch-table").hidden = !fetch;
+  if (!fetch) return;
+  const detail = fetch.detail ? ` — ${fetch.detail}` : "";
+  $("fe-phase").textContent = `${fetch.phase}${detail} · ${fetch.elapsed_s.toFixed(0)} s`;
+  $("fe-phase").className = fetch.running ? "" : (fetch.phase === "held" ? "in" : "warn");
+  const walks = `${fetch.walks} walk${fetch.walks === 1 ? "" : "s"}`
+    + (fetch.corrections ? `, ${fetch.corrections} corrected` : "");
+  $("fe-try").textContent = `${fetch.tries} of ${fetch.max_tries} · ${walks}`;
+  // Which network has the legs, the twist the approach is sending, and how much of this try
+  // was walked on the walking policy.
+  const sent = fetch.twist
+    ? ` · ${fetch.twist[0].toFixed(2)} m/s, ${fetch.twist[1].toFixed(2)} m/s, ${fetch.twist[2].toFixed(2)} rad/s` : "";
+  const drove = fetch.drive_s ? ` · velstand ${fetch.drive_s.toFixed(1)} s, ${fetch.drive_m.toFixed(2)} m this try` : "";
+  $("fe-gait").textContent = `${fetch.gait || "standing"}${sent}${fetch.twist ? "" : drove}`;
+  // How long it is, and for a long one which way the robot will stand to it.
+  const shape = fetch.object_shape;
+  $("fe-object").textContent = !shape ? "shape not seen"
+    : `${fetch.long ? "long" : "compact"} · ${(shape[1] * 100).toFixed(1)} × ${(shape[2] * 100).toFixed(1)} cm`
+      + (fetch.long ? " · stood at across the beak" : "")
+      + (fetch.via ? " · going round it" : "");
+  const at = fetch.command_m;
+  const beak = fetch.mouth_deg === undefined ? "" : ` · beak ${fetch.mouth_deg.toFixed(1)}°`;
+  const turned = fetch.command_angle ? ` · ${(fetch.command_angle * 180 / Math.PI).toFixed(0)}°` : "";
+  $("fe-command").textContent = at
+    ? `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)}${turned} (${fetch.skill})${beak}`
+    : `not yet · box x ${fetch.box_x_m.map((v) => v.toFixed(2)).join("–")} y ${fetch.box_y_m.map((v) => v.toFixed(2)).join("–")}`;
+  $("fe-reason").textContent = fetch.reason || "–";
+}
+
+// ── footsteps, from above ──────────────────────────────────────────────────────
+//
+// `state.footsteps` is there while the robot walks on footsteps and for a few seconds after, and
+// absent otherwise — so this panel is too. Poses are `[x, y, yaw]` in the contact odometry's
+// frame, metres and radians, x forward and y left; the view puts forward up, which makes a left
+// foot the left one on screen.
+//
+// **The view only ever grows during a walk.** Fitted afresh at every frame it would zoom at every
+// step and nothing could be followed; fitted once it would cut off a plan that changed its mind.
+// So the bounds are kept and widened, and forgotten when the next walk begins.
+//
+// **Faster while there is something to watch.** Steps land four to six times a second and the
+// stream is at 2 Hz; subscribing again replaces the rate, so the walk gets 10 Hz and the idle
+// robot gets its 2 Hz back.
+
+let stateHz = 2, floorBounds = null, floorLanded = 0;
+
+function setStateHz(hz) {
+  if (hz === stateHz || !open()) return;
+  stateHz = hz;
+  call("robot.subscribe", { hz }, true).catch(() => {});
+}
+
+function onFootsteps(fs, fetch) {
+  $("s-footsteps").hidden = !fs;
+  const driving = !!(fetch && fetch.running && fetch.gait === "velstand");
+  // The footsteps in the picture follow the head, which moves in every phase of a fetch.
+  const inPicture = stepsPrefs.on && !!(fetch && fetch.running);
+  setStateHz(fs && ((!fs.done && !fs.standing) || driving || inPicture) ? 10 : 2);
+  if (!fs) { floorBounds = null; floorLanded = 0; return; }
+  const trail = fs.trail || [], plan = fs.plan || [];
+  // A trail that got shorter is another walk: the robot clears it at each start.
+  if (trail.length < floorLanded) floorBounds = null;
+  floorLanded = trail.length;
+
+  const points = [...fs.soles, fs.target, ...plan.map((p) => p.pose),
+                  ...trail.flatMap((f) => [f.target, f.landed])];
+  if (fs.goal) points.push(fs.goal.pose);
+  if (fs.object) points.push(fs.object);
+  // A fetch's box and what it believes it is fetching, in the same frame.
+  const reach = fetch && fetch.running ? fetch.box_odom : null;
+  const fetched = fetch && fetch.running ? fetch.object_odom : null;
+  if (reach) points.push(...reach);
+  if (fetched) points.push(fetched);
+  // The object's own outline, when its shape is known, and what the feet are kept out of.
+  const shape = fetched && fetch.object_shape ? thingCorners(fetched, fetch.object_shape) : null;
+  const keep = fetch && fetch.running ? fetch.keep_out : null;
+  const via = fetch && fetch.running ? fetch.via : null;
+  if (shape) points.push(...shape);
+  if (via) points.push(via);
+  // The approach on the walking policy: the footsteps it is steered by, and the point on them
+  // its twist aims at.
+  const route = driving ? (fetch.path || []) : [];
+  const ahead = driving ? fetch.lookahead : null;
+  points.push(...route);
+  const b = floorBounds || { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
+  for (const [x, y] of points) {
+    b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x);
+    b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y);
+  }
+  floorBounds = b;
+  // Square, a foot's length of margin, and never tighter than 40 cm across: a turn in place
+  // should look like a robot on a floor, not fill the panel with two rectangles. Never wider
+  // than 3 m either, centred on the robot when the points span more: the robot refuses a goal
+  // past 1 m, but what is drawn — and how many grid lines — must not hang on a number it sent.
+  const SIZE = 320, MAX_SPAN = 3;
+  const wide = Math.max(b.x1 - b.x0, b.y1 - b.y0) + 0.12 > MAX_SPAN;
+  const span = wide ? MAX_SPAN : Math.max(0.4, b.x1 - b.x0 + 0.12, b.y1 - b.y0 + 0.12);
+  const mid = (i) => (fs.soles[0][i] + fs.soles[1][i]) / 2;
+  const cx = wide ? mid(0) : (b.x0 + b.x1) / 2, cy = wide ? mid(1) : (b.y0 + b.y1) / 2;
+  const k = SIZE / span;
+  const X = (p) => SIZE / 2 - (p[1] - cy) * k, Y = (p) => SIZE / 2 - (p[0] - cx) * k;
+  const n = (v) => v.toFixed(1);
+  const [length, width] = fs.sole || [0.054, 0.041];
+
+  // A sole: its outline to scale, turned to its heading, with a tick at the toe.
+  const sole = (pose, cls, label) => {
+    const w = width * k, l = length * k;
+    return `<g transform="translate(${n(X(pose))} ${n(Y(pose))}) rotate(${n(-pose[2] * 180 / Math.PI)})">`
+      + `<rect class="${cls}" x="${n(-w / 2)}" y="${n(-l / 2)}" width="${n(w)}" height="${n(l)}" rx="${n(w / 4)}"/>`
+      + `<line class="${cls}" x1="0" y1="${n(-l / 2)}" x2="0" y2="${n(-l / 2 - 4)}"/>`
+      + (label ? `<text transform="rotate(${n(pose[2] * 180 / Math.PI)})">${label}</text>` : "")
+      + "</g>";
+  };
+  const side = (foot) => (foot === "left" ? 0 : 1);
+  const letter = (foot) => (foot === "left" ? "L" : "R");
+
+  let svg = "";
+  // The grid: a line every 10 cm of floor, so distances read without an axis.
+  const step = 0.1;
+  for (let x = Math.ceil((cx - span / 2) / step) * step; x <= cx + span / 2; x += step) {
+    svg += `<line class="grid" x1="0" x2="${SIZE}" y1="${n(Y([x, 0]))}" y2="${n(Y([x, 0]))}"/>`;
+  }
+  for (let y = Math.ceil((cy - span / 2) / step) * step; y <= cy + span / 2; y += step) {
+    svg += `<line class="grid" y1="0" y2="${SIZE}" x1="${n(X([0, y]))}" x2="${n(X([0, y]))}"/>`;
+  }
+
+  // Where it has been: each landing as a dot where it came down, an outline where it was sent,
+  // and the miss between them. A swing shorter than a step can be is a change of support.
+  let missSum = 0, steps = 0, worst = 0;
+  for (const f of trail) {
+    const miss = Math.hypot(f.landed[0] - f.target[0], f.landed[1] - f.target[1]);
+    const real = f.swing_s === undefined || f.swing_s >= 0.125;
+    if (real) { missSum += miss; steps += 1; worst = Math.max(worst, miss); }
+    svg += `<g${real ? "" : ' class="shuffle"'}>`
+      + sole(f.target, "aimed")
+      + `<line class="miss${miss > 0.02 ? " far" : ""}" x1="${n(X(f.target))}" y1="${n(Y(f.target))}" x2="${n(X(f.landed))}" y2="${n(Y(f.landed))}"/>`
+      + `<circle class="landed" cx="${n(X(f.landed))}" cy="${n(Y(f.landed))}" r="2.5"/></g>`;
+  }
+
+  // Where it is going: the goal, the planner's rollout towards it, and the swing in progress.
+  if (fs.goal) svg += sole(fs.goal.pose, "goal");
+  if (route.length) {
+    const from = [(fs.soles[0][0] + fs.soles[1][0]) / 2, (fs.soles[0][1] + fs.soles[1][1]) / 2];
+    svg += `<polyline class="path route" points="${[from, ...route].map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+    route.forEach((p) => { svg += `<circle class="route" cx="${n(X(p))}" cy="${n(Y(p))}" r="1.5"/>`; });
+  }
+  if (ahead) svg += `<circle class="ahead" cx="${n(X(ahead))}" cy="${n(Y(ahead))}" r="5"/>`;
+  if (!fs.done && !fs.standing) {
+    const swing = fs.soles[1 - side(fs.support)];
+    const path = [swing, fs.target, ...plan.map((p) => p.pose)];
+    svg += `<polyline class="path" points="${path.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+    plan.forEach((p) => { svg += sole(p.pose, "plan"); });
+    svg += sole(fs.target, "target");
+  }
+  if (fs.object) {
+    const ox = X(fs.object), oy = Y(fs.object);
+    svg += `<path class="object" d="M${n(ox)} ${n(oy - 7)}L${n(ox + 7)} ${n(oy)}L${n(ox)} ${n(oy + 7)}L${n(ox - 7)} ${n(oy)}Z"/>`;
+  }
+  // The fetch: the box a grasp is triggered in, where the robot will stand (dashed until it
+  // stands there), and the object — the box turns to the "in" colour with the object inside.
+  if (reach) {
+    const [a, bb, , d] = reach;
+    const u = [bb[0] - a[0], bb[1] - a[1]], v = [d[0] - a[0], d[1] - a[1]];
+    const inside = fetched && (() => {
+      const w = [fetched[0] - a[0], fetched[1] - a[1]];
+      const s = (w[0] * u[0] + w[1] * u[1]) / (u[0] * u[0] + u[1] * u[1]);
+      const t = (w[0] * v[0] + w[1] * v[1]) / (v[0] * v[0] + v[1] * v[1]);
+      return s >= 0 && s <= 1 && t >= 0 && t <= 1;
+    })();
+    svg += `<polygon class="reach${inside ? " has" : ""}${fetch.goal ? " stand" : ""}" points="${reach.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+    if (fetch.goal) svg += sole(fetch.goal, "stand");
+  }
+  if (keep) {
+    svg += `<circle class="keep" cx="${n(X(keep))}" cy="${n(Y(keep))}" r="${n(keep[2] * k)}"/>`;
+  }
+  if (via) {
+    svg += `<path class="via" d="M${n(X(via))} ${n(Y(via))}L${n(X(fetch.goal || via))} ${n(Y(fetch.goal || via))}"/>`;
+    svg += sole(via, "stand");
+  }
+  if (shape) {
+    svg += `<polygon class="thing" points="${shape.map((p) => `${n(X(p))},${n(Y(p))}`).join(" ")}"/>`;
+  }
+  if (fetched && !fs.object && !shape) {
+    const ox = X(fetched), oy = Y(fetched);
+    svg += `<path class="object" d="M${n(ox)} ${n(oy - 5)}L${n(ox + 5)} ${n(oy)}L${n(ox)} ${n(oy + 5)}L${n(ox - 5)} ${n(oy)}Z"/>`;
+  }
+  // The feet last, on top of everything they stand on.
+  fs.soles.forEach((pose, i) => {
+    const foot = i === 0 ? "left" : "right";
+    svg += sole(pose, foot === fs.support && !fs.done && !fs.standing ? "sole support" : "sole", letter(foot));
+  });
+  $("floor").innerHTML = svg;
+
+  const mm = (m) => `${Math.round(m * 1000)} mm`;
+  const done = fs.done;
+  let walk;
+  if (fs.standing && (driving || !done)) {
+    walk = driving ? `walking policy · ${route.length} planned steps ahead` : "standing";
+  } else if (done) {
+    const off = done.miss_mm === undefined ? ""
+      : ` — ${Math.round(done.miss_mm)} mm, ${done.miss_deg.toFixed(1)}° off${done.settling ? " (settling)" : ""}`;
+    const why = done.reason ? ` — ${done.reason}` : "";
+    walk = `${String(done.outcome).replace(/_/g, " ")} in ${done.touchdowns} steps${off}${why}`;
+  } else {
+    const left = plan.length ? `${plan.length + 1} steps planned${fs.reaches ? "" : ", goal not in reach yet"}` : "last step";
+    walk = `${fs.mode} · on the ${fs.support} foot · ${left}`;
+  }
+  $("f-walk").textContent = walk;
+  $("f-walk").className = done && !(fs.standing && driving) ? (done.outcome === "reached" || done.outcome === "done" ? "in" : "warn") : "";
+  $("f-landings").textContent = steps
+    ? `${steps} · mean miss ${mm(missSum / steps)} · worst ${mm(worst)}` : "none yet";
+}
+
+// The four corners of an object's footprint: `[direction, length, width]` round `at`, in the
+// odometry's world (`fetch.object_shape`).
+function thingCorners(at, [dir, length, width]) {
+  const c = Math.cos(dir), s = Math.sin(dir), l = length / 2, w = width / 2;
+  return [[l, w], [l, -w], [-l, -w], [-l, w]].map(([a, b]) => [at[0] + a * c - b * s, at[1] + a * s + b * c]);
+}
+
+// ── footsteps, in the picture ──────────────────────────────────────────────────
+//
+// The same floor as the panel above, drawn into the video: the soles, the planned steps, where
+// the robot will stand, the fetch's path and the point its twist aims at. Only while a fetch or
+// a footstep walk is running, and only with the box under the video ticked.
+//
+// **Projected here, from `state.camera_view`** — the camera's pose in the odometry's world and
+// its lens model (`CameraView` in the protocol crate spells the arithmetic out). The points are
+// already in the state and stay put; only the camera moves, so its pose is all that has to be
+// sent, and this side can choose *which* pose: the one of the frame on screen.
+//
+// **Which is not the newest.** A frame is shown some 100–250 ms after the camera took it. Drawn
+// through the newest pose, the footsteps would slide over the floor every time the head moved
+// and settle back when it stopped. So poses are kept for a few seconds, each with the page time
+// it stands for — its `t_ns` on the robot's clock plus the smallest robot-to-page delay seen,
+// which takes the state stream's jitter out — and every frame is drawn through the pose,
+// interpolated between the two around it, of `receiveTime − delay`: when the frame reached this
+// page, less what the robot spent between taking it and sending it. The network's own delay is
+// in both streams and cancels. That last figure is not measured anywhere, so it is the number
+// box under the video (60 ms unless changed); what is left when it is right is the
+// interpolation between poses 100 ms apart.
+
+const STEPS_KEY = "duck.console.steps";
+const stepsPrefs = { on: true, delay: 60 };
+try { Object.assign(stepsPrefs, JSON.parse(localStorage.getItem(STEPS_KEY) || "{}")); } catch (_) { /* defaults */ }
+$("steps-on").checked = !!stepsPrefs.on;
+$("steps-delay").value = stepsPrefs.delay;
+function saveSteps() {
+  stepsPrefs.on = $("steps-on").checked;
+  const delay = Number($("steps-delay").value);
+  stepsPrefs.delay = Number.isFinite(delay) ? Math.min(500, Math.max(0, delay)) : 60;
+  try { localStorage.setItem(STEPS_KEY, JSON.stringify(stepsPrefs)); } catch (_) { /* private mode */ }
+  if (!stepsPrefs.on) clearFloorView();
+}
+$("steps-on").addEventListener("change", saveSteps);
+$("steps-delay").addEventListener("change", saveSteps);
+
+let viewSamples = [], viewOffset = Infinity, floorShapes = null, lastFrameAt = 0;
+
+function clearFloorView() {
+  viewSamples = []; viewOffset = Infinity; floorShapes = null;
+  $("steps").replaceChildren();
+}
+
+// A world point through a `CameraView`: a pixel of the frame, or null when it has none — behind
+// the camera, past where the lens model holds, or far outside the picture.
+function floorPixel(view, p) {
+  const d = [p[0] - view.eye[0], p[1] - view.eye[1], p[2] - view.eye[2]], r = view.rot;
+  const z = r[6] * d[0] + r[7] * d[1] + r[8] * d[2];
+  if (z <= 0.01) return null;
+  const x = (r[0] * d[0] + r[1] * d[1] + r[2] * d[2]) / z;
+  const y = (r[3] * d[0] + r[4] * d[1] + r[5] * d[2]) / z;
+  const r2 = x * x + y * y;
+  if (view.max_radius && Math.sqrt(r2) >= view.max_radius) return null;
+  const k = view.distortion || [];
+  let xd = x, yd = y;
+  if (k.length >= 4) {
+    const radial = 1 + r2 * (k[0] + r2 * (k[1] + r2 * (k[4] || 0)));
+    xd = x * radial + 2 * k[2] * x * y + k[3] * (r2 + 2 * x * x);
+    yd = y * radial + k[2] * (r2 + 2 * y * y) + 2 * k[3] * x * y;
+  }
+  const u = view.fx * xd + view.cx, v = view.fy * yd + view.cy;
+  // Half a picture of margin: an outline may start outside and come in, and the SVG clips it.
+  if (u < -0.5 * view.width || u > 1.5 * view.width || v < -0.5 * view.height || v > 1.5 * view.height) return null;
+  return [u, v];
+}
+
+// The camera at page time `at`: between the two poses around it, or the nearest one.
+function viewAt(at) {
+  const n = viewSamples.length;
+  if (!n) return null;
+  if (at >= viewSamples[n - 1].at) return viewSamples[n - 1].view;
+  if (at <= viewSamples[0].at) return viewSamples[0].view;
+  let i = n - 1;
+  while (viewSamples[i - 1].at > at) i -= 1;
+  const a = viewSamples[i - 1], b = viewSamples[i], k = (at - a.at) / (b.at - a.at);
+  const mix = (x, y) => x.map((v, j) => v + k * (y[j] - v));
+  // Rotations 100 ms apart are close: mixed entry by entry, then made a rotation again.
+  const m = mix(a.view.rot, b.view.rot);
+  const unit = (v) => { const l = Math.hypot(...v); return v.map((c) => c / l); };
+  const x = unit(m.slice(0, 3));
+  const dot = x[0] * m[3] + x[1] * m[4] + x[2] * m[5];
+  const y = unit([m[3] - dot * x[0], m[4] - dot * x[1], m[5] - dot * x[2]]);
+  const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+  return { ...b.view, eye: mix(a.view.eye, b.view.eye), rot: [...x, ...y, ...z] };
+}
+
+// What is on the floor, as outlines in the odometry's world: `[class, closed, [[x, y], …]]`.
+function floorOutlines(floor, fetch, walk) {
+  const out = [];
+  const [length, width] = (floor && floor.sole) || [0.054, 0.041];
+  // Every edge in pieces: a straight edge of the floor is a curve in this lens.
+  const ring = (corners) => corners.flatMap((p, i) => {
+    const q = corners[(i + 1) % corners.length];
+    return [0, 1, 2, 3].map((s) => [p[0] + (q[0] - p[0]) * s / 4, p[1] + (q[1] - p[1]) * s / 4]);
+  });
+  const sole = (cls, [x, y, yaw]) => {
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const at = (a, l) => [x + a * c - l * s, y + a * s + l * c];
+    out.push([cls, true, ring([at(length / 2, width / 2), at(length / 2, -width / 2),
+                               at(-length / 2, -width / 2), at(-length / 2, width / 2)])]);
+  };
+  const disc = (cls, [x, y], r) => {
+    out.push([cls, true, Array.from({ length: 16 }, (_, i) =>
+      [x + r * Math.cos(i * Math.PI / 8), y + r * Math.sin(i * Math.PI / 8)])]);
+  };
+  const soles = (floor && floor.soles) || (fetch && fetch.soles);
+  if (walk) {
+    (walk.plan || []).forEach((p) => sole("plan", p.pose));
+    if (walk.goal) sole("goal", walk.goal.pose);
+    sole("target", walk.target);
+  }
+  if (fetch) {
+    if (fetch.box_odom) out.push(["reach", true, ring(fetch.box_odom)]);
+    // Where it will stand: the two soles of the stance goal, half a stance to each side.
+    if (fetch.goal && !walk) {
+      const [x, y, yaw] = fetch.goal, half = 0.0475;
+      sole("stand", [x - half * Math.sin(yaw), y + half * Math.cos(yaw), yaw]);
+      sole("stand", [x + half * Math.sin(yaw), y - half * Math.cos(yaw), yaw]);
+    }
+    if (fetch.gait === "velstand" && fetch.path && fetch.path.length && soles) {
+      const from = [(soles[0][0] + soles[1][0]) / 2, (soles[0][1] + soles[1][1]) / 2];
+      out.push(["route", false, [from, ...fetch.path]]);
+      fetch.path.forEach((p) => disc("dot", p, 0.005));
+      if (fetch.lookahead) disc("ahead", fetch.lookahead, 0.02);
+    }
+    if (fetch.object_odom && fetch.object_shape) {
+      out.push(["thing", true, ring(thingCorners(fetch.object_odom, fetch.object_shape))]);
+    } else if (fetch.object_odom) {
+      disc("object", fetch.object_odom, 0.012);
+    }
+    if (fetch.keep_out) disc("keep", fetch.keep_out, fetch.keep_out[2]);
+    if (fetch.via) {
+      const [x, y, yaw] = fetch.via, half = 0.0475;
+      sole("via", [x - half * Math.sin(yaw), y + half * Math.cos(yaw), yaw]);
+      sole("via", [x + half * Math.sin(yaw), y - half * Math.cos(yaw), yaw]);
+    }
+  }
+  if (soles) soles.forEach((p) => sole("sole", p));
+  return out;
+}
+
+function onFloorView(state, floor) {
+  const fetch = state.fetch && state.fetch.running ? state.fetch : null;
+  const walk = state.footsteps && !state.footsteps.done ? state.footsteps : null;
+  const view = state.camera_view;
+  if (!stepsPrefs.on || !view || !(fetch || walk)) { clearFloorView(); return; }
+  const now = performance.now(), t = state.t_ns / 1e6;
+  // The smallest delay seen is the stream's own; it may creep up, never jump.
+  viewOffset = Math.min(viewOffset + 0.01, now - t);
+  viewSamples.push({ at: t + viewOffset, view });
+  while (viewSamples.length > 40) viewSamples.shift();
+  floorShapes = floorOutlines(floor, fetch, walk);
+  // No frame callbacks (an old browser), or a video that is not playing: drawn as states come.
+  if (now - lastFrameAt > 500) drawFloorView(now - 150 - stepsPrefs.delay);
+}
+
+function drawFloorView(at) {
+  const view = floorShapes && viewAt(at);
+  if (!view) { $("steps").replaceChildren(); return; }
+  const svg = $("steps");
+  svg.setAttribute("viewBox", `0 0 ${view.width} ${view.height}`);
+  let html = "";
+  for (const [cls, closed, points] of floorShapes) {
+    const px = points.map((p) => floorPixel(view, [p[0], p[1], view.floor_z]));
+    const whole = closed && px.every(Boolean);
+    // A point with no pixel breaks the line there, and the rest is drawn.
+    let d = "", pen = false;
+    for (const p of (closed && !whole ? [...px, px[0]] : px)) {
+      if (!p) { pen = false; continue; }
+      d += `${pen ? "L" : "M"}${p[0].toFixed(1)} ${p[1].toFixed(1)}`;
+      pen = true;
+    }
+    if (d.includes("L")) html += `<path class="${cls}" d="${d}${whole ? "Z" : ""}"/>`;
+  }
+  svg.innerHTML = html;
+}
+
+// Once a frame: through the pose the camera had when it took the one being shown.
+function onVideoFrame(now, meta) {
+  video.requestVideoFrameCallback(onVideoFrame);
+  lastFrameAt = now;
+  if (!floorShapes) return;
+  const arrived = meta && meta.receiveTime ? meta.receiveTime : now - 80;
+  drawFloorView(arrived - stepsPrefs.delay);
+}
+
+// ── the object on the floor ────────────────────────────────────────────────────
+//
+// `robotd`'s estimate (`robot object`), not a detector's box: the floor point it believes in, seen
+// through the head as it is now, and the numbers the grasp would be asked with. Absent while
+// nobody is asking, which is the ordinary state.
+function drawObject(object) {
+  const mark = $("objectmark");
+  if (!mark) return;
+  const at = object && object.target_m;
+  if (!at) { mark.style.display = "none"; return; }
+  // Out of the picture — under the beak — the numbers stay, at the bottom edge, without a ring.
+  const px = object.px || [0.5, 0.97];
+  mark.style.display = "block";
+  mark.style.left = `${(px[0] * 100).toFixed(2)}%`;
+  mark.style.top = `${(px[1] * 100).toFixed(2)}%`;
+  mark.className = [object.in_range ? "inrange" : "", object.seen ? "" : "remembered",
+                    object.px ? "" : "out"].join(" ").trim();
+  const sigma = Number.isFinite(object.sigma_m) ? ` ±${(object.sigma_m * 100).toFixed(1)} cm` : "";
+  const age = object.seen ? "" : ` · ${((object.age_ms || 0) / 1000).toFixed(1)} s ago`;
+  // The colour the looks agree on (API 89), what the duck's likes and dislikes go by.
+  const colour = object.colour ? ` · ${object.colour}` : "";
+  mark.firstElementChild.textContent =
+    `x ${at[0].toFixed(3)} y ${at[1].toFixed(3)}${sigma}${colour}${object.in_range ? " · in range" : ""}${age}`;
 }
 
 // ── link quality ───────────────────────────────────────────────────────────────
@@ -1690,6 +2285,8 @@ wirePad($("pad-turn"), $("knob-turn"), (at) => {
 // the pointer with nothing said reads as a broken page.
 
 const video = $("video");
+// The footsteps in the picture are redrawn with each frame shown (above).
+if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onVideoFrame);
 let looking = false;
 let lookAt = null;
 
@@ -1746,9 +2343,42 @@ function sizeVideoBox(uw, uh) {
 // to know nothing about the mount rotation, and neither does `aim` below.
 //
 // **One set of boxes per source.** Each detector sends its own `media.detections` (`source`: `duck`,
-// `person`), and the follower's looks come as `follow`; drawing only the newest message would have
-// each erase the others twice a second. A message without a source is an older mediad's duck.
+// `person`, `object`), and each `media.detect` subscription its looks as `follow:` and the detectors
+// it runs (`follow:person,duck,hand`, `follow:object`); drawing only the newest message would have
+// each erase the others several times a second. A message without a source is an older mediad's
+// duck, and a bare `follow` an older mediad's subscription.
 const detectionSets = new Map();
+const followed = (source) => source === "follow" || source.startsWith("follow:");
+
+// The labels drawn in their own colour (`#boxes rect.<label>`): amber people, blue objects, pink
+// hands.
+const BOX_CLASSES = new Set(["person", "object", "hand"]);
+
+// A hand's skeleton, as chains of MediaPipe's landmark numbers: the palm's outline, then each
+// finger from its root. A box carries `points` (21, upright pixels) and `pose` when it is a hand.
+const HAND_CHAINS = [
+  [0, 1, 2, 3, 4], [0, 5, 9, 13, 17, 0], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16],
+  [17, 18, 19, 20],
+];
+
+function drawHand(svg, points, classes) {
+  const ns = "http://www.w3.org/2000/svg";
+  for (const chain of HAND_CHAINS) {
+    const line = document.createElementNS(ns, "polyline");
+    line.setAttribute("points", chain.map((i) => points[i].join(",")).join(" "));
+    line.setAttribute("class", classes);
+    svg.appendChild(line);
+  }
+  // The fingertips, so which finger is out reads at a glance.
+  for (const i of [4, 8, 12, 16, 20]) {
+    const dot = document.createElementNS(ns, "circle");
+    dot.setAttribute("cx", points[i][0]);
+    dot.setAttribute("cy", points[i][1]);
+    dot.setAttribute("r", 3);
+    dot.setAttribute("class", classes);
+    svg.appendChild(dot);
+  }
+}
 
 // **Boxes expire.** At 2 Hz, two and a half seconds of silence means the detector stopped — turned
 // off in `robotctl configure`, or mediad restarted — and the alternative to clearing is the last
@@ -1787,8 +2417,9 @@ function drawDetections() {
     took = Math.max(took, set.took_ms || 0);
     for (const b of set.boxes) {
       const what = b.label || "duck";
-      if (source !== "follow") counts.set(what, (counts.get(what) || 0) + 1);
-      const classes = [what === "person" ? "person" : "", source === "follow" ? "follow" : ""]
+      if (!followed(source)) counts.set(what, (counts.get(what) || 0) + 1);
+      // A label with its own colour; anything else, the duck's green included, is the default.
+      const classes = [BOX_CLASSES.has(what) ? what : "", followed(source) ? "follow" : ""]
         .join(" ").trim();
       const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
       rect.setAttribute("x", b.x0);
@@ -1797,6 +2428,7 @@ function drawDetections() {
       rect.setAttribute("height", Math.max(0, b.y1 - b.y0));
       if (classes) rect.setAttribute("class", classes);
       svg.appendChild(rect);
+      if (Array.isArray(b.points) && b.points.length === 21) drawHand(svg, b.points, classes);
 
       const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
       label.setAttribute("x", b.x0);
@@ -1804,15 +2436,21 @@ function drawDetections() {
       // nobody reads.
       label.setAttribute("y", b.y0 > 16 ? b.y0 - 4 : b.y1 + 14);
       if (classes) label.setAttribute("class", classes);
-      label.textContent = what;
+      // With the score, which is what a threshold is tuned against.
+      // A hand says what its fingers make: "hand open 0.93".
+      const named = b.pose ? `${what} ${b.pose}` : what;
+      label.textContent = Number.isFinite(b.score) ? `${named} ${b.score.toFixed(2)}` : named;
       svg.appendChild(label);
     }
   }
   // The follower's boxes are counted only when nothing else is running: they are the same things.
   if (counts.size === 0) {
-    for (const b of detectionSets.get("follow")?.boxes || []) {
-      const what = b.label || "duck";
-      counts.set(what, (counts.get(what) || 0) + 1);
+    for (const [source, set] of detectionSets) {
+      if (!followed(source)) continue;
+      for (const b of set.boxes) {
+        const what = b.label || "duck";
+        counts.set(what, (counts.get(what) || 0) + 1);
+      }
     }
   }
 
@@ -1924,6 +2562,47 @@ function onBallSeen(ball) {
   const peak = ball.peak_yuv ? ` · peak Y${ball.peak_yuv[0]} U${ball.peak_yuv[1]} V${ball.peak_yuv[2]}` : "";
   const what = ball.seen ? `ball n=${ball.cells}` : ball.rejected ? `${ball.rejected} n=${ball.cells}` : "none";
   $("ballseen").textContent = `${what}${peak} (${ball.hz.toFixed(0)} Hz, ${ball.took_ms.toFixed(1)} ms)`;
+}
+
+// ── what moved ─────────────────────────────────────────────────────────────────
+//
+// For tuning `media.motion`: each region that changed between two looks, the biggest solid, and in
+// the stats row how much of the picture changed and how far the picture itself slid — the
+// camera's own motion, already taken out. A look with too much changed reports no region: that is
+// the camera moving, or the light.
+let motionStale = null;
+
+function clearMotion(reason) {
+  $("motion").replaceChildren();
+  $("moved").textContent = reason;
+}
+
+function onMoved(seen) {
+  clearTimeout(motionStale);
+  motionStale = setTimeout(() => clearMotion("–"), LASER_TIMEOUT_MS);
+
+  const svg = $("motion");
+  svg.replaceChildren();
+  if (seen.frame) {
+    const [w, h] = seen.frame;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    (seen.moved || []).forEach((m, i) => {
+      const [x0, y0, x1, y1] = m.box_px;
+      svg.appendChild(svgEl("rect", { x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) },
+        i === 0 ? "first" : null));
+      const text = svgEl("text", { x: x0, y: y0 > 16 ? y0 - 4 : y1 + 14 });
+      text.textContent = `moved n=${m.cells}`;
+      svg.appendChild(text);
+    });
+  }
+
+  const changed = `${(100 * (seen.changed || 0)).toFixed(1)}%`;
+  const [sx, sy] = seen.shift_px || [0, 0];
+  // A large `changed` with nothing reported is the camera moving, or the light: past the
+  // subscriber's `max_changed`, which this page does not know.
+  const what = seen.seen ? `${seen.moved.length} moved` : "nothing";
+  $("moved").textContent =
+    `${what} · changed ${changed} · slid ${sx.toFixed(0)},${sy.toFixed(0)} px (${seen.hz.toFixed(0)} Hz, ${seen.took_ms.toFixed(1)} ms)`;
 }
 
 function aim(event) {

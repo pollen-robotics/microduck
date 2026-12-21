@@ -83,6 +83,9 @@ mod sim;
 /// seat for a duck that left. Generous against a missed advertisement: at the beacon's interval
 /// this is dozens of chances.
 const PEER_STALE: Duration = Duration::from_secs(3);
+/// A duck not heard for this long is no longer around, for the duck's sense of company. Longer than
+/// [`PEER_STALE`]: discovery is lossy, and a friend should not leave and come back in a minute.
+const AROUND_STALE: Duration = Duration::from_secs(20);
 
 /// How long to listen before starting a piece, and the unit of deference to a lower id.
 ///
@@ -407,6 +410,16 @@ struct Peer {
     at: Instant,
 }
 
+/// Another duck around, singing or only present: for the duck's company, not for the chorale.
+#[derive(Debug, Clone)]
+struct Around {
+    id: u16,
+    at: Instant,
+    rssi: Option<i16>,
+    singing: bool,
+    willing: bool,
+}
+
 /// Which performance: whose, which of theirs, and what is being sung.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Performance {
@@ -504,6 +517,10 @@ pub struct Chorale {
     piece_id: u8,
     state: State,
     peers: Vec<Peer>,
+    /// Every duck heard lately, present or singing ([`Chorale::around`]).
+    around: Vec<Around>,
+    /// On the air only to be known as around (`[social] presence`), while not singing.
+    present: bool,
     /// A piece the operator has pinned — `robotctl chorale --piece`, or the
     /// `DUCK_CHORALE_PIECE` environment as the standing fallback. Only consulted when *this*
     /// duck conducts — a follower sings what the performance is singing.
@@ -563,6 +580,8 @@ impl Chorale {
             next_round: round,
             state: State::Off,
             peers: Vec::new(),
+            around: Vec::new(),
+            present: false,
             advertised: None,
             listening: false,
             collided: false,
@@ -573,6 +592,35 @@ impl Chorale {
 
     pub fn active(&self) -> bool {
         !matches!(self.state, State::Off)
+    }
+
+    /// On the air for other ducks to know this one is around, singing or not (`[social] presence`).
+    /// Off, and the ducks it knew of are forgotten unless it is singing.
+    pub fn set_present(&mut self, present: bool) {
+        if present != self.present {
+            tracing::warn!(present, id = self.id, "chorale: on the air for other ducks");
+        }
+        self.present = present;
+        if !present && !self.active() {
+            self.around.clear();
+        }
+    }
+
+    /// The ducks heard lately, nearest first by signal: what `robot.state` says as `ducks`.
+    pub fn around(&self, now: Instant) -> Vec<proto::DuckAround> {
+        let mut ducks: Vec<_> = self
+            .around
+            .iter()
+            .map(|a| proto::DuckAround {
+                id: a.id,
+                rssi: a.rssi,
+                age_ms: now.saturating_duration_since(a.at).as_millis() as u64,
+                singing: a.singing,
+                willing: a.willing,
+            })
+            .collect();
+        ducks.sort_by_key(|d| std::cmp::Reverse(d.rssi.unwrap_or(i16::MIN)));
+        ducks
     }
 
     /// Start listening for other ducks, or stop and fall silent. `piece_pin` pins what this
@@ -602,7 +650,7 @@ impl Chorale {
 
     /// A beacon `btd` heard.
     pub fn heard(&mut self, heard: &proto::ChoraleHeard, now: Instant) {
-        if !self.active() {
+        if !self.active() && !self.present {
             return;
         }
         // Our own beacon, reflected by something. Not a peer.
@@ -622,6 +670,29 @@ impl Chorale {
             .checked_sub(Duration::from_micros(heard.age_us))
             .unwrap_or(now);
         let beacon = &heard.beacon;
+        let singing = !beacon.present_only() && beacon.piece != proto::ChoraleBeacon::IDLE;
+        let willing = !beacon.present_only();
+        match self.around.iter_mut().find(|a| a.id == beacon.id) {
+            Some(a) if at >= a.at => {
+                a.at = at;
+                a.rssi = heard.rssi.or(a.rssi);
+                a.singing = singing;
+                a.willing = willing;
+            }
+            Some(_) => {}
+            None => self.around.push(Around {
+                id: beacon.id,
+                at,
+                rssi: heard.rssi,
+                singing,
+                willing,
+            }),
+        }
+        // Only here, not singing nor willing to: company, not a voice. And nothing of a chorale
+        // while this duck is not in one.
+        if beacon.present_only() || !self.active() {
+            return;
+        }
         match self.peers.iter_mut().find(|p| p.beacon.id == beacon.id) {
             Some(existing) => {
                 // Arrivals can be reported out of order; the newest one is the duck's state.
@@ -763,9 +834,14 @@ impl Chorale {
         }
         self.peers
             .retain(|peer| now.saturating_duration_since(peer.at) < PEER_STALE);
+        self.around
+            .retain(|a| now.saturating_duration_since(a.at) < AROUND_STALE);
         let tick = match &self.state {
             State::Off => Tick {
-                advertise: self.publish(None, false),
+                advertise: {
+                    let here = self.present.then(|| self.present_beacon(now));
+                    self.publish(here, self.present)
+                },
                 singing: None,
                 joining: false,
                 voices: 0,
@@ -1149,6 +1225,14 @@ impl Chorale {
         seat_all(&registers).get(seat).copied()
     }
 
+    /// Here, and not singing: an idle beacon marked so ([`proto::ChoraleBeacon::present_only`]).
+    fn present_beacon(&self, now: Instant) -> proto::ChoraleBeacon {
+        proto::ChoraleBeacon {
+            timed: true,
+            ..self.idle_beacon(now)
+        }
+    }
+
     fn idle_beacon(&self, now: Instant) -> proto::ChoraleBeacon {
         proto::ChoraleBeacon {
             piece: proto::ChoraleBeacon::IDLE,
@@ -1274,6 +1358,57 @@ mod tests {
         Chorale::with_round(214.4, 7, None, 0)
     }
 
+    /// Present, a duck is on the air as "here, not singing" and knows who is around — present or
+    /// singing — and a present-only duck is never taken for a singer.
+    #[test]
+    fn a_present_duck_knows_who_is_around_and_sings_with_nobody() {
+        let now = Instant::now();
+        let mut c = chorale();
+        c.heard(&idle(0x0100, 90, 1), now);
+        assert!(c.around(now).is_empty(), "off: hears nothing");
+        c.set_present(true);
+        let tick = c.tick(now);
+        let ad = tick.advertise.expect("on the air");
+        assert!(ad.listening);
+        assert!(ad.beacon.expect("a beacon").present_only());
+        assert!(tick.singing.is_none());
+
+        let mut here = idle(0x0100, 90, 1);
+        here.beacon.timed = true;
+        here.rssi = Some(-60);
+        c.heard(&here, now);
+        let mut far = idle(0x0200, 120, 1);
+        far.rssi = Some(-85);
+        c.heard(&far, now);
+        let around = c.around(now);
+        assert_eq!(
+            around.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [0x0100, 0x0200],
+            "nearest first"
+        );
+        assert!(around.iter().all(|d| !d.singing));
+        assert_eq!(
+            around.iter().map(|d| d.willing).collect::<Vec<_>>(),
+            [false, true],
+            "present only, and waiting to sing"
+        );
+        assert!(c.peers.is_empty(), "not in a chorale: no singers counted");
+
+        // In a chorale, the present duck is still no voice; the willing one is.
+        c.set_active(true, now, None);
+        c.heard(&here, now);
+        c.heard(&far, now);
+        assert_eq!(
+            c.peers.iter().map(|p| p.beacon.id).collect::<Vec<_>>(),
+            [0x0200]
+        );
+
+        // Gone quiet for long enough, nobody is around.
+        c.set_active(false, now, None);
+        c.tick(now + AROUND_STALE + Duration::from_secs(1));
+        assert!(c.around(now + AROUND_STALE).is_empty());
+    }
+
     fn idle(id: u16, register: u8, heartbeat: u8) -> proto::ChoraleHeard {
         heard(proto::ChoraleBeacon {
             piece: proto::ChoraleBeacon::IDLE,
@@ -1316,6 +1451,7 @@ mod tests {
             from: format!("AA:BB:CC:DD:{:04X}", beacon.id),
             beacon,
             age_us: 2_000,
+            rssi: None,
         }
     }
 

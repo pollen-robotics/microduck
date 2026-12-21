@@ -1055,6 +1055,9 @@ fn client(
                     Ok(proto::Call::PhotoTake) => {
                         proto::Response::ok(id, &take_when_asked(posing, robot))
                     }
+                    Ok(proto::Call::PhotoSnap(params)) => {
+                        proto::Response::ok(id, &snap(posing, robot, params.why))
+                    }
                     Ok(_) => proto::Response::err(
                         id,
                         proto::Error::new(
@@ -1090,6 +1093,63 @@ impl Drop for Posing {
     }
 }
 
+/// The robot reserved for the photo (`robot.reserve`), renewed on a thread of its own because one
+/// exchange with the display can take seconds. Given back when dropped, however the sequence ended;
+/// should `nfcd` die, the lease runs out.
+struct Reserved {
+    robot: PathBuf,
+    /// Dropped to end the thread.
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const RESERVE_FOR: Duration = Duration::from_secs(4);
+const RESERVE_EVERY: Duration = Duration::from_secs(1);
+
+impl Reserved {
+    fn new(robot: &Path) -> Self {
+        // Before anything else is asked of it. A `robotd` too old to know takes the photo as it did.
+        if let Err(why) = reserve(robot, RESERVE_FOR) {
+            tracing::warn!(%why, "the robot is not reserved — it may move through the photo");
+        }
+        let (stop, stopped) = mpsc::channel::<()>();
+        let socket = robot.to_owned();
+        let thread = std::thread::spawn(move || {
+            while stopped.recv_timeout(RESERVE_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if let Err(why) = reserve(&socket, RESERVE_FOR) {
+                    tracing::debug!(%why, "robot.reserve");
+                }
+            }
+        });
+        Reserved {
+            robot: robot.to_owned(),
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        // The thread first: a renewal after the release would hold the robot for nobody.
+        self.stop = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Err(why) = reserve(&self.robot, Duration::ZERO) {
+            tracing::info!(%why, "the robot is not given back — the lease runs out");
+        }
+    }
+}
+
+fn reserve(robot: &Path, hold: Duration) -> Result<(), String> {
+    let call_ = proto::Call::RobotReserve(proto::ReserveParams {
+        by: "photo".into(),
+        hold_ms: hold.as_millis() as u64,
+    });
+    call::<proto::IntentResult>(robot, &call_, QUICK_ANSWER).map(|_| ())
+}
+
 /// A display or a photo tag touched: the whole sequence, unless a photo is already being taken —
 /// then the touch starts nothing, as a second touch mid-sequence never could.
 fn photo_by_tag(posing: &Arc<AtomicBool>, robot: &mut Sockets, chip: &mut Chip) {
@@ -1097,8 +1157,12 @@ fn photo_by_tag(posing: &Arc<AtomicBool>, robot: &mut Sockets, chip: &mut Chip) 
         tracing::warn!("a photo is already being taken — the touch starts nothing");
         return;
     };
+    let _robot = Reserved::new(&robot.robot);
     report_photo(photo::on_touch(&mut Session::new(robot, chip)));
 }
+
+/// How long `photo.take` gives a skill under way to finish, before it answers that the duck is busy.
+const ASK_WAITS: Duration = Duration::from_secs(2);
 
 /// `photo.take`: refused while a photo is being taken or the robot is busy, else the sequence
 /// started on a thread of its own and the acceptance given at once. No reader needed — the
@@ -1107,10 +1171,18 @@ fn take_when_asked(posing: &Arc<AtomicBool>, robot: &Sockets) -> proto::IntentRe
     let Some(turn) = Posing::hold(posing) else {
         return proto::IntentResult::refused("a photo is already being taken");
     };
-    let policy = match state_policy(&robot.robot, QUICK_ANSWER) {
-        Ok(policy) => policy,
-        Err(why) => {
-            return proto::IntentResult::refused(format!("the robot did not answer: {why}"));
+    // Reserved before it is looked at, so the duck on its own starts nothing new meanwhile.
+    let reserved = Reserved::new(&robot.robot);
+    let since = Instant::now();
+    let policy = loop {
+        match state_policy(&robot.robot, QUICK_ANSWER) {
+            Ok(policy) if !photo::may_start(&policy) && since.elapsed() < ASK_WAITS => {
+                sleep(Duration::from_millis(200));
+            }
+            Ok(policy) => break policy,
+            Err(why) => {
+                return proto::IntentResult::refused(format!("the robot did not answer: {why}"));
+            }
         }
     };
     if !photo::may_start(&policy) {
@@ -1122,7 +1194,29 @@ fn take_when_asked(posing: &Arc<AtomicBool>, robot: &Sockets) -> proto::IntentRe
     let mut sockets = robot.clone();
     std::thread::spawn(move || {
         let _turn = turn;
+        let _robot = reserved;
         report_photo(photo::on_ask(&mut Session::without_reader(&mut sockets)));
+    });
+    proto::IntentResult::accepted()
+}
+
+/// `photo.snap`: a frame as the camera has it now, kept as the duck's own. No pose and no
+/// reservation — the duck on its own asked, and it is already looking at what it wants — and not
+/// while a photo sequence runs, which has the camera's moment to itself.
+fn snap(posing: &Arc<AtomicBool>, robot: &Sockets, why: Option<String>) -> proto::IntentResult {
+    if posing.load(Ordering::Acquire) {
+        return proto::IntentResult::refused("a photo is being taken");
+    }
+    let (media, photos) = (robot.media.clone(), robot.photos.clone());
+    std::thread::spawn(move || {
+        let kept = photo::capture(&media, QUICK_ANSWER).and_then(|jpeg| {
+            let name = photo::local_name(std::time::SystemTime::now());
+            gallery::keep_duck_photo(&photos, &name, &jpeg)
+        });
+        match kept {
+            Ok(path) => tracing::info!(photo = %path.display(), why, "the duck took a photo"),
+            Err(error) => tracing::warn!(%error, why, "the duck's photo was not kept"),
+        }
     });
     proto::IntentResult::accepted()
 }
@@ -1312,7 +1406,11 @@ impl Robot for Sockets {
     }
 
     fn sound(&mut self, tag: proto::SoundTag) -> Result<(), String> {
-        let sound = proto::Call::RobotSound(proto::SoundParams { tag, hold: None });
+        let sound = proto::Call::RobotSound(proto::SoundParams {
+            tag,
+            hold: None,
+            muffled: false,
+        });
         let outcome: proto::IntentResult = call(&self.robot, &sound, QUICK_ANSWER)?;
         if outcome.accepted {
             Ok(())
@@ -1399,6 +1497,7 @@ impl Roller {
                     let sound = proto::Call::RobotSound(proto::SoundParams {
                         tag: photo::ROLL_QUACK,
                         hold: None,
+                        muffled: false,
                     });
                     if let Err(why) = call::<proto::IntentResult>(&socket, &sound, QUICK_ANSWER) {
                         tracing::info!(%why, "robot.sound");

@@ -352,6 +352,7 @@ dependencies = [
  "robotd-params",
  "serde",
  "serde_json",
+ "sounds",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1475,6 +1476,7 @@ dependencies = [
 name = "duck-control"
 version = "0.25.0"
 dependencies = [
+ "duck-footstep-control",
  "duck-ipc-proto",
  "libloading 0.8.9",
  "ort",
@@ -1512,6 +1514,15 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "duck-footstep-control"
+version = "0.25.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -3978,6 +3989,7 @@ version = "0.25.0"
 dependencies = [
  "duck-ipc-proto",
  "kinematics",
+ "serde_json",
 ]
 
 [[package]]
@@ -4187,6 +4199,7 @@ dependencies = [
  "ort",
  "rustfft",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4722,6 +4735,7 @@ dependencies = [
  "arc-swap",
  "clap",
  "duck-control",
+ "duck-footstep-control",
  "duck-ipc-proto",
  "kinematics",
  "libc",

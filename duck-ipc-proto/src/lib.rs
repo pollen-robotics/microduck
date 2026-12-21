@@ -773,21 +773,129 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
 /// not on the wire.
 ///
-/// # v78 — the duck's looks, kept on the robot
+/// # v78 — footsteps: `robot.footstepGoal`, `robot.footsteps`, `robot.footstepStop`
 ///
-/// [`method::SYSTEM_SET_LOOKS`] stores the shell colour and sticker pattern its owner picked in the
-/// app, and [`SystemInfoResult::looks`] says them back, so a second phone draws the same duck and
-/// `vetbook.share` can put them in the published book ([`Looks`]). New route on `configd` and on
-/// `btd`: an older `configd` answers METHOD_NOT_FOUND, an older `btd` PERMISSION_DENIED, both by
-/// name — the robot then needs this release, and the looks stay on the phone as they did.
+/// [`method::ROBOT_FOOTSTEP_GOAL`]: walk to a pose on planned footsteps, FootstepNet replanning at
+/// every touchdown. [`method::ROBOT_FOOTSTEPS`]: walk a scripted pattern of landings.
+/// [`method::ROBOT_FOOTSTEP_STOP`]: give either up, at once. All three are new routes
+/// on `robotd`: an older one answers METHOD_NOT_FOUND, by name, and needs this release.
+/// [`RobotState::footsteps`] ([`FootstepsState`]) is what the walk is doing — the soles, the swing
+/// target, the plan, the goal and the recent landings — present only while one runs and for a
+/// moment after; an older client ignores it, an older robot never sends it.
 ///
-/// # v79 — a configured skill that would not load
+/// # v79 — where the object on the floor is
 ///
-/// [`SkillParams::error`]: why a `[[policy.skill]]` entry was left out of what the robot is running.
-/// Such an entry used to take every policy down with it; now it costs its own skill, and this is
-/// where `robot.skills` says so. Absent when the skill is fine. A v78 client reading a robot with
-/// such an entry refuses the unknown field, and needs this release to list that robot's skills.
-pub const API_VERSION: u32 = 79;
+/// [`method::ROBOT_OBJECT`] asks `robotd` to estimate where the small object the `object` detector
+/// boxes is on the floor, for as long as somebody keeps asking; [`RobotState::object`] carries the
+/// estimate — [`ObjectState`] — while it runs, and is absent otherwise, so an older client reads
+/// the frame it always did. An older `robotd` answers METHOD_NOT_FOUND. Underneath it is one more
+/// `media.detect` subscription, for the `object` detector, so it needs nothing new of `mediad`.
+///
+/// # v80 — fetch: find the object, walk to it, pick it up
+///
+/// [`method::ROBOT_FETCH`] starts (or, with `stop`, ends) the behaviour that strings the three
+/// together: the object estimate (v79), a walk on footsteps (v78) and the grasp skill aimed by
+/// `robot.do`'s `command` (v77). [`RobotState::fetch`] ([`FetchState`]) is what it is doing — the
+/// phase, the try, why the last one failed, the footstep goal and the position the grasp was
+/// given — while it runs and for a few seconds after. An older `robotd` answers
+/// METHOD_NOT_FOUND; an older client never sees the block. [`ObjectState::in_range`] now follows
+/// the range the fetch's grasp skill declares, when it declares one.
+///
+/// # v81 — the fetch approaches on the walking policy
+///
+/// [`FetchState`] gains `gait`, `twist`, `path`, `lookahead`, `soles`, `drive_s` and `drive_m`:
+/// the long approach is now walked by the walking policy on a twist read off the footstep plan,
+/// and only the last placing is a footstep goal. No method changed; an older client ignores the
+/// new fields.
+///
+/// # v82 — the camera, for drawing the floor into its picture
+///
+/// [`RobotState::camera_view`] ([`CameraView`]): where the head camera is and how it projects,
+/// while a footstep walk or a fetch has something on the floor worth drawing — so a client can
+/// put the planned footsteps into the video. Additive; an older client ignores it.
+///
+/// # v83 — which way a long object lies
+///
+/// [`SeenObject::axis_rays`]: the ends of the long and short axes of the thing in an `object`
+/// box, from its pixels. [`ObjectState::angle`], `axis_odom`, `elongation` and `extent_m`: that
+/// shape on the floor, smoothed. [`FetchState::object_shape`], `command_angle`, `keep_out` and
+/// `via`: what the fetch does with it — stands so that a long object lies across the beak, tells
+/// a grasp skill that takes one the angle, and keeps its feet off the object. Additive.
+///
+/// # v84 — the two branches meet
+///
+/// The object grasp branch and `autod-v2` both numbered on from v77. The grasp's v78 to v83 keep
+/// their numbers above; what `autod-v2` had is here, until the grasp goes to `main` and is
+/// renumbered after it.
+///
+/// `main`'s v78, the duck's looks, kept on the robot: [`method::SYSTEM_SET_LOOKS`] stores the shell
+/// colour and sticker pattern its owner picked in the app, and [`SystemInfoResult::looks`] says
+/// them back, so a second phone draws the same duck and `vetbook.share` can put them in the
+/// published book ([`Looks`]). An older `configd` answers METHOD_NOT_FOUND, an older `btd`
+/// PERMISSION_DENIED, both by name.
+///
+/// `autod-v2`'s v79, what moved in the picture: [`method::MEDIA_MOTION`], a local subscription like
+/// [`method::MEDIA_DETECT`], for change rather than things — one [`MotionSeen`] per look, each
+/// region carrying the camera ray of its centre. Its client is `autod`'s attention. An older
+/// `mediad` refuses the method, and `autod` says once that the duck will not notice motion.
+///
+/// # v85 — a voice with the beak full
+///
+/// [`SoundParams::muffled`]: the same sound, as it comes out round something held in the beak. An
+/// older `robotd` refuses it by name. Sent only when it is wanted, so nothing else changes.
+///
+/// # v86 — how dark it is
+///
+/// [`MotionSeen::camera_ms`], for `autod`'s flashlight. An older `mediad` leaves it out, and the duck
+/// does not light its way.
+///
+/// # v87 — a configured skill that would not load
+///
+/// `main`'s v79, renumbered after the branches met (see v84): [`SkillParams::error`], why a
+/// `[[policy.skill]]` entry was left out of what the robot is running. Such an entry used to take
+/// every policy down with it; now it costs its own skill, and this is where `robot.skills` says so.
+/// Absent when the skill is fine. A client from before it, reading a robot with such an entry,
+/// refuses the unknown field, and needs this release to list that robot's skills.
+///
+/// # v88 — somebody has the robot to themselves
+///
+/// [`method::ROBOT_RESERVE`], a lease `nfcd` takes for the photo sequence, and
+/// [`RobotState::reserved`], which `autod` reads to stand aside. An older `robotd` refuses the method
+/// by name: the photo is taken all the same, with the duck on its own moving through it as before.
+///
+/// # v89 — the colour of the object on the floor
+///
+/// [`SeenObject::colour`] and [`ObjectState::colour`]: a word for the thing's own colour, from the
+/// pixels its shape is read from, for the duck's likes and dislikes. Additive; an older `mediad`
+/// leaves it out, and the duck then has no favourite to see.
+///
+/// # v90 — the duck takes its own photos
+///
+/// [`method::PHOTO_SNAP`]: a picture as the camera sees it now, without the photo tag's pose and
+/// countdown, kept in the gallery and marked [`Photo::by`] `duck`. The duck on its own asks for one
+/// now and then. Local only; an older `nfcd` refuses the method by name and the duck takes none.
+///
+/// # v91 — ducks that know each other are around
+///
+/// `[social] presence`: a duck puts an idle beacon on the air and listens without singing
+/// ([`ChoraleBeacon::present_only`]), on by default while it is on its own. [`RobotState::ducks`]
+/// lists the ducks heard, with [`ChoraleHeard::rssi`] for how near. Additive; an older `btd` sends
+/// no strength and an older `robotd` no list.
+///
+/// # v92 — ducks sing together on their own
+///
+/// [`DuckAround::willing`]: a duck around that would sing — in a chorale, or waiting for one —
+/// rather than only present. `[social] sing` lets the duck's own brain start or join a chorale
+/// with `robot.chorale` while it is on its own. Additive; an older `robotd` never says willing, and
+/// the duck then never joins one.
+///
+/// # v93 — hands
+///
+/// `media.detect` knows a `hand` detector: a palm detector and 21 landmarks per hand, run on the
+/// NPU beside a person. Its boxes carry [`SeenObject::hand`] — the pose the fingers make and every
+/// landmark as a ray — and their `ray` is the palm's middle. Additive; an older `mediad` names
+/// `hand` in [`ObjectsSeen::missing`] and an older `autod` never asks for it.
+pub const API_VERSION: u32 = 93;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -998,12 +1106,22 @@ pub mod method {
 
     /// Run neural detectors on the camera frames, on `mediad`'s local socket — the laser's
     /// subscription, for boxes: answered with `null`, then one [`MEDIA_DETECTED`] per look until
-    /// the connection closes. Local-only and not a `Call`; its client is `robotd`'s follower.
+    /// the connection closes. Local-only and not a `Call`; its clients are `robotd`'s follower
+    /// and `autod`'s attention.
     /// Params are [`super::DetectParams`]. (v71)
     pub const MEDIA_DETECT: &str = "media.detect";
     /// `mediad` → subscriber: one look's answer, [`super::ObjectsSeen`], sent whether or not
     /// anything was found.
     pub const MEDIA_DETECTED: &str = "media.detected";
+
+    /// Look for what moved between one look and the next, on `mediad`'s local socket: answered
+    /// with `null`, then one [`MEDIA_MOVED`] per look until the connection closes. Local-only and
+    /// not a `Call`; its client is `autod`'s attention. Params are [`super::MotionDetectParams`].
+    /// (v79)
+    pub const MEDIA_MOTION: &str = "media.motion";
+    /// `mediad` → subscriber: one look's answer, [`super::MotionSeen`], sent whether or not
+    /// anything moved.
+    pub const MEDIA_MOVED: &str = "media.moved";
 
     pub const CHECK: &str = "update.check";
     pub const APPLY: &str = "update.apply";
@@ -1115,6 +1233,20 @@ pub mod method {
     /// policy of the original family the robot moves the mouth to it directly; under one that
     /// drives the mouth it is that policy's mouth command (`docs/design/robotd-design.md` §2.2).
     pub const ROBOT_MOUTH: &str = "robot.mouth";
+    /// Walk to a pose ([`FootstepGoalParams`]) on planned footsteps: FootstepNet replans at every
+    /// touchdown and the footstep policy places each foot; the other foot squares up at the end
+    /// and the gait takes the robot back. Refused, with a reason, unless the policy is driving
+    /// and `[policy] footstep_control` has both networks loaded. A twist from any driver, a
+    /// skill, a sit, body-pose mode or [`ROBOT_FOOTSTEP_STOP`] ends it. (v78)
+    pub const ROBOT_FOOTSTEP_GOAL: &str = "robot.footstepGoal";
+    /// Walk a scripted footstep pattern ([`FootstepsParams`]) with the footstep policy, anchored
+    /// where the robot stands — for checking placement against marks on the floor. Same refusals
+    /// and the same ways out as [`ROBOT_FOOTSTEP_GOAL`]. (v78)
+    pub const ROBOT_FOOTSTEPS: &str = "robot.footsteps";
+    /// Give up the goal or pattern being walked, now: the gait has the robot on the next tick,
+    /// whatever the feet are doing — a walk that needs stopping may be one whose next touchdown
+    /// never comes. Accepted with nothing running: there is then nothing to stop. (v78)
+    pub const ROBOT_FOOTSTEP_STOP: &str = "robot.footstepStop";
     /// Play one of the robot's voice-bank sounds — chirp, greet, coo... `wheee` is the
     /// held ride: `hold: true` starts it and must keep arriving (a notification per tick,
     /// like the mouth) or the ride ends; `hold: false` releases it deliberately. The two
@@ -1152,6 +1284,21 @@ pub mod method {
     /// of the reddest bright pixel when nothing passed the thresholds, which is what tuning
     /// `[laser]` needs.
     pub const ROBOT_LASER_TRACK: &str = "robot.laserTrack";
+    /// Ask for the position of the small object on the floor, for the next few seconds: `robotd`
+    /// subscribes to the `object` detector while somebody keeps asking and lets go when nobody
+    /// does. The estimate is [`ROBOT_STATE`]'s `object` block. See [`ObjectAskParams`]. (v79)
+    pub const ROBOT_OBJECT: &str = "robot.object";
+    /// Have the robot to yourself for a while: what it is playing at ends — an emotion, a fetch, the
+    /// laser, a ball game it plays by itself — and the duck on its own stands aside until the lease is
+    /// given back or runs out. It refuses nobody's commands. See [`ReserveParams`]. (v88)
+    pub const ROBOT_RESERVE: &str = "robot.reserve";
+    /// Fetch: find the small object on the floor, walk to it on footsteps, place the feet, pick
+    /// it up with the grasp skill and check the beak holds it — or, with `stop`, end that now.
+    /// Refused at the door, with the reason, when something it needs is missing: the policy not
+    /// driving, no footstep networks, no grasp skill or one that declares no command range, no
+    /// `object` detector model. What it is doing is [`ROBOT_STATE`]'s `fetch` block. See
+    /// [`FetchParams`]. (v80)
+    pub const ROBOT_FETCH: &str = "robot.fetch";
     /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
     /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
     /// The answer comes when a tag has been written and read back, or when none was touched in
@@ -1196,6 +1343,12 @@ pub mod method {
     /// ground pick, a rest — the tag's own rule. A robot that is not driving is started first,
     /// as for the tag. Answered by `nfcd`, which takes them. (v68)
     pub const PHOTO_TAKE: &str = "photo.take";
+    /// A picture as the camera sees it now, kept with the others and marked as the duck's own
+    /// ([`super::Photo::by`]): no quack, no pose, no countdown, no flash. For the duck on its own,
+    /// which takes one now and then of what caught its eye. Answered by `nfcd` once the picture is
+    /// asked for, not once it is kept; refused while a photo sequence runs. Local only: a picture
+    /// nobody is warned of is not one a phone may ask for. (v90)
+    pub const PHOTO_SNAP: &str = "photo.snap";
     /// Soccer mode, and autonomous soccer on top of it. Discrete; send as a request, idempotent;
     /// the answer is [`super::IntentResult`]. Params are [`super::SoccerParams`].
     ///
@@ -1656,6 +1809,12 @@ pub enum Call {
     RobotPose(PoseParams),
     /// Mouth opening. Continuous. Send as a notification.
     RobotMouth(MouthParams),
+    /// Walk to a pose with planned footsteps. See [`method::ROBOT_FOOTSTEP_GOAL`].
+    RobotFootstepGoal(FootstepGoalParams),
+    /// Walk a scripted footstep pattern. See [`method::ROBOT_FOOTSTEPS`].
+    RobotFootsteps(FootstepsParams),
+    /// Stop walking on footsteps. See [`method::ROBOT_FOOTSTEP_STOP`].
+    RobotFootstepStop,
     /// Play a voice-bank sound.
     RobotSound(SoundParams),
     /// Switch the flashlight. See [`method::ROBOT_FLASHLIGHT`].
@@ -1664,6 +1823,14 @@ pub enum Call {
     RobotTheremin(ThereminParams),
     /// Switch laser tracking on or off. Discrete; the answer is [`LaserTrackResult`].
     RobotLaserTrack(LaserTrackParams),
+    /// Keep estimating where the object on the floor is. Discrete; the answer is
+    /// [`IntentResult`], and the estimate is in [`RobotState::object`].
+    RobotObject(ObjectAskParams),
+    /// Have the robot to yourself for a while. Discrete; the answer is [`IntentResult`].
+    RobotReserve(ReserveParams),
+    /// Fetch the object on the floor, or stop fetching. Discrete; the answer is
+    /// [`IntentResult`], and what it is doing is in [`RobotState::fetch`].
+    RobotFetch(FetchParams),
     /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
     RobotSoccer(SoccerParams),
     /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
@@ -1815,6 +1982,8 @@ pub enum Call {
     PhotoDelete(PhotoDeleteParams),
     /// Take a photo; see [`method::PHOTO_TAKE`]. Answered by `nfcd`.
     PhotoTake,
+    /// Take a picture now, quietly; see [`method::PHOTO_SNAP`]. Answered by `nfcd`.
+    PhotoSnap(PhotoSnapParams),
     /// Answered by `mapd`; see [`method::MAP_STATUS`].
     MapStatus,
     MapStream,
@@ -1906,16 +2075,23 @@ impl Call {
             Call::RobotDo(_) => method::ROBOT_DO,
             Call::RobotPose(_) => method::ROBOT_POSE,
             Call::RobotMouth(_) => method::ROBOT_MOUTH,
+            Call::RobotFootstepGoal(_) => method::ROBOT_FOOTSTEP_GOAL,
+            Call::RobotFootsteps(_) => method::ROBOT_FOOTSTEPS,
+            Call::RobotFootstepStop => method::ROBOT_FOOTSTEP_STOP,
             Call::RobotSound(_) => method::ROBOT_SOUND,
             Call::RobotFlashlight(_) => method::ROBOT_FLASHLIGHT,
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
+            Call::RobotObject(_) => method::ROBOT_OBJECT,
+            Call::RobotReserve(_) => method::ROBOT_RESERVE,
+            Call::RobotFetch(_) => method::ROBOT_FETCH,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
             Call::NfcHold(_) => method::NFC_HOLD,
             Call::PhotoList => method::PHOTO_LIST,
             Call::PhotoGet(_) => method::PHOTO_GET,
             Call::PhotoDelete(_) => method::PHOTO_DELETE,
+            Call::PhotoSnap(_) => method::PHOTO_SNAP,
             Call::PhotoTake => method::PHOTO_TAKE,
             Call::RobotSoccer(_) => method::ROBOT_SOCCER,
             Call::RobotAutonomous(_) => method::ROBOT_AUTONOMOUS,
@@ -2163,10 +2339,16 @@ impl Call {
             | Call::RobotDo(_)
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
+            | Call::RobotFootstepGoal(_)
+            | Call::RobotFootsteps(_)
+            | Call::RobotFootstepStop
             | Call::RobotSound(_)
             | Call::RobotFlashlight(_)
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
+            | Call::RobotObject(_)
+            | Call::RobotReserve(_)
+            | Call::RobotFetch(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -2238,6 +2420,8 @@ impl Call {
             // Answered once the sequence has started — one `robot.state` read to see the robot is
             // free — not once the picture is kept.
             Call::PhotoTake => (Nfc, Prompt),
+            // Answered once the picture is asked for; the frame is read on a thread of its own.
+            Call::PhotoSnap(_) => (Nfc, Prompt),
             // ── mapd ────────────────────────────────────────────────────────
             //
             // Status and grid are lookups of what the mapper already holds; the grid is rendered
@@ -2298,6 +2482,8 @@ impl Call {
             Call::RobotRebootMotors(p) => encode(p),
             Call::RobotPose(p) => encode(p),
             Call::RobotMouth(p) => encode(p),
+            Call::RobotFootstepGoal(p) => encode(p),
+            Call::RobotFootsteps(p) => encode(p),
             Call::RobotSetMode(p) => encode(p),
             Call::RobotLoadPolicy(p) => encode(p),
             Call::PolicyInstall(p) => encode(p),
@@ -2320,11 +2506,15 @@ impl Call {
             Call::RobotSetVolume(p) => encode(p),
             Call::RobotTheremin(p) => encode(p),
             Call::RobotLaserTrack(p) => encode(p),
+            Call::RobotObject(p) => encode(p),
+            Call::RobotReserve(p) => encode(p),
+            Call::RobotFetch(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
             Call::NfcHold(p) => encode(p),
             Call::PhotoGet(p) => encode(p),
             Call::PhotoDelete(p) => encode(p),
+            Call::PhotoSnap(p) => encode(p),
             Call::RobotSoccer(p) => encode(p),
             Call::RobotAutonomous(p) => encode(p),
             Call::RobotChorale(p) => encode(p),
@@ -2365,6 +2555,7 @@ impl Call {
             | Call::OsStatus
             | Call::OsCheck
             | Call::TelemetryStatus
+            | Call::RobotFootstepStop
             | Call::RobotMode => Value::Object(serde_json::Map::new()),
             Call::NetStatus
             | Call::NetScan
@@ -2427,10 +2618,16 @@ impl Call {
             method::ROBOT_DO => Call::RobotDo(decode(params)?),
             method::ROBOT_POSE => Call::RobotPose(decode(params)?),
             method::ROBOT_MOUTH => Call::RobotMouth(decode(params)?),
+            method::ROBOT_FOOTSTEP_GOAL => Call::RobotFootstepGoal(decode(params)?),
+            method::ROBOT_FOOTSTEPS => Call::RobotFootsteps(decode(params)?),
+            method::ROBOT_FOOTSTEP_STOP => Call::RobotFootstepStop,
             method::ROBOT_SOUND => Call::RobotSound(decode(params)?),
             method::ROBOT_FLASHLIGHT => Call::RobotFlashlight(decode(params)?),
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
             method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
+            method::ROBOT_OBJECT => Call::RobotObject(decode(params)?),
+            method::ROBOT_RESERVE => Call::RobotReserve(decode(params)?),
+            method::ROBOT_FETCH => Call::RobotFetch(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
                 let empty = Value::Object(serde_json::Map::new());
@@ -2441,6 +2638,7 @@ impl Call {
             method::PHOTO_TAKE => Call::PhotoTake,
             method::PHOTO_GET => Call::PhotoGet(decode(params)?),
             method::PHOTO_DELETE => Call::PhotoDelete(decode(params)?),
+            method::PHOTO_SNAP => Call::PhotoSnap(decode(params)?),
             method::ROBOT_SOCCER => Call::RobotSoccer(decode(params)?),
             method::ROBOT_AUTONOMOUS => Call::RobotAutonomous(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
@@ -2648,9 +2846,26 @@ pub mod test_support {
                 active: true,
             }),
             Call::RobotMouth(MouthParams { open: 0.5 }),
+            Call::RobotFootstepGoal(FootstepGoalParams {
+                x: 0.3,
+                y: -0.1,
+                yaw: 0.5,
+                foot: Some(FootSide::Right),
+                odom: false,
+            }),
+            Call::RobotFootsteps(FootstepsParams {
+                steps: vec![Footstep {
+                    foot: FootSide::Left,
+                    x: 0.05,
+                    y: 0.0475,
+                    yaw: 0.1,
+                }],
+            }),
+            Call::RobotFootstepStop,
             Call::RobotSound(SoundParams {
                 tag: SoundTag::Chirp,
                 hold: None,
+                muffled: false,
             }),
             Call::RobotFlashlight(FlashlightParams {
                 on: true,
@@ -2660,6 +2875,16 @@ pub mod test_support {
             }),
             Call::RobotShutdown,
             Call::RobotAutonomous(AutonomyParams { active: true }),
+            Call::RobotObject(ObjectAskParams {
+                hold_ms: Some(3000),
+                head: Some("track".into()),
+                truth_m: None,
+            }),
+            Call::RobotFetch(FetchParams { stop: true }),
+            Call::RobotReserve(ReserveParams {
+                by: "photo".into(),
+                hold_ms: 3000,
+            }),
             Call::RobotMode,
             Call::RobotPolicies,
             Call::RobotModel,
@@ -2798,6 +3023,9 @@ pub mod test_support {
                 name: "2026-11-11_14-03-27-2".into(),
             }),
             Call::PhotoTake,
+            Call::PhotoSnap(PhotoSnapParams {
+                why: Some("a duck".into()),
+            }),
             Call::MapStatus,
             Call::MapStream,
             Call::MapGrid(MapGridParams { res_m: Some(0.05) }),
@@ -2858,6 +3086,23 @@ impl Request {
             method: method::ROBOT_STATE.to_owned(),
             params: Some(serde_json::to_value(state).unwrap_or(Value::Null)),
         }
+    }
+
+    /// Read a robot-state notification straight from its line, for a reader of the 50 Hz stream:
+    /// the same as parsing a [`Request`] and [`Request::as_state`], without the generic JSON value
+    /// in between, which costs as much again and was a quarter of `autod`'s CPU on the board.
+    /// None for any other line.
+    pub fn parse_state(line: &str) -> Option<RobotState> {
+        #[derive(Deserialize)]
+        struct Frame<'a> {
+            #[serde(borrow)]
+            method: std::borrow::Cow<'a, str>,
+            params: RobotState,
+        }
+        serde_json::from_str::<Frame>(line)
+            .ok()
+            .filter(|f| f.method == method::ROBOT_STATE)
+            .map(|f| f.params)
     }
 
     /// Read a robot-state notification back.
@@ -3223,6 +3468,9 @@ pub struct SoundParams {
     /// so a client that dies mid-ride does not leave the robot going "wheee" forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<bool>,
+    /// As it comes out with something in the beak.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muffled: bool,
 }
 
 /// What the flashlight shows: the seven colours its three on/off channels make.
@@ -3369,6 +3617,284 @@ impl Default for LaserTrackResult {
     }
 }
 
+/// See [`method::ROBOT_OBJECT`]. (v79)
+///
+/// **A lease, not a switch.** Each call says "keep estimating for `hold_ms` from now", and the
+/// estimator — and the detector running on the NPU for it — stops by itself when nobody has asked
+/// for that long. So a watcher that crashes leaves nothing running, and there is no "off" to
+/// forget. Each call is the whole of what is asked: a member left out is its default, not "as it
+/// was".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObjectAskParams {
+    /// How long to keep estimating from now, milliseconds. Absent is 3000; at most 60000; `0`
+    /// stops now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u64>,
+    /// What the head does meanwhile: `off` (nothing — absent means this), `track` (look at the
+    /// object, and at the floor ahead while there is none) or `down` (a fixed look at the floor
+    /// under the beak). A client's own head pose still wins, as over the follower's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Where the object really is, `[x, y]` metres in the grasp frame, when somebody has measured
+    /// it: the estimate's error and the camera correction that would cancel it then come back in
+    /// [`ObjectState`]. For measuring the estimator, not for using it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_m: Option<[f64; 2]>,
+}
+
+/// See [`method::ROBOT_RESERVE`]. (v88)
+///
+/// A lease, renewed while it is needed, so a client that crashes does not leave the duck standing
+/// there. What the robot was playing at ends on the first call, not on each renewal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveParams {
+    /// Who, as a word for the journal and [`RobotState::reserved`]: `photo`.
+    pub by: String,
+    /// For how long from now, milliseconds: at most 60000, and `0` gives the robot back.
+    pub hold_ms: u64,
+}
+
+/// The head modes [`ObjectAskParams::head`] takes.
+pub const OBJECT_HEAD_MODES: &[&str] = &["off", "track", "down"];
+
+/// Where the object on the floor is, in [`RobotState::object`]. Absent while nobody is asking
+/// ([`method::ROBOT_OBJECT`]). (v79)
+///
+/// **The frame is the grasp's**: origin at the trunk origin, x along the trunk's heading, y to
+/// the left, gravity-aligned (the trunk's yaw only — its pitch and roll are not in it), metres,
+/// the object on the floor. It is the frame `robot.do`'s `command` takes for the grasp skill, so
+/// `target_m` is `[command[0], command[1]]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObjectState {
+    /// The camera side, as a line — `looking at 8 Hz`, or why it is not: `mediad` not answering,
+    /// the `object` model not installed. The first thing to read when nothing is ever seen.
+    pub camera: String,
+    /// The head mode asked for: `off`, `track` or `down`.
+    pub head: String,
+    /// The head is this estimator's this tick — false while a client's own head pose has it.
+    #[serde(default, skip_serializing_if = "not")]
+    pub looking: bool,
+    /// The centre of the object's footprint on the floor, `[x, y]` in the grasp frame, metres:
+    /// the filtered estimate, carried by odometry while the object is out of the picture. Absent
+    /// with nothing seen or remembered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_m: Option<[f64; 2]>,
+    /// One standard deviation of `target_m` along its worse axis, metres — what the geometry
+    /// says of the looks that made it (it grows with range, towards the picture's edge, on a
+    /// clipped box, and with the distance walked since the object was last seen). A figure to
+    /// compare against the grasp's tolerance, not a measured error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma_m: Option<f64>,
+    /// How long since the object was last seen, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// The newest look found it. False while it is remembered only.
+    #[serde(default, skip_serializing_if = "not")]
+    pub seen: bool,
+    /// `target_m` is inside the range a grasp may be asked in (`grasp_x_m`, `grasp_y_m`): the
+    /// one the fetch's grasp skill declares when it declares one (v80), and otherwise the range
+    /// the grasp was trained on.
+    #[serde(default, skip_serializing_if = "not")]
+    pub in_range: bool,
+    /// The range `in_range` is judged against: x from/to and y from/to, metres.
+    pub grasp_x_m: [f64; 2],
+    pub grasp_y_m: [f64; 2],
+    /// Its box touched an edge of the picture at the last sighting: part of the object was out
+    /// of frame, so the box centre is not the object's.
+    #[serde(default, skip_serializing_if = "not")]
+    pub clipped: bool,
+    /// The detector's confidence at the last sighting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    /// How many `object` boxes the newest look found. More than one: the estimate follows the
+    /// one nearest to where it already was.
+    pub boxes: u32,
+    /// How many looks have gone into the estimate since it locked on.
+    pub looks: u32,
+    /// Where the estimate is in the picture now — the floor point seen through the head as it
+    /// is this tick — as fractions of the upright picture's width and height, for an overlay.
+    /// Absent when it is out of the picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px: Option<[f64; 2]>,
+    /// The same estimate in the contact odometry's world frame, `[x, y]` metres — the frame of
+    /// [`RobotState::odom`] and of a footstep goal given with `odom` — so that a walk can be
+    /// aimed at it. It does not move as the robot does; `sigma_m` and `age_ms` are its
+    /// uncertainty and age too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub odom_m: Option<[f64; 2]>,
+    /// Which way a long object lies, as a grasp is told it: the angle of its long axis in the
+    /// grasp frame, from the robot's lateral (y) axis, counter-clockwise seen from above,
+    /// radians in [-π/2, π/2) — 0 across the beak, ±π/2 pointing straight ahead. Absent for a
+    /// compact object (`elongation` under `[object] long_min`) and before a shape is seen. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f64>,
+    /// The same axis in the odometry's world: its direction from the world's x axis, radians in
+    /// [0, π). It does not turn as the robot does. Absent as `angle` is. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_odom: Option<f64>,
+    /// How long the object is for its width, on the floor: 1 for a cube or a coin. Smoothed
+    /// over the sightings like the place. Absent before a shape is seen. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elongation: Option<f64>,
+    /// `[length, width]` of the object on the floor, metres, along its long axis and across
+    /// it. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extent_m: Option<[f64; 2]>,
+    /// Its colour in a word ([`SeenObject::colour`]), the one most of the recent looks said, and
+    /// absent while none says one more than half the time. (v89)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
+    /// Something to measure from: `[x of the front of the toes, y of the midline between the
+    /// feet]` in the grasp frame, metres, from the leg joints as they are now. The trunk origin
+    /// is inside the robot; the toes are where a tape measure can start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toes_m: Option<[f64; 2]>,
+    /// [`ObjectAskParams::truth_m`], echoed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_m: Option<[f64; 2]>,
+    /// `target_m` minus `truth_m`, metres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_m: Option<[f64; 2]>,
+    /// The `[object] camera_yaw_deg` and `camera_pitch_deg` that would have put the last looks
+    /// on `truth_m` — the values to write, not an amount to add. Smoothed over a few looks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggest_deg: Option<[f64; 2]>,
+}
+
+/// See [`method::ROBOT_FETCH`]. (v80)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FetchParams {
+    /// End the fetch now instead of starting one. Always accepted; with none running it does
+    /// nothing.
+    #[serde(skip_serializing_if = "not")]
+    pub stop: bool,
+}
+
+/// The phases [`FetchState::phase`] takes, in the order a fetch that works goes through them.
+/// The last three are endings.
+pub const FETCH_PHASES: &[&str] = &[
+    "finding",
+    "approaching",
+    "placing",
+    "settling",
+    "looking",
+    "readying",
+    "grasping",
+    "checking",
+    "held",
+    "failed",
+    "aborted",
+];
+
+/// What the fetch is doing, in [`RobotState::fetch`]. Present while one runs and for a few
+/// seconds after it ends, absent otherwise. (v80)
+///
+/// Places are metres. `_m` pairs in the **grasp frame** are `[x ahead, y left]` of the trunk
+/// origin, in the robot's heading frame — [`ObjectState::target_m`]'s frame, and the frame of the
+/// grasp skill's `command`. Places in the odometry's world are [`RobotState::odom`]'s frame, the
+/// one [`FootstepsState`] draws in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FetchState {
+    /// One of [`FETCH_PHASES`].
+    pub phase: String,
+    /// False once it has ended: `phase` is then how (`held`, `failed`, `aborted`).
+    #[serde(skip_serializing_if = "not")]
+    pub running: bool,
+    /// What the current phase is waiting for or doing, in a few words — `turning to look
+    /// behind`, `head down`, `correction 2 of 3`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The try this is, from 1, and how many it may take.
+    pub tries: u32,
+    pub max_tries: u32,
+    /// Why the last try failed, or why the fetch was aborted. Kept while the next try runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The grasp skill it triggers.
+    pub skill: String,
+    /// Where it wants the object when it triggers the grasp: `[fetch] aim_x_m`, `aim_y_m`.
+    pub aim_m: [f64; 2],
+    /// The box the object must be in for the grasp to be triggered, `[x from, x to]` and
+    /// `[y from, y to]` in the grasp frame: `[fetch] accept_x_m` / `accept_y_m` round the aim,
+    /// cut to the range the skill declares.
+    pub box_x_m: [f64; 2],
+    pub box_y_m: [f64; 2],
+    /// The range the grasp skill declares for its command, the same way. Nothing outside it is
+    /// ever sent.
+    pub range_x_m: [f64; 2],
+    pub range_y_m: [f64; 2],
+    /// The footstep goal last sent: the stance centre's pose `[x, y, yaw]` in the odometry's
+    /// world (m, m, rad).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<[f64; 3]>,
+    /// The four corners of the acceptance box as it will lie on the floor once the robot stands
+    /// on `goal`, in the odometry's world — for drawing it where the walk is drawn. While the
+    /// robot is not walking, the box as it lies now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_odom: Option<[[f64; 2]; 4]>,
+    /// The object, in the odometry's world, as last known to the fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_odom: Option<[f64; 2]>,
+    /// The position the grasp was given on this try: its `command`'s x and y.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_m: Option<[f64; 2]>,
+    /// Footstep walks started on this try, and how many of them were corrections after a last
+    /// look that found the object outside the box.
+    pub walks: u32,
+    pub corrections: u32,
+    /// The beak's opening measured after the grasp, degrees — what `held` is decided from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mouth_deg: Option<f64>,
+    /// Which walk has the robot now: `velstand` (the walking policy, steered by `twist`) or
+    /// `footsteps` (a footstep goal). Empty while it stands. (v81)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gait: String,
+    /// The twist the fetch is sending the walking policy, `[vx m/s, vy m/s, yaw rad/s]`, while
+    /// `gait` is `velstand`. (v81)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub twist: Option<[f64; 3]>,
+    /// The footstep plan that twist was read off, as the stance centre after each planned
+    /// step, in the odometry's world; and the point on it the twist aims at. (v81)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookahead: Option<[f64; 2]>,
+    /// The two soles, left then right, `[x, y, yaw]` in the odometry's world — so the floor can
+    /// be drawn while no footstep walk is publishing them. (v81)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soles: Option<[[f64; 3]; 2]>,
+    /// How long and how far this try has walked on the walking policy, seconds and metres. (v81)
+    pub drive_s: f64,
+    pub drive_m: f64,
+    /// The object's shape on the floor as the fetch last knew it: `[direction of its long axis
+    /// in the odometry's world (rad), length, width]`, metres — a rectangle round
+    /// `object_odom`, for drawing. Absent until a shape is seen. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_shape: Option<[f64; 3]>,
+    /// The object is long enough for its direction to choose where the robot stands. (v83)
+    #[serde(skip_serializing_if = "not")]
+    pub long: bool,
+    /// The angle the grasp was given on this try, its `command`'s third slot: [`ObjectState::angle`]
+    /// when the skill declares a range for it, 0 otherwise. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_angle: Option<f64>,
+    /// What the feet are kept off: `[x, y, radius]` in the odometry's world, the disc the
+    /// footstep planner is given as its obstacle. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_out: Option<[f64; 3]>,
+    /// Where the walk goes first when the straight way to `goal` would cross the object: a
+    /// stance pose `[x, y, yaw]` in the odometry's world. (v83)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<[f64; 3]>,
+    /// Seconds since the fetch started.
+    pub elapsed_s: f64,
+}
+
 /// See [`method::NFC_WRITE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3482,6 +4008,19 @@ pub struct Photo {
     /// that had no clock yet when it took the photo says so with a time in 1970, and the name has
     /// the same wrong time in it.
     pub taken_s: u64,
+    /// Who took it, when it was not a person: `duck` for one the duck on its own took
+    /// ([`method::PHOTO_SNAP`]). (v90)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// See [`method::PHOTO_SNAP`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhotoSnapParams {
+    /// What caught the duck's eye, for the journal: `a duck`, `somebody it had not seen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// See [`method::PHOTO_GET`].
@@ -3888,7 +4427,7 @@ impl Default for DetectParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeenObject {
-    /// Which detector found it: `duck`, `person`.
+    /// Which detector found it: `duck`, `person`, `object`, `hand`.
     pub label: String,
     /// The model's confidence, against that detector's own threshold.
     pub score: f32,
@@ -3900,10 +4439,51 @@ pub struct SeenObject {
     /// The middle of the box's bottom edge, the same way: where a thing standing on the floor
     /// touches it, so the ray a follower projects onto the floor for a distance.
     pub foot_ray: [f64; 2],
+    /// The middles of the box's four edges, the same way: left, top, right, bottom. What a
+    /// consumer placing a small thing on the floor uses instead of `ray` — the centre of a box
+    /// is its middle in bent pixels, not on the floor. Absent from a `mediad` predating it. (v79)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_rays: Option<[[f64; 2]; 4]>,
+    /// The thing inside the box, from its pixels (`uyvy::shape`): the two ends of its long axis
+    /// and then the two ends of its short one, as rays like the others. Only for the `object`
+    /// detector, and absent when nothing in the box stands out from the floor round it. (v83)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_rays: Option<[[f64; 2]; 4]>,
+    /// The thing's own colour in a word, from the same pixels as `axis_rays` and present with them:
+    /// `red`, `orange`, `brown`, `yellow`, `green`, `blue`, `purple`, `pink`, `white`, `grey` or
+    /// `black` (`uyvy::shape::colour_name`). (v89)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
     /// The box's bottom edge is at the bottom of the picture: the foot is below the frame, so
     /// it is *nearer* than `foot_ray` lands, never farther.
     #[serde(default, skip_serializing_if = "not")]
     pub clipped: bool,
+    /// For a `hand`: what the landmarks say. Absent for every other detector. (v93)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<SeenHand>,
+}
+
+/// A hand's landmarks, in [`SeenObject::hand`]. (v93)
+///
+/// Its object's `box_px` is the box round the landmarks, `ray` the middle of the palm (between the
+/// wrist and the middle finger's root), `foot_ray` the wrist; `score` is the palm detector's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenHand {
+    /// What the fingers make: `open` (all four out — a palm held out, a wave), `point` (the index
+    /// alone), `thumb_up`, `thumb_down`, `fist`, or `other`. 2D, from straight and curled
+    /// fingers (`duck_detect::hands::Pose`).
+    pub pose: String,
+    /// The landmark model's belief that there is a hand, 0..1.
+    pub presence: f32,
+    /// The 21 landmarks, MediaPipe's order (wrist, then thumb, index, middle, ring, little from
+    /// root to tip), each as a ray like [`SeenObject::ray`]. The palm's angular size — wrist to
+    /// middle root — is how near it is: a palm is about 9 cm.
+    pub rays: Vec<[f64; 2]>,
+    /// Wrist to middle root, upright pixels: the palm's size in the picture.
+    pub palm_px: f64,
+    /// The same 21 landmarks in the upright picture's pixels, for drawing on it.
+    pub points_px: Vec<[f64; 2]>,
 }
 
 /// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v71)
@@ -3922,6 +4502,81 @@ pub struct ObjectsSeen {
     pub hz: f64,
     /// Inference for this look, every detector together, milliseconds.
     pub took_ms: f64,
+}
+
+/// [`method::MEDIA_MOTION`]'s params. (v79)
+///
+/// The picture is judged on a coarse grid, about 80 cells across whatever the resolution, each
+/// cell its mean brightness, compared with the cells around the same place one look earlier —
+/// after sliding the earlier look by the whole picture's own shift and taking out the whole
+/// picture's change of brightness, so a head drifting or the exposure settling is not motion.
+/// `mediad/src/motion.rs` says how a slide of less than a cell is told from motion. One pass over
+/// the frame's luma a look: cheap enough to run beside everything else on the board's CPU.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MotionDetectParams {
+    /// Looks per second with nothing moving.
+    pub search_hz: f64,
+    /// Looks per second while something moves, and for a second after.
+    pub track_hz: f64,
+    /// A cell has changed when its brightness moved by this much, 0–255, beyond the picture's.
+    pub min_change: u8,
+    /// A region is this many changed cells at least.
+    pub min_cells: u32,
+    /// More of the picture than this changed, as a fraction: the camera moved, or the light did,
+    /// and nothing is reported.
+    pub max_changed: f64,
+}
+
+impl Default for MotionDetectParams {
+    fn default() -> Self {
+        Self {
+            search_hz: 5.0,
+            track_hz: 5.0,
+            min_change: 24,
+            min_cells: 6,
+            max_changed: 0.3,
+        }
+    }
+}
+
+/// One region that changed, in [`MotionSeen`]. (v79)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Moved {
+    /// The region's centre as a cv2 ray `[x, y, 1]` of the camera upright, as [`SeenObject::ray`].
+    pub ray: [f64; 2],
+    /// Its box in the upright picture, pixels: `[x0, y0, x1, y1]`.
+    pub box_px: [f64; 4],
+    /// How many grid cells changed in it.
+    pub cells: u32,
+}
+
+/// One look's answer, the params of [`method::MEDIA_MOVED`]. (v79)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionSeen {
+    /// Something moved: `moved` is not empty.
+    pub seen: bool,
+    /// The regions that changed, biggest first, at most three.
+    pub moved: Vec<Moved>,
+    /// How far the whole picture slid since the last look, pixels of the delivered frame — the
+    /// camera's own motion, already taken out. Large means the look was taken on the move.
+    pub shift_px: [f64; 2],
+    /// The fraction of the picture that changed, after the shift. Above `max_changed` nothing is
+    /// reported, and this says why.
+    pub changed: f64,
+    /// The upright picture's size, `[width, height]`.
+    pub frame: [u32; 2],
+    /// The rate this look was taken at, looks per second.
+    pub hz: f64,
+    /// Scan time for this look, milliseconds.
+    pub took_ms: f64,
+    /// How dark it is: the camera's shutter time multiplied by its gain, milliseconds, read every few
+    /// seconds. About 10 in a lit room, 80 in a dim one, over 300 in the dark. Absent until the first
+    /// reading, and without a sensor to read. (v86)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_ms: Option<f64>,
 }
 
 /// What the follower sees and does, in [`RobotState::follow`]. (v71)
@@ -4038,6 +4693,143 @@ impl Default for PoseParams {
             active: true,
         }
     }
+}
+
+/// A goal for [`method::ROBOT_FOOTSTEP_GOAL`], in the robot's frame when asked — the **stance
+/// frame**: origin midway between the two sole centres (7 mm ahead of the foot sites), x along
+/// their mean heading, y left (m, m, rad). With `foot`, that foot's sole centre ends on it;
+/// without, the stance centre does.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootstepGoalParams {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foot: Option<FootSide>,
+    /// The goal is in the contact odometry's world frame — [`RobotState::odom`]'s, and
+    /// [`FootstepsState`]'s — rather than the robot's frame when asked. What a client that located
+    /// something in the world (a tag or an object seen by the camera) sends.
+    #[serde(default, skip_serializing_if = "not")]
+    pub odom: bool,
+}
+
+/// A scripted footstep pattern — see [`method::ROBOT_FOOTSTEPS`].
+///
+/// Landings in the stance frame at the start ([`FootstepGoalParams`]); the start soles themselves
+/// are at `(0, ±spacing/2, 0)` and are not listed. microduck_rl `scripts/footsteps_patterns.py`
+/// writes these with the 1:1 sheet to print.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootstepsParams {
+    pub steps: Vec<Footstep>,
+}
+
+/// One landing of a [`FootstepsParams`] pattern: which foot, and its sole-centre pose (m, m, rad).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Footstep {
+    pub foot: FootSide,
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FootSide {
+    Left,
+    Right,
+}
+
+/// What walking on footsteps is doing, in [`RobotState::footsteps`]. (v78)
+///
+/// Every pose is a planar sole-centre pose `[x, y, yaw]` (m, m, rad) in the contact odometry's
+/// world — the frame of [`RobotState::odom`] — rounded to a tenth of a millimetre and of a
+/// milliradian: this goes out fifty times a second and is for drawing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootstepsState {
+    /// What is being walked: `goal` or `pattern`.
+    pub mode: String,
+    /// The support foot — the contact odometry's anchor foot.
+    pub support: FootSide,
+    /// The left and the right sole, now.
+    pub soles: [[f64; 3]; 2],
+    /// Where the swing foot is being sent. Fixed for the whole swing.
+    pub target: [f64; 3],
+    /// The landings planned after `target`, in order, as far as the planner's rollout goes
+    /// ([`Self::PLAN_MAX`] at most). Empty for a pattern, and at the goal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlannedStep>,
+    /// The planner's rollout reaches the goal. `false` is a plan that ran out of steps first.
+    #[serde(default, skip_serializing_if = "not")]
+    pub reaches: bool,
+    /// The goal: the pose its foot is to land on. Absent for a pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<PlannedStep>,
+    /// Sole length and width, metres — what the planner was trained with, for drawing to scale.
+    pub sole: [f64; 2],
+    /// The last landings, oldest first ([`Self::TRAIL_MAX`] at most): where each was sent and
+    /// where the odometry says it came down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trail: Vec<Footfall>,
+    /// How it ended. Present for a moment after the last touchdown, absent while walking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<FootstepsDone>,
+    /// An object on the floor the walk is about, `[x, y]` in the same frame, when one is known.
+    /// It is [`ObjectState`]'s estimate (v79), in this frame rather than the trunk's, while
+    /// `robot.object` is being asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<[f64; 2]>,
+}
+
+impl FootstepsState {
+    pub const PLAN_MAX: usize = 32;
+    pub const TRAIL_MAX: usize = 16;
+}
+
+/// A landing that is planned, or the goal: which foot, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlannedStep {
+    pub foot: FootSide,
+    pub pose: [f64; 3],
+}
+
+/// A landing that happened, in [`FootstepsState::trail`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Footfall {
+    pub foot: FootSide,
+    pub target: [f64; 3],
+    pub landed: [f64; 3],
+    /// Seconds since the touchdown before it. The policy's steps take about a quarter of a
+    /// second; a "landing" well under that — the first one of a walk from rest usually is, the
+    /// weight shifting off a foot that never left the floor — is a change of support and not a
+    /// step, and its miss says nothing about placement.
+    pub swing_s: f64,
+}
+
+/// How a walk on footsteps ended, in [`FootstepsState::done`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootstepsDone {
+    /// `reached`, `done` (a pattern walked), `cancelled` (a stop, or anything that took the
+    /// robot), `gave_up` (too many touchdowns) or `timed_out` (a swing that never came down, or
+    /// a walk past its time limit).
+    pub outcome: String,
+    /// Why, in a few words, when it was not `reached` or `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The stance centre's distance from where the goal put it, millimetres, and the trunk's
+    /// heading error against the turn asked, degrees — after the last foot squared up, by the
+    /// robot's own odometry. Absent without a goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_deg: Option<f64>,
+    pub touchdowns: u32,
+    /// The heading is still the trunk's at the last touchdown, mid-sway; the settled one
+    /// replaces it a moment later and this goes false. A reader after the verdict waits for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settling: bool,
 }
 
 /// Mouth opening. Continuous intent — see [`method::ROBOT_MOUTH`].
@@ -5859,14 +6651,38 @@ pub struct RobotState {
     /// [`FollowState`]. (v71)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowState>,
+    /// What walking on footsteps is doing, while a goal or pattern runs and for a moment after.
+    /// Absent otherwise — see [`FootstepsState`]. (v78)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footsteps: Option<FootstepsState>,
+    /// Where the object on the floor is, while somebody is asking ([`method::ROBOT_OBJECT`]).
+    /// Absent otherwise — see [`ObjectState`]. (v79)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<ObjectState>,
+    /// What the fetch is doing ([`method::ROBOT_FETCH`]), while it runs and for a few seconds
+    /// after it ends. Absent otherwise — see [`FetchState`]. (v80)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<FetchState>,
+    /// The head camera's pose and model, while [`RobotState::footsteps`] or
+    /// [`RobotState::fetch`] is there: what a client needs to draw their floor points into the
+    /// video. Absent otherwise — see [`CameraView`]. (v82)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_view: Option<CameraView>,
     /// The duck on its own is switched on ([`method::ROBOT_AUTONOMOUS`]) — what `autod` obeys.
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
+    /// Who has the robot to themselves ([`method::ROBOT_RESERVE`]). Absent while nobody does. (v88)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<String>,
     /// What the chorale is doing, when one is running. Absent otherwise, which is the ordinary
     /// state of a duck — see [`ChoraleState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chorale: Option<ChoraleState>,
+    /// Other ducks heard over Bluetooth lately, singing or only present, nearest first. Empty
+    /// while this duck is neither in a chorale nor present (`[social] presence`). (v91)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ducks: Vec<DuckAround>,
     /// `CLOCK_MONOTONIC` at this tick, nanoseconds — the same clock as [`TofFrame::t_ns`], so a
     /// mapper can put a state sample and a depth frame on one axis. Zero from a daemon predating
     /// it; `t` is still the loop's own elapsed time. (v24)
@@ -5991,6 +6807,26 @@ pub struct SkeletonLink {
     pub parent: Option<usize>,
 }
 
+/// Another duck heard over Bluetooth, in [`RobotState::ducks`]. (v91)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuckAround {
+    /// Its beacon id ([`ChoraleBeacon::id`]): the same duck tomorrow, derived from its serial.
+    pub id: u16,
+    /// The signal's strength when last heard, dBm. A rough nearness, and noisy: walls, bodies and
+    /// the antennas' angle move it as much as distance does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
+    /// How long ago it was last heard, milliseconds.
+    pub age_ms: u64,
+    /// It is singing in a chorale, rather than only present.
+    #[serde(default, skip_serializing_if = "not")]
+    pub singing: bool,
+    /// It would sing: singing, or in a chorale waiting for company — not only present. (v92)
+    #[serde(default, skip_serializing_if = "not")]
+    pub willing: bool,
+}
+
 /// What the duck chorale is doing, in [`RobotState`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -6011,6 +6847,46 @@ pub struct ChoraleState {
     pub beats: Option<f64>,
     /// How many ducks are singing, this one included.
     pub voices: u32,
+}
+
+/// The head camera as a projection of the odometry's world, at [`RobotState::t_ns`]: enough to
+/// put a point of the floor — a footstep, the object — into the picture the camera sends.
+///
+/// **The client projects, not the robot.** The points are already in the state
+/// ([`FootstepsState`], [`FetchState`]) and do not move; only the camera does. Sending its pose
+/// is two dozen numbers a message whatever the plan's length, and lets the client pick — and
+/// interpolate — the pose of the frame it is *showing*, which is a hundred milliseconds or more
+/// behind this one. Projected here, every outline would be a few hundred numbers, at the state
+/// stream's rate, for a frame the client has not received yet.
+///
+/// A world point `p` is seen at `c = rot · (p − eye)`, in the camera's own axes (x right, y
+/// down, z ahead); in front of it when `c.z > 0`, at the ray `[c.x / c.z, c.y / c.z]`, which
+/// the lens model turns into a pixel of the `width`×`height` upright frame: with `r² = x² + y²`
+/// and `distortion` = `k1 k2 p1 p2 k3` (OpenCV's order; empty for none),
+/// `x' = x·(1 + k1 r² + k2 r⁴ + k3 r⁶) + 2 p1 x y + p2 (r² + 2x²)`,
+/// `y' = y·(1 + k1 r² + k2 r⁴ + k3 r⁶) + p1 (r² + 2y²) + 2 p2 x y`, `u = fx·x' + cx`,
+/// `v = fy·y' + cy`. A ray whose radius is `max_radius` or more has no pixel: the polynomial
+/// folds back there.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraView {
+    pub width: u32,
+    pub height: u32,
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distortion: Vec<f64>,
+    /// The ray radius from which the lens model no longer gives a pixel. Absent: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_radius: Option<f64>,
+    /// The camera's centre in the odometry's world, metres.
+    pub eye: [f64; 3],
+    /// World to camera, row by row. The measured mount correction (`[object] camera_yaw_deg`,
+    /// `camera_pitch_deg`) is in it.
+    pub rot: [f64; 9],
+    /// The floor's height in that world: the z of every footstep.
+    pub floor_z: f64,
 }
 
 /// The contact-odometry estimate: trunk pose in the world frame the IMU chose
@@ -7340,6 +8216,10 @@ pub struct ChoraleHeard {
     /// trip down a socket in a way a timestamp from another process's clock does not. `robotd`
     /// subtracts it from its own clock on arrival.
     pub age_us: u64,
+    /// The signal's strength when it was heard, dBm, as BlueZ reported it: a rough nearness, for
+    /// the duck's sense of who is close. Absent from an older `btd`. (v91)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
 }
 
 /// The duck chorale's beacon: what one duck puts on the air so others can sing with it.
@@ -7441,6 +8321,14 @@ impl ChoraleBeacon {
 
     /// The piece number that means "willing, but not singing".
     pub const IDLE: u8 = 0;
+
+    /// Whether this is a duck that is only *here* — on the air for other ducks to know it is
+    /// around, and not singing nor willing to (`[social] presence`). Said as an idle beacon with
+    /// [`ChoraleBeacon::timed`] set, which an idle beacon never otherwise has: no layout change, and
+    /// a chorale counts no such duck as a singer. (v91)
+    pub fn present_only(&self) -> bool {
+        self.piece == Self::IDLE && self.timed
+    }
 
     /// Marks the payload as a chorale beacon rather than some other four bytes.
     ///
@@ -8346,7 +9234,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            97,
+            104,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -9267,6 +10155,23 @@ mod tests {
         let back: Request = serde_json::from_str(&line).unwrap();
         assert!(back.is_notification(), "state carries no id");
         assert_eq!(back.as_state().unwrap(), state);
+        assert_eq!(Request::parse_state(&line).unwrap(), state);
+    }
+
+    /// The fast read gives what the slow one does, and nothing for any other line.
+    #[test]
+    fn parse_state_reads_what_as_state_reads() {
+        let state = RobotState {
+            policy: "walk".into(),
+            ..a_state()
+        };
+        let line = serde_json::to_string(&Request::notify_state(&state)).unwrap();
+        let slow = serde_json::from_str::<Request>(&line).unwrap().as_state();
+        assert_eq!(Request::parse_state(&line), slow);
+        assert!(slow.is_some());
+        let other = line.replace("\"robot.state\"", "\"robot.other\"");
+        assert_eq!(Request::parse_state(&other), None);
+        assert_eq!(Request::parse_state("not json"), None);
     }
 
     /// Velocity and load must reach the wire under the names the docs promise, and must
@@ -9333,6 +10238,9 @@ mod tests {
     /// — so an additive field is one line here rather than one line per test.
     fn a_state() -> RobotState {
         RobotState {
+            footsteps: None,
+            fetch: None,
+            camera_view: None,
             t: 1.5,
             movement: MoveState {
                 requested: [0.0; 3],
@@ -9363,8 +10271,11 @@ mod tests {
             laser: None,
             soccer: None,
             follow: None,
+            object: None,
             autonomous: false,
+            reserved: None,
             chorale: None,
+            ducks: Vec::new(),
             t_ns: 0,
             imu: None,
             frames: None,
