@@ -395,7 +395,12 @@ def main() -> int:
             print(f"{run}: no samples.csv", file=sys.stderr)
             return 1
         df, ev = load(run)
-        meta = json.loads((run / "meta.json").read_text()) if (run / "meta.json").exists() else {}
+        meta = {}
+        if (run / "meta.json").exists():
+            try:
+                meta = json.loads((run / "meta.json").read_text())
+            except (OSError, json.JSONDecodeError):
+                meta = {}
         timeline(run, df, ev)
         drain = breakdown(run, df, ev, meta)
         print(summary(run, df, ev, drain))
