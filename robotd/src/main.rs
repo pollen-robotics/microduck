@@ -5616,6 +5616,7 @@ async fn control_loop<T: RobotIo>(
                 reserved: intents.reserved(),
                 chorale: chorale_state.clone(),
                 ducks: ducks_around.clone(),
+                beacon_id: chorale.as_ref().map(|ensemble| ensemble.id()),
                 t_ns: sensors_read_ns,
                 imu: Some(proto::ImuState {
                     gyro: sensors.imu.gyro,

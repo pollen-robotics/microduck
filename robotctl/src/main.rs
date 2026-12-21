@@ -1999,7 +1999,7 @@ fn run_chorale(socket: &Path, off: bool, piece: Option<u8>) -> Result<(), Failur
                     chorale.voices
                 )
             }
-            _ => print!("\r  listening — {} ducks in range      ", chorale.voices),
+            _ => print!("\r  listening — {}      ", hearing(&state.ducks)),
         }
         let _ = std::io::stdout().flush();
     }
@@ -2009,6 +2009,22 @@ fn run_chorale(socket: &Path, off: bool, piece: Option<u8>) -> Result<(), Failur
         println!("chorale stopped");
     }
     Ok(())
+}
+
+/// Who a listening duck hears, nearest first: each beacon id with its signal strength. The ids
+/// are the ones other ducks' `robot.state` gives as `beacon_id`, so two terminals can be matched.
+fn hearing(ducks: &[proto::DuckAround]) -> String {
+    if ducks.is_empty() {
+        return "no other duck heard yet".to_owned();
+    }
+    let heard: Vec<String> = ducks
+        .iter()
+        .map(|duck| match duck.rssi {
+            Some(rssi) => format!("{:04X} at {rssi} dBm", duck.id),
+            None => format!("{:04X}", duck.id),
+        })
+        .collect();
+    format!("hears {}", heard.join(", "))
 }
 
 /// A ten-cell meter for the mouth opening — the one part of the readout you can watch
@@ -7920,6 +7936,23 @@ mod head_imu_tests {
 mod tests {
 
     // ── robotctl chorale ─────────────────────────────────────────────────
+
+    /// The listening line used to give only a count, which says nothing about which duck is
+    /// missing when two rooms should hear each other and do not.
+    #[test]
+    fn a_listening_duck_names_who_it_hears() {
+        assert_eq!(hearing(&[]), "no other duck heard yet");
+        let duck = |id, rssi| proto::DuckAround {
+            id,
+            rssi,
+            age_ms: 40,
+            ..Default::default()
+        };
+        assert_eq!(
+            hearing(&[duck(0x3D2A, Some(-55)), duck(0x1F, None)]),
+            "hears 3D2A at -55 dBm, 001F"
+        );
+    }
 
     #[test]
     fn chorale_list_parses_and_leads_with_the_id() {
