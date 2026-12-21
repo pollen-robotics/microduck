@@ -273,8 +273,7 @@ duck's attention, up to 30 s, so it keeps looking instead of wandering off mid-l
 for `hand` beside `person` and `duck`, and the duck watches the hand that reaches out to it rather
 than the person it belongs to. The detector is MediaPipe's palm detector and 21-point hand landmark
 model — Google's pretrained weights, converted to INT8 for the NPU (`scripts/hands-to-rknn.py`,
-the private `pollen-robotics/microduck-hand-detector`, fetched with `robotctl detector update
-hand`); nothing of MediaPipe runs on the robot, only the two models, with the anchors, the crop and
+`pollen-robotics/microduck-hand-detector`, fetched like the other detectors); nothing of MediaPipe runs on the robot, only the two models, with the anchors, the crop and
 the landmarks transcribed in `duck-detect/src/hands.rs`. `mediad` runs it only on a look that found
 a person, or after one that found a hand: the palm detector on the whole picture, area-averaged
 down to 192 pixels (nearest sampling aliased small hands away: 49 frames of 426 with a hand
