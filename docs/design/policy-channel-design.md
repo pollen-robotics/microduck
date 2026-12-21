@@ -722,7 +722,7 @@ dereferencing the symlinks that repository uses to give stable names to particul
 | `roller.onnx` | `BEST_roller.onnx` until set v9; from v10, `pollen-robotics/microduck_rl` `Mjlab-Velocity-Swizzle-MicroDuck` (swizzle skating) | roller-mode locomotion |
 | `roller_crouch.onnx` | `BEST_roller_crounch.onnx` | roller-mode crouch (ground-pick slot) |
 | `roller_stand_up.onnx` | byte-for-byte `velstand.onnx` of set v10 (from set v11) | roller-mode get-up after a fall (standing slot, `roller_getup`); its own name so a velstand retrain does not move it |
-| `roulade.onnx` | `roulade.onnx` | forward roll (Mjlab-Roulade-MicroDuck) |
+| `roulade.onnx` | `roulade.onnx` | forward roll (Mjlab-Roulade-MicroDuck); in the set until v11, removed from v12 — load one by hand with `robotctl policy load roulade <file>` |
 
 (`roller_crouch` also fixes the upstream file name's typo.)
 

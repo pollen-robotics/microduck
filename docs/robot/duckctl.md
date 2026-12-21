@@ -730,7 +730,7 @@ differs between robots and there is no list to assume — read it before offerin
 Run one:
 
 ```bash
-duckctl do roulade
+duckctl do kick_left
 ```
 
 **The robot has to be driving.** Press Start on the pad first, or it answers saying so. It needs
