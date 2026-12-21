@@ -1585,6 +1585,9 @@ impl FollowTarget {
 ///
 /// Off by default, like every camera consumer: while it is on, `mediad` runs the detectors it
 /// needs (`media.detect`) at `search_hz`, and at `track_hz` while something is in sight.
+///
+/// Switched with `robotctl follow on|off` (`robot.follow`), which does not write this section: a
+/// target and walking asked for there last until following is switched off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FollowParams {

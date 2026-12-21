@@ -71,6 +71,8 @@ fn permits(call: &proto::Call) -> bool {
         RobotVolume | RobotSetVolume(_) => true,
         // Somebody watching the camera is exactly who would want to wave a laser for it.
         RobotLaserTrack(_) => true,
+        // Or to be followed by it: one switch, after which the robot's own camera does the walking.
+        RobotFollow(_) => true,
         // And somebody watching the camera is who would roll a ball for it.
         RobotSoccer(_) => true,
         // The duck on its own walks the robot like the ball does, and from the same person.

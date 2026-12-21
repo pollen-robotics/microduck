@@ -910,7 +910,7 @@ pub const REGISTRY: &[Entry] = &[
     feature(
         "follow.enabled",
         Kind::Bool,
-        "Follow a duck or a person: head on it, walking after it (switches live)",
+        "Following is on from boot — robotctl follow on|off switches it live",
     ),
     entry(
         "follow.socket",

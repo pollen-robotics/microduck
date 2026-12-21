@@ -326,6 +326,8 @@ fn permits(call: &proto::Call) -> bool {
         // steering: `robot.move` and its stream stay on the video connection. The app's home
         // screen switches them here, one game at a time, the way a mode tag does.
         RobotLaserTrack(_) | RobotSoccer(_) | RobotAutonomous(_) => true,
+        // Following is one more of them: a switch, and then the robot's camera walks it.
+        RobotFollow(_) => true,
         // The face light, on the same reasoning as the theremin: an LED is no more consequential
         // from a phone than a quack, and the app that was waited for now has a Light button.
         RobotFlashlight(_) => true,

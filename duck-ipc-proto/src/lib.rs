@@ -787,7 +787,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// Such an entry used to take every policy down with it; now it costs its own skill, and this is
 /// where `robot.skills` says so. Absent when the skill is fine. A v78 client reading a robot with
 /// such an entry refuses the unknown field, and needs this release to list that robot's skills.
-pub const API_VERSION: u32 = 79;
+///
+/// # v80 — following, switched by a client
+///
+/// [`method::ROBOT_FOLLOW`] switches following on or off, and may say for that while what to
+/// follow and whether to walk after it — what `robot.laserTrack` is to `[laser]`. Until now only
+/// an edit to `[follow] enabled` switched it, which a client on the camera's connection cannot
+/// make. An older `robotd` does not know the method, which is how a client tells.
+pub const API_VERSION: u32 = 80;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1152,6 +1159,13 @@ pub mod method {
     /// of the reddest bright pixel when nothing passed the thresholds, which is what tuning
     /// `[laser]` needs.
     pub const ROBOT_LASER_TRACK: &str = "robot.laserTrack";
+    /// Switch following on or off: a duck or a person, with the head always and the legs while
+    /// walking — `[follow]` in `robotd.toml`. Like [`ROBOT_LASER_TRACK`] it does not write the
+    /// file, whose `enabled` stays where following starts at boot. The params may name the target
+    /// and whether to walk for as long as this following lasts; switched off, the file's are back.
+    /// It switches the laser and soccer off: one chaser at a time. [`ROBOT_STATE`]'s `follow`
+    /// block carries what it sees.
+    pub const ROBOT_FOLLOW: &str = "robot.follow";
     /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
     /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
     /// The answer comes when a tag has been written and read back, or when none was touched in
@@ -1664,6 +1678,8 @@ pub enum Call {
     RobotTheremin(ThereminParams),
     /// Switch laser tracking on or off. Discrete; the answer is [`LaserTrackResult`].
     RobotLaserTrack(LaserTrackParams),
+    /// Switch following on or off. Discrete; the answer is [`IntentResult`].
+    RobotFollow(FollowParams),
     /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
     RobotSoccer(SoccerParams),
     /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
@@ -1910,6 +1926,7 @@ impl Call {
             Call::RobotFlashlight(_) => method::ROBOT_FLASHLIGHT,
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
+            Call::RobotFollow(_) => method::ROBOT_FOLLOW,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
             Call::NfcHold(_) => method::NFC_HOLD,
@@ -2167,6 +2184,7 @@ impl Call {
             | Call::RobotFlashlight(_)
             | Call::RobotTheremin(_)
             | Call::RobotLaserTrack(_)
+            | Call::RobotFollow(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -2320,6 +2338,7 @@ impl Call {
             Call::RobotSetVolume(p) => encode(p),
             Call::RobotTheremin(p) => encode(p),
             Call::RobotLaserTrack(p) => encode(p),
+            Call::RobotFollow(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
             Call::NfcHold(p) => encode(p),
@@ -2431,6 +2450,7 @@ impl Call {
             method::ROBOT_FLASHLIGHT => Call::RobotFlashlight(decode(params)?),
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
             method::ROBOT_LASER_TRACK => Call::RobotLaserTrack(decode(params)?),
+            method::ROBOT_FOLLOW => Call::RobotFollow(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
                 let empty = Value::Object(serde_json::Map::new());
@@ -3922,6 +3942,33 @@ pub struct ObjectsSeen {
     pub hz: f64,
     /// Inference for this look, every detector together, milliseconds.
     pub took_ms: f64,
+}
+
+/// See [`method::ROBOT_FOLLOW`]. (v80)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowParams {
+    /// True switches following on, false off. Idempotent both ways.
+    pub active: bool,
+    /// What to follow while this following lasts. Absent: `[follow] target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<FollowTarget>,
+    /// Walk after it, or only turn the head to it, while this following lasts. Absent:
+    /// `[follow] walk`. The legs move only while the robot is walking either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<bool>,
+}
+
+/// What [`FollowParams::target`] names — the strings `[follow] target` takes. (v80)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowTarget {
+    /// Whichever it finds first, duck or person, and then that one until it is gone.
+    Any,
+    /// Other ducks only.
+    Duck,
+    /// People only.
+    Person,
 }
 
 /// What the follower sees and does, in [`RobotState::follow`]. (v71)

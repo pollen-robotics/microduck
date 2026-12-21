@@ -1213,8 +1213,11 @@ others). If neither is known, the readout says so instead of guessing.
 
 ```
 robotctl detector check person           # installed by updaterd a minute after it starts
-sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
-robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
+robotctl follow on                       # and watch; Ctrl-C stops watching, following stays on
+robotctl follow on --target person --walk off   # people only, head only, until it is off
+robotctl follow                          # just watch
+robotctl follow off
+sudo robotctl configure                  # [follow] enabled = true: on from boot; target, walk
 ```
 
 The head stays on the duck or person, and while the robot walks it walks after them, stopping
@@ -1224,13 +1227,19 @@ and takes another only after that one has been out of sight for `memory_ms` (1.5
 ducks each take the nearest one ahead, so several in a room form a line. It shares the robot like
 the laser: a pushed stick wins, and the laser or soccer, when on, come first.
 
+`robotctl follow` (`robot.follow`) switches it without writing the file, as `laser-track` does the
+laser: `enabled` is only whether it starts on at boot. Its `--target` and `--walk` hold for that
+following alone; once it is off, the file's `target` and `walk` are back. Switching it on switches
+the laser and soccer off, and either of those switched on switches following off — one chaser at a
+time.
+
 `[follow]` applies live, `enabled` included — no restart. While it is on, `mediad` runs the
 detectors the target needs at `search_hz` (2), and at `track_hz` (8) while something is in sight;
 a person target runs the duck detector too, because the person model calls a distant duck a person
 and the duck's boxes are how those are dropped (`duck_veto`). Two models at 8 Hz is about half the
 NPU and ~20% of one core.
 
-The `follow` block of `robotctl monitor --json` is the readout: `camera` says what is running — and which
+The `follow` block of `robotctl monitor --json`, and the line `robotctl follow` prints, is the readout: `camera` says what is running — and which
 detector is not, e.g. a person model never installed — `target` and `target_m` what it is locked on
 and where (+x ahead, +y left), `seen` how many of each the last look found. The web console draws the
 boxes it is acting on, dashed — ducks green, people amber. `clipped` means the target's feet are
