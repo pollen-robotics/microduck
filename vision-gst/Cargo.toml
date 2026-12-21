@@ -1,0 +1,45 @@
+[package]
+name = "vision-gst"
+description = "Microduck's GStreamer elements: any RKNN model on the NPU, and a YOLO decoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# `rlib` for `mediad`, which registers the elements statically; `cdylib` so a board can load the
+# same elements into `gst-launch-1.0` (GST_PLUGIN_PATH) to measure a pipeline without the daemon.
+# GStreamer finds a plugin's entry point from its file name, so the library is `gstmicroduckvision`.
+[lib]
+name = "gstmicroduckvision"
+crate-type = ["cdylib", "rlib"]
+
+# Linux only, like mediad's pipeline: a Mac builds the workspace with no GStreamer installed
+# (CONTRIBUTING.md), and there this crate is empty unless mediad's `gstreamer` feature asks.
+#
+# `gstreamer-analytics` is the standard tensor and object-detection metas (GStreamer 1.26+,
+# libgstanalytics from -bad): what makes the two elements composable with anyone else's.
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1"
+duck-detect = { path = "../duck-detect" }
+gstreamer = { version = "0.24", features = ["v1_22"] }
+gstreamer-analytics = { version = "0.24", features = ["v1_26"] }
+gstreamer-base = { version = "0.24", features = ["v1_22"] }
+gstreamer-video = { version = "0.24", features = ["v1_22"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+anyhow = { version = "1", optional = true }
+duck-detect = { path = "../duck-detect", optional = true }
+gstreamer = { version = "0.24", features = ["v1_22"], optional = true }
+gstreamer-analytics = { version = "0.24", features = ["v1_26"], optional = true }
+gstreamer-base = { version = "0.24", features = ["v1_22"], optional = true }
+gstreamer-video = { version = "0.24", features = ["v1_22"], optional = true }
+
+[features]
+gstreamer = [
+    "dep:anyhow",
+    "dep:duck-detect",
+    "dep:gstreamer",
+    "dep:gstreamer-analytics",
+    "dep:gstreamer-base",
+    "dep:gstreamer-video",
+]

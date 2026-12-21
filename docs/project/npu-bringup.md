@@ -144,6 +144,121 @@ and is not in the latency at all. Whether the remainder means `rknn_run` busy-wa
 wait to the CPU) is not yet known. At 2 Hz it is 4% of one core either way; before anyone quotes
 that as the price of perception, the two should be measured apart.
 
+**Measured apart (2026-12-06): most of it is the model's own CPU ops.** `rknn_run` takes 16 ms of
+the calling thread's CPU for a 27 ms look (`CLOCK_THREAD_CPUTIME_ID` around the call), and the
+runtime's per-op profile (`RKNN_FLAG_COLLECT_PERF_MASK`, `RKNN_QUERY_PERF_DETAIL`) says why: of
+yolo11n's 26–28 ms, 15–20 ms run on the NPU and 8–11 ms run on the CPU, inside the runtime. Duck
+v3 at 320×320:
+
+| op on the CPU | ms per look |
+|---|---|
+| `exSoftmax13` ×2 (the DFL head, and the attention block's softmax) | 6.5 |
+| `Transpose` ×3, `Reshape` ×10 | 1.4 |
+
+The letterbox and the copy into the runtime are small beside that. Making looks cheaper is a model
+export question — Rockchip's YOLO exports leave the DFL out of the graph and decode it on the CPU
+for well under a millisecond — not a frame-path one.
+
+## The detector on the NPU branch
+
+A detector whose model takes the picture's aspect runs inside the pipeline instead of on a thread
+over the raw tap (`pipeline::NpuBranch`, the elements in `vision-gst`):
+
+```text
+tee ─ queue(leaky,1) ─ videorate max-rate=hz ─ rgavideoconvert ─ RGB 320x192 (memory:DMABuf)
+    ─ rknninference model=… ─ yolotensordec label=duck ─ fakesink
+```
+
+The RGA turns, scales and converts; the NPU reads the RGA's dmabuf by fd
+(`rknn_create_mem_from_fd` + `rknn_set_io_mem`, `Model::infer_fd`); no pixel crosses the CPU, and
+`videorate` drops frames before the RGA sees them. The RGA cannot pad, so the model either carries
+its letterbox as a `Pad` in the graph (`pad_onnx.py` in duck_detector) or takes a slightly
+stretched picture (below); `detect::npu_model` picks the branch for a non-square `.rknn` within 10%
+of the picture's aspect, and anything else stays on the thread. Looks publish through the same
+`Detector` as the thread's, so consumers do not change.
+
+**The duck is an example, not the design.** `rknninference` runs any `.rknn` and attaches its
+outputs as a standard `GstTensorMeta`; `yolotensordec` turns a one-class YOLO head (stock or split)
+into standard `GstAnalyticsODMtd` boxes with a `label`. A YOLO retrained on something else, through
+duck_detector's recipe, needs another model and label and no code; another kind of model needs
+another decoder after the same inference element. mediad reads the boxes off the decoder's src pad.
+Splitting the element cost nothing measurable: 12.5% of a core at 10 Hz before and after, the same
+detections frame for frame on the labelled batch. The metas come from libgstanalytics (-bad), which
+mediad now links, so the OS image ships it (`packagegroup-microduck-media`): **a daemon release
+with this needs an OS image with that package**, and on one without it mediad does not start.
+
+Measured on the face board (mediad 0.23.2 sideloaded, no WebRTC viewer, 60 s per row):
+
+| | mediad, % of a core | SoC |
+|---|---|---|
+| detector off | 4.3 | 58 °C |
+| thread, v3 square, 2 Hz | 8.1 | 59 °C |
+| thread, v3 square, 10 Hz | 23.1 | 59 °C |
+| NPU branch, 2 Hz | 8.4 | 59 °C |
+| NPU branch, 10 Hz | 22.7 | 59 °C |
+| NPU branch, 20 Hz | 40.2 | 60 °C |
+| NPU branch, 30 Hz (25 looks/s reached) | 48.7 | 59 °C |
+
+So the branch reaches 20 looks a second where the thread was never run past 10, and it costs the
+same per look: about 1.8% of a core per Hz, for the reason above. Its `Pad` runs on the CPU too
+(3.1 ms), which takes back what the CPU letterbox cost. What it buys is the rate and a path with no
+copy, not CPU.
+
+Two things worth knowing:
+
+- **`rknn_set_io_mem` wants the buffer's CPU mapping as well as its fd.** With a null `virt_addr`
+  it fails with -4; with the mapping (an mmap for a dmabuf, not a copy) it works, and its
+  detections match the copy path bit for bit.
+- **The wrapper is made per frame, never cached by fd.** `rgavideoconvert` allocates a fresh
+  dmabuf for every frame, and the next one usually gets the freed fd number back. Cached by fd, the
+  NPU kept reading two old buffers: 35 different frames gave 2 distinct results. Made per frame,
+  they give 27, frame by frame the copy path's.
+- **The padded model detects like the square one on the NPU**: 37 against 36 boxes at threshold
+  0.2, 27 against 30 at 0.35, over the 35 labelled frames (49 boxes) of a held-out session; same
+  boxes, shifted by the pad.
+
+### Rockchip's split head: the CPU ops out of `rknn_run`
+
+Rockchip's own YOLO11 export (airockchip/ultralytics_yolo11) stops the graph before the DFL: per
+stride, `[1, 64, h, w]` box logits and `[1, 1, h, w]` sigmoid scores, six outputs.
+`rk_head_onnx.py` in duck_detector exports that; `duck_detect::decode_split` thresholds the scores
+and runs the softmax only on the cells that pass; `rknn::Model` reads either head, told apart by
+the output count. With no anchors in the graph the model also exports at 320x192, and the RGA
+stretches the 16:9 picture into it (6.7%) instead of a `Pad`, which costs 2.6 ms of CPU per look
+whatever its size. `detect::npu_model` takes a model within 10% of the picture's aspect, and the
+boxes are scaled back per axis.
+
+Per look on the face board, from the runtime's per-op profile (same weights, through the RGA):
+
+| | CPU ops | NPU ops |
+|---|---|---|
+| stock head, 320x180 padded to 320 | 14.2 ms | 18.8 ms |
+| split head, 320x180 padded to 320 | 5.8 ms | 16.4 ms |
+| split head, 320x192 stretched, no pad | 1.1 ms | 12.4 ms |
+
+mediad with the last, same measurement as the table above: off 5.3%, 2 Hz 7.0%, 10 Hz 12.5%,
+20 Hz 19.6%, 30 Hz 26.4% of a core with all 30 looks a second; about 0.7% of a core per Hz, and a
+look takes 10-12 ms.
+
+Detection, float, on the 93 labelled ducks in landscape frames: letterboxed 320x320 found 74%,
+letterboxed 320x192 75%, stretched 320x192 82%. On portrait frames stretching loses (75% against
+99%), but the branch only takes landscape. INT8 on the simulator kept every duck the float model
+found (34 of 34). Live, the robot looking at itself on a phone screen at 10 Hz: the split head found
+it in about 136 of 202 looks (score ~0.5); the stock head from the same weights in 0 of 212.
+
+On the board, INT8, through both real pipelines, against the labels (2026-12-07; every labelled
+landscape frame, 149 frames and 93 ducks; same `duck-v2` weights; IoU ≥ 0.5; threshold 0.35):
+
+| | old: thread, CPU letterbox 320x320 | new: RGA 320x192, split head |
+|---|---|---|
+| held out (`2ducks2`, never trained on) | 25/49 found, 13 false | 34/49 found, 2 false |
+| trained on (`2ducks`) | 44/44, 1 false | 44/44, 3 false |
+| no duck (`empty`, 49 frames) | 0 false | 1 false |
+| all | 69/93, 14 false | 78/93, 6 false |
+
+Same direction at 0.25 and 0.5. Each matches its float numbers above, so INT8 costs neither
+anything here and the gain is the 320x192 input. One held-out session is still a small sample.
+
 ## What is still missing
 
 `mediad` has a raw tee branch that exists precisely for this — `architecture.md` §5.3. Two ways
