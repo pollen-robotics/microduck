@@ -7532,7 +7532,7 @@ mod tests {
         let report = skills_report(&state);
 
         assert!(
-            report.skills.iter().any(|s| s.name == "roulade"),
+            report.skills.iter().any(|s| s.name == "kick_left"),
             "the table has the configurable ones"
         );
         assert!(
@@ -7648,7 +7648,7 @@ mod tests {
         let reason = result.reason.unwrap_or_default();
         assert!(reason.contains("nonsense"), "{reason}");
         assert!(
-            reason.contains("roulade"),
+            reason.contains("kick_left"),
             "names what it does have: {reason}"
         );
         assert_eq!(
@@ -8860,10 +8860,9 @@ mod tests {
         assert!(intents.take_skills().any());
 
         // **No range, no command.** A skill that does not say what it may be asked was trained
-        // on its one constant — the stock roulade and kicks included — and is refused any twist,
-        // its own stored one too, with the way to give it a range. It still runs when asked
-        // plainly.
-        for name in ["unbounded", "roulade", "kick_left"] {
+        // on its one constant — the stock kicks included — and is refused any twist, its own
+        // stored one too, with the way to give it a range. It still runs when asked plainly.
+        for name in ["unbounded", "kick_left"] {
             for command in [[1.0, 0.5, 0.3], [0.10, 0.0, 0.0], [0.0; 3]] {
                 let refused = ask(name, Some(command));
                 assert!(!refused.accepted, "{name} took {command:?}");
@@ -8968,7 +8967,7 @@ mod tests {
         .unwrap();
         assert!(!refused.accepted);
         let reason = refused.reason.unwrap();
-        assert!(reason.contains("roulade"), "names what it has: {reason}");
+        assert!(reason.contains("kick_right"), "names what it has: {reason}");
         assert_eq!(intents.take_skills().skills, 0, "a refusal must not queue");
 
         // A fall never refuses a skill: `fallen` is a report, not a wall. Refusing here is
@@ -9086,7 +9085,7 @@ mod tests {
         for (seat, standing, seated) in cases {
             s.seat.store(seat.as_u8(), Ordering::Relaxed);
             intents.take_skills();
-            for skill in ["kick_left", "roulade", "ground_pick"] {
+            for skill in ["kick_left", "kick_right", "ground_pick"] {
                 let answer = ask(skill);
                 assert_eq!(answer.accepted, standing.is_none(), "{skill} at {seat:?}");
                 assert_eq!(answer.reason.as_deref(), standing, "{skill} at {seat:?}");
@@ -11028,10 +11027,7 @@ mod tests {
 
         drop_unloadable_overrides_with(&mut policy, &mut errors, all_but(&["/srv/grasp.onnx"]));
 
-        assert_eq!(
-            skill_names(&policy),
-            ["roulade", "kick_left", "kick_right", "bow"]
-        );
+        assert_eq!(skill_names(&policy), ["kick_left", "kick_right", "bow"]);
         assert!(policy.slot(Slot::Walk).is_some(), "the slots are untouched");
         assert_eq!(errors.skills.len(), 1);
         let (name, reason) = &errors.skills[0];
@@ -11049,10 +11045,13 @@ mod tests {
         let mut policy = params::PolicyParams {
             skills: vec![
                 skill("kick_left", &shipped.display().to_string()),
-                params::SkillDef {
-                    path: None,
-                    ..skill("roulade", "")
-                },
+                skill(
+                    "kick_right",
+                    &PathBuf::from(params::POLICY_DIR)
+                        .join("ball_kick_right.onnx")
+                        .display()
+                        .to_string(),
+                ),
             ],
             ..Default::default()
         };
@@ -11090,7 +11089,7 @@ mod tests {
     fn an_unloadable_replacement_falls_back_to_the_shipped_skill() {
         let shipped = params::PolicyParams::default().resolved();
         let mut policy = params::PolicyParams {
-            skills: vec![skill("roulade", "/srv/roll.onnx")],
+            skills: vec![skill("kick_left", "/srv/kick.onnx")],
             ..Default::default()
         };
         let mut errors = OverrideErrors::default();
@@ -11099,8 +11098,8 @@ mod tests {
 
         assert_eq!(policy.resolved().skills, shipped.skills);
         let (name, reason) = &errors.skills[0];
-        assert_eq!(name, "roulade");
-        assert!(reason.contains("this robot's own roulade"), "{reason}");
+        assert_eq!(name, "kick_left");
+        assert!(reason.contains("this robot's own kick_left"), "{reason}");
     }
 
     /// `[policy] roulade` decides what the skill runs, so the entry's own file is not opened — but
@@ -11738,12 +11737,8 @@ mod tests {
 
         assert_eq!(
             published,
-            vec![
-                "roulade".to_string(),
-                "kick_left".to_string(),
-                "polite-bow".to_string()
-            ],
-            "kick_right is switched off and roulade keeps its place"
+            vec!["kick_left".to_string(), "polite-bow".to_string()],
+            "kick_right is switched off and kick_left keeps its place"
         );
         assert_eq!(paths.len(), published.len(), "one path per published name");
         assert_eq!(
@@ -11836,8 +11831,8 @@ mod tests {
                 .resolved()
                 .skills
                 .len(),
-            3,
-            "the built-in three"
+            2,
+            "the built-in kicks"
         );
 
         std::fs::write(
@@ -12012,9 +12007,9 @@ mod tests {
         assert!(result.enabled);
         assert_eq!(result.slots.len(), Slot::ALL.len());
         for slot in &result.slots {
-            // `stand` is the empty row by default — velstand stands on its own — and an
-            // empty slot has no file to have come from anywhere.
-            let expected = (slot.slot != "stand").then_some("official");
+            // `stand` is the empty row by default — velstand stands on its own — and so is
+            // `roulade`, which left the set in v12; an empty slot has no file to have come from.
+            let expected = (slot.slot != "stand" && slot.slot != "roulade").then_some("official");
             assert_eq!(
                 slot.origin.as_deref(),
                 expected,

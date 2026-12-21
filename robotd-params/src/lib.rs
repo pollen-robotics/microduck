@@ -3008,9 +3008,21 @@ pub fn is_release_policy(path: &std::path::Path, manifest: Option<&SetManifest>)
             .any(|s| s.resolved_path().as_deref() == Some(path))
 }
 
-/// The three skills every robot has had since the prototype, for a board whose set says nothing
-/// about itself — and the timing a skill slot borrows when it names one the set left out.
+/// The skills the pinned set ships, for a board whose set says nothing about itself: the two kicks.
+///
+/// The roulade was the third until set v12 dropped it from the official set; a default naming a
+/// file the set no longer carries would leave every board without a manifest unhealthy.
 fn fallback_skills() -> Vec<SkillDef> {
+    known_skills()
+        .into_iter()
+        .filter(|s| s.name != "roulade")
+        .collect()
+}
+
+/// The three skills every robot has had since the prototype, with their numbers: the timing a
+/// skill slot borrows when it names one the set left out — `robotctl policy load roulade <file>`
+/// still gets a one-second, chaining roll.
+fn known_skills() -> Vec<SkillDef> {
     let kick = |name: &str, file: &str| SkillDef {
         name: name.to_owned(),
         // The kick files are `ball_kick_*.onnx`, which is not `<name>.onnx` — the names are the
@@ -3050,7 +3062,7 @@ fn fallback_skills() -> Vec<SkillDef> {
 }
 
 fn fallback_skill(name: &str) -> Option<SkillDef> {
-    fallback_skills().into_iter().find(|s| s.name == name)
+    known_skills().into_iter().find(|s| s.name == name)
 }
 
 /// One policy slot, named — the seven `[policy]` path keys as a value rather than a field name.
@@ -4955,7 +4967,9 @@ mod tests {
     fn a_release_policy_is_one_the_set_declares() {
         let in_set = |file: &str| PathBuf::from(POLICY_DIR).join(file);
         assert!(is_release_policy(&in_set("ball_kick_left.onnx"), None));
-        assert!(is_release_policy(&in_set("roulade.onnx"), None));
+        assert!(is_release_policy(&in_set("ball_kick_right.onnx"), None));
+        // Dropped from the set in v12: a line still naming it is stale config, not the release.
+        assert!(!is_release_policy(&in_set("roulade.onnx"), None));
         assert!(!is_release_policy(&in_set("retired.onnx"), None));
         assert!(!is_release_policy(
             std::path::Path::new("/srv/roulade.onnx"),
@@ -5043,13 +5057,15 @@ mod tests {
         assert!(!pad.bind("triangle", "x"), "and nothing else is");
     }
 
-    /// **Absence resolves to the three a robot has always had.** A board updating onto this
-    /// writes no config and runs no migration, and still has its kicks and its roulade.
+    /// **Absence resolves to the kicks.** A board updating onto this writes no config and runs
+    /// no migration, and still has them. The roulade left the official set in v12, so it is no
+    /// longer a default: naming a file the set does not ship would leave the board unhealthy.
     #[test]
-    fn no_configured_skills_means_the_built_in_three() {
+    fn no_configured_skills_means_the_built_in_kicks() {
         let resolved = super::PolicyParams::default().resolved();
         let names: Vec<&str> = resolved.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["roulade", "kick_left", "kick_right"]);
+        assert_eq!(names, vec!["kick_left", "kick_right"]);
+        assert_eq!(resolved.roulade, None, "no roulade slot by default");
         assert!(
             resolved.skills.iter().all(|s| s.resolved_path().is_some()),
             "each names a file"
@@ -5081,16 +5097,16 @@ mod tests {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        assert_eq!(names, ["roulade", "kick_left", "kick_right", "polite-bow"]);
+        assert_eq!(names, ["kick_left", "kick_right", "polite-bow"]);
     }
 
     /// Naming a built-in changes it and keeps its place in the priority order — a retuned
-    /// roulade must not become the last thing the cascade considers.
+    /// kick must not become the last thing the cascade considers.
     #[test]
     fn naming_a_built_in_retunes_it_in_place() {
         let params = super::PolicyParams {
             skills: vec![super::SkillDef {
-                name: "roulade".into(),
+                name: "kick_left".into(),
                 path: None,
                 duration: 2.5,
                 chain: false,
@@ -5104,10 +5120,10 @@ mod tests {
         };
 
         let resolved = params.resolved();
-        assert_eq!(resolved.skills[0].name, "roulade", "still first");
+        assert_eq!(resolved.skills[0].name, "kick_left", "still first");
         assert_eq!(resolved.skills[0].duration, 2.5);
         assert_eq!(resolved.skills[0].params.action_scale, Some(0.7));
-        assert_eq!(resolved.skills.len(), 3, "and nothing was added");
+        assert_eq!(resolved.skills.len(), 2, "and nothing was added");
     }
 
     /// The `"none"` sentinel removes a built-in, so taking one away needs no second mechanism —
@@ -5133,19 +5149,23 @@ mod tests {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        assert_eq!(names, ["roulade", "kick_right"]);
+        assert_eq!(names, ["kick_right"]);
     }
 
     /// A skill with no path runs `<name>.onnx` from this robot's own set, so a built-in needs no
     /// path written and a fetched one carries what `policy load` recorded.
     #[test]
     fn a_skill_without_a_path_runs_its_own_name() {
-        let resolved = super::PolicyParams::default().resolved();
-        let roulade = &resolved.skills[0];
+        let bow = super::SkillDef {
+            name: "polite-bow".into(),
+            path: None,
+            ..Default::default()
+        };
         assert_eq!(
-            roulade.resolved_path().unwrap(),
-            std::path::Path::new(super::POLICY_DIR).join("roulade.onnx")
+            bow.resolved_path().unwrap(),
+            std::path::Path::new(super::POLICY_DIR).join("polite-bow.onnx")
         );
+        let resolved = super::PolicyParams::default().resolved();
         // The kicks are the exception the built-ins spell out: their files are named for the
         // training run, not the role.
         let kick = resolved
@@ -5186,6 +5206,15 @@ mod tests {
         };
         assert_eq!(file("roulade"), Some(PathBuf::from("/srv/roll.onnx")));
         assert_eq!(file("kick_left"), Some(PathBuf::from("/srv/left.onnx")));
+        // The set no longer ships a roulade, so a loaded one borrows the prototype's numbers:
+        // one second, chaining while X is held.
+        let roulade = resolved
+            .skills
+            .iter()
+            .find(|s| s.name == "roulade")
+            .unwrap();
+        assert_eq!(roulade.duration, 1.0);
+        assert!(roulade.chain);
         assert!(
             file("kick_right")
                 .unwrap()
@@ -5236,7 +5265,7 @@ mod tests {
         };
         let resolved = params.resolved();
         let names: Vec<&str> = resolved.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["roulade", "kick_left"]);
+        assert_eq!(names, ["kick_left"]);
         assert_eq!(resolved.kick_right, None, "and the report says so");
     }
 
@@ -6456,7 +6485,8 @@ mod tests {
         assert_eq!(p.ground_pick_period, 4.0);
         assert_eq!(p.ground_pick_action_scale, 1.0);
         assert_eq!(p.ground_pick_gain_ratio, 1.0);
-        // The three one-shots and their numbers, which used to be four flat keys here.
+        // The one-shots and their numbers, which used to be four flat keys here. The roulade
+        // left the set in v12 and is no default any more (`no_configured_skills_means_the_built_in_kicks`).
         let skill = |name: &str| {
             p.skills
                 .iter()
@@ -6465,13 +6495,8 @@ mod tests {
         };
         assert_eq!(skill("kick_left").duration, 0.5);
         assert_eq!(skill("kick_right").duration, 0.5);
-        assert_eq!(
-            skill("roulade").duration,
-            1.0,
-            "one roll, the measured time"
-        );
-        assert!(skill("roulade").chain, "holding the button chains rolls");
         assert!(!skill("kick_left").chain);
+        assert!(p.skills.iter().all(|s| s.name != "roulade"));
         assert!(p.voltage_adapt, "on by default since 2026-09-14");
         assert_eq!(p.nominal_voltage, 7.4);
         assert!(
@@ -6496,7 +6521,7 @@ mod tests {
         );
         assert_eq!(name(&p.kick_left).as_deref(), Some("ball_kick_left.onnx"));
         assert_eq!(name(&p.kick_right).as_deref(), Some("ball_kick_right.onnx"));
-        assert_eq!(name(&p.roulade).as_deref(), Some("roulade.onnx"));
+        assert_eq!(p.roulade, None, "not in the set from v12");
     }
 
     /// Command smoothing matches the prototype's `--cmd-alpha` / `--head-alpha`.
@@ -6558,7 +6583,7 @@ mod tests {
                 .unwrap()
                 .ends_with("ball_kick_right.onnx")
         );
-        assert!(p.roulade.as_ref().unwrap().ends_with("roulade.onnx"));
+        assert_eq!(p.roulade, None, "not in the set from v12");
         assert!(
             p.ground_pick
                 .as_ref()
