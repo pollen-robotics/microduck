@@ -359,7 +359,29 @@ pub fn notification(sighting: &Sighting) -> String {
 
 /// A subscription's look as the console's overlay reads it: `media.detections`, under the source
 /// `follow`, so what the follower is acting on is drawn beside — not over — the overlay's own.
-pub fn objects_notification(seen: &proto::ObjectsSeen) -> String {
+/// One look of one `media.detect` subscription, as the console's overlay gets it: the look, and
+/// which subscription it came from.
+///
+/// **The source is the subscription's detectors.** Two subscriptions run at once often enough —
+/// `autod` looks for people, ducks and hands at 4 Hz while its held-object feed or `robotd`'s
+/// object tracker looks for objects at up to 8 — and the console keeps one set of boxes per
+/// source. Under one `follow` for all of them, each object look erased the people and hands drawn
+/// a moment before, and the overlay blinked.
+#[derive(Debug, Clone)]
+pub struct Look {
+    /// `follow:` and the detectors asked for, in the subscriber's order: `follow:person,duck,hand`.
+    pub source: String,
+    pub seen: proto::ObjectsSeen,
+}
+
+impl Look {
+    pub fn source_of(detectors: &[String]) -> String {
+        format!("follow:{}", detectors.join(","))
+    }
+}
+
+pub fn objects_notification(look: &Look) -> String {
+    let seen = &look.seen;
     let boxes: Vec<serde_json::Value> = seen
         .objects
         .iter()
@@ -387,7 +409,7 @@ pub fn objects_notification(seen: &proto::ObjectsSeen) -> String {
         "jsonrpc": "2.0",
         "method": "media.detections",
         "params": {
-            "source": "follow",
+            "source": look.source,
             "width": seen.frame[0],
             "height": seen.frame[1],
             "took_ms": seen.took_ms,
@@ -665,13 +687,14 @@ pub async fn serve_objects<R>(
     geometry: crate::laser::Geometry,
     params: proto::DetectParams,
     catalog: Catalog,
-    watchers: broadcast::Sender<Arc<proto::ObjectsSeen>>,
+    watchers: broadcast::Sender<Arc<Look>>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     tracing::info!(?params, "detect: looking");
     let names = params.detectors.clone();
+    let source = Look::source_of(&params.detectors);
     let (models, hands, missing) =
         tokio::task::spawn_blocking(move || load(&catalog, &names)).await?;
     for why in &missing {
@@ -684,12 +707,12 @@ where
         name: "detect",
         search_hz: params.search_hz,
         track_hz: params.track_hz,
-        seen: |s: &proto::ObjectsSeen| !s.objects.is_empty(),
-        notification: |s: &proto::ObjectsSeen| {
+        seen: |s: &Look| !s.seen.objects.is_empty(),
+        notification: |s: &Look| {
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": proto::method::MEDIA_DETECTED,
-                "params": s,
+                "params": &s.seen,
             })
             .to_string()
         },
@@ -709,7 +732,10 @@ where
         frames,
         looks,
         watchers,
-        move |data, w, h, hz| looker.look(data, w, h, hz),
+        move |data, w, h, hz| Look {
+            source: source.clone(),
+            seen: looker.look(data, w, h, hz),
+        },
     )
     .await
 }
@@ -725,6 +751,33 @@ mod tests {
     /// Hand-built JSON, so this is the only thing standing between a working overlay and a page
     /// that silently draws nothing: no id (it streams), boxes in the frame's own pixels, and the
     /// frame's size beside them so the page can scale without knowing anything about the camera.
+    /// Two subscriptions at once draw side by side: each is its own source in the console, so the
+    /// object feed's looks do not erase the people and hands another subscription found.
+    #[test]
+    fn each_subscription_is_its_own_source() {
+        let seen = proto::ObjectsSeen {
+            objects: Vec::new(),
+            frame: [1280, 720],
+            missing: Vec::new(),
+            hz: 4.0,
+            took_ms: 1.0,
+        };
+        let source = |names: &[&str]| {
+            let look = Look {
+                source: Look::source_of(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>()),
+                seen: seen.clone(),
+            };
+            let v: serde_json::Value =
+                serde_json::from_str(&objects_notification(&look)).expect("json");
+            v["params"]["source"].as_str().expect("a source").to_owned()
+        };
+        assert_eq!(
+            source(&["person", "duck", "hand"]),
+            "follow:person,duck,hand"
+        );
+        assert_ne!(source(&["person", "duck", "hand"]), source(&["object"]));
+    }
+
     #[test]
     fn a_sighting_serialises_as_a_notification() {
         let sighting = Sighting {

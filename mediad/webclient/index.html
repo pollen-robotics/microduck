@@ -2343,9 +2343,12 @@ function sizeVideoBox(uw, uh) {
 // to know nothing about the mount rotation, and neither does `aim` below.
 //
 // **One set of boxes per source.** Each detector sends its own `media.detections` (`source`: `duck`,
-// `person`, `object`), and the follower's looks come as `follow`; drawing only the newest message would have
-// each erase the others twice a second. A message without a source is an older mediad's duck.
+// `person`, `object`), and each `media.detect` subscription its looks as `follow:` and the detectors
+// it runs (`follow:person,duck,hand`, `follow:object`); drawing only the newest message would have
+// each erase the others several times a second. A message without a source is an older mediad's
+// duck, and a bare `follow` an older mediad's subscription.
 const detectionSets = new Map();
+const followed = (source) => source === "follow" || source.startsWith("follow:");
 
 // The labels drawn in their own colour (`#boxes rect.<label>`): amber people, blue objects, pink
 // hands.
@@ -2414,9 +2417,9 @@ function drawDetections() {
     took = Math.max(took, set.took_ms || 0);
     for (const b of set.boxes) {
       const what = b.label || "duck";
-      if (source !== "follow") counts.set(what, (counts.get(what) || 0) + 1);
+      if (!followed(source)) counts.set(what, (counts.get(what) || 0) + 1);
       // A label with its own colour; anything else, the duck's green included, is the default.
-      const classes = [BOX_CLASSES.has(what) ? what : "", source === "follow" ? "follow" : ""]
+      const classes = [BOX_CLASSES.has(what) ? what : "", followed(source) ? "follow" : ""]
         .join(" ").trim();
       const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
       rect.setAttribute("x", b.x0);
@@ -2442,9 +2445,12 @@ function drawDetections() {
   }
   // The follower's boxes are counted only when nothing else is running: they are the same things.
   if (counts.size === 0) {
-    for (const b of detectionSets.get("follow")?.boxes || []) {
-      const what = b.label || "duck";
-      counts.set(what, (counts.get(what) || 0) + 1);
+    for (const [source, set] of detectionSets) {
+      if (!followed(source)) continue;
+      for (const b of set.boxes) {
+        const what = b.label || "duck";
+        counts.set(what, (counts.get(what) || 0) + 1);
+      }
     }
   }
 
