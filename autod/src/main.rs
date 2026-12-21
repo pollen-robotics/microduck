@@ -109,7 +109,17 @@ const SWITCH_OFF_RETRY: Duration = Duration::from_millis(500);
 /// `robot.object` is a lease: asked again this often while the brain is in the mood for an object,
 /// and left to run out when it is not.
 const OBJECT_ASK: Duration = Duration::from_secs(1);
-const OBJECT_HOLD_MS: u64 = 3000;
+/// Long enough to outlast a survey or a turn between two spells of standing about: the brain
+/// steps in and out of the mood every few seconds, and a lease that lapsed at each step had
+/// `robotd` hang up and `mediad` load the object model onto the NPU again a moment later — a
+/// reload every few seconds beside the camera, for a detector costing 23 ms at 2 Hz to keep on.
+const OBJECT_HOLD_MS: u64 = 10_000;
+
+/// How long a camera feed the brain stopped wanting stays open, in case it wants it back: the
+/// held-object feed follows a hand near the beak, which comes and goes from one tick to the next,
+/// and every new subscription is a model loaded onto the NPU again. A robot hands-off hangs up at
+/// once.
+const FEED_LINGER: Duration = Duration::from_secs(5);
 
 /// A depth frame older than this shows no hand.
 const HAND_STALE: Duration = Duration::from_millis(500);
@@ -620,10 +630,16 @@ fn camera_feed(
     let mut raw = String::new();
     let mut answered = false;
     let mut said = false;
+    let mut unwanted_since: Option<Instant> = None;
     loop {
         {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-            if s.ended || !(feed.wanted)(&s) {
+            if s.ended || !s.looking {
+                return Ok(());
+            }
+            if (feed.wanted)(&s) {
+                unwanted_since = None;
+            } else if unwanted_since.get_or_insert_with(Instant::now).elapsed() >= FEED_LINGER {
                 return Ok(());
             }
         }
