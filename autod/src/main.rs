@@ -91,6 +91,8 @@ enum Recovery {
 
 /// A laser or soccer switch `robotd` did not take is asked again after this, not every tick.
 const SWITCH_RETRY: Duration = Duration::from_secs(3);
+/// Switching the laser off is asked again much sooner: it is how the legs come back at an edge.
+const SWITCH_OFF_RETRY: Duration = Duration::from_millis(500);
 
 /// `map.stream` says something four times a second; silence this long is no map.
 const MAP_STALE: Duration = Duration::from_secs(2);
@@ -771,6 +773,9 @@ fn drive(
     // When each switch was last asked for, so a refusal is not asked again fifty times a second.
     let mut laser_asked: Option<Instant> = None;
     let mut soccer_asked: Option<Instant> = None;
+    // When the brain last switched its own game off: `robot.state` can still say on for a frame
+    // or two, and that is not somebody else's game.
+    let mut soccer_released: Option<Instant> = None;
     // After a fall: watching the get-up, or resetting it. See [`Recovery`].
     let mut recovery = Recovery::Idle;
     // The map: the last grid handed to the brain, and the novelty grid kept across reboots.
@@ -902,7 +907,8 @@ fn drive(
             brain.reset();
         }
         // Somebody else's ball game — the pad's D-pad down — is theirs until it ends.
-        if state.ball.on && !soccer_mine {
+        let releasing = soccer_released.is_some_and(|at| tick.duration_since(at) < SWITCH_RETRY);
+        if state.ball.on && !soccer_mine && !releasing {
             if !external_soccer {
                 tracing::warn!("playing soccer by somebody else's say — standing aside");
                 external_soccer = true;
@@ -1060,20 +1066,30 @@ fn drive(
 
         // The camera's two jobs, held to what the brain wants. Soccer first: switching it off is
         // what lets the laser come back on (`robotd` runs one at a time).
-        let retry =
-            |asked: Option<Instant>| asked.is_none_or(|at| tick.duration_since(at) > SWITCH_RETRY);
+        let retry_after = |asked: Option<Instant>, after: Duration| {
+            asked.is_none_or(|at| tick.duration_since(at) > after)
+        };
+        let retry = |asked: Option<Instant>| retry_after(asked, SWITCH_RETRY);
         if step.soccer && !state.ball.on && retry(soccer_asked) {
             tracing::info!("looking for the ball (autonomous soccer on)");
             switch(commands, next_id, soccer_switch(true))?;
             soccer_mine = true;
             soccer_asked = Some(tick);
         } else if !step.soccer && soccer_mine {
-            if state.soccer_mode {
+            // A game asked for a tick ago may not show in `robot.state` yet, and it can end that
+            // soon: at an edge.
+            if state.soccer_mode || !retry(soccer_asked) {
                 switch(commands, next_id, soccer_switch(false))?;
             }
             soccer_mine = false;
+            soccer_released = Some(tick);
         }
-        if step.laser != state.laser.on && !step.soccer && retry(laser_asked) {
+        let laser_retry = if step.laser {
+            SWITCH_RETRY
+        } else {
+            SWITCH_OFF_RETRY
+        };
+        if step.laser != state.laser.on && !step.soccer && retry_after(laser_asked, laser_retry) {
             tracing::info!(on = step.laser, "laser tracking");
             switch(commands, next_id, laser_switch(step.laser))?;
             laser_asked = Some(tick);
