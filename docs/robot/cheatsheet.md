@@ -1054,11 +1054,14 @@ another duck walked in would be doing motion nobody asked for. Off also means *i
 that has not opted in puts nothing on the air, rather than politely declining.
 
 **Present without singing** is a separate thing: `[social] presence`. A duck on its own puts an idle
-beacon on the air marked "here, not singing", and listens, so it knows which ducks are around and how
-near — `robot.state`'s `ducks` (API v91). Unset, it follows autonomous mode; `presence = false` keeps the
-duck off the air whatever it does. A chorale never counts a present-only duck as a singer, and singing
-still needs `accept`. On the air, the robot's other advertisement goes out half as often, so a phone
-finds it a little slower, and the scan takes some airtime from the gamepad.
+beacon on the air marked "here, not singing", and listens, so it knows which ducks are around and
+how near — `robot.state`'s `ducks` (API v91), each with the median signal strength of its last three
+seconds of readings. `beacon_id` is the duck's own id, the one the others list it by (v93), so an
+app that knows several ducks can say who is near whom. Unset, it follows autonomous mode;
+`presence = false` keeps the duck off the air whatever it does. A chorale never counts a
+present-only duck as a singer, and singing still needs `accept`. On the air, the robot's other
+advertisement goes out half as often, so a phone finds it a little slower, and the scan takes some
+airtime from the gamepad.
 
 **Singing on its own** is `[social] sing`: unset, a duck in autonomous mode may start or join a chorale
 with ducks close by now and then (`docs/design/autonomous.md`, *Singing together*), and `robot.chorale` is
@@ -1089,10 +1092,11 @@ How it works, in the order the questions come up:
   one does not hear a newer one at all.
 
 The readout names the part as soon as it is settled, so what a duck ended up singing survives in the
-scrollback:
+scrollback. While it is still listening, it names the ducks it hears by beacon id, nearest first:
 
 ```
 listening for other ducks — Ctrl-C to stop
+  listening — hears 3D2A at -55 dBm, 1F07 at -78 dBm
   singing tenor    with 3 voices
   tenor    bar   12  beat  45.2  3 voices
 ```

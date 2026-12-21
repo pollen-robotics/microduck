@@ -5336,6 +5336,7 @@ mod tests {
             reserved: None,
             chorale: None,
             ducks: Vec::new(),
+            beacon_id: None,
             t_ns: 0,
             imu: None,
             frames: None,

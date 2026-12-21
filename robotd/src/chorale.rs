@@ -86,6 +86,10 @@ const PEER_STALE: Duration = Duration::from_secs(3);
 /// A duck not heard for this long is no longer around, for the duck's sense of company. Longer than
 /// [`PEER_STALE`]: discovery is lossy, and a friend should not leave and come back in a minute.
 const AROUND_STALE: Duration = Duration::from_secs(20);
+/// How far back a duck's signal readings count towards how near it is. Long enough for several
+/// readings, so one advertisement off by tens of dB is outvoted; short enough that a duck carried
+/// across the room reads as moved within a few seconds.
+const RSSI_WINDOW: Duration = Duration::from_secs(3);
 
 /// How long to listen before starting a piece, and the unit of deference to a lower id.
 ///
@@ -415,9 +419,31 @@ struct Peer {
 struct Around {
     id: u16,
     at: Instant,
-    rssi: Option<i16>,
+    /// Its signal readings in dBm with when each was heard, newest last: the last [`RSSI_WINDOW`]
+    /// of them, and always the newest, so a duck heard only now and then keeps a strength.
+    readings: Vec<(Instant, i16)>,
     singing: bool,
     willing: bool,
+}
+
+impl Around {
+    fn hear(&mut self, at: Instant, rssi: Option<i16>) {
+        if let Some(rssi) = rssi {
+            self.readings.push((at, rssi));
+        }
+        if let Some(&(newest, _)) = self.readings.last() {
+            self.readings
+                .retain(|(heard, _)| newest.saturating_duration_since(*heard) < RSSI_WINDOW);
+        }
+    }
+
+    /// The median reading: one advertisement can be tens of dB off, and the latest alone would
+    /// make a duck standing still jump between "beside it" and "across the room".
+    fn rssi(&self) -> Option<i16> {
+        let mut readings: Vec<i16> = self.readings.iter().map(|(_, rssi)| *rssi).collect();
+        readings.sort_unstable();
+        readings.get(readings.len() / 2).copied()
+    }
 }
 
 /// Which performance: whose, which of theirs, and what is being sung.
@@ -606,6 +632,11 @@ impl Chorale {
         }
     }
 
+    /// This duck's beacon id: what the others list it by, and `robot.state`'s `beacon_id`.
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+
     /// The ducks heard lately, nearest first by signal: what `robot.state` says as `ducks`.
     pub fn around(&self, now: Instant) -> Vec<proto::DuckAround> {
         let mut ducks: Vec<_> = self
@@ -613,7 +644,7 @@ impl Chorale {
             .iter()
             .map(|a| proto::DuckAround {
                 id: a.id,
-                rssi: a.rssi,
+                rssi: a.rssi(),
                 age_ms: now.saturating_duration_since(a.at).as_millis() as u64,
                 singing: a.singing,
                 willing: a.willing,
@@ -675,18 +706,22 @@ impl Chorale {
         match self.around.iter_mut().find(|a| a.id == beacon.id) {
             Some(a) if at >= a.at => {
                 a.at = at;
-                a.rssi = heard.rssi.or(a.rssi);
+                a.hear(at, heard.rssi);
                 a.singing = singing;
                 a.willing = willing;
             }
             Some(_) => {}
-            None => self.around.push(Around {
-                id: beacon.id,
-                at,
-                rssi: heard.rssi,
-                singing,
-                willing,
-            }),
+            None => {
+                let mut around = Around {
+                    id: beacon.id,
+                    at,
+                    readings: Vec::new(),
+                    singing,
+                    willing,
+                };
+                around.hear(at, heard.rssi);
+                self.around.push(around);
+            }
         }
         // Only here, not singing nor willing to: company, not a voice. And nothing of a chorale
         // while this duck is not in one.
@@ -1407,6 +1442,41 @@ mod tests {
         c.set_active(false, now, None);
         c.tick(now + AROUND_STALE + Duration::from_secs(1));
         assert!(c.around(now + AROUND_STALE).is_empty());
+    }
+
+    /// One advertisement can read tens of dB off. With only the latest reading, a duck standing
+    /// still jumps between "beside it" and "across the room"; the median of the last few seconds
+    /// holds, and still follows a duck that really moved.
+    #[test]
+    fn a_stray_reading_does_not_move_a_duck() {
+        let now = Instant::now();
+        let mut c = chorale();
+        c.set_present(true);
+        let reading = |rssi| proto::ChoraleHeard {
+            rssi,
+            ..idle(0x0100, 90, 1)
+        };
+        for (i, rssi) in [-80, -79, -40, -81, -78].into_iter().enumerate() {
+            c.heard(
+                &reading(Some(rssi)),
+                now + Duration::from_millis(100 * i as u64),
+            );
+        }
+        let later = now + Duration::from_millis(500);
+        assert_eq!(
+            c.around(later)[0].rssi,
+            Some(-79),
+            "the stray -40 is outvoted"
+        );
+        c.heard(&reading(None), later);
+        assert_eq!(
+            c.around(later)[0].rssi,
+            Some(-79),
+            "a sighting without a strength keeps the one it had"
+        );
+        let moved = later + RSSI_WINDOW;
+        c.heard(&reading(Some(-55)), moved);
+        assert_eq!(c.around(moved)[0].rssi, Some(-55), "old readings age out");
     }
 
     fn idle(id: u16, register: u8, heartbeat: u8) -> proto::ChoraleHeard {

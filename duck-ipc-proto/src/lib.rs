@@ -888,7 +888,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// rather than only present. `[social] sing` lets the duck's own brain start or join a chorale
 /// with `robot.chorale` while it is on its own. Additive; an older `robotd` never says willing, and
 /// the duck then never joins one.
-pub const API_VERSION: u32 = 92;
+///
+/// # v93 — a duck says its own beacon id
+///
+/// [`RobotState::beacon_id`]: the id the other ducks list this one by in their
+/// [`RobotState::ducks`], so a client that knows several ducks can say who is near whom.
+/// [`DuckAround::rssi`] becomes the median of the last few seconds' readings rather than the
+/// latest one. Additive; an older `robotd` sends no id.
+pub const API_VERSION: u32 = 93;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -6649,6 +6656,11 @@ pub struct RobotState {
     /// while this duck is neither in a chorale nor present (`[social] presence`). (v91)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ducks: Vec<DuckAround>,
+    /// This duck's own beacon id ([`ChoraleBeacon::id`]), the one other ducks list it by in their
+    /// [`RobotState::ducks`]: what lets a client that knows several ducks put names to the ones a
+    /// duck hears. Absent on a duck with no voice, which has no chorale and so no beacon. (v93)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_id: Option<u16>,
     /// `CLOCK_MONOTONIC` at this tick, nanoseconds — the same clock as [`TofFrame::t_ns`], so a
     /// mapper can put a state sample and a depth frame on one axis. Zero from a daemon predating
     /// it; `t` is still the loop's own elapsed time. (v24)
@@ -6779,8 +6791,9 @@ pub struct SkeletonLink {
 pub struct DuckAround {
     /// Its beacon id ([`ChoraleBeacon::id`]): the same duck tomorrow, derived from its serial.
     pub id: u16,
-    /// The signal's strength when last heard, dBm. A rough nearness, and noisy: walls, bodies and
-    /// the antennas' angle move it as much as distance does.
+    /// The signal's strength, dBm: the median of the readings of the last few seconds, so one stray
+    /// advertisement does not move it (v93; the latest reading before). A rough nearness, and
+    /// noisy: walls, bodies and the antennas' angle move it as much as distance does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rssi: Option<i16>,
     /// How long ago it was last heard, milliseconds.
@@ -10242,6 +10255,7 @@ mod tests {
             reserved: None,
             chorale: None,
             ducks: Vec::new(),
+            beacon_id: None,
             t_ns: 0,
             imu: None,
             frames: None,
