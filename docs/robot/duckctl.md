@@ -142,12 +142,16 @@ the exit status are ssh's own. The account is `--user`, else `DUCK_BOARD_USER` f
 — the variable [`dev-push.sh`](dev-push.md) reads, so a laptop set up for pushing is set up for this
 — else `microduck`. Words after `--` run on the robot instead of opening a shell.
 
-A shipping image answers ssh only on the head's USB-C link (`microduck@192.168.42.1`), never on
-wifi (microduck_yocto#110), so over wifi `duckctl ssh` stops with "refused ssh" before ssh would.
-That is deliberate, and there is no way to change it from Bluetooth: a shell on wifi takes hands
-on the robot. Holding the face button for 5 s (a pin through the hole) opens it for 30 minutes, with a honk,
-and the network LED blinks blue while it is open; holding again restarts the 30 minutes. Over the
-USB link, `sudo touch /run/microduck-ssh-wifi` opens it until the next reboot. Either way a reboot
+A shipping image refuses ssh on wifi (microduck_yocto#110), so over wifi `duckctl ssh` stops with
+"refused ssh" before ssh would. That is deliberate, and there is no way to change it from Bluetooth:
+a shell on wifi takes hands on the robot. From the outside, use the face's RESET pinhole, the small
+hole at the bottom left of the face when you look at the duck head-on: holding it for 5 s with a pin
+opens ssh on wifi for 30 minutes, with a honk, and the network LED blinks blue while it is open;
+holding again restarts the 30 minutes.
+
+ssh also always answers on the head's USB-C link (`microduck@192.168.42.1`), but that port is inside
+the head: reaching it means opening the head, which is for developers, not for a customer's duck.
+Over that link, `sudo touch /run/microduck-ssh-wifi` opens wifi ssh until the next reboot. Either way a reboot
 closes it, and sessions already open outlive the 30 minutes. Or flash the dev image, which keeps
 ssh open on wifi.
 
