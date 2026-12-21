@@ -56,7 +56,10 @@ class State:
                 line = f.readline()
                 if not line:
                     break
-                message = json.loads(line)
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
                 if message.get("method") == "robot.state":
                     self.latest = message.get("params")
         except OSError as exc:
