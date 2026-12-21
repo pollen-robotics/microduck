@@ -146,7 +146,9 @@ pub const GC2093: Sensor = Sensor {
         start_analogue: 4.0,
     },
     // The beta image installs rkaiq with Seeed's IQ file, whose AE keeps converging — the one
-    // thing the alpha's engine does not do.
+    // thing the alpha's engine does not do. So the caps above never run on this sensor: rkaiq's
+    // route spends the shutter, and holding 30 fps is the IQ file's job. microduck_yocto patches
+    // it to a fixed 30 fps and a 30 ms ceiling; Seeed's own route went to 40 ms, 24.9 fps.
     metering: Metering::Rkaiq,
     // 2·atan(640 / fx) on the 1280-wide solve.
     hfov_deg: Some(85.2),
