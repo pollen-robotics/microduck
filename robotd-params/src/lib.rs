@@ -170,14 +170,13 @@ pub const DETECTORS: &[DetectorKind] = &[
         // converted for the NPU (`duck-detect/src/hands.rs`). Run only beside a person, and only
         // when a subscriber asks (`autod` with `[autonomous] hands`).
         name: "hand",
-        // Private in the org, like the object's: a robot reads it through its account.
+        // A private repo is read through the account the robot is signed in with.
         repo: "pollen-robotics/microduck-hand-detector",
         // The palm detector's, after its sigmoid; the landmark model's own presence gates too.
         threshold: 0.5,
-        // Nothing uses it unless `[autonomous] hands` is on: fetched when asked for
-        // (`robotctl detector update hand`), so a robot that cannot read the repo does not fail
-        // its refresh at every start.
-        on_demand: true,
+        // Fetched at each start like the others: a model that has to be asked for is one an install leaves off, and turning `[autonomous] hands` on then
+        // does nothing, with no error to say why.
+        on_demand: false,
         superseded: &[],
         parts: &["hand_palm.rknn", "hand_landmarks.rknn"],
     },
@@ -6784,8 +6783,8 @@ mod tests {
             .filter(|kind| kind.on_demand)
             .map(|kind| kind.name)
             .collect();
-        // Only the hand, which nothing uses unless `[autonomous] hands` is on.
-        assert_eq!(on_demand, ["hand"]);
+        // None: every model a build uses arrives with the install.
+        assert!(on_demand.is_empty(), "{on_demand:?}");
         // From the org, and a robot that installed the first copy moves off it on its own.
         assert_eq!(object.repo, "pollen-robotics/microduck-object-detector");
         assert_eq!(object.superseded, ["apirrone/microduck-object-detector"]);

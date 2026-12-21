@@ -314,8 +314,8 @@ robotctl detector check [duck|person|object|hand]
 sudo robotctl detector update [duck|person|object|hand]
 ```
 
-**Hands are fetched only when asked** (`update hand`, once), and run only for the duck on its own
-with `[autonomous] hands = true` — a palm detector and hand landmarks beside a person, the hand
+**Hands** arrive like the others and run only for the duck on its own with
+`[autonomous] hands = true` — a palm detector and hand landmarks beside a person, the hand
 that reaches out watched, open hands calling the duck over (`docs/design/autonomous.md`, §4
 "Hands"). The console draws each hand's skeleton and pose while `autod` watches.
 
