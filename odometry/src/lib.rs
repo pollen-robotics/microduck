@@ -67,7 +67,7 @@ pub struct Odometry {
     anchor_xy: [f64; 2],
     position: [f64; 3],
     yaw: f64,
-    /// A corner bidding to become the anchor: (foot, local point, world X/Y).
+    /// A corner bidding to become the anchor: (foot, local point, latest world X/Y).
     pending: Option<(usize, [f64; 3], [f64; 2])>,
     pending_ticks: u32,
     /// True until the first update seeds `anchor_xy` from the actual startup
@@ -155,9 +155,9 @@ impl Odometry {
                 if self.pending.is_some_and(|(pf, _, _)| pf == foot) {
                     self.pending_ticks += 1;
                 } else {
-                    self.pending = Some((foot, local, world_xy));
                     self.pending_ticks = 1;
                 }
+                self.pending = Some((foot, local, world_xy));
                 if self.pending_ticks >= SWITCH_CONFIRM_TICKS {
                     let (foot, local, world_xy) = self.pending.take().expect("just matched");
                     self.anchor_foot = foot;
@@ -393,6 +393,90 @@ mod tests {
             odo.update(&joints, roll_quat(away));
         }
         assert_ne!(odo.anchor_foot(), settled_foot, "a held claim must win");
+    }
+
+    /// A landing foot can move during confirmation. Reusing its first-tick world position
+    /// then teleports the trunk at handoff instead of preserving its current horizontal pose.
+    fn assert_current_contact_handoff(anchors: &'static AnchorSet) {
+        for direction in [-1.0, 1.0] {
+            for (joint_delta, roll_delta) in [(0.1, 0.0), (0.0, 0.05), (0.1, 0.05)] {
+                let mut odometry = Odometry::alpha_with(anchors);
+                let mut joints = [0.0; JOINT_NAMES.len()];
+                for _ in 0..10 {
+                    odometry.update(&joints, roll_quat(direction * 0.2));
+                }
+                let original_foot = odometry.anchor_foot();
+                let away: f64 = if original_foot == LEFT { 0.35 } else { -0.35 };
+                odometry.update(&joints, roll_quat(away));
+                let landing_foot = odometry.pending.expect("landing foot must bid").0;
+                assert_ne!(landing_foot, original_foot);
+                assert_eq!(odometry.anchor_foot(), original_foot);
+                assert_eq!(odometry.pending_ticks, 1);
+
+                let moving_joint = if landing_foot == LEFT {
+                    "left_hip_pitch"
+                } else {
+                    "right_hip_pitch"
+                };
+                let moving_index = JOINT_NAMES
+                    .iter()
+                    .position(|name| *name == moving_joint)
+                    .unwrap();
+                joints[moving_index] = joint_delta;
+                let orientation = roll_quat(away + away.signum() * roll_delta);
+                let rotation = Quat::new(
+                    orientation[0],
+                    orientation[1],
+                    orientation[2],
+                    orientation[3],
+                )
+                .normalized();
+                let mut current_angles = vec![0.0; odometry.model.num_joints()];
+                for (name, value) in JOINT_NAMES.iter().zip(joints) {
+                    if let Some(model_index) = odometry.model.joint_index(name) {
+                        current_angles[model_index] = value;
+                    }
+                }
+                let stance_pose = odometry
+                    .model
+                    .site_pose(odometry.feet[original_foot], &current_angles);
+                let contact = rotation.rotate(stance_pose.transform_point(odometry.anchor_local));
+                let expected = [
+                    odometry.anchor_xy[0] - contact[0],
+                    odometry.anchor_xy[1] - contact[1],
+                ];
+
+                odometry.update(&joints, orientation);
+                assert_eq!(odometry.anchor_foot(), landing_foot);
+                assert_eq!(odometry.pending_ticks, 0);
+                let actual = odometry.position();
+                for axis in 0..2 {
+                    assert!(
+                        (actual[axis] - expected[axis]).abs() < 1e-12,
+                        "{} direction {direction}, joint delta {joint_delta}, roll delta {roll_delta}: \
+                         handoff changed axis {axis} from {} to {}",
+                        anchors.name,
+                        expected[axis],
+                        actual[axis]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v15_handoff_uses_current_contact_position() {
+        assert_current_contact_handoff(&V15);
+    }
+
+    #[test]
+    fn alpha4_handoff_uses_current_contact_position() {
+        assert_current_contact_handoff(&ALPHA4);
+    }
+
+    #[test]
+    fn alpha16_handoff_uses_current_contact_position() {
+        assert_current_contact_handoff(&ALPHA16);
     }
 
     /// Sweeping the stance hip moves the foot under the trunk, so the trunk
