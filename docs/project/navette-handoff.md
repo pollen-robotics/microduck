@@ -16,9 +16,55 @@ How it works is [`navd-design.md`](../design/navd-design.md)'s; the model on the
 - **The duck maps only while standing still**, because the camera shakes too much when it walks.
 - Nothing is merged: two pull requests are waiting for you on Navette, and the microduck branch has none.
 
-## The prototype, 2026-12-18: branch `navette-proto`
+## SLAM in shadow, 2026-12-26: branch `navette-proto`
 
-This section supersedes the rest of the page where they disagree.
+This section supersedes the rest of the page where they disagree. How it works is
+[`navd-design.md`](../design/navd-design.md) §1.1's.
+
+**What changed:** Navette's SLAM runs on the duck, in shadow. It builds a map of the home from the looks
+taken standing still, saves it in `/var/lib/navd/maps`, and relocalises at a START. The navigator still
+plans on odometry, as before. `mediad` sends `navd` each floor look's picture in grey for place
+recognition (`media.floorSubscribe gray_width`, API v75: install `mediad` and `navd` together).
+
+**Relocalising from the head first.** At a START that needs it (a saved map at the first START, or after a
+handling), the START survey's head sweep is the look. The duck turns in place (180°) only if the sweep is
+not accepted, and the turn's views are added to the sweep's. If that fails too, the run maps on unplaced,
+as before. Measured offline on goto6 (map from the first lap, ten sweeps of the second, ORB votes):
+
+| Look | Relocalised | Error against odometry |
+|---|---|---|
+| Head sweep alone (±60°) | 7 of 10 | 0.03-0.37 m, up to 21° |
+| Sweep + turn at the same spot | 9 of 10 | 0.03-0.34 m, up to 19° |
+| Sweeps away from a 60 s map | 0 of 19 accepted | none false |
+
+Most of the heading error is the odometry's own drift (about 15° by the end of the run): three sweeps at
+one spot agree with each other.
+
+**Known limits:**
+
+- **About 10% of the SLAM's scan matches are accepted** (goto6: 6 of 60); the shadow's map corrections are
+  rough.
+- **Doubled walls** in the maps are mostly false floor on a shiny low kitchen appliance (floor_seg), not
+  drift.
+- **A relocalisation puts the duck at the matched keyframe's position**: within the keyframe spacing
+  (0.5 m).
+- **The handling detector** (a lifted duck starts a new map chunk) was checked on only 53 s of standing on
+  goto6: no false event, peak 0.50 m/s² against a 0.8 threshold.
+- **Navette's stuck check now runs** (it needs a picture): on goto6 it never came near firing (the image
+  changed by at least 7.9, threshold 4, over 1223 checks), so it will not catch a stumble either.
+- **The ToF is still not used.**
+- **`[nav] survey = false` switches the SLAM off** too: it maps from the survey's still looks.
+
+**To do, in order:**
+
+1. **Try it on Ducky:** a run to save a map, then a second run from another spot: does the sweep
+   relocalise, and how long does the relocalisation take on the board (laptop: about 0.5 s)?
+2. **Pickup detection** pauses a duck stepping off from standing (below).
+3. **SLAM live** (the navigator follows the corrections) once the matches are trusted.
+4. **floor_seg** at doors and on shiny low furniture, and **the ToF** for close obstacles.
+5. **Merge `main`** into the branch: the API versions (now 75 here) are renumbered then.
+
+## The prototype, 2026-12-18: branch `navette-proto`
 
 **What works on Ducky:** explore a room for a few minutes without falling, then **goto** a point on the map
 and back to where it started, arriving within a few centimetres. The map is kept between modes (explore,
@@ -59,7 +105,8 @@ robotctl nav status                                 # mode, pose, and why it isn
 
 - **floor_seg** takes some door bottoms and plinths for floor, and sometimes sees a false obstacle at a
   doorway. A false narrowing on a path not yet walked can still make a goal "unreachable".
-- **No SLAM**: odometry drift goes straight into the map. No relocalisation, no saved map.
+- **No SLAM**: odometry drift goes straight into the map. No relocalisation, no saved map. (Shadow SLAM
+  since 2026-12-26, above.)
 - **Mapping only standing still**: the duck stops to look every metre (about a third of the time).
 - **The ToF is not used.**
 - **Goto's search is bounded, not yet tried on the duck**: it plans on what is known and 3 m around it

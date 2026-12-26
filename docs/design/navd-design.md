@@ -43,6 +43,30 @@ compared on the same robot, not merged.
   served on the duck.
 - **`navd/src/config.rs`** — the Navette config: the built-in file (or `[nav] config`), with `[nav]`'s
   keys written over it.
+- **`navd/src/slam.rs`** — what Navette's SLAM shadow reads (§1.1).
+
+### 1.1 The SLAM, in shadow
+
+`[slam]` in `navd/navette.toml` runs Navette's SLAM shadow (`live = false`): it maps the home from the
+looks taken standing still, saves the map in `/var/lib/navd/maps`, and relocalises at a START, while the
+navigator plans on its own map as before (Navette's `docs/SLAM.md` owns the SLAM). What `navd` adds:
+
+- **The picture.** Place recognition needs images, and the floor feed carries masks. With `[slam]
+  enabled`, `navd` asks `media.floorSubscribe` for `gray_width = 640`: each `media.floorSeen` then
+  carries the same capture in grey, 640 × 360, base64 (`FloorSeen::gray`, v75). `navd` hands it to
+  Navette as the frame's picture. `mediad` makes it only while a subscriber asks, one width at a time.
+- **The files**, under `StateDirectory` (`/var/lib/navd`): the ORB vocabulary, shipped in the binary
+  and written at start to `[slam] vocab`; the camera's calibration for the grey picture, written to
+  `[adapter] calib` when the duck is opened, from the first look's intrinsics scaled from the mask's
+  pixels to the picture's. One that cannot be written, or looks without a picture, is a warning and the
+  SLAM off: navigation never waits on it. No ONNX runtime (`reloc = "votes"`), so
+  `MemoryDenyWriteExecute` holds.
+- **Relocalising from the head.** `reloc_look = "sweep"`: the START survey's head sweep is the look;
+  only if that is not accepted does the duck turn in place (`look_deg` 180). Offline on goto6 (a map
+  from the first lap, ten sweeps of the second): a sweep alone 7 of 10, with the turn 9 of 10, no
+  false match.
+- **A picture changes one more thing**: Navette's stuck check ("wheels turning, view still") needs one,
+  so it runs on the duck from this build (`docs/project/navette-handoff.md` has what was measured).
 
 The robot code started as Navette's Python adapter for the duck (Navette branch `microduck-python`),
 which ran the same runtime from a laptop over an ssh tunnel. The behaviour below was tuned there, on
@@ -165,7 +189,8 @@ FAULT that says why, when:
   stop commands at three speeds, the distance travelled, a least-squares fit.
 - **`camera_pitch_deg` is per duck and set by hand.** The idea for later is a calibration: face a
   wall, let the ToF give the distance, fit the offset, keyed on `system.info`'s serial.
-- **No map across restarts, no SLAM on the duck.** Odometry drift is navigation's drift.
+- **The SLAM is a shadow.** It saves a map and relocalises, but the navigator still plans on odometry:
+  drift is still navigation's drift.
 - **`goto`'s frame** is the runtime's odometry frame, not one re-based where navigation was switched
   on.
 
