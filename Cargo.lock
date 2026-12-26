@@ -3553,12 +3553,12 @@ dependencies = [
 [[package]]
 name = "navette-core"
 version = "0.1.0"
-source = "git+https://github.com/pollen-robotics/Navette?rev=74259ba01bd4ef3a199497cd098b2af10b1a2bf2#74259ba01bd4ef3a199497cd098b2af10b1a2bf2"
+source = "git+https://github.com/pollen-robotics/Navette?rev=77d14b55b3f5710709d6a27cdb8b0e77767aa0b9#77d14b55b3f5710709d6a27cdb8b0e77767aa0b9"
 
 [[package]]
 name = "navette-runtime"
 version = "0.1.0"
-source = "git+https://github.com/pollen-robotics/Navette?rev=74259ba01bd4ef3a199497cd098b2af10b1a2bf2#74259ba01bd4ef3a199497cd098b2af10b1a2bf2"
+source = "git+https://github.com/pollen-robotics/Navette?rev=77d14b55b3f5710709d6a27cdb8b0e77767aa0b9#77d14b55b3f5710709d6a27cdb8b0e77767aa0b9"
 dependencies = [
  "libc",
  "nalgebra",
@@ -3573,7 +3573,7 @@ dependencies = [
 [[package]]
 name = "navette-vision"
 version = "0.1.0"
-source = "git+https://github.com/pollen-robotics/Navette?rev=74259ba01bd4ef3a199497cd098b2af10b1a2bf2#74259ba01bd4ef3a199497cd098b2af10b1a2bf2"
+source = "git+https://github.com/pollen-robotics/Navette?rev=77d14b55b3f5710709d6a27cdb8b0e77767aa0b9#77d14b55b3f5710709d6a27cdb8b0e77767aa0b9"
 dependencies = [
  "jpeg-encoder",
  "miniz_oxide 0.9.1",

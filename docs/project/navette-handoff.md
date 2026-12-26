@@ -62,22 +62,21 @@ robotctl nav status                                 # mode, pose, and why it isn
 - **No SLAM**: odometry drift goes straight into the map. No relocalisation, no saved map.
 - **Mapping only standing still**: the duck stops to look every metre (about a third of the time).
 - **The ToF is not used.**
-- **A far goto can stop on "watchdog: no navigator output"**: goto plans over the whole map inside the
-  navigation step. The map is 12 m to keep that under the 0.6 s watchdog; the fix is the to-do below.
+- **Goto's search is bounded, not yet tried on the duck**: it plans on what is known and 3 m around it
+  (`[perception] goal_margin_m`), not the whole 24 m map, whose search took up to 1 s and tripped the 0.6 s
+  watchdog (goto4). On goto4's replay the paths are the same and the plans 3-5x faster.
 - **The final heading** was ~20° off once, on 2026-12-17; the test script may have parked the duck before
-  the final turn ended (`robotctl nav status` says `done` when it has). Not yet measured again.
+  the final turn ended (the mode line of `robotctl nav status` ends in `DONE` once it has). Not yet measured again.
 
 **To do, in order:**
 
-1. **Plan goto outside the navigation step**, or bound its search, so a slow plan never trips the watchdog.
-   Then the map can go back to 24 m. In Navette: it helps every robot.
-2. **Pickup detection pauses a duck stepping off from standing.** On 2026-12-16 it fired twice, both
+1. **Pickup detection pauses a duck stepping off from standing.** On 2026-12-16 it fired twice, both
    0.45 s after navigation started walking a standing Ducky (0.3 m/s plus a turn), paused the policy for
    0.35 s, and once made it stumble (30° lean, recovered). Recordings `runs-2026-12-16/explore4` (40.3 s)
    and `explore6` (105.6 s). The classifier needs step-offs from standing in its training.
-3. **SLAM on the duck**, looks taken standing still only: drift correction, saved maps, relocalisation.
-4. **floor_seg** at doors, and **the ToF** for close obstacles.
-5. **Merge `main`** into the branch: the API versions (now 74 here) are renumbered then.
+2. **SLAM on the duck**, looks taken standing still only: drift correction, saved maps, relocalisation.
+3. **floor_seg** at doors, and **the ToF** for close obstacles.
+4. **Merge `main`** into the branch: the API versions (now 74 here) are renumbered then.
 
 ## Where the code is
 

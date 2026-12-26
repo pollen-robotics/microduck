@@ -54,9 +54,12 @@ near_k = 2
 near_n = 3
 # Odometry at each frame's capture (the adapter dates robot.state on the looks' and IMU's timing).
 pose_at_capture = true
-# 2026-12-18: goto plans over the whole map inside the step; at 24 m a far goal took up to 1 s on the duck and
-# tripped the 0.6 s watchdog (goto4). 12 m: +-6 m around where navigation starts, ~4x less to search.
-map_size_m = 12.0
+# The core's default: 24 m, +-12 m around where navigation starts.
+map_size_m = 24.0
+# Goto plans on what is known and 3 m around it, not the whole map: at 24 m the whole-map search of a far goal
+# took up to 1 s on the duck and tripped the 0.6 s watchdog (goto4, 2026-12-17). Same plan unless its way round
+# leaves everything seen by more than 3 m.
+goal_margin_m = 3.0
 
 [camera]
 # The trunk frame's origin above the floor, standing (contact odometry's z on the DVT: 0.119 m). The camera is
