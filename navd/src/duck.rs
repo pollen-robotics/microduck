@@ -28,10 +28,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use duck_ipc_proto as proto;
 use navette_runtime::interfaces::{
-    Base, BaseError, BaseState, BaseStatus, Camera, CameraError, Frame, Head, Imu, ImuSample, Mat4,
-    Odometry, Robot, RobotHooks,
+    Base, BaseError, BaseState, BaseStatus, Camera, CameraError, Frame, Head, Image, Imu,
+    ImuSample, Mat4, Odometry, Robot, RobotHooks,
 };
 
 use crate::geometry::Lens;
@@ -80,6 +81,9 @@ pub struct DuckCfg {
     pub media_socket: PathBuf,
     /// Floor looks per second asked of `mediad`; None: its `[floor_seg] hz`.
     pub floor_hz: Option<f64>,
+    /// Each look's picture in grey too, this wide (`FloorSubscribeParams::gray_width`), for Navette's
+    /// SLAM; None: masks only. Set by `crate::slam::prepare` when `[slam] enabled`.
+    pub gray_width: Option<u32>,
     pub state_lead_s: f64,
     pub camera_pitch_deg: f64,
     pub camera_roll_deg: f64,
@@ -562,6 +566,35 @@ pub struct DuckCamera {
     before_imu: Arc<AtomicU64>,
     /// When that was last logged.
     warned: Option<Instant>,
+    /// A grey picture that would not decode was said (once).
+    gray_warned: bool,
+}
+
+/// The first floor look's camera: its intrinsics in mask pixels, the mask's size, and the grey
+/// picture's size if it carried one.
+#[derive(Clone, Debug)]
+pub struct FirstLook {
+    pub intrinsics: proto::FloorIntrinsics,
+    pub mask: (u32, u32),
+    pub gray: Option<(u32, u32)>,
+}
+
+/// A look's grey picture as Navette takes a camera picture: BGR, the grey in all three channels
+/// (the runtime turns it back to grey for the SLAM). None if it does not decode to its size.
+pub fn gray_image(g: &proto::FloorGray) -> Option<Image> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&g.data)
+        .ok()?;
+    let (w, h) = (g.width as usize, g.height as usize);
+    if w == 0 || h == 0 || bytes.len() != w * h {
+        return None;
+    }
+    Some(Image {
+        width: w,
+        height: h,
+        channels: 3,
+        data: bytes.iter().flat_map(|&p| [p, p, p]).collect(),
+    })
 }
 
 impl Camera for DuckCamera {
@@ -634,6 +667,17 @@ impl Camera for DuckCamera {
         }
         let mut frame = Frame::new(look.t_ns as f64 * 1e-9, self.index, s.t_base_cam());
         frame.ms.push(("model".into(), look.took_ms));
+        if let Some(g) = &look.gray {
+            frame.image = gray_image(g);
+            if frame.image.is_none() && !self.gray_warned {
+                tracing::warn!(
+                    width = g.width,
+                    height = g.height,
+                    "a floor look's grey picture does not decode: the SLAM gets none"
+                );
+                self.gray_warned = true;
+            }
+        }
         self.index += 1;
         self.pending = Some(floor);
         Ok(Some(frame))
@@ -1024,12 +1068,21 @@ impl std::fmt::Display for OpenError {
 
 /// Subscribe, wait for the first state, look and IMU sample, and hand the runtime its robot. The
 /// legs only move after a START; the head is held at `head_nav` from here on.
-/// Also returns the newest floor look's capture time (`CLOCK_MONOTONIC` ns), for `nav.status`, and
-/// the chip's "up", for the runtime's attitude filter.
+/// Also returns the newest floor look's capture time (`CLOCK_MONOTONIC` ns), for `nav.status`, the
+/// chip's "up", for the runtime's attitude filter, and the first look's camera, for the SLAM's
+/// calibration (`crate::slam::write_calib`).
 pub fn open(
     cfg: &DuckCfg,
     timeout: Duration,
-) -> Result<(Robot, Arc<std::sync::atomic::AtomicU64>, Arc<ChipUp>), OpenError> {
+) -> Result<
+    (
+        Robot,
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<ChipUp>,
+        FirstLook,
+    ),
+    OpenError,
+> {
     let states = Arc::new(States::new(
         cfg.state_lead_s,
         cfg.camera_pitch_deg,
@@ -1072,7 +1125,11 @@ pub fn open(
             cfg.media_socket.clone(),
             request(
                 proto::method::MEDIA_FLOOR_SUBSCRIBE,
-                serde_json::to_value(proto::FloorSubscribeParams { hz: cfg.floor_hz }).ok(),
+                serde_json::to_value(proto::FloorSubscribeParams {
+                    hz: cfg.floor_hz,
+                    gray_width: cfg.gray_width,
+                })
+                .ok(),
             ),
             proto::method::MEDIA_FLOOR_SEEN,
             move |p| {
@@ -1148,6 +1205,11 @@ pub fn open(
     let lens =
         Lens::of(&k).ok_or_else(|| OpenError(format!("unusable camera intrinsics {k:?}")))?;
     let (w, h) = (first.width as usize, first.height as usize);
+    let first_look = FirstLook {
+        intrinsics: k.clone(),
+        mask: (first.width, first.height),
+        gray: first.gray.as_ref().map(|g| (g.width, g.height)),
+    };
     let before_imu = Arc::new(AtomicU64::new(0));
     let camera = DuckCamera {
         states: states.clone(),
@@ -1162,6 +1224,7 @@ pub fn open(
         imu_ns,
         before_imu: before_imu.clone(),
         warned: None,
+        gray_warned: false,
     };
     let commands = Arc::new(Commands::new(cfg.robot_socket.clone()));
     let base = DuckBase {
@@ -1234,7 +1297,7 @@ pub fn open(
             before_imu,
         }),
     };
-    Ok((robot, last_look, chip))
+    Ok((robot, last_look, chip, first_look))
 }
 
 #[cfg(test)]
@@ -1461,6 +1524,7 @@ pub(crate) mod tests {
             robot_socket: dir.join("robotd.sock"),
             media_socket: dir.join("media.sock"),
             floor_hz: Some(10.0),
+            gray_width: None,
             state_lead_s: 0.021,
             camera_pitch_deg: pitch,
             camera_roll_deg: 0.0,
@@ -1485,7 +1549,7 @@ pub(crate) mod tests {
     fn the_camera_and_the_imu_from_the_daemons() {
         let dir = std::env::temp_dir().join(format!("navd-duck-{}", std::process::id()));
         let (cfg, _, _) = duck(&dir, 1.0);
-        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         assert_eq!(robot.camera.mask_shape(), (6, 8));
         assert_eq!(robot.camera.rays().len(), 48);
         let frame = loop {
@@ -1652,6 +1716,7 @@ pub(crate) mod tests {
             imu_ns,
             before_imu: before_imu.clone(),
             warned: None,
+            gray_warned: false,
         };
         let mut look = |t_ns: u64| {
             lock(&looks.0).push_back(proto::FloorSeen {
@@ -1668,6 +1733,29 @@ pub(crate) mod tests {
         assert_eq!(before_imu.load(Ordering::Relaxed), 0);
         look(1_020_000_000);
         assert_eq!(before_imu.load(Ordering::Relaxed), 1);
+        // a look with its grey picture: the frame's picture, the grey in all three channels
+        let mut push = |t_ns: u64, data: &str| {
+            lock(&looks.0).push_back(proto::FloorSeen {
+                t_ns,
+                width: 8,
+                height: 6,
+                runs: vec![24, 24],
+                intrinsics: Some(intrinsics.clone()),
+                gray: Some(proto::FloorGray {
+                    width: 2,
+                    height: 1,
+                    data: data.into(),
+                }),
+                ..Default::default()
+            });
+            cam.read().unwrap().expect("a frame")
+        };
+        let frame = push(1_030_000_000, "AP8="); // [0, 255]
+        let image = frame.image.expect("its picture");
+        assert_eq!((image.width, image.height, image.channels), (2, 1, 3));
+        assert_eq!(image.data, [0, 0, 0, 255, 255, 255]);
+        // one that does not decode to its size: no picture, the look still stepped
+        assert!(push(1_040_000_000, "AA==").image.is_none());
     }
 
     /// The legs: refused unless the robot walks, a twist while driving, one zero twist on a stop;
@@ -1677,7 +1765,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("navd-legs-{}", std::process::id()));
         let (cfg, policy, t) = duck(&dir, 0.0);
         *lock(&policy) = "held".to_owned();
-        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         let base = robot.base.clone().unwrap();
         let e = base.start().unwrap_err();
         assert!(e.to_string().contains("not walking"), "{e}");
@@ -1717,7 +1805,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("navd-glance-{}", std::process::id()));
         let (mut cfg, _, t) = duck(&dir, 0.0);
         cfg.glance_pitch = 0.25;
-        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         let wait = || std::thread::sleep(Duration::from_millis(200));
         let pitch = || told(&t, "robot.head").last().unwrap()["head_pitch"].clone();
         let head = robot.head.as_mut().unwrap();
@@ -1788,7 +1876,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("navd-kick-{}", std::process::id()));
         let (cfg, policy, t) = duck_turning(&dir, 0.0, 0.0);
         *lock(&policy) = "walk".to_owned();
-        let (mut robot, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
+        let (mut robot, _, _, _) = open(&cfg, Duration::from_secs(3)).unwrap();
         let base = robot.base.clone().unwrap();
         base.start().unwrap();
         let turn = |n: usize, w: f64| {

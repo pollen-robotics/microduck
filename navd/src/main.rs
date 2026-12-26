@@ -12,6 +12,7 @@ mod geometry;
 mod mask;
 mod server;
 mod session;
+mod slam;
 mod up;
 
 use std::os::unix::fs::PermissionsExt;
@@ -81,10 +82,13 @@ async fn run(args: Args) -> Result<()> {
     if let Some((key, reason)) = nav.check() {
         anyhow::bail!("[nav] {key} {reason}");
     }
-    let (cfg, mut duck, overrides) = config::build(&nav, &args.robot_socket, &args.media_socket)?;
+    let (mut cfg, mut duck, overrides) =
+        config::build(&nav, &args.robot_socket, &args.media_socket)?;
     if duck.floor_hz.is_none() {
         duck.floor_hz = Some(params.floor_seg.hz());
     }
+    // The SLAM's files, written now; any that cannot be is the SLAM off, never navigation.
+    slam::prepare(&mut cfg, &mut duck);
     tracing::info!(
         config = %cfg.path,
         overrides = %overrides.join(", "),
@@ -92,6 +96,7 @@ async fn run(args: Args) -> Result<()> {
         camera_roll_deg = duck.camera_roll_deg,
         survey = cfg.survey.enabled,
         map_moving = cfg.survey.map_moving,
+        slam = cfg.slam.enabled,
         "Navette config"
     );
     let _ = std::fs::create_dir_all(&args.runs);

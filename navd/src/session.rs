@@ -244,20 +244,24 @@ impl Session {
     }
 
     fn open(&self) -> Result<(RuntimeHandle, Arc<AtomicU64>), String> {
-        let (robot, last_look, chip) =
+        let (robot, last_look, chip, first) =
             duck::open(&self.duck, self.open_timeout).map_err(|e| e.to_string())?;
+        // The SLAM's camera: the grey picture's calibration, from this camera's first look.
+        let mut cfg = self.cfg.clone();
+        crate::slam::write_calib(&mut cfg, &first);
         prune_runs(&self.runs, KEEP_RUNS - 1);
         let mut options = Options::new(&self.runs);
         options.record = Record::Keyframes;
         options.up_filter = Some(chip.filter());
-        // No SLAM on the duck: without this, every START (watch -> explore, explore -> goto) began with an
-        // empty map, and a goto set off with nothing of what the exploration had seen. The whole session is
-        // one odometry frame, so the map stays true until `off`.
+        // Without this, a START with the SLAM off (watch -> explore, explore -> goto) began with an empty
+        // map, and a goto set off with nothing of what the exploration had seen. The whole session is one
+        // odometry frame, so the map stays true until `off`. With the SLAM on, the runtime keeps it within
+        // one SLAM chunk (a handling starts the next).
         options.keep_map_without_slam = true;
         options.log = Some(Arc::new(
             |line: &str| tracing::info!(target: "navette", "{line}"),
         ));
-        let h = Runtime::spawn(robot, &self.cfg, options).map_err(|e| e.to_string())?;
+        let h = Runtime::spawn(robot, &cfg, options).map_err(|e| e.to_string())?;
         tracing::info!(out = %h.out_dir().display(), "navigation on: Navette's runtime is up");
         Ok((h, last_look))
     }

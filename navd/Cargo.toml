@@ -14,13 +14,17 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
+# The floor look's grey picture arrives base64 in the JSON line — the version the workspace resolves.
+base64 = "0.22"
 clap = { workspace = true, features = ["derive"] }
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 libc = "0.2"
 # Navette's runtime and core, pure Rust. Pinned to a commit: a moved branch would change what the
-# duck does without a change here. No `xfeat` (its ONNX runtime is the SLAM's, off on the duck).
-navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "77d14b55b3f5710709d6a27cdb8b0e77767aa0b9" }
-navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "77d14b55b3f5710709d6a27cdb8b0e77767aa0b9", default-features = false }
+# duck does without a change here. No `xfeat`: the SLAM relocalises by ORB votes on the duck, and
+# without an ONNX runtime loaded nothing needs memory both writable and executable
+# (`MemoryDenyWriteExecute`).
+navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "056179b0254e4968570f885140ecb16647acbd3f" }
+navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "056179b0254e4968570f885140ecb16647acbd3f", default-features = false }
 toml = "0.8"
 robotd-params = { path = "../robotd-params" }
 serde = { workspace = true }

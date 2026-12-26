@@ -40,6 +40,13 @@ fn overrides(nav: &NavParams) -> Vec<(&'static str, &'static str, Value)> {
     f(nav.state_lead_s, &[("adapter", "state_lead_s")]);
     if let Some(on) = nav.survey {
         out.push(("survey", "enabled", Value::Boolean(on)));
+        if !on {
+            // The SLAM maps from the survey's still looks and relocalises from its sweep: without the
+            // survey it has neither, so it is off too (and its settings that need the survey with it).
+            out.push(("slam", "enabled", Value::Boolean(false)));
+            out.push(("slam", "still_only", Value::Boolean(false)));
+            out.push(("slam", "reloc_look", Value::String("turn".into())));
+        }
     }
     if let Some(on) = nav.map_moving {
         out.push(("survey", "map_moving", Value::Boolean(on)));
@@ -133,6 +140,7 @@ fn duck_cfg(cfg: &Config, robot_socket: &Path, media_socket: &Path) -> Result<Du
         robot_socket: robot_socket.to_owned(),
         media_socket: media_socket.to_owned(),
         floor_hz: (floor_hz > 0.0).then_some(floor_hz),
+        gray_width: None, // crate::slam::prepare, with [slam] on
         state_lead_s: num("state_lead_s", 0.0)?,
         camera_pitch_deg: num("camera_pitch_deg", 0.0)?,
         camera_roll_deg: num("camera_roll_deg", 0.0)?,
@@ -169,6 +177,38 @@ mod tests {
         assert_eq!(duck.glance_pitch, 0.40);
         assert_eq!(duck.floor_hz, None);
         assert!((duck.state_lead_s - 0.021).abs() < 1e-12);
+        // the SLAM in shadow, from the still looks, relocalising from the head sweep first
+        assert!(cfg.slam.enabled && !cfg.slam.live && cfg.slam.still_only);
+        assert_eq!((cfg.slam.spin_deg, cfg.slam.look_deg), (100.0, 180.0));
+        assert_eq!(
+            (cfg.slam.reloc.as_str(), cfg.slam.reloc_look.as_str()),
+            ("votes", "sweep")
+        );
+        assert_eq!(cfg.slam.maps_dir, "/var/lib/navd/maps");
+        assert_eq!(cfg.slam.vocab, "/var/lib/navd/orb_vocab_k1000.npz");
+        assert_eq!(
+            crate::slam::calib_path(&cfg),
+            Some(PathBuf::from("/var/lib/navd/camera_gray.json"))
+        );
+        assert_eq!(
+            duck.gray_width, None,
+            "asked for by slam::prepare, once its files are written"
+        );
+    }
+
+    /// `[nav] survey = false`: the SLAM, which maps from the survey's still looks and relocalises from
+    /// its sweep, is off with it (the config would not parse otherwise).
+    #[test]
+    fn without_the_survey_the_slam_is_off() {
+        let (r, m) = sockets();
+        let nav = NavParams {
+            survey: Some(false),
+            ..NavParams::default()
+        };
+        let (cfg, _, said) = build(&nav, &r, &m).unwrap();
+        assert!(!cfg.survey.enabled && !cfg.slam.enabled);
+        assert!(!cfg.slam.still_only && cfg.slam.reloc_look == "turn");
+        assert_eq!(said.len(), 4);
     }
 
     /// A key `[nav]` sets is written over the file's, everywhere it belongs; an unset one is not.

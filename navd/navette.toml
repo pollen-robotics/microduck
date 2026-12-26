@@ -146,6 +146,31 @@ turn_deg = 0.0
 turn_w = 1.2
 map_moving = false
 
+[slam]
+# Navette's SLAM in shadow (live = false): it builds and saves a map of the home and relocalises at a START, but
+# the navigator plans on its own map as before. navd writes the files it reads under /var/lib/navd (StateDirectory)
+# and asks mediad for each look's picture in grey (640 x 360); any that cannot be is the SLAM off, never navigation.
+enabled = true
+maps_dir = "/var/lib/navd/maps"
+# Written by navd at start from the copy in its binary (Navette's robots/places/orb_vocab_k1000.npz).
+vocab = "/var/lib/navd/orb_vocab_k1000.npz"
+live = false
+# Only the frames taken standing still, the survey's sweeps included: the walking camera shakes (2026-12-26).
+still_only = true
+# A local map closes after 100 deg of turn: the survey's +-60 deg head sweeps; at 180 none ever closes (goto6
+# offline: 6 of 60 matches accepted at 100, none at 180).
+spin_deg = 100.0
+# ORB votes: no ONNX runtime in navd (MemoryDenyWriteExecute holds).
+reloc = "votes"
+xfeat_model = ""
+xfeat_width = 320
+# Relocalise from the START survey's head sweep, and turn in place only if that is not accepted (goto6 offline:
+# a sweep alone 7 of 10, sweep + turn 9 of 10, no false match). The turn: 180 deg at 0.4 rad/s, a view every 30.
+reloc_look = "sweep"
+look_deg = 180.0
+look_w = 0.4
+view_deg = 30.0
+
 [adapter]
 # navd's own: its sockets come from its command line (robotd's and mediad's, on the duck).
 # Floor looks per second asked of mediad; 0 = its [floor_seg] hz (10 on the navette build). [nav] floor_hz.
@@ -167,3 +192,5 @@ head_nav = [0.0, 0.48, 0.0, 0.0]
 # Added to head_nav's head_pitch to look down at the ground just ahead ([glance]), rad; 0: never look down.
 # Look down by this much more (rad): camera ~41 deg down, measured standing on Ducky 2026-12-17.
 glance_pitch = 0.40
+# Where navd writes the camera's calibration for the grey picture ([slam]), from the first floor look's intrinsics.
+calib = "/var/lib/navd/camera_gray.json"
