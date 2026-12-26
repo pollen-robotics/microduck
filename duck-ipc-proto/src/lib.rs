@@ -737,7 +737,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 ///
 /// [`NavGoalParams::yaw`]: the heading to turn to once at the goal, in [`NavPose`]'s frame. Absent,
 /// the robot faces the way it came, as before. A v73 `navd` refuses the field by name.
-pub const API_VERSION: u32 = 74;
+///
+/// # v75 — the floor's grey picture
+///
+/// [`FloorSubscribeParams::gray_width`]: a subscriber may ask for each look's picture in grey, the
+/// same capture as the mask, in [`FloorSeen::gray`] — `navd`'s SLAM recognises places from it.
+/// Absent or zero, nothing changes and nothing is made. A v74 `mediad` refuses the key by name, so
+/// a `navd` that asks for it needs `mediad` from the same install.
+pub const API_VERSION: u32 = 75;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -6925,6 +6932,35 @@ pub struct FloorSubscribeParams {
     /// Looks per second. Absent is `[floor_seg] hz`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hz: Option<f64>,
+    /// Each look's picture in grey too, this many pixels wide ([`FloorSeen::gray`]). Absent or
+    /// zero: no picture, and none is made. `mediad` makes one width at a time: a second subscriber
+    /// asking for another is refused. (v75)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gray_width: Option<u32>,
+}
+
+/// A look's picture in grey ([`FloorSeen::gray`]): the upright frame the mask was made from, its
+/// luma area-sampled to `width × height` (the frame's aspect kept) and stretched to full range
+/// (0..255, the samplers' BT.601 convention).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloorGray {
+    pub width: u32,
+    pub height: u32,
+    /// The pixels, row-major, one byte each, standard base64: `width × height` bytes once decoded.
+    pub data: String,
+}
+
+impl std::fmt::Debug for FloorGray {
+    /// The size, not the picture: a look is logged whole elsewhere, and 300 kB of base64 in a log
+    /// line hides everything around it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FloorGray")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("data", &format_args!("<{} base64 chars>", self.data.len()))
+            .finish()
+    }
 }
 
 /// The camera's intrinsics in a floor mask's own pixels: the upright picture's, scaled to the
@@ -6963,6 +6999,10 @@ pub struct FloorSeen {
     /// `timestamp-offset` to zero so that a peer can match a mask to the frame it shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtp_ts: Option<u32>,
+    /// The frame in grey, for a subscriber that asked ([`FloorSubscribeParams::gray_width`]);
+    /// absent otherwise. (v75)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gray: Option<FloorGray>,
 }
 
 /// A pose in navigation's map: metres, metres, radians — the odometry frame from where `navd` was
@@ -9357,6 +9397,50 @@ mod tests {
     }
 
     /// Redaction must not extend to the wire, or `configd` would receive no key at all.
+    /// v75's grey picture: absent from both sides unless asked for, so a v74 subscriber and a v74
+    /// look read and write the same bytes as before; an older `mediad` refuses the key by name.
+    #[test]
+    fn the_floor_gray_is_absent_unless_asked_for() {
+        let params: FloorSubscribeParams = serde_json::from_str(r#"{"hz":2.0}"#).unwrap();
+        assert_eq!(params.gray_width, None);
+        assert_eq!(serde_json::to_string(&params).unwrap(), r#"{"hz":2.0}"#);
+        let asked: FloorSubscribeParams = serde_json::from_str(r#"{"gray_width":640}"#).unwrap();
+        assert_eq!(asked.gray_width, Some(640));
+        let seen = FloorSeen {
+            t_ns: 7,
+            width: 2,
+            height: 1,
+            runs: vec![2],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&seen).unwrap();
+        assert!(!text.contains("gray"), "{text}");
+        let with = FloorSeen {
+            gray: Some(FloorGray {
+                width: 2,
+                height: 1,
+                data: "AAE=".into(),
+            }),
+            ..seen
+        };
+        let back: FloorSeen = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+    }
+
+    /// A grey picture's Debug says its size, never its pixels.
+    #[test]
+    fn a_floor_gray_debug_shows_its_size_not_its_pixels() {
+        let g = FloorGray {
+            width: 640,
+            height: 360,
+            data: "QUJD".repeat(1000),
+        };
+        let text = format!("{g:?}");
+        assert!(
+            text.contains("640") && text.contains("<4000 base64 chars>") && !text.contains("QUJD")
+        );
+    }
+
     #[test]
     fn a_wifi_key_still_serialises() {
         let params = NetConnectParams {

@@ -118,15 +118,81 @@ pub fn overlay_notification(seen: &proto::FloorSeen) -> String {
     .to_string()
 }
 
-/// One look as a subscriber reads it: `media.floorSeen`, [`proto::FloorSeen`].
-pub fn seen_notification(seen: &proto::FloorSeen) -> String {
+/// One look as a subscriber reads it: `media.floorSeen`, [`proto::FloorSeen`] — its grey picture
+/// only for a subscriber that asked for one (`gray`).
+pub fn seen_notification(seen: &proto::FloorSeen, gray: bool) -> String {
+    if gray || seen.gray.is_none() {
+        return serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": proto::method::MEDIA_FLOOR_SEEN,
+            "params": seen,
+        })
+        .to_string();
+    }
+    // Without the picture, from a borrowed copy: the runs are not cloned per subscriber.
+    #[derive(serde::Serialize)]
+    struct Seen<'a> {
+        t_ns: u64,
+        width: u32,
+        height: u32,
+        runs: &'a [u32],
+        walkable: f32,
+        took_ms: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        intrinsics: Option<&'a proto::FloorIntrinsics>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtp_ts: Option<u32>,
+    }
     serde_json::json!({
         "jsonrpc": "2.0",
         "method": proto::method::MEDIA_FLOOR_SEEN,
-        "params": seen,
+        "params": Seen {
+            t_ns: seen.t_ns,
+            width: seen.width,
+            height: seen.height,
+            runs: &seen.runs,
+            walkable: seen.walkable,
+            took_ms: seen.took_ms,
+            intrinsics: seen.intrinsics.as_ref(),
+            rtp_ts: seen.rtp_ts,
+        },
     })
     .to_string()
 }
+
+/// The grey picture's height for a width: the upright frame's aspect, rounded, at least 1.
+pub fn gray_height(width: u32, upright_w: usize, upright_h: usize) -> u32 {
+    ((width as f64 * upright_h as f64 / upright_w.max(1) as f64).round() as u32).max(1)
+}
+
+/// A subscription's claim on the grey picture ([`Hub::floor_gray`]): the width made while any is
+/// held, nothing once the last is dropped.
+struct GrayClaim<'a>(&'a Hub);
+
+impl<'a> GrayClaim<'a> {
+    /// Claim `width`, or say which width is already made for another subscriber.
+    fn new(hub: &'a Hub, width: u32) -> std::result::Result<Self, u32> {
+        let mut gray = hub.floor_gray.lock().unwrap_or_else(|e| e.into_inner());
+        if gray.1 > 0 && gray.0 != width {
+            return Err(gray.0);
+        }
+        *gray = (width, gray.1 + 1);
+        Ok(Self(hub))
+    }
+}
+
+impl Drop for GrayClaim<'_> {
+    fn drop(&mut self) {
+        let mut gray = self.0.floor_gray.lock().unwrap_or_else(|e| e.into_inner());
+        gray.1 = gray.1.saturating_sub(1);
+        if gray.1 == 0 {
+            gray.0 = 0;
+        }
+    }
+}
+
+/// The largest grey picture a subscriber may ask for: the camera's own width.
+pub const GRAY_WIDTH_MAX: u32 = 1280;
 
 /// Which looks a subscriber gets: every one at the model's rate, or one every `1 / hz` for a
 /// subscriber that asked for fewer.
@@ -258,6 +324,45 @@ where
         .await?;
         return Ok(());
     }
+    let gray_width = params.gray_width.filter(|w| *w > 0);
+    if let Some(width) = gray_width
+        && width > GRAY_WIDTH_MAX
+    {
+        respond(
+            &mut write,
+            proto::Response::err(
+                id,
+                proto::Error::new(
+                    proto::code::INVALID_PARAMS,
+                    format!("gray_width must be at most {GRAY_WIDTH_MAX}, got {width}"),
+                ),
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+    // Claimed before the answer, as the looks are subscribed: the first look after `null` has it.
+    let _gray = match gray_width.map(|width| GrayClaim::new(hub, width)) {
+        Some(Err(made)) => {
+            respond(
+                &mut write,
+                proto::Response::err(
+                    id,
+                    proto::Error::new(
+                        proto::code::INVALID_PARAMS,
+                        format!(
+                            "mediad makes one grey width at a time, and {made} is in use by \
+                             another subscriber"
+                        ),
+                    ),
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+        Some(Ok(claim)) => Some(claim),
+        None => None,
+    };
     let (mut pace, hz) = Pace::new(params.hz, rate);
     if params.hz.is_some_and(|asked| asked > rate) {
         tracing::info!(
@@ -269,7 +374,7 @@ where
     let mut looks = hub.floor.subscribe();
     let _counted = Subscribed::new(hub);
     respond(&mut write, proto::Response::ok(id, &())).await?;
-    tracing::info!(hz, "floor: subscribed");
+    tracing::info!(hz, gray_width, "floor: subscribed");
 
     let mut scratch = [0u8; 256];
     loop {
@@ -279,7 +384,7 @@ where
                     if !pace.admit(seen.t_ns) {
                         continue;
                     }
-                    let mut line = seen_notification(&seen);
+                    let mut line = seen_notification(&seen, gray_width.is_some());
                     line.push('\n');
                     write.write_all(line.as_bytes()).await?;
                 }
@@ -389,9 +494,10 @@ mod runtime {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
+    use base64::Engine as _;
     use duck_detect::floor::{INPUT, MEAN, STD, decode, runs};
     use duck_ipc_proto as proto;
-    use uyvy::{Turn, stretch_from_uyvy};
+    use uyvy::{Turn, gray_from_uyvy, stretch_from_uyvy};
 
     use crate::laser::Hub;
     use crate::sensor::ImageTiming;
@@ -580,6 +686,7 @@ mod runtime {
             let pixels = mask_w * mask_h;
             let period = Duration::from_secs_f64(1.0 / self.hz);
             let (mut rgb, mut raw, mut mask) = (Vec::new(), Vec::new(), Vec::new());
+            let mut gray = Vec::new();
             let mut next = Instant::now();
             let mut last_error: Option<String> = None;
             // Since the last report, as the detectors count.
@@ -626,13 +733,35 @@ mod runtime {
 
                 // The stretch reads the frame where it lies rather than copying 1.8 MiB first;
                 // what leaves the closure is the 184 kB the model reads.
+                // A subscriber's grey picture, made from the same frame, only while one is asked for.
+                let gray_width = self
+                    .hub
+                    .floor_gray
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
                 let turn = self.turn;
+                let mut gray_size = None;
                 let looked = self.frames.inspect_next(|frame| {
                     if frame.format != crate::pipeline::CAPTURE_FORMAT {
                         return None;
                     }
                     let (w, h) = (frame.width as usize, frame.height as usize);
                     stretch_from_uyvy(&frame.data, w, h, mask_w, mask_h, turn, &mut rgb);
+                    if gray_width > 0 {
+                        let (upright_w, upright_h) = turn.upright(w, h);
+                        let gh = super::gray_height(gray_width, upright_w, upright_h);
+                        gray_from_uyvy(
+                            &frame.data,
+                            w,
+                            h,
+                            gray_width as usize,
+                            gh as usize,
+                            turn,
+                            &mut gray,
+                        );
+                        gray_size = Some((gray_width, gh));
+                    }
                     Some((frame.captured_t_ns, frame.running_ns, w, h))
                 });
                 let (stamp_ns, running_ns, width, height) = match looked {
@@ -702,6 +831,11 @@ mod runtime {
                             took_ms,
                             intrinsics,
                             rtp_ts: running_ns.map(crate::pipeline::rtp_timestamp),
+                            gray: gray_size.map(|(width, height)| proto::FloorGray {
+                                width,
+                                height,
+                                data: base64::engine::general_purpose::STANDARD.encode(&gray),
+                            }),
                         }));
                     }
                     Err(error) => {
@@ -822,7 +956,98 @@ mod tests {
                 distortion: Vec::new(),
             }),
             rtp_ts: None,
+            gray: None,
         }
+    }
+
+    /// A look carrying a grey picture, as the model thread makes it while one is asked for.
+    fn gray_look(t_ns: u64) -> proto::FloorSeen {
+        proto::FloorSeen {
+            gray: Some(proto::FloorGray {
+                width: 2,
+                height: 1,
+                data: "AP8=".into(),
+            }),
+            ..look(t_ns)
+        }
+    }
+
+    /// The grey picture goes to the subscriber that asked for it, at the width it asked for, and is
+    /// claimed while it is open: the model thread makes it only then.
+    #[tokio::test]
+    async fn the_grey_picture_goes_only_to_who_asked_and_only_while_asked() {
+        let hub = Arc::new(Hub::default());
+        hub.floor_running.set(Ok(5.0)).unwrap();
+        let (mut plain, plain_task) = subscribe(
+            hub.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe"}"#,
+        )
+        .await;
+        assert!(line(&mut plain).await["result"].is_null());
+        assert_eq!(*hub.floor_gray.lock().unwrap(), (0, 0)); // nobody asked: none made
+        let (mut grey, grey_task) = subscribe(
+            hub.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe","params":{"gray_width":640}}"#,
+        )
+        .await;
+        assert!(line(&mut grey).await["result"].is_null());
+        assert_eq!(*hub.floor_gray.lock().unwrap(), (640, 1));
+        // another width while 640 is made: refused, by name
+        let (mut other, other_task) = subscribe(
+            hub.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe","params":{"gray_width":320}}"#,
+        )
+        .await;
+        let refused = line(&mut other).await;
+        assert_eq!(refused["error"]["code"], proto::code::INVALID_PARAMS);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("640")
+        );
+        other_task.await.unwrap().unwrap();
+        assert_eq!(*hub.floor_gray.lock().unwrap(), (640, 1));
+
+        hub.floor.send(Arc::new(gray_look(1_000_000_000))).unwrap();
+        let with: proto::FloorSeen =
+            serde_json::from_value(line(&mut grey).await["params"].clone()).unwrap();
+        assert_eq!(with, gray_look(1_000_000_000));
+        let without = line(&mut plain).await;
+        assert!(without["params"].get("gray").is_none());
+        let without: proto::FloorSeen = serde_json::from_value(without["params"].clone()).unwrap();
+        assert_eq!(without, look(1_000_000_000)); // everything else as it was
+
+        drop(grey);
+        grey_task.await.unwrap().unwrap();
+        assert_eq!(*hub.floor_gray.lock().unwrap(), (0, 0)); // the last one gone: none made
+        drop(plain);
+        plain_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_grey_width_above_the_camera_is_refused() {
+        let hub = Arc::new(Hub::default());
+        hub.floor_running.set(Ok(5.0)).unwrap();
+        let (mut client, task) = subscribe(
+            hub.clone(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"media.floorSubscribe","params":{"gray_width":4000}}"#,
+        )
+        .await;
+        assert_eq!(
+            line(&mut client).await["error"]["code"],
+            proto::code::INVALID_PARAMS
+        );
+        task.await.unwrap().unwrap();
+        assert_eq!(*hub.floor_gray.lock().unwrap(), (0, 0));
+    }
+
+    /// The picture keeps the upright frame's aspect: 640 wide is 360 high upright, 1138 sideways.
+    #[test]
+    fn the_grey_height_keeps_the_upright_aspect() {
+        assert_eq!(gray_height(640, 1280, 720), 360);
+        assert_eq!(gray_height(640, 720, 1280), 1138);
+        assert_eq!(gray_height(1, 1280, 720), 1);
     }
 
     /// The console's line: `media.floor`, no id, and the overlay's fields and no others.

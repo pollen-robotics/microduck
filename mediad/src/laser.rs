@@ -557,6 +557,9 @@ pub struct Hub {
     /// How many `media.floorSubscribe` subscriptions are open — what wakes the floor model when
     /// the overlay is off. Consoles are not counted: they read the looks, they do not ask for them.
     pub floor_subscribers: std::sync::atomic::AtomicUsize,
+    /// The grey picture the floor looks carry (`FloorSubscribeParams::gray_width`): its width and
+    /// how many subscriptions asked for it. `(0, 0)`: none asked, and none is made.
+    pub floor_gray: std::sync::Mutex<(u32, usize)>,
     /// Whether the floor model is running: its rate, or why not. Set once by `main` at startup;
     /// what a `media.floorSubscribe` is answered from.
     pub floor_running: std::sync::OnceLock<std::result::Result<f64, String>>,
@@ -575,6 +578,7 @@ impl Default for Hub {
             floor: tokio::sync::broadcast::channel(4).0,
             floor_running: std::sync::OnceLock::new(),
             floor_subscribers: std::sync::atomic::AtomicUsize::new(0),
+            floor_gray: std::sync::Mutex::new((0, 0)),
         }
     }
 }

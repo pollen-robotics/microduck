@@ -46,6 +46,9 @@ libc = "0.2"
 duck-detect = { path = "../duck-detect" }
 # The sampler both the detector and the snapshot routes take a frame through.
 uyvy = { path = "../uyvy" }
+# `media.floorSeen`'s grey picture travels in the JSON line as base64 — the version `nfc` and
+# `updater` already resolve.
+base64 = "0.22"
 # JPEG for the frame stream and PNG for lossless console snapshots.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # The console's one route. Already in `Cargo.lock` — `updater` uses it for its test mirror — so it

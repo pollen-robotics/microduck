@@ -3287,6 +3287,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "axum",
+ "base64",
  "clap",
  "duck-detect",
  "duck-ipc-proto",

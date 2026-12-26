@@ -152,7 +152,11 @@ fn record(feeds: Feeds, dir: &Path, seconds: std::time::Duration) -> Result<(), 
                 jsonrpc: proto::JSONRPC_VERSION.to_owned(),
                 id: Some(proto::Id::Number(1)),
                 method: proto::method::MEDIA_FLOOR_SUBSCRIBE.to_owned(),
-                params: serde_json::to_value(proto::FloorSubscribeParams { hz: None }).ok(),
+                params: serde_json::to_value(proto::FloorSubscribeParams {
+                    hz: None,
+                    gray_width: None,
+                })
+                .ok(),
             },
         ),
     ];

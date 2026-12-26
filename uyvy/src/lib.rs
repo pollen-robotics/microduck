@@ -282,6 +282,54 @@ pub fn stretch_from_uyvy(
     }
 }
 
+/// `UYVY` to a grey picture `out_w × out_h`, upright: [`stretch_from_uyvy`]'s sampling (four taps per
+/// pixel, the turn while sampling) on the luma alone, stretched to full range as [`rgb_at`] does.
+///
+/// For `navd`'s SLAM, which finds ORB features in it: the luma is what they are computed on, and the
+/// chroma would be thrown away.
+pub fn gray_from_uyvy(
+    uyvy: &[u8],
+    width: usize,
+    height: usize,
+    out_w: usize,
+    out_h: usize,
+    turn: Turn,
+    out: &mut Vec<u8>,
+) {
+    let (upright_w, upright_h) = turn.upright(width, height);
+    let stride = width * 2;
+    out.clear();
+    out.resize(out_w * out_h, 0);
+    if upright_w == 0 || upright_h == 0 || uyvy.len() < stride * height {
+        return; // a short frame, mid-teardown: black rather than a panic
+    }
+    let sample = |q: usize, out_n: usize, upright_n: usize| -> usize {
+        ((q * upright_n) / (4 * out_n)).min(upright_n - 1)
+    };
+    for y in 0..out_h {
+        let rows = [
+            sample(4 * y + 1, out_h, upright_h),
+            sample(4 * y + 3, out_h, upright_h),
+        ];
+        for x in 0..out_w {
+            let cols = [
+                sample(4 * x + 1, out_w, upright_w),
+                sample(4 * x + 3, out_w, upright_w),
+            ];
+            let mut sum = 0i32;
+            for &uy in &rows {
+                for &ux in &cols {
+                    let (source_x, source_y) = turn.source(ux, uy, width, height);
+                    let pair = source_y * stride + (source_x / 2) * 4;
+                    sum += uyvy[pair + 1 + 2 * (source_x & 1)] as i32 - 16;
+                }
+            }
+            // the four lumas' mean, then the full-range scale (298 / 256)
+            out[y * out_w + x] = ((298 * sum + 512) >> 10).clamp(0, 255) as u8;
+        }
+    }
+}
+
 /// One pixel of a UYVY row as RGB, unclamped: BT.601 limited range in fixed point, the samplers'
 /// shared convention (see [`letterbox_from_uyvy`]).
 fn rgb_at(uyvy: &[u8], row: usize, x: usize) -> [i32; 3] {
@@ -299,6 +347,32 @@ fn rgb_at(uyvy: &[u8], row: usize, x: usize) -> [i32; 3] {
 
 #[cfg(test)]
 mod tests {
+    /// The grey picture: the luma, full range, upright for every mount — a bright top-left corner
+    /// stays top-left once turned.
+    #[test]
+    fn the_grey_picture_is_the_upright_full_range_luma() {
+        let (w, h) = (8usize, 4usize);
+        // luma 16 (black) everywhere but the frame's top-left 2×2, 235 (white); chroma neutral
+        let mut frame = vec![0u8; w * h * 2];
+        for y in 0..h {
+            for x in 0..w {
+                let pair = y * w * 2 + (x / 2) * 4;
+                frame[pair] = 128;
+                frame[pair + 2] = 128;
+                frame[pair + 1 + 2 * (x & 1)] = if x < 2 && y < 2 { 235 } else { 16 };
+            }
+        }
+        let mut out = Vec::new();
+        gray_from_uyvy(&frame, w, h, 4, 2, Turn::None, &mut out);
+        assert_eq!(out, [255, 0, 0, 0, 0, 0, 0, 0]);
+        // a quarter turn clockwise: the frame's top-left goes to the upright top-right
+        gray_from_uyvy(&frame, w, h, 2, 4, Turn::Right, &mut out);
+        assert_eq!(out, [0, 255, 0, 0, 0, 0, 0, 0]);
+        // a short frame is black, not a panic
+        gray_from_uyvy(&frame[..10], w, h, 4, 2, Turn::None, &mut out);
+        assert!(out.iter().all(|p| *p == 0));
+    }
+
     use super::*;
 
     /// A quarter turn swaps the axes and moves a known corner, which is the whole of what a
