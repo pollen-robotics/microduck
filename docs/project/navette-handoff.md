@@ -29,7 +29,19 @@ Its built-in `navd/navette.toml` holds the settings Ducky ran with, so a duck ne
 the camera's `camera_pitch_deg` and `camera_roll_deg` are per duck: 0 until measured
 ([below](#calibrate-a-camera)).
 
-**Install**, on a dev board: `sudo robotctl update apply daemon --ref navette-proto`. Then:
+**Install**, on a dev board: `sudo robotctl update apply daemon --ref navette-proto`.
+
+- **This exact build has not run on a robot yet.** Ducky ran the same Navette and the same settings,
+  built on a laptop with the settings in a file under `/etc`; the CI build with its built-in settings was
+  not tried before this handoff.
+- **A dev board's six-hourly update check can replace it** with the newest `daemon-dev-main`, which has
+  no Navette changes ([`updater-design.md`](../design/updater-design.md)). Check that
+  `robotctl nav status` answers before a test, and apply the branch again if it doesn't.
+- **On 2026-12-26 neither `duckctl` nor the phone app got past the PIN check** on Ducky over
+  Bluetooth (`system.authenticate`, no reply within 15 s; the same after a reboot and after forgetting the
+  bond on the laptop). Cause not found. Join the duck to the test network before taking it somewhere new.
+
+Then:
 
 1. **Switch off pickup detection** while testing navigation:
    in the `sudo robotctl configure` editor, turn `[pickup] enabled` off. It mistakes a start from standing
@@ -52,7 +64,8 @@ robotctl nav status                                 # mode, pose, and why it isn
 - **The ToF is not used.**
 - **A far goto can stop on "watchdog: no navigator output"**: goto plans over the whole map inside the
   navigation step. The map is 12 m to keep that under the 0.6 s watchdog; the fix is the to-do below.
-- **The final heading** can be ~20° off: Navette stops turning once it is close enough.
+- **The final heading** was ~20° off once, on 2026-12-17; the test script may have parked the duck before
+  the final turn ended (`robotctl nav status` says `done` when it has). Not yet measured again.
 
 **To do, in order:**
 
