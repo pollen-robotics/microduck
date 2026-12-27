@@ -1041,6 +1041,11 @@ pub const REGISTRY: &[Entry] = &[
         "This duck's camera looks this much further down than the kinematics say, degrees",
     ),
     entry(
+        "nav.camera_roll_deg",
+        Kind::OptionalFloat,
+        "This duck's camera is turned this much about its axis against the head IMU, degrees",
+    ),
+    entry(
         "nav.state_lead_s",
         Kind::OptionalFloat,
         "robot.state stamped this much earlier than the head IMU, s",

@@ -2137,6 +2137,10 @@ pub struct NavParams {
     /// The camera looks this much further down than the kinematics say, degrees. Per duck:
     /// measured against the head ToF on a wall (Navette's `tools/microduck/tof_check.py --fit`).
     pub camera_pitch_deg: Option<f64>,
+    /// The camera is turned this much about its own axis against the head IMU, degrees, clockwise
+    /// seen from behind. Per duck: Ducky's measured +2.0 (goto6, 2026-12-26: image sides against
+    /// the centre within a head sweep, confirmed by the head ToF).
+    pub camera_roll_deg: Option<f64>,
     /// `robot.state` is stamped this much earlier than the head IMU (and the looks) for the same
     /// motion, seconds.
     pub state_lead_s: Option<f64>,
@@ -2196,6 +2200,7 @@ impl Default for NavParams {
             mode: NavStartMode::Off,
             config: None,
             camera_pitch_deg: None,
+            camera_roll_deg: None,
             state_lead_s: None,
             survey: None,
             map_moving: None,
@@ -2255,6 +2260,12 @@ impl NavParams {
             return Some(("camera_pitch_deg", "must be between -10 and 10"));
         }
         if self
+            .camera_roll_deg
+            .is_some_and(|d| !(d.is_finite() && d.abs() <= 10.0))
+        {
+            return Some(("camera_roll_deg", "must be between -10 and 10"));
+        }
+        if self
             .cmd_hz
             .is_some_and(|hz| !(hz.is_finite() && (2.0..=50.0).contains(&hz)))
         {
@@ -2290,6 +2301,13 @@ mod nav_tests {
             toml::from_str("[nav]\ncamera_pitch_deg = 0.81\nmap_moving = true\n").unwrap();
         assert_eq!(parsed.nav.camera_pitch_deg, Some(0.81));
         assert_eq!(parsed.nav.map_moving, Some(true));
+        let parsed: Params = toml::from_str("[nav]\ncamera_roll_deg = 2.0\n").unwrap();
+        assert_eq!(parsed.nav.camera_roll_deg, Some(2.0));
+        let p = NavParams {
+            camera_roll_deg: Some(15.0),
+            ..NavParams::default()
+        };
+        assert_eq!(p.check().map(|(k, _)| k), Some("camera_roll_deg"));
         assert_eq!(parsed.nav.v_max, None, "unset: the Navette config's");
     }
 }

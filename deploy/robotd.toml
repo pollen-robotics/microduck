@@ -779,6 +779,9 @@ mode = "walk"
 # Measured against the head ToF facing a wall (Navette's tools/microduck/tof_check.py --fit); each
 # module sits a little differently. 0.7 degrees is ~6 cm at 1 m and ~20 cm at 1.5 m.
 # camera_pitch_deg = 0.0
+# This duck's own too: the camera is turned this much about its own axis against the head IMU,
+# degrees, clockwise seen from behind. Ducky's is +2.0 (its walls doubled at the image sides).
+# camera_roll_deg = 0.0
 #
 # Map only standing still, and stop every 1.5 m to sweep the head left and right, turn round and
 # sweep again (Navette's [survey]): the walking camera shakes. On in the built-in config.

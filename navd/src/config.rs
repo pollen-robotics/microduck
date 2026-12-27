@@ -37,6 +37,7 @@ fn overrides(nav: &NavParams) -> Vec<(&'static str, &'static str, Value)> {
     f(nav.cmd_hz, &[("controller", "cmd_hz")]);
     f(nav.floor_hz, &[("adapter", "floor_hz")]);
     f(nav.camera_pitch_deg, &[("adapter", "camera_pitch_deg")]);
+    f(nav.camera_roll_deg, &[("adapter", "camera_roll_deg")]);
     f(nav.state_lead_s, &[("adapter", "state_lead_s")]);
     if let Some(on) = nav.survey {
         out.push(("survey", "enabled", Value::Boolean(on)));
@@ -218,6 +219,7 @@ mod tests {
         let nav = NavParams {
             v_max: Some(0.2),
             camera_pitch_deg: Some(0.81),
+            camera_roll_deg: Some(2.0),
             map_moving: Some(true),
             floor_hz: Some(5.0),
             ..NavParams::default()
@@ -228,8 +230,9 @@ mod tests {
         assert_eq!(cfg.controller.w_max, 1.2, "unset: the file's");
         assert!(cfg.survey.map_moving);
         assert_eq!(duck.camera_pitch_deg, 0.81);
+        assert_eq!(duck.camera_roll_deg, 2.0);
         assert_eq!(duck.floor_hz, Some(5.0));
-        assert_eq!(said.len(), 5);
+        assert_eq!(said.len(), 6);
     }
 
     #[test]

@@ -114,7 +114,9 @@ the adapter.
 - **Odometry holds well**, so the duck walks 1.5 m at up to 0.3 m/s between surveys.
 - **Each camera sits a little differently.** The DVT's camera looks 0.81° further down than the
   kinematics say. That puts a wall 6–7 cm too far at 1 m and about 20 cm too far at 1.5 m.
-  - `[nav] camera_pitch_deg` corrects it per duck.
+  - `[nav] camera_pitch_deg` corrects it per duck, and `[nav] camera_roll_deg` the roll: Ducky's
+    camera is turned +2.0° against its head IMU, which put walls at the image sides too far on one
+    side and too near on the other (goto6, 2026-12-26).
   - Measure it facing a wall with Navette's `tools/microduck/tof_check.py --fit`, which compares the
     camera's floor geometry with the head ToF.
   - With it set, the camera agrees with the ToF within about 1 cm from 0.5 m to 1.5 m.

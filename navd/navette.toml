@@ -179,7 +179,7 @@ floor_hz = 0
 # camera_pitch_deg on each duck (the DVT cream-dvt-antoine: 0.81, from Navette's tools/microduck/tof_check.py --fit).
 camera_pitch_deg = 0.0
 # The camera is turned this much about its own axis against the kinematics (deg, clockwise seen from behind): per
-# duck too, set in the file [nav] config names.
+# duck too, so 0 here and [nav] camera_roll_deg on each duck (Ducky: +2.0, goto6 2026-12-26).
 camera_roll_deg = 0.0
 # robot.state is stamped this much earlier than the head IMU, and than the looks, dated at mid-exposure, which
 # are on the IMU's timing (measured 2026-12-15: 21-24 ms; navd-design.md, Timing).
