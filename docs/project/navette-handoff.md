@@ -222,6 +222,7 @@ On one DVT duck on 2026-12-04, unless noted.
 | Camera and head IMU clocks | Agree within ±5 ms | Superseded: looks are now dated at mid-exposure, see [`navd-design.md`](../design/navd-design.md) Timing |
 | `robot.state` (joints, odometry) | Stamped ~21 ms earlier than both for the same motion | `state_lead_s = 0.021`. Superseded: earlier than the head IMU, not "both", see [`navd-design.md`](../design/navd-design.md) Timing |
 | Camera pitch on this duck | 0.81° further down than the model says | `camera_pitch_deg = 0.81` |
+| Camera roll on Ducky (2026-12-26, goto6) | +2.0° against its head IMU: walls on one side of the picture too far, on the other too near; constant over 10 days and 40–44 °C, so the mount, not IMU drift. Pitch +0.2°, lens fine | `[nav] camera_roll_deg = 2.0` in Ducky's `robotd.toml`. A replay with it: SLAM accepts 13 of 62 matches instead of 5 of 60, and they agree |
 | Wall distance, camera minus ToF | Before: about +1, +7, +20 cm at 0.5, 1, 1.5 m. After: +0.7, −1.2, +0.9 cm | – |
 | Head IMU's "up" | Drifts ~0.6° over its first 10 s | Wait 10 s before trusting far ranges |
 | Floor model, fp16 on the NPU | Same masks as the CPU (IoU 1.000), 38 ms against 87 ms | Used |
@@ -241,8 +242,10 @@ In this order.
 2. **Check that `watch` maps on a real duck.** A frame is mapped only after 1 s with the legs' odometry
    under 2 cm/s and about 3°/s. If a standing duck's odometry is noisier than that, `watch` never maps.
    The limits are `still_v` and `still_w` in `navd/navette.toml`.
-3. **Calibrate the second duck's camera.** The one used on 2026-12-08 has the first duck's 0.81° copied into
-   its config. The error differs from one camera to the next, so measure it ([below](#calibrate-a-camera)).
+3. **Calibrate every other duck's camera, pitch and roll.** The one used on 2026-12-08 has the first duck's
+   0.81° pitch copied into its config, and no duck but Ducky has had its roll checked (Ducky's: +2.0°). Both
+   differ from one camera to the next, so measure them ([below](#calibrate-a-camera), and
+   [the roll](#check-the-roll-too-on-every-duck)).
 4. **Look into a start that stopped by itself.** In the 2026-12-08 run, the first explore start ended after
    0.6 s with "watchdog: no navigator output for 0.6 s". The second start, 4 s later, worked. Not explained.
 5. **Review PRs 1 and 2**, then bring `microduck-rust` up to date with `rust-everywhere` and open its PR.
@@ -258,9 +261,14 @@ In this order.
 - **Does the head ToF give distance along its axis, or along each beam?** Our wall tests and ST's forum
   answers point to its axis; `kinematics/src/tof.rs` assumes each beam. Antoine isn't convinced yet, so leave
   that file alone until there are more measurements. The 0.81° fit assumed "along its axis"; navd itself
-  doesn't use the ToF.
+  doesn't use the ToF. One more measurement for "along its axis": on goto6 (2026-12-26) the floor the ToF
+  sees is flatter read that way (4.4 mm rms) than per beam (6.1 mm).
 - **Which way is up?** Standing still, the head IMU and the trunk IMU plus kinematics disagreed by ~3.3° in
-  one recording. Navette uses the head IMU. A box at a taped distance would settle it.
+  one recording. Navette uses the head IMU. A box at a taped distance would settle it. On Ducky's goto6
+  (2026-12-26) the gap splits into a part fixed to the head (roll −3.3°, pitch −0.8°) and one fixed to the
+  trunk (pitch −3.6°), the same over 10 days. The camera agrees with the head IMU but for its +2.0° roll
+  ([measured](#what-we-measured)), so navigation is right to use the head IMU; the trunk part (the body
+  IMU's mount or bias, or a neck joint's zero) may matter to the gait or the odometry, unchecked.
 - **Are the masks good from a duck's height?** The model was trained from a similar height but never on a
   duck's view, and we compared it only with itself, mostly in one office.
 
@@ -296,3 +304,21 @@ uv run python tools/microduck/tof_check.py robots/microduck.toml --fit --seconds
 4. It prints the new `camera_pitch_deg`. Put it in `robots/microduck.toml` and run again without `--fit`, at
    0.5, 1 and 1.5 m: camera and ToF should agree within about 1 cm.
 5. Put it under `[nav]` in the duck's `/etc/robot/robotd.toml`, and restart navd.
+
+### Check the roll too, on every duck
+
+`tof_check.py --fit` fits the pitch only. Ducky's camera turned out to be rolled +2.0° against its head IMU,
+and nothing showed it until SLAM's matches kept contradicting each other: the walls at the sides of the
+picture land too far on one side and too near on the other, so every wall is doubled when the head sweeps.
+A ChArUco board close to the duck had said 1.2°; measure at the navigation head pose and at range.
+
+1. Stand the duck, navigation on **watch** (the head goes to its navigation pose), and lay a straight tape
+   line or a board flat on the floor, square to the duck, at 1.0, 1.5 and 2.0 m.
+2. In the console's map, the line must be straight and square to the duck, and stay put while the survey
+   sweeps the head. A line that tilts (one end nearer) or moves with the head yaw is a roll error: roughly,
+   1° of roll moves the ends of a line at 1.5 m by several centimetres in opposite directions.
+3. Set `[nav] camera_roll_deg` (degrees, clockwise seen from behind; Ducky +2.0) in the duck's
+   `/etc/robot/robotd.toml`, restart navd, and check again.
+
+The offline measurement that found Ducky's (image sides against the centre within each sweep, and the head
+ToF's floor plane) is not in a repository yet: making it a tool, like `tof_check.py`, is on the to-do.
