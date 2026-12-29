@@ -184,7 +184,7 @@ enabled = true
 # robot to the roller is this one line plus `systemctl restart robotd`. The roller preset
 # is the prototype launcher's, rebased on the alpha defaults as its installer now is:
 # roller.onnx as the locomotion policy, the crouch on the ground-pick trigger (3.0 s, 0.8),
-# action_scale 0.8 — and everything else as walking has it: sit/stand, kicks, roulade, the
+# action_scale 0.8 — and everything else as walking has it: sit/stand, kicks, the
 # trained low-pass. The standing slot holds roller_stand_up.onnx — the walking gait, a frozen
 # copy of velstand.onnx — run only to get up after a fall (roller_getup below), never selected
 # by speed, never by body pose.
@@ -221,7 +221,7 @@ mode = "walk"
 # ground_pick = "alpha_ground_pick.onnx" A-button pick
 # kick_left   = "ball_kick_left.onnx"
 # kick_right  = "ball_kick_right.onnx"
-# roulade     = "roulade.onnx"           X-button forward roll
+# roulade     = "none"                   not in the set from v12; name a forward-roll file to add it
 
 # Requires ONNX Runtime on the board. It is dlopened, not linked, so a missing library is
 # a startup failure rather than a build one — robotd reports it through robot.health and

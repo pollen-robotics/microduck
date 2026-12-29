@@ -2105,11 +2105,12 @@ mod tests {
             ..Command::default()
         };
         let obs = Observation::build(
+            duck_control::Family::Legacy,
             &duck_control::imu::ImuData::default(),
             &DEFAULT_POSITION,
             &[0.0; NUM_JOINTS],
             &DEFAULT_POSITION,
-            &[0.0; ACTION_LEN],
+            &[0.0; NUM_JOINTS],
             &command,
         );
         let d = obs.as_slice();

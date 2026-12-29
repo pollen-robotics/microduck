@@ -5230,6 +5230,9 @@ fn skill_from_add(
             chain: from_manifest.is_some_and(|m| m.chain),
             entry_pose: pose.resolved(),
             command: command_spec.map(twist_of).transpose()?.unwrap_or_default(),
+            // `policy add` sets the range: it may keep the one the replaced entry had.
+            command_min: None,
+            command_max: None,
             // The manifest knows how to stop: `command.idle` is the twist that means "stop doing
             // the thing", and `unwind_s` is how long the policy needs to get there. A flag on the
             // command line wins, because a person watching the robot is a better judge than a

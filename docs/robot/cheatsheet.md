@@ -254,7 +254,7 @@ journalctl -u mediad -b | grep streaming
 ### Policies and skills
 
 A **slot** is what the robot runs by default — the walking gait, the standing network. A
-**skill** is what it runs when asked: a kick, the roulade, a bow. Both are files on the Hub, both
+**skill** is what it runs when asked: a kick, a bow. Both are files on the Hub, both
 change without a daemon release, and nothing below needs a restart.
 
 What this robot is running right now:
@@ -268,7 +268,6 @@ Two tables: the seven slots, then the skills — what runs by default, and what 
 ```text
    SKILL        RUNS FOR  POLICY
    kick_left       0.5 s  ball_kick_left.onnx
-   roulade           1 s  roulade.onnx
  * polite-bow        4 s  fffiloni/microduck-polite-bow-b1d864/main/policy.onnx
    ground_pick         —  driven by the robot itself
    sit_toggle          —  driven by the robot itself
@@ -424,12 +423,12 @@ $ robotctl robot do object-grasp --command 1.0,0,0
 error: object-grasp: command x is 1, outside the allowed 0.05 to 0.15
 ```
 
-**A skill added without a range takes no `--command` at all** — the kicks and the roulade were
+**A skill added without a range takes no `--command` at all** — the kicks were
 trained on one constant, and are refused any other:
 
 ```
-$ robotctl robot do roulade --command 0.1,0,0
-error: roulade: it declares no command range, so it takes no command: give it one with `robotctl policy add ... --command-min X,Y,Z --command-max X,Y,Z`
+$ robotctl robot do kick_left --command 0.1,0,0
+error: kick_left: it declares no command range, so it takes no command: give it one with `robotctl policy add ... --command-min X,Y,Z --command-max X,Y,Z`
 ```
 
 Adding a skill again — to point it at a newer file, say — keeps the range it already has, and
