@@ -24,6 +24,9 @@ pub struct Watch<D = Detector> {
     pause_from: [f64; NUM_JOINTS],
     /// The latest probability, for the log lines on an edge.
     p_held: Option<f32>,
+    /// `[pickup] start_grace_s`, and what is left of it since the last walk start.
+    start_grace: Duration,
+    grace_left: Duration,
 }
 
 /// The scoring half, so the bookkeeping is testable without a model or ONNX Runtime.
@@ -60,14 +63,17 @@ impl Watch {
         match Detector::load(&model) {
             Ok(detector) => {
                 tracing::warn!(model = %model.display(), "pickup detection watching");
-                Some(Self::new(
+                let mut watch = Self::new(
                     detector,
                     Thresholds {
                         pause_above: params.pause_threshold,
+                        pause_ticks: pause_ticks(params.pause_ms),
                         resume_below: params.resume_threshold,
                         ..Default::default()
                     },
-                ))
+                );
+                watch.start_grace = Duration::from_secs_f64(params.start_grace_s.max(0.0));
+                Some(watch)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "pickup detection unavailable");
@@ -75,6 +81,11 @@ impl Watch {
             }
         }
     }
+}
+
+/// `[pickup] pause_ms` in the loop's 20 ms ticks, at least one.
+fn pause_ticks(ms: f64) -> u32 {
+    ((ms / 20.0).round() as u32).max(1)
 }
 
 impl<D: Score> Watch<D> {
@@ -85,6 +96,8 @@ impl<D: Score> Watch<D> {
             previous: None,
             pause_from: [0.0; NUM_JOINTS],
             p_held: None,
+            start_grace: Duration::ZERO,
+            grace_left: Duration::ZERO,
         }
     }
 
@@ -107,12 +120,21 @@ impl<D: Score> Watch<D> {
     ///
     /// `fresh` is this tick's sample, or `None` on a dropped read: a coasted repeat is not a
     /// new row, and the latch only moves on rows.
+    ///
+    /// `started` is whether a walk starts from standing this tick: for `start_grace` after it,
+    /// the latch is fed "not held", so the first step cannot pause the robot.
     pub fn tick(
         &mut self,
         watching: bool,
         fresh: Option<&Sensors>,
         period: Duration,
+        started: bool,
     ) -> Option<Edge> {
+        if started {
+            self.grace_left = self.start_grace;
+        } else {
+            self.grace_left = self.grace_left.saturating_sub(period);
+        }
         if !watching {
             let was_paused = self.latch.paused();
             self.forget();
@@ -133,7 +155,8 @@ impl<D: Score> Watch<D> {
         match self.detector.observe(row) {
             Ok(Some(p)) => {
                 self.p_held = Some(p);
-                let edge = self.latch.update(p, period);
+                let graced = !self.grace_left.is_zero() && !self.latch.paused();
+                let edge = self.latch.update(if graced { 0.0 } else { p }, period);
                 if edge == Some(Edge::Pause) {
                     self.pause_from = previous_target;
                 }
@@ -213,7 +236,7 @@ mod tests {
     }
 
     fn step(w: &mut Watch<Scripted>, watching: bool, targets: [f64; NUM_JOINTS]) -> Option<Edge> {
-        let edge = w.tick(watching, Some(&Sensors::default()), TICK);
+        let edge = w.tick(watching, Some(&Sensors::default()), TICK, false);
         let commanded = if w.paused() { w.target() } else { targets };
         w.commanded(&commanded);
         edge
@@ -286,6 +309,36 @@ mod tests {
         assert!(!w.paused());
     }
 
+    /// For `start_grace` after a walk starts from standing the first step cannot pause the
+    /// robot (Ducky, 2026-12-16: p(held) 0.94 for 160–260 ms, 0.35 s after the start); after it,
+    /// a held robot pauses as before. A pause already under way is not cut by a start.
+    #[test]
+    fn a_walk_start_is_given_its_grace() {
+        let mut w = watch(0.99);
+        w.start_grace = Duration::from_millis(500);
+        let feed = |w: &mut Watch<Scripted>, started: bool| {
+            let edge = w.tick(true, Some(&Sensors::default()), TICK, started);
+            w.commanded(&DEFAULT_POSITION);
+            edge
+        };
+        assert_eq!(feed(&mut w, true), None);
+        for _ in 0..24 {
+            assert_eq!(feed(&mut w, false), None, "within the grace");
+        }
+        let edges: Vec<_> = (0..10).filter_map(|_| feed(&mut w, false)).collect();
+        assert_eq!(edges, vec![Edge::Pause], "held past the grace: paused");
+        assert_eq!(feed(&mut w, true), None);
+        assert!(w.paused(), "a start does not cut a pause");
+    }
+
+    /// `pause_ms` sets how many ticks above the threshold a pause needs.
+    #[test]
+    fn pause_ms_sets_the_dwell() {
+        assert_eq!(pause_ticks(100.0), Thresholds::default().pause_ticks);
+        assert_eq!(pause_ticks(200.0), 10);
+        assert_eq!(pause_ticks(0.0), 1, "at least one tick");
+    }
+
     /// A dropped read is not a row: the latch must not advance on a repeated sample.
     #[test]
     fn a_dropped_read_adds_no_row() {
@@ -293,7 +346,7 @@ mod tests {
         step(&mut w, true, DEFAULT_POSITION);
         step(&mut w, true, DEFAULT_POSITION);
         let before = w.detector.rows.len();
-        assert_eq!(w.tick(true, None, TICK), None);
+        assert_eq!(w.tick(true, None, TICK, false), None);
         assert_eq!(w.detector.rows.len(), before);
     }
 

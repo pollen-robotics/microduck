@@ -450,6 +450,16 @@ mode = "walk"
 # pause_threshold = 0.8
 # resume_threshold = 0.35
 
+# How long p(held) must stay above pause_threshold before it pauses, ms. 100 is what the model
+# was evaluated with; 200 clears the settle after a stop (Ducky held 0.93 for 80 ms) and costs a
+# real lift 0.1 s.
+# pause_ms = 100.0
+
+# No pause for this long after a walk starts from standing, s. The model never saw a step-off:
+# on Ducky the first step held p(held) at 0.94 for 160–260 ms and paused it twice. 1.5 clears
+# that; a lift in the second and a half after a start is caught that much later. 0 = none.
+# start_grace_s = 0.0
+
 [theremin]
 # The ToF theremin: a hand's distance in front of the beak becomes a note, and the mouth
 # opens with the pitch. Picked up with `robotctl theremin` (or `robot.theremin`) — this

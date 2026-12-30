@@ -2002,6 +2002,15 @@ pub struct PickupParams {
     /// fixed pose, from tipping before the policy has it back — at the price of more false
     /// resumes in the hand.
     pub resume_threshold: f32,
+    /// How long p(held) must stay above `pause_threshold` before it pauses, ms (loop ticks of
+    /// 20 ms, rounded). 100 is what the model was evaluated with; Ducky's stops, settling, held
+    /// it above 0.8 for 80 ms (2026-12-16), so 200 keeps a margin and costs a real lift 0.1 s.
+    pub pause_ms: f64,
+    /// For this long after a walk starts from standing (the twist going from zero to non-zero),
+    /// seconds, the watch cannot pause. Ducky's first step from standing held p(held) above 0.8
+    /// for 160–260 ms, 0.35 s after the start, and paused it twice (2026-12-16); the model never
+    /// saw a step-off. 0 = no grace. A pause already under way is left alone.
+    pub start_grace_s: f64,
 }
 
 impl Default for PickupParams {
@@ -2011,6 +2020,8 @@ impl Default for PickupParams {
             model: None,
             pause_threshold: 0.8,
             resume_threshold: 0.35,
+            pause_ms: 100.0,
+            start_grace_s: 0.0,
         }
     }
 }

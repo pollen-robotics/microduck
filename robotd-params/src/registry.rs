@@ -644,6 +644,16 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Float,
         "Resume below this p(held), held for 80 ms — higher resumes sooner after a put-down",
     ),
+    entry(
+        "pickup.pause_ms",
+        Kind::Float,
+        "How long p(held) stays above the pause threshold before it pauses, ms",
+    ),
+    entry(
+        "pickup.start_grace_s",
+        Kind::Float,
+        "No pause for this long after a walk starts from standing, s",
+    ),
     // ── [theremin] ───────────────────────────────────────────────────────────
     feature(
         "theremin.enabled",

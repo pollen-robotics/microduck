@@ -2720,6 +2720,8 @@ async fn control_loop<T: RobotIo>(
     // the loop below loads, scores or pauses anything. A model that will not load is a
     // warning, not unhealthy: the classifier is a convenience, and the robot walks without it.
     let mut pickup_watch = pickup::Watch::build(&params.pickup);
+    // Whether a walk was asked for last tick: a start from standing is the first tick it is.
+    let mut pickup_was_walking = false;
 
     // The theremin. `[theremin] enabled` is off by default, so on most ducks this is `None`
     // and nothing here subscribes to depth at all — `tofd` keeps its own counsel, and
@@ -3903,7 +3905,10 @@ async fn control_loop<T: RobotIo>(
                         .as_ref()
                         .is_some_and(|c| !c.busy() && !c.is_sitting());
                 let p_held = watch.p_held().map(|p| format!("{p:.2}"));
-                match watch.tick(watching, fresh.as_ref(), period) {
+                let walking = gated.twist.iter().any(|v| *v != 0.0);
+                let started = walking && !pickup_was_walking;
+                pickup_was_walking = walking;
+                match watch.tick(watching, fresh.as_ref(), period, started) {
                     Some(pickup::Edge::Pause) => {
                         tracing::warn!(
                             p_held = watch.p_held().map(|p| format!("{p:.2}")),
