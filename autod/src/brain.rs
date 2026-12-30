@@ -697,7 +697,7 @@ const SET_DOWN_S: f64 = 20.0;
 const GO_OVER_S: f64 = 1.5;
 /// Not shot again for this long after getting up, nor held up again after a gun that never fired.
 const SHOT_AGAIN_S: f64 = 12.0;
-const SPARED_AGAIN_S: f64 = 6.0;
+const SPARED_AGAIN_S: f64 = 3.0;
 
 /// How long each lasts (s), as `robotd/emotions/` has them.
 const EMOTION_S: [(&str, f64); 12] = [
@@ -5784,7 +5784,14 @@ impl Brain {
             [0.0, -g[1], g[2], 0.0]
         };
         let Some(hit_at) = self.shot.hit_at else {
-            match self.hands.barrel(self.shot.id, self.clock) {
+            let mut barrel = self.hands.barrel(self.shot.id, self.clock);
+            if barrel == Barrel::Gone
+                && let Some(id) = self.hands.another_gun(self.clock)
+            {
+                self.shot.id = id;
+                barrel = self.hands.barrel(id, self.clock);
+            }
+            match barrel {
                 Barrel::Aimed(xy, z) => {
                     (self.shot.xy, self.shot.z) = (xy, z);
                     if t >= shot::NERVE_S {
@@ -10914,7 +10921,7 @@ mod tests {
         let mut bench = settled(4);
         let run = aimed_at(&mut bench, 12.0, true, |_| Some("gun"), |_| {});
         let honk = first(&run, |o| o.sound == Some(Sound::Alarm)).unwrap();
-        assert!((3.5..5.0).contains(&honk), "{honk}");
+        assert!((2.5..4.0).contains(&honk), "{honk}");
 
         let mut bench = settled(4);
         let run = aimed_at(
@@ -10936,9 +10943,9 @@ mod tests {
         use crate::hand_attention::{HandSighting, Pose};
         let mut bench = settled(6);
         let mut sounds = Vec::new();
-        for k in 0..200 {
+        for k in 0..140 {
             if k % 10 == 0 {
-                let xy = if k < 100 { [0.7, -0.6] } else { [0.9, 0.6] };
+                let xy = if k < 60 { [0.7, -0.6] } else { [0.9, 0.6] };
                 bench.brain.see_hands(&[HandSighting {
                     xy,
                     z: 0.3,
@@ -10949,6 +10956,25 @@ mod tests {
         }
         assert_eq!(bench.brain.state(), State::Shot);
         assert!(!sounds.contains(&Sound::Alarm));
+    }
+
+    /// One look of it as a new hand, just before the old one is given up: held up still.
+    #[test]
+    fn a_gun_that_changed_hands_at_the_last_moment_is_not_let_off() {
+        use crate::hand_attention::{HandSighting, Pose};
+        let mut bench = settled(6);
+        for k in 0..120 {
+            if k % 10 == 0 && !(50..80).contains(&k) {
+                let xy = if k < 50 { [0.7, -0.6] } else { [0.9, 0.6] };
+                bench.brain.see_hands(&[HandSighting {
+                    xy,
+                    z: 0.3,
+                    pose: Pose::Gun,
+                }]);
+            }
+            bench.tick(|_| {});
+        }
+        assert_eq!(bench.brain.state(), State::Shot);
     }
 
     /// It does not see behind it: near where the floor ended, or just put down, or with a `robotd`

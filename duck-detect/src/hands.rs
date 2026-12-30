@@ -306,6 +306,9 @@ impl Hand {
         if let Some(gun) = self.gun(fingers[0] && fingers[1]) {
             return gun;
         }
+        if count < 4 && self.gun_into_lens() {
+            return Pose::Gun;
+        }
         // The thumb is out when its tip is far from the index root, measured in palms.
         let thumb = dist(p[THUMB_TIP], p[INDEX_MCP]) > 0.5 * self.palm_px()
             && dist(p[THUMB_TIP], p[INDEX_MCP]) > dist(p[3], p[INDEX_MCP])
@@ -382,6 +385,24 @@ impl Hand {
         })
     }
 
+    /// A finger gun with its barrel straight into the lens: the fingers hide behind their own tips and
+    /// their landmarks are guesses, but the palm reads short and the thumb, cocked, sticks up far from
+    /// it, the fingers going down past the wrist. An open hand held out to the duck looks close to it,
+    /// so the caller asks for a finger folded.
+    ///
+    /// Measured on a duck, a gun held close: 20 looks, in runs of 6 and 14, the thumb 1.3–4.5 palms
+    /// from the index's root; none of 391 other hands (an open one has 0.7–1.0) (2026-12-30).
+    fn gun_into_lens(&self) -> bool {
+        let p = &self.points;
+        let palm = self.palm_px();
+        let below = |tip: usize| p[tip][1] - p[WRIST][1] > 0.8 * palm;
+        palm > GUN_LENS_MIN_PALM_PX
+            && dist(p[THUMB_TIP], p[INDEX_MCP]) > 1.3 * palm
+            && p[INDEX_MCP][1] - p[THUMB_TIP][1] > 0.7 * palm
+            && below(INDEX_TIP)
+            && below(MIDDLE_MCP + 3)
+    }
+
     /// Where the index finger points, as a unit vector in the frame: root to tip.
     pub fn pointing(&self) -> [f32; 2] {
         let (a, b) = (self.points[INDEX_MCP], self.points[INDEX_TIP]);
@@ -415,6 +436,8 @@ pub enum Pose {
 
 /// Under this the landmarks of a hand are a scribble: palms of 2 px have been seen reading as guns.
 const GUN_MIN_PALM_PX: f32 = 12.0;
+/// The same for a gun into the lens, whose palm is foreshortened: only near.
+const GUN_LENS_MIN_PALM_PX: f32 = 25.0;
 
 impl Pose {
     pub fn name(self) -> &'static str {
@@ -644,6 +667,33 @@ mod tests {
         let mut spread = aim(two, Some(60.0), 1.0);
         spread.points[INDEX_TIP][0] -= 90.0;
         assert!(not(spread), "spread fingers");
+    }
+
+    /// The barrel straight into the lens, as landmarked on a duck (one look, 2026-12-30's recording):
+    /// still a gun; with all its fingers out, a hand held out.
+    #[test]
+    fn a_gun_into_the_lens_is_known_by_its_thumb() {
+        let mut h = hand([true, true, false, false], Some(60.0));
+        // Fingers down, the thumb straight up and far from them.
+        for p in &mut h.points {
+            p[1] *= -1.0;
+        }
+        h.points[13 + 3] = h.points[MIDDLE_MCP + 3];
+        let palm = h.palm_px();
+        h.points[THUMB_TIP] = [
+            h.points[INDEX_MCP][0] - 0.5 * palm,
+            h.points[INDEX_MCP][1] - 1.6 * palm,
+            0.0,
+        ];
+        assert!(h.gun_into_lens());
+        for (mcp, x) in [(13, 0.0), (PINKY_MCP, 40.0)] {
+            h.points[mcp + 3] = [x, h.points[MIDDLE_MCP + 3][1], 0.0];
+        }
+        assert_eq!(h.pose(), Pose::Open);
+        // A thumbs up: the fingers do not go down past the wrist.
+        let mut up = hand([false; 4], Some(90.0));
+        up.points[THUMB_TIP][1] = up.points[INDEX_MCP][1] - 1.6 * palm;
+        assert!(!up.gun_into_lens());
     }
 
     /// Thumb and index in a ring with the others out is the circle; the same ring in a fist is not,

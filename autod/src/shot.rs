@@ -21,7 +21,7 @@ pub struct Frame {
 /// Held up for this long at least before it can be shot: it has to see it coming.
 pub const FREEZE_S: f64 = 0.7;
 /// Aimed at for this long and nobody fires: its nerves do it.
-pub const NERVE_S: f64 = 3.5;
+pub const NERVE_S: f64 = 2.5;
 
 /// The death on its feet: hit, staggered one way, then the other, sagging, better after all, and a
 /// last look. Then it goes over.

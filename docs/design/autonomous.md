@@ -339,11 +339,13 @@ turns round and laughs (`laugh`, or `mock` for a duck that is not sweet). It doe
 
 **The finger gun.** Aim one at the duck and shoot, and it dies at length. A gun (`gun`) is index and
 middle finger out together and pointing down the picture, which is what a barrel aimed at a duck below
-it looks like, the ring finger folded, the thumb up; with the thumb dropped it is `bang`. One finger
-alone reads as `point`. Three looks over 0.4 s within 2.5 m hold it up (`a finger gun! hands up`,
+it looks like, the ring finger folded, the thumb up; with the thumb dropped it is `bang`. Held close with the barrel
+straight into the lens the fingers hide behind their own tips, and it is known by the thumb standing up
+over 1.3 palms from the index's root instead, the thumb dropped then not seen. One finger alone reads as
+`point`. Three looks over 0.4 s within 2.5 m hold it up (`a finger gun! hands up`,
 `Shot`): it freezes on the gun, beak open, trembling, leaning back. It is shot when the thumb drops, or
-the hand jumps up 10 cm between two looks (the recoil), and after 3.5 s of aiming its nerves do it. A gun
-put away for 1 s lets it off with a `coo`.
+the hand jumps up 10 cm between two looks (the recoil), and after 2.5 s of aiming its nerves do it. A gun
+put away for 1 s — the hand gone, or opened — lets it off with a `coo`.
 
 Shot (`shot.rs`), 5 s on its feet: an `alarm` honk with the head thrown back, a stagger one way, then the
 other, the head sinking in jerks, all right after all, and one last look at whoever did it. Then `robot.do

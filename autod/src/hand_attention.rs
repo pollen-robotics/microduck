@@ -87,13 +87,15 @@ const CIRCLE_GAP_S: f64 = 0.6;
 const CIRCLE_MAX_M: f64 = 2.5;
 
 /// The finger gun: aimed for this many looks and this long, nearer than this, and gone after this
-/// long unseen. The hand jumping up this much from one look to the next is the recoil.
+/// long unseen. The hand jumping up this much from one look to the next is the recoil: as an angle, at the
+/// distance it had, since a gun into the lens reads nearer and farther from look to look.
 const GUN_LOOKS: u32 = 3;
 const GUN_HOLD_S: f64 = 0.4;
 const GUN_MAX_M: f64 = 2.5;
 const GUN_GONE_S: f64 = 1.0;
 const GUN_KICK_M: f64 = 0.10;
 const GUN_KICK_S: f64 = 0.6;
+const EYE_Z_M: f64 = 0.10;
 
 /// What the fingers make, as `mediad` says it ([`proto::SeenHand::pose`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,13 +280,14 @@ struct Gun {
     /// How many of those had the thumb up: a gun has to be cocked to fire.
     cocked: u32,
     z: f64,
+    dist: f64,
     fired: bool,
     /// Already answered.
     told: bool,
 }
 
 impl Gun {
-    fn look(&mut self, now: f64, pose: Pose, z: f64) {
+    fn look(&mut self, now: f64, pose: Pose, z: f64, dist: f64) {
         if self.looks > 0 && now - self.at > GUN_GONE_S {
             *self = Self::default();
         }
@@ -292,20 +295,25 @@ impl Gun {
             if self.looks == 0 {
                 self.since = now;
             }
-            self.fired |= pose == Pose::Bang && self.cocked >= 2 || self.kicked(now, z);
+            self.fired |= pose == Pose::Bang && self.cocked >= 2 || self.kicked(now, z, dist);
             self.cocked += u32::from(pose == Pose::Gun);
             self.looks += 1;
             self.at = now;
             self.z = z;
-        } else if self.kicked(now, z) {
+            self.dist = dist;
+        } else if self.kicked(now, z, dist) {
             // Kicked up, the fingers point at the ceiling and it is no gun to look at.
             self.fired = true;
             self.at = now;
         }
     }
 
-    fn kicked(&self, now: f64, z: f64) -> bool {
-        self.looks >= GUN_LOOKS && now - self.at <= GUN_KICK_S && z - self.z > GUN_KICK_M
+    fn kicked(&self, now: f64, z: f64, dist: f64) -> bool {
+        // Seen from the camera, about this far above the trunk's middle.
+        let slope = |z: f64, dist: f64| (z - EYE_Z_M) / dist.max(0.1);
+        self.looks >= GUN_LOOKS
+            && now - self.at <= GUN_KICK_S
+            && (slope(z, dist) - slope(self.z, self.dist)) * self.dist > GUN_KICK_M
     }
 
     fn due(&self) -> bool {
@@ -419,7 +427,8 @@ impl HandAttention {
                 t.circle
                     .look(now, t.pose == Pose::Circle && t.dist <= CIRCLE_MAX_M);
                 if t.dist <= GUN_MAX_M {
-                    t.gun.look(now, t.pose, t.z);
+                    // This look's own distance: the smoothed one lags the height.
+                    t.gun.look(now, t.pose, t.z, dist(t.xy));
                 }
                 let open_low = t.pose == Pose::Open && t.z < LOW_Z_M && t.dist <= CALL_MAX_M;
                 if open_low {
@@ -449,11 +458,27 @@ impl HandAttention {
         Some((t.id, t.xy, t.z))
     }
 
+    /// A hand making a gun now: a head snapping round to it can have the tracker take it for a new one.
+    pub fn another_gun(&self, now: f64) -> Option<u32> {
+        self.tracks
+            .iter()
+            .filter(|t| t.gun.looks > 0 && now - t.gun.at <= GUN_GONE_S)
+            .max_by(|a, b| a.gun.at.total_cmp(&b.gun.at))
+            .map(|t| t.id)
+    }
+
     /// What the gun in hand `id` is doing at `now`.
     pub fn barrel(&self, id: u32, now: f64) -> Barrel {
         match self.tracks.iter().find(|t| t.id == id) {
             Some(t) if t.gun.fired => Barrel::Fired,
-            Some(t) if t.gun.looks > 0 && now - t.gun.at <= GUN_GONE_S => Barrel::Aimed(t.xy, t.z),
+            // The hand still there and not opened counts too: its fingers come and go from look to look.
+            Some(t)
+                if t.gun.looks > 0
+                    && now - t.seen_s <= GUN_GONE_S
+                    && (now - t.gun.at <= GUN_GONE_S || t.pose != Pose::Open) =>
+            {
+                Barrel::Aimed(t.xy, t.z)
+            }
             _ => Barrel::Gone,
         }
     }
@@ -812,5 +837,23 @@ mod tests {
             gun_run(&[(Gun, 0.3), (Other, 0.3), (Open, 0.3), (Open, 0.3)]).0,
             None
         );
+    }
+
+    /// A gun into the lens reads nearer and farther from look to look, along the same line of sight:
+    /// that is no recoil.
+    #[test]
+    fn a_gun_that_reads_nearer_and_farther_has_not_fired() {
+        let mut h = HandAttention::default();
+        let mut id = None;
+        for (k, d) in [0.6, 0.6, 0.6, 0.9, 0.6, 0.9].iter().enumerate() {
+            let hand = HandSighting {
+                xy: [*d, 0.0],
+                z: EYE_Z_M + 0.5 * d,
+                pose: Pose::Gun,
+            };
+            h.observe(&[hand], k as f64 * 0.2, [0.0; 3]);
+            id = id.or(h.held_up().map(|(i, ..)| i));
+        }
+        assert!(matches!(h.barrel(id.unwrap(), 1.0), Barrel::Aimed(..)));
     }
 }
