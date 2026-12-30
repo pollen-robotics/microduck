@@ -32,6 +32,7 @@ mod leds;
 mod object;
 mod params;
 mod pickup;
+mod play_dead;
 mod posture;
 mod soc;
 mod soccer;
@@ -60,6 +61,7 @@ use tokio::net::{UnixListener, UnixStream};
 use control::{Controller, Driving, SkillTuning, Tuning};
 use intents::Intents;
 use params::{Mode, Params, Slot};
+use play_dead::PlayDead;
 
 /// What to do when the shutdown sequence completes. Injected so the tests can observe the
 /// call instead of powering off the machine running them.
@@ -195,6 +197,9 @@ const RESET_AFTER_PAUSE: Duration = Duration::from_millis(200);
 /// "up" switches networks, and a switch mid-rise would hand the roller a robot still rising.
 const ROLLER_GETUP_UPRIGHT: Duration = Duration::from_secs(1);
 
+/// Why a duck on wheels does not play dead: its network was never trained to get up.
+const ROLLER_NOT_DEAD: &str = "a duck on wheels does not play dead — switch to walk first";
+
 /// Why the duck on its own is refused in roller mode — `robot.autonomous`.
 const ROLLER_NOT_AUTONOMOUS: &str =
     "the duck on its own does not run in roller mode yet — switch to walk first";
@@ -216,6 +221,9 @@ enum LimpFall {
         since: Instant,
         landing: Landing,
     },
+    /// Over backwards on purpose, and lying there: [`play_dead`]. The one fall somebody asked
+    /// for, in here because it needs what a fall needs — the policy off it, and the way back up.
+    PlayDead(PlayDead),
     /// Ramping from where the robot landed back to the standing pose, so the standing
     /// policy starts from the still, known posture it stands up from cleanly.
     Posing {
@@ -1058,6 +1066,8 @@ struct RobotState {
     /// so "the feature is not turned on" is the answer most of these refusals want, and
     /// sending that person to look at `tofd` wastes their evening.
     theremin_allowed: bool,
+    /// Whether [`play_dead`] can run: `[safety] limp_fall`, whose sequence gets it up again.
+    plays_dead: bool,
     /// Whether this robot's config allows it to sing with others. Read once at startup, like the
     /// policies: `[chorale] accept`, false by default.
     chorale_accepted: bool,
@@ -1178,6 +1188,7 @@ impl RobotState {
             theremin_ready: AtomicBool::new(false),
             laser_on: AtomicBool::new(false),
             theremin_on: AtomicBool::new(false),
+            plays_dead: params.safety.limp_fall,
             theremin_allowed: params.theremin.enabled && params.audio.enabled,
             chorale_accepted: params.chorale.accept,
             chorale_sing: params.social.sing,
@@ -4429,7 +4440,32 @@ async fn control_loop<T: RobotIo>(
                 falling.reset();
                 hold = coast.known_positions(hold);
             }
+            if requests.play_dead {
+                let refused = if limp_fall != LimpFall::Idle || safety.fallen() {
+                    Some("it is already down")
+                } else if policy_cfg.mode == Mode::Roller {
+                    Some(ROLLER_NOT_DEAD)
+                } else if !was_driving || was_picked_up || standup_parked.is_some() {
+                    Some("the policy is not driving")
+                } else if !controller
+                    .as_ref()
+                    .is_some_and(|c| !c.busy() && !c.is_sitting() && !c.footstepping())
+                {
+                    Some("another move has the robot, or it is sitting")
+                } else {
+                    None
+                };
+                match refused {
+                    Some(reason) => tracing::warn!(reason, "playing dead refused"),
+                    None => {
+                        tracing::warn!("playing dead: over backwards");
+                        limp_fall = LimpFall::PlayDead(PlayDead::new(coast.known_positions(hold)));
+                    }
+                }
+            }
             match limp_fall {
+                // Its steps are taken with the targets below, where the head's are known.
+                LimpFall::PlayDead(_) => {}
                 LimpFall::Idle => {
                     // Only on a fresh sample: a coasted one is the same reading twice, and
                     // feeding it to a debounce would let one bad tick count three times.
@@ -5227,6 +5263,39 @@ async fn control_loop<T: RobotIo>(
                     true,
                     "limp_fall".into(),
                 ),
+                LimpFall::PlayDead(mut dead) => {
+                    let positions = coast.known_positions(hold);
+                    let look = play_dead::Look {
+                        positions,
+                        imu: fresh.as_ref().map(|s| {
+                            (
+                                s.imu.gravity,
+                                s.imu.gyro.iter().map(|w| w * w).sum::<f64>().sqrt(),
+                            )
+                        }),
+                        head: command.head,
+                        mouth: snapshot.mouth,
+                    };
+                    match dead.tick(dt, &look, policy_cfg.gain) {
+                        play_dead::Step::Drive { targets, gain } => {
+                            limp_fall = LimpFall::PlayDead(dead);
+                            (targets, gain, true, play_dead::NAME.into())
+                        }
+                        play_dead::Step::Done { why } => {
+                            tracing::warn!(why, "played dead — posing back to standing");
+                            limp_fall = LimpFall::Posing {
+                                from: positions,
+                                since: tick_start,
+                            };
+                            (
+                                positions,
+                                params.safety.limp_fall_pose_gain,
+                                true,
+                                "limp_pose".into(),
+                            )
+                        }
+                    }
+                }
                 LimpFall::Posing { .. } => (
                     // Past the end of the ramp the target is the pose itself — the state
                     // machine above clears `Posing` on the same tick, so this is the one
@@ -6557,12 +6626,13 @@ fn skills_report(state: &RobotState) -> proto::SkillsResult {
                     .map(|(_, reason)| reason.clone()),
             })
             .collect(),
-        built_in: ["ground_pick", "sit_toggle"]
+        built_in: params::DAEMON_OWNED_SKILLS
             .into_iter()
             .filter(|name| {
                 names.skills.iter().all(|s| s != name)
                     && match *name {
                         "ground_pick" => names.ground_pick.is_some(),
+                        play_dead::NAME => state.plays_dead,
                         _ => names.sitstand.is_some(),
                     }
             })
@@ -7061,6 +7131,7 @@ fn do_names(policies: &PolicyNames, emotions: &emotion::Library) -> Vec<String> 
     if policies.sitstand.is_some() {
         names.push("sit_toggle".to_owned());
     }
+    names.push(play_dead::NAME.to_owned());
     names.extend(policies.skills.iter().cloned());
     names.extend(emotions.names().map(str::to_owned));
     names
@@ -7091,10 +7162,24 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
     {
         return Some(control::ROLLER_NO_SIT);
     }
+    if skill == play_dead::NAME {
+        if mode_of(state.mode.load(Ordering::Relaxed)) == Mode::Roller {
+            return Some(ROLLER_NOT_DEAD);
+        }
+        if !state.plays_dead {
+            return Some("playing dead needs [safety] limp_fall, which is what gets it up again");
+        }
+        if state.fallen.load(Ordering::Relaxed) {
+            return Some("it is already down");
+        }
+    }
     let policies = state.policies.load();
     let entry = if policies.seated.iter().any(|s| s == skill) {
         params::EntryPose::Seated
-    } else if skill == "ground_pick" || policies.skills.iter().any(|s| s == skill) {
+    } else if skill == "ground_pick"
+        || skill == play_dead::NAME
+        || policies.skills.iter().any(|s| s == skill)
+    {
         params::EntryPose::Standing
     } else {
         return None;
@@ -7359,6 +7444,7 @@ fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<Strin
         "sit_toggle" if policies.sitstand.is_some() => {
             Some("sit_toggle takes no command: its twist slots carry the sit/stand flag".to_owned())
         }
+        play_dead::NAME => Some("play_dead takes no command: no network runs it".to_owned()),
         // The skill's own range, which it must have: a skill that declares none was trained on
         // its one constant and takes no command. Refused, not clamped: an aim that is off by
         // more than the policy can reach is not an aim at the edge of its reach.
@@ -7396,6 +7482,10 @@ fn queue_skill(
         }
         "sit_toggle" if policies.sitstand.is_some() => {
             intents.request_sit_toggle();
+            true
+        }
+        play_dead::NAME if state.plays_dead => {
+            intents.request_play_dead();
             true
         }
         name => match policies.skills.iter().position(|s| s == name) {
@@ -8470,7 +8560,7 @@ mod tests {
     #[test]
     fn a_skill_cannot_take_a_name_the_daemon_drives() {
         let (_cfg, state) = state_over("");
-        for name in ["ground_pick", "sit_toggle"] {
+        for name in params::DAEMON_OWNED_SKILLS {
             let result = set_skill_request(
                 &proto::SkillParams {
                     name: name.to_owned(),
@@ -8572,7 +8662,7 @@ mod tests {
             },
             &emotion::Library::default(),
         );
-        assert_eq!(names, ["ground_pick", "sit_toggle", "roulade"]);
+        assert_eq!(names, ["ground_pick", "sit_toggle", "play_dead", "roulade"]);
 
         // And a slot switched off takes its name away, because that robot really cannot sit.
         let without = do_names(
@@ -8584,7 +8674,7 @@ mod tests {
             },
             &emotion::Library::default(),
         );
-        assert_eq!(without, ["roulade"]);
+        assert_eq!(without, ["play_dead", "roulade"]);
     }
 
     /// **An unknown skill is refused with the list, before anything is written.**

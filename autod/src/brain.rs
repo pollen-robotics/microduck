@@ -20,10 +20,12 @@ use std::time::{Duration, Instant};
 use crate::attention::{self, Attention, Focus, Sighting};
 use crate::circle::Circle;
 use crate::ducks::{self, Ducks, Event as DuckEvent};
+use crate::hand_attention::Barrel;
 use crate::hand_attention::{HandAttention, HandFocus, HandSighting, Pose};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
 use crate::personality::{Colour, Form, Personality, factor};
+use crate::shot;
 use kinematics::hand::Hand;
 use kinematics::head::HeadFk;
 use kinematics::offer::{self, Event as OfferEvent, Jaw};
@@ -200,6 +202,8 @@ pub struct Step {
     pub ground_pick: bool,
     /// `robot.do sit_toggle`: sit down when standing, stand up when seated.
     pub sit_toggle: bool,
+    /// `robot.do play_dead`: over backwards, and up again by itself.
+    pub play_dead: bool,
     /// The wheee ride plays while this is held (zoomies).
     pub wheee: bool,
     /// Something is in the beak: its voice comes out round it.
@@ -469,6 +473,20 @@ struct Ring {
     said: usize,
 }
 
+/// A finger gun aimed at it, in [`State::Shot`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Shot {
+    /// Which hand, and where: odometry `[x, y]` and trunk-frame height.
+    id: u32,
+    xy: [f64; 2],
+    z: f64,
+    /// When it was hit, and when it went over, in seconds into the state.
+    hit_at: Option<f64>,
+    over_at: Option<f64>,
+    /// How many of [`shot::DYING_SOUNDS`] it has made.
+    said: usize,
+}
+
 /// What can stir a feeling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
@@ -666,6 +684,20 @@ const INNOCENT_AGAIN_S: f64 = 5.0;
 const INNOCENT_LAUGH_S: f64 = 3.3;
 /// Asked to stand and still seated after this long, it asks again.
 const FOOLED_UP_AGAIN_S: f64 = 4.0;
+
+/// Shot, it goes over backwards only with this much floor known around it and none of it ending
+/// within [`LEDGE_M`] of an edge seen in the last [`LEDGE_S`], and not in the first moments after
+/// it was put somewhere: it does not see behind it, and that might be a table. Otherwise it dies
+/// sitting down.
+const FALL_ROOM_M: f64 = 0.35;
+const LEDGE_M: f64 = 2.5;
+const LEDGE_S: f64 = 600.0;
+const SET_DOWN_S: f64 = 20.0;
+/// `robotd` takes no longer than this to throw it over; still standing after, it was refused.
+const GO_OVER_S: f64 = 1.5;
+/// Not shot again for this long after getting up, nor held up again after a gun that never fired.
+const SHOT_AGAIN_S: f64 = 12.0;
+const SPARED_AGAIN_S: f64 = 3.0;
 
 /// How long each lasts (s), as `robotd/emotions/` has them.
 const EMOTION_S: [(&str, f64); 12] = [
@@ -1222,6 +1254,8 @@ pub enum State {
     LookBack,
     /// Looked at the circle somebody made with their fingers: shocked, then devastated, sat down.
     Fooled,
+    /// A finger gun is aimed at it: frozen, then shot, staggering, and over backwards.
+    Shot,
     /// Saw the circle coming: looks elsewhere, as if there were nothing to see.
     Innocent,
     /// Shines its flashlight on an object, now and then, on the way to smell it.
@@ -1431,6 +1465,12 @@ pub struct Brain {
     /// What it learned of the game, and whether that is news for the file.
     circle: Circle,
     circle_dirty: bool,
+    /// The finger gun, in [`State::Shot`], and no more of it before when.
+    shot: Shot,
+    shot_after: f64,
+    /// Where it last saw the floor end, and when; and when it was last put down.
+    ledge: Option<([f64; 2], f64)>,
+    set_down_at: f64,
     fk: HeadFk,
     focus: Option<Focus>,
     /// Turning the body toward somebody: the heading to reach (odometry) and until when.
@@ -1723,6 +1763,10 @@ impl Brain {
             fooled_after: 0.0,
             circle: Circle::default(),
             circle_dirty: false,
+            shot: Shot::default(),
+            shot_after: 0.0,
+            ledge: None,
+            set_down_at: 0.0,
             fk: HeadFk::alpha(),
             focus: None,
             face: None,
@@ -2241,6 +2285,9 @@ impl Brain {
     /// An edge too close to turn by is remembered like one that stopped it.
     fn note_edge(&mut self, footing: &Footing) {
         let from = |v: &[f64; 2]| v[0].hypot(v[1]);
+        if !footing.edges.is_empty() {
+            self.ledge = Some(([self.last_pose[0], self.last_pose[1]], self.clock));
+        }
         if footing.clearance([0.0; 2]) >= TURN_CLEAR_M {
             return;
         }
@@ -2607,6 +2654,8 @@ impl Brain {
     /// the edges, the way it came and the walk under way are over.
     pub fn picked_up(&mut self) {
         self.edges.clear();
+        self.ledge = None;
+        self.set_down_at = self.clock;
         self.trail.clear();
         self.blind_at = None;
         self.back_to = None;
@@ -2657,6 +2706,7 @@ impl Brain {
         let mut sound: Option<Sound> = None;
         let mut ground_pick = false;
         let mut sit_toggle = false;
+        let mut play_dead = false;
         let mut head_alpha = CALM_HEAD_ALPHA;
         // Extra mouth opening beyond the quack envelope (a yawn, the sneeze's inhale),
         // merged with the quack in the output.
@@ -2712,6 +2762,7 @@ impl Brain {
                 sound: None,
                 ground_pick: false,
                 sit_toggle: false,
+                play_dead: false,
                 wheee: false,
                 muffled: self.holding.is_some(),
                 // Held as they are: a skill running is no reason to switch the camera's work.
@@ -2834,7 +2885,7 @@ impl Brain {
         // A fetch steps back on purpose to line up, and a push is not the duck's walking.
         let its_own = !matches!(
             self.state,
-            State::Brace | State::Fetch | State::Emote | State::Fooled
+            State::Brace | State::Fetch | State::Emote | State::Fooled | State::Shot
         ) && self.pushed.is_none();
         if backing && its_own && self.wall_behind(REAR_M) {
             tracing::warn!(state = ?self.state, "backing into a wall — stopping, stepping away");
@@ -2945,6 +2996,7 @@ impl Brain {
                     | State::Offered
                     // The show goes on: `robotd` has the head and beak.
                     | State::Fooled
+                    | State::Shot
             )
         {
             // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle; petted again
@@ -3182,6 +3234,16 @@ impl Brain {
                 if self.t_state < FOOLED_SHOCK_S {
                     mouth_extra = 1.0;
                     head_alpha = 0.5;
+                }
+            }
+            State::Shot => {
+                sound = None;
+                if let Some(f) = self.shot(world, &mut sound, &mut play_dead) {
+                    self.head = f.head;
+                    head_alpha = f.alpha;
+                    body = f.body;
+                    body_active = true;
+                    mouth_extra = f.mouth;
                 }
             }
             State::Innocent => {
@@ -3992,6 +4054,7 @@ impl Brain {
             },
             ground_pick,
             sit_toggle,
+            play_dead,
             wheee: self.state == State::Zoomies
                 || self.state == State::RunOff && self.run_since.is_some(),
             muffled: self.holding.is_some(),
@@ -4909,6 +4972,7 @@ impl Brain {
             && !matches!(
                 self.state,
                 State::Petted
+                    | State::Shot
                     | State::BallPlay
                     | State::GroundPick
                     | State::Brace
@@ -4936,6 +5000,7 @@ impl Brain {
             self.called_by_hands(sound);
         }
         self.mind_the_ring(unix);
+        self.mind_the_gun();
         self.focus = self.attention.step(dt, self.clock, self.last_pose);
         let Some(f) = self.focus.clone() else {
             self.looked_at = None;
@@ -5595,21 +5660,7 @@ impl Brain {
         let Some((xy, z)) = self.hands.fooled() else {
             return;
         };
-        let free = matches!(
-            self.state,
-            State::Chill
-                | State::LookAround
-                | State::Wander
-                | State::TurnInPlace
-                | State::Survey
-                | State::Approach
-        );
-        if !free
-            || !self.feels
-            || self.seated
-            || self.holding.is_some()
-            || self.clock < self.fooled_after
-        {
+        if !self.playful() || self.clock < self.fooled_after {
             tracing::info!(state = ?self.state, "a finger circle, but it is not falling for it");
             return;
         }
@@ -5641,6 +5692,186 @@ impl Brain {
         self.quacks_left = 0;
         self.reply_in = -1.0;
         self.called_until = f64::NEG_INFINITY;
+    }
+
+    /// Free to be played with by hand: not in the middle of a job, nor seated or with the beak full.
+    fn playful(&self) -> bool {
+        self.feels
+            && !self.seated
+            && self.holding.is_none()
+            && matches!(
+                self.state,
+                State::Chill
+                    | State::LookAround
+                    | State::Wander
+                    | State::TurnInPlace
+                    | State::Survey
+                    | State::Approach
+            )
+    }
+
+    /// The finger gun: somebody aims one at it, and it freezes. What happens next is up to them.
+    fn mind_the_gun(&mut self) {
+        let Some((id, xy, z)) = self.hands.held_up() else {
+            return;
+        };
+        if self.state == State::Shot {
+            // The hand lost and found again, or the other one: the same hold-up.
+            if self.shot.hit_at.is_none() {
+                self.shot.id = id;
+            }
+            return;
+        }
+        if !self.playful() || self.clock < self.shot_after {
+            tracing::info!(state = ?self.state, "a finger gun, but it is not playing");
+            return;
+        }
+        tracing::info!("a finger gun! hands up");
+        self.shot = Shot {
+            id,
+            xy,
+            z,
+            ..Shot::default()
+        };
+        self.enter(State::Shot);
+        self.contact_at = self.clock;
+        self.felt_at = self.clock;
+        self.quacks_left = 0;
+        self.reply_in = -1.0;
+        self.called_until = f64::NEG_INFINITY;
+    }
+
+    /// Why it had better not go over backwards here, if so.
+    fn no_room_to_fall(&self, world: &World) -> Option<&'static str> {
+        let [x, y, _] = self.last_pose;
+        if world.obstacle.is_none() {
+            Some("it cannot see the floor")
+        } else if self.clock - self.set_down_at < SET_DOWN_S {
+            Some("it was just put down here")
+        } else if !world.footing.edges.is_empty()
+            || self.ledge.is_some_and(|(e, at)| {
+                self.clock - at < LEDGE_S && (e[0] - x).hypot(e[1] - y) < LEDGE_M
+            })
+        {
+            Some("the floor ends near here")
+        } else if self.wall_behind(FALL_ROOM_M) {
+            Some("a wall behind")
+        } else {
+            None
+        }
+    }
+
+    /// Looking down the barrel, then shot: hit, staggering left and right, sinking, all right after
+    /// all, one last look — and over backwards, where `robotd` has it ([`shot::dead`]). Where that
+    /// is not safe it dies the way it does when fooled, sitting down. A gun put away again is a
+    /// duck let off.
+    fn shot(
+        &mut self,
+        world: &World,
+        sound: &mut Option<Sound>,
+        play_dead: &mut bool,
+    ) -> Option<shot::Frame> {
+        self.cmd = [0.0; 3];
+        self.next_quack_in = self.next_quack_in.max(4.0);
+        self.quacks_left = 0;
+        self.reply_in = -1.0;
+        let t = self.t_state;
+        let at_gun = |s: &Shot, pose| {
+            let g = self
+                .fk
+                .look_at(attention::in_trunk(s.xy, s.z, pose), 0.0)
+                .joints;
+            [0.0, -g[1], g[2], 0.0]
+        };
+        let Some(hit_at) = self.shot.hit_at else {
+            let mut barrel = self.hands.barrel(self.shot.id, self.clock);
+            if barrel == Barrel::Gone
+                && let Some(id) = self.hands.another_gun(self.clock)
+            {
+                self.shot.id = id;
+                barrel = self.hands.barrel(id, self.clock);
+            }
+            match barrel {
+                Barrel::Aimed(xy, z) => {
+                    (self.shot.xy, self.shot.z) = (xy, z);
+                    if t >= shot::NERVE_S {
+                        tracing::info!("nobody fired — its nerves did");
+                        self.shot.hit_at = Some(t);
+                    }
+                }
+                Barrel::Fired if t >= shot::FREEZE_S => {
+                    tracing::info!("bang! shot");
+                    self.shot.hit_at = Some(t);
+                }
+                Barrel::Fired => {}
+                Barrel::Gone => {
+                    tracing::info!("the gun is gone — phew");
+                    *sound = Some(Sound::Coo);
+                    self.shot_after = self.clock + SPARED_AGAIN_S;
+                    self.enter(State::LookAround);
+                    return None;
+                }
+            }
+            return Some(shot::aimed(t, at_gun(&self.shot, self.last_pose)));
+        };
+        let into = t - hit_at;
+        if into < shot::DYING_S {
+            if let Some(&(at, what)) = shot::DYING_SOUNDS.get(self.shot.said)
+                && into >= at
+            {
+                self.shot.said += 1;
+                *sound = Some(what);
+            }
+            return Some(shot::dying(into, at_gun(&self.shot, self.last_pose)));
+        }
+        self.shot_after = self.clock + SHOT_AGAIN_S;
+        let no_room = match self.shot.over_at {
+            None => self.no_room_to_fall(world),
+            // `busy` stops the clock the moment it goes over: this much later it never did.
+            Some(at) if t - at > GO_OVER_S => Some("it would not go over"),
+            Some(_) => return None,
+        };
+        if let Some(why) = no_room {
+            tracing::info!(why, "dying sitting down instead");
+            self.enter(State::Fooled);
+            self.t_state = FOOLED_SHOCK_S;
+            self.ring = Ring {
+                honked: true,
+                ..Ring::default()
+            };
+            return None;
+        }
+        tracing::info!("over backwards");
+        self.shot.over_at = Some(t);
+        self.head = [0.0; 4];
+        *play_dead = true;
+        None
+    }
+
+    /// Back on its feet from playing dead, and very pleased with itself.
+    pub fn risen(&mut self) {
+        let name = if self.persona.sweet >= 0.5 {
+            "excited"
+        } else {
+            "laugh"
+        };
+        tracing::info!(name, "back from the dead");
+        self.shot_after = self.clock + SHOT_AGAIN_S;
+        self.play(name);
+    }
+
+    /// Play the emotion `name` as a state of its own, and nothing else meanwhile.
+    fn play(&mut self, name: &'static str) {
+        let secs = EMOTION_S
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(2.5, |(_, s)| *s);
+        self.enter(State::Emote);
+        self.state_dur = secs + 0.4;
+        self.emote = Some((name, secs));
+        self.emote_next = None;
+        self.felt_at = self.clock;
+        self.next_quack_in = self.next_quack_in.max(secs + 2.0);
     }
 
     /// Fooled: a jump of the head with the beak wide open and one loud honk, then the tragedy
@@ -5749,16 +5980,7 @@ impl Brain {
             } else {
                 "mock"
             };
-            let secs = EMOTION_S
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map_or(2.5, |(_, s)| *s);
-            self.enter(State::Emote);
-            self.state_dur = secs + 0.4;
-            self.emote = Some((name, secs));
-            self.emote_next = None;
-            self.felt_at = self.clock;
-            self.next_quack_in = self.next_quack_in.max(secs + 2.0);
+            self.play(name);
         }
     }
 
@@ -5777,6 +5999,7 @@ impl Brain {
         self.hand_focus.as_ref().filter(|h| {
             matches!(self.state, State::Chill | State::LookAround)
                 && !(h.pose == Pose::Circle && self.clock < self.fooled_after)
+                && !(matches!(h.pose, Pose::Gun | Pose::Bang) && self.clock < self.shot_after)
         })
     }
 
@@ -6322,6 +6545,8 @@ impl Brain {
             // Ends by standing up; the cap is for a robot that will not.
             State::Fooled => 60.0,
             State::Innocent => INNOCENT_S,
+            // Ends by itself, whichever way it goes.
+            State::Shot => 60.0,
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
             State::Sniff => SNIFF_WALK_S,
@@ -10605,6 +10830,181 @@ mod tests {
         let mut unfeeling = feeling(3);
         unfeeling.brain.feels = false;
         assert!(!fooled(&mut unfeeling, "circle"));
+    }
+
+    /// `secs` with a hand in front of the duck, 5 looks a second, making what `pose` says at that
+    /// second. Playing dead keeps the robot busy as `robotd` does, unless it is refused.
+    fn aimed_at(
+        bench: &mut Bench,
+        secs: f64,
+        plays_dead: bool,
+        pose: impl Fn(f64) -> Option<&'static str>,
+        world_fn: impl Fn(&mut World),
+    ) -> Vec<(State, Step)> {
+        use crate::hand_attention::{HandSighting, Pose};
+        (0..(secs * 50.0) as usize)
+            .map(|k| {
+                if k % 10 == 0
+                    && let Some(pose) = pose(k as f64 * 0.02)
+                {
+                    bench.brain.see_hands(&[HandSighting {
+                        xy: [bench.pose[0] + 0.7, bench.pose[1]],
+                        z: 0.3,
+                        pose: Pose::of(pose),
+                    }]);
+                }
+                let out = bench.tick(&world_fn);
+                if out.play_dead && plays_dead {
+                    bench.busy_ticks = 450;
+                }
+                if out.emotion.is_some_and(|(n, _)| n == "devastated") {
+                    bench.busy_ticks = 100;
+                    bench.sit_flip_pending = true;
+                }
+                (bench.brain.state(), out)
+            })
+            .collect()
+    }
+
+    /// A duck that has been where it is for a while.
+    fn settled(seed: u64) -> Bench {
+        let mut bench = feeling(seed);
+        bench.brain.clock = 100.0;
+        bench
+    }
+
+    fn first(run: &[(State, Step)], what: impl Fn(&Step) -> bool) -> Option<f64> {
+        run.iter()
+            .position(|(_, o)| what(o))
+            .map(|k| k as f64 * 0.02)
+    }
+
+    fn fires_at(at: f64) -> impl Fn(f64) -> Option<&'static str> {
+        move |t| match t {
+            t if t < at => Some("gun"),
+            t if t < at + 0.6 => Some("bang"),
+            _ => None,
+        }
+    }
+
+    /// Aimed at, it freezes and waits; shot, it honks, staggers on its feet, and only then goes
+    /// over, once.
+    #[test]
+    fn a_finger_gun_kills_it() {
+        for seed in 1..12 {
+            let mut bench = settled(seed);
+            let run = aimed_at(&mut bench, 18.0, true, fires_at(2.0), |_| {});
+            let froze = run.iter().position(|(s, _)| *s == State::Shot).unwrap() as f64 * 0.02;
+            assert!(froze < 1.0, "seed {seed}: slow to see it, {froze}");
+            let honk = first(&run, |o| o.sound == Some(Sound::Alarm)).unwrap();
+            assert!((2.0..2.3).contains(&honk), "seed {seed}: {honk}");
+            let over = first(&run, |o| o.play_dead).unwrap();
+            assert!((over - honk - shot::DYING_S).abs() < 0.1, "seed {seed}");
+            assert_eq!(run.iter().filter(|(_, o)| o.play_dead).count(), 1);
+            let show = &run[(froze * 50.0) as usize..=(over * 50.0) as usize];
+            assert!(show.iter().all(|(_, o)| o.cmd == [0.0; 3] && !o.laser));
+            // Up again: pleased, and not shot by the gun that did it.
+            bench.brain.risen();
+            let after = aimed_at(&mut bench, 8.0, true, |_| Some("gun"), |_| {});
+            assert_eq!(
+                after.iter().filter(|(_, o)| o.emotion.is_some()).count(),
+                1,
+                "seed {seed}"
+            );
+            assert!(after.iter().all(|(s, _)| *s != State::Shot), "seed {seed}");
+        }
+    }
+
+    /// Nobody pulls the trigger: it dies of nerves. Put away: it is let off.
+    #[test]
+    fn a_gun_that_never_fires() {
+        let mut bench = settled(4);
+        let run = aimed_at(&mut bench, 12.0, true, |_| Some("gun"), |_| {});
+        let honk = first(&run, |o| o.sound == Some(Sound::Alarm)).unwrap();
+        assert!((2.5..4.0).contains(&honk), "{honk}");
+
+        let mut bench = settled(4);
+        let run = aimed_at(
+            &mut bench,
+            10.0,
+            true,
+            |t| (t < 1.6).then_some("gun"),
+            |_| {},
+        );
+        assert!(run.iter().any(|(s, _)| *s == State::Shot));
+        assert!(run.iter().all(|(_, o)| !o.play_dead));
+        assert!(first(&run, |o| o.sound == Some(Sound::Alarm)).is_none());
+        assert_ne!(bench.brain.state(), State::Shot);
+    }
+
+    /// The hand jumps and the tracker takes it for another one: still held up, not let off.
+    #[test]
+    fn a_gun_taken_for_a_new_hand_is_still_a_gun() {
+        use crate::hand_attention::{HandSighting, Pose};
+        let mut bench = settled(6);
+        let mut sounds = Vec::new();
+        for k in 0..140 {
+            if k % 10 == 0 {
+                let xy = if k < 60 { [0.7, -0.6] } else { [0.9, 0.6] };
+                bench.brain.see_hands(&[HandSighting {
+                    xy,
+                    z: 0.3,
+                    pose: Pose::Gun,
+                }]);
+            }
+            sounds.extend(bench.tick(|_| {}).sound);
+        }
+        assert_eq!(bench.brain.state(), State::Shot);
+        assert!(!sounds.contains(&Sound::Alarm));
+    }
+
+    /// One look of it as a new hand, just before the old one is given up: held up still.
+    #[test]
+    fn a_gun_that_changed_hands_at_the_last_moment_is_not_let_off() {
+        use crate::hand_attention::{HandSighting, Pose};
+        let mut bench = settled(6);
+        for k in 0..120 {
+            if k % 10 == 0 && !(50..80).contains(&k) {
+                let xy = if k < 50 { [0.7, -0.6] } else { [0.9, 0.6] };
+                bench.brain.see_hands(&[HandSighting {
+                    xy,
+                    z: 0.3,
+                    pose: Pose::Gun,
+                }]);
+            }
+            bench.tick(|_| {});
+        }
+        assert_eq!(bench.brain.state(), State::Shot);
+    }
+
+    /// It does not see behind it: near where the floor ended, or just put down, or with a `robotd`
+    /// that does not know how, it dies sitting down.
+    #[test]
+    fn it_does_not_fall_off_a_table() {
+        let sat = |run: &[(State, Step)]| {
+            run.iter()
+                .any(|(_, o)| o.emotion.is_some_and(|(n, _)| n == "devastated"))
+        };
+        let mut bench = settled(5);
+        bench.brain.ledge = Some(([1.0, 0.5], 90.0));
+        let run = aimed_at(&mut bench, 15.0, true, fires_at(2.0), |_| {});
+        assert!(run.iter().all(|(_, o)| !o.play_dead) && sat(&run));
+
+        let mut bench = settled(5);
+        let run = aimed_at(&mut bench, 15.0, true, fires_at(2.0), |w| {
+            w.footing.edges = vec![[0.5, 0.2]];
+        });
+        assert!(run.iter().all(|(_, o)| !o.play_dead) && sat(&run));
+
+        let mut bench = settled(5);
+        bench.brain.picked_up();
+        let run = aimed_at(&mut bench, 15.0, true, fires_at(2.0), |_| {});
+        assert!(run.iter().all(|(_, o)| !o.play_dead) && sat(&run));
+
+        let mut bench = settled(5);
+        let run = aimed_at(&mut bench, 18.0, false, fires_at(2.0), |_| {});
+        assert_eq!(run.iter().filter(|(_, o)| o.play_dead).count(), 1);
+        assert!(sat(&run));
     }
 
     /// The jaw and the hand as a robot reports them: the jaw follows the mouth, stops 2° short of

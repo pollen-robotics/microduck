@@ -178,6 +178,7 @@ states come over:
 | LookBack | pushed from behind: looks over its shoulder |
 | Fooled | looked at the finger circle: shocked, then devastated on the floor (below) |
 | Innocent | saw the finger circle coming: makes a show of looking elsewhere, then laughs (below) |
+| Shot | held up with a finger gun: frozen, then shot, staggering, and over backwards to play dead (below) |
 | Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, dropped from standing or gently to the floor with a ground pick, at somebody's feet with a look up and a quack, or wherever it got to |
@@ -288,7 +289,7 @@ fingers scrambled, so poses came and went and hands read nearer than they were (
 viewpoint it finds open hands held out every time and labels thumbs and pointing mostly right, and
 misses small far hands — pointing at the floor from 2 m (first measured 2026-12-18 on 426 frames:
 hands in 77–85 against the float model's 100, none in the hundred empty ones). Each hand comes
-with the pose its fingers make (`open`, `point`, `thumb_up`, `thumb_down`, `fist`, `circle`, `other`) and its
+with the pose its fingers make (`open`, `point`, `thumb_up`, `thumb_down`, `fist`, `circle`, `gun`, `bang`, `other`) and its
 landmarks as rays; `autod` places it along the palm's ray at the distance its size gives (a palm is
 about 9 cm), and `hand_attention.rs` picks one:
 
@@ -335,6 +336,30 @@ humming at the ceiling, a slow peek back that stops short of the ring, away agai
 turns round and laughs (`laugh`, or `mock` for a duck that is not sweet). It does not look at the ring for
 5 s more; after that a new ring is a new game. The log line has the lessons and the chance, and so does one at start. The lessons are kept in
 `/var/lib/robot/autod/circle.json`; deleting it makes a gullible duck again.
+
+**The finger gun.** Aim one at the duck and shoot, and it dies at length. A gun (`gun`) is index and
+middle finger out together and pointing down the picture, which is what a barrel aimed at a duck below
+it looks like, the ring finger folded, the thumb up; with the thumb dropped it is `bang`. Held close with the barrel
+straight into the lens the fingers hide behind their own tips, and it is known by the thumb standing up
+over 1.3 palms from the index's root instead, the thumb dropped then not seen. One finger alone reads as
+`point`. Three looks over 0.4 s within 2.5 m hold it up (`a finger gun! hands up`,
+`Shot`): it freezes on the gun, beak open, trembling, leaning back. It is shot when the thumb drops, or
+the hand jumps up 10 cm between two looks (the recoil), and after 2.5 s of aiming its nerves do it. A gun
+put away for 1 s — the hand gone, or opened — lets it off with a `coo`.
+
+Shot (`shot.rs`), 5 s on its feet: an `alarm` honk with the head thrown back, a stagger one way, then the
+other, the head sinking in jerks, all right after all, and one last look at whoever did it. Then `robot.do
+play_dead`, and `robotd` throws it on its back (`robotd-design.md` §2.4.1). Lying there it is still but
+for a last twitch, lifts its head after a few seconds to see whether anybody is still watching, looks one
+way and the other, and drops dead again. `main.rs` runs that part from the `play_dead` label alone, so
+a duck told to from the console or `robotctl` does the same. Up again it laughs, or is excited if it is a sweet one, and
+cannot be shot for 12 s. It is held up in the same states the circle game is played in.
+
+It does not see behind it. So it goes over backwards only with the floor in view, no edge seen within
+2.5 m in the last 10 minutes, no wall remembered within 35 cm behind, and not in the 20 s after it was put
+down somewhere. Otherwise (`dying sitting down instead`, with why) it ends as the circle game does, with
+the `devastated` emotion; so it does when `robotd` has not taken it over within 1.5 s, which is what a
+refusal looks like.
 
 Not built on it yet: a point at a thing on the floor to have it fetched, a wave back, thumbs as
 praise, a hand reaching for the head before the mic hears it. The Notion tracker has them.

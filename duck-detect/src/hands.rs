@@ -303,6 +303,12 @@ impl Hand {
         if self.ring() && fingers[1..].iter().filter(|f| **f).count() >= 2 {
             return Pose::Circle;
         }
+        if let Some(gun) = self.gun(fingers[0] && fingers[1]) {
+            return gun;
+        }
+        if count < 4 && self.gun_into_lens() {
+            return Pose::Gun;
+        }
         // The thumb is out when its tip is far from the index root, measured in palms.
         let thumb = dist(p[THUMB_TIP], p[INDEX_MCP]) > 0.5 * self.palm_px()
             && dist(p[THUMB_TIP], p[INDEX_MCP]) > dist(p[3], p[INDEX_MCP])
@@ -349,6 +355,54 @@ impl Hand {
             && 4.0 * std::f32::consts::PI * area > 0.6 * length * length
     }
 
+    /// A finger gun aimed down at the duck: index and middle out side by side and pointing down the
+    /// frame, the ring finger folded to about half their length. The thumb cocks it: laid on the
+    /// index's root it has fired. `barrel` is index and middle both out.
+    ///
+    /// Measured on a duck, 37 looks at two-finger guns: the ring finger is 0.08–0.49 of the
+    /// shorter barrel finger, where a hand that is not one has 0.6 or more; the thumb is 0.32–0.62
+    /// palms from the index's root cocked and 0.05–0.22 dropped. Down the frame, because a gun held
+    /// by anybody taller than a duck points down at it, and a V sign does not. The little finger is
+    /// not asked: it reads half out in most of them.
+    fn gun(&self, barrel: bool) -> Option<Pose> {
+        let p = &self.points;
+        let palm = self.palm_px();
+        let finger = |mcp: usize| dist(p[mcp], p[mcp + 3]);
+        let (index, middle) = (finger(INDEX_MCP), finger(MIDDLE_MCP));
+        let down = |mcp: usize| p[mcp + 3][1] - p[mcp][1] > 0.5 * finger(mcp);
+        let gun = barrel
+            && palm > GUN_MIN_PALM_PX
+            && finger(13) < 0.55 * index.min(middle)
+            && down(INDEX_MCP)
+            && down(MIDDLE_MCP)
+            && dist(p[INDEX_TIP], p[MIDDLE_MCP + 3]) < 0.65 * index;
+        gun.then(|| {
+            if dist(p[THUMB_TIP], p[INDEX_MCP]) < 0.27 * palm {
+                Pose::Bang
+            } else {
+                Pose::Gun
+            }
+        })
+    }
+
+    /// A finger gun with its barrel straight into the lens: the fingers hide behind their own tips and
+    /// their landmarks are guesses, but the palm reads short and the thumb, cocked, sticks up far from
+    /// it, the fingers going down past the wrist. An open hand held out to the duck looks close to it,
+    /// so the caller asks for a finger folded.
+    ///
+    /// Measured on a duck, a gun held close: 20 looks, in runs of 6 and 14, the thumb 1.3–4.5 palms
+    /// from the index's root; none of 391 other hands (an open one has 0.7–1.0) (2026-12-30).
+    fn gun_into_lens(&self) -> bool {
+        let p = &self.points;
+        let palm = self.palm_px();
+        let below = |tip: usize| p[tip][1] - p[WRIST][1] > 0.8 * palm;
+        palm > GUN_LENS_MIN_PALM_PX
+            && dist(p[THUMB_TIP], p[INDEX_MCP]) > 1.3 * palm
+            && p[INDEX_MCP][1] - p[THUMB_TIP][1] > 0.7 * palm
+            && below(INDEX_TIP)
+            && below(MIDDLE_MCP + 3)
+    }
+
     /// Where the index finger points, as a unit vector in the frame: root to tip.
     pub fn pointing(&self) -> [f32; 2] {
         let (a, b) = (self.points[INDEX_MCP], self.points[INDEX_TIP]);
@@ -374,8 +428,16 @@ pub enum Pose {
     Fist,
     /// Thumb and index in a ring, the other fingers out.
     Circle,
+    /// A finger gun aimed at the duck, the thumb up; and with the thumb down, fired.
+    Gun,
+    Bang,
     Other,
 }
+
+/// Under this the landmarks of a hand are a scribble: palms of 2 px have been seen reading as guns.
+const GUN_MIN_PALM_PX: f32 = 12.0;
+/// The same for a gun into the lens, whose palm is foreshortened: only near.
+const GUN_LENS_MIN_PALM_PX: f32 = 25.0;
 
 impl Pose {
     pub fn name(self) -> &'static str {
@@ -386,6 +448,8 @@ impl Pose {
             Self::ThumbDown => "thumb_down",
             Self::Fist => "fist",
             Self::Circle => "circle",
+            Self::Gun => "gun",
+            Self::Bang => "bang",
             Self::Other => "other",
         }
     }
@@ -573,6 +637,63 @@ mod tests {
         assert_eq!(hand([false; 4], Some(-90.0)).pose(), Pose::ThumbDown);
         let point = hand([true, false, false, false], None).pointing();
         assert!(point[1] < -0.99, "{point:?}");
+    }
+
+    /// Two fingers aimed down with the rest folded is a gun, the thumb says whether it has fired. The
+    /// same hand pointing up is a V sign or a scout's salute, spread fingers are no barrel, and a
+    /// speck has no fingers to tell.
+    #[test]
+    fn a_finger_gun_points_down_and_its_thumb_fires_it() {
+        let aim = |out: [bool; 4], thumb: Option<f32>, scale: f32| {
+            let mut h = hand(out, thumb);
+            for p in &mut h.points {
+                p[0] *= scale;
+                p[1] *= -scale;
+            }
+            h
+        };
+        let two = [true, true, false, false];
+        assert_eq!(aim(two, Some(60.0), 1.0).pose(), Pose::Gun);
+        let mut fired = aim(two, Some(60.0), 1.0);
+        fired.points[THUMB_TIP] = fired.points[INDEX_MCP];
+        assert_eq!(fired.pose(), Pose::Bang);
+
+        let not = |h: Hand| !matches!(h.pose(), Pose::Gun | Pose::Bang);
+        assert!(not(hand(two, Some(60.0))), "pointing up");
+        assert!(not(aim([true; 4], Some(60.0), 1.0)), "an open hand");
+        assert!(not(aim([true, false, false, false], Some(60.0), 1.0)));
+        assert!(not(aim([false; 4], Some(90.0), 1.0)), "a thumb");
+        assert!(not(aim(two, Some(60.0), 0.05)), "a speck");
+        let mut spread = aim(two, Some(60.0), 1.0);
+        spread.points[INDEX_TIP][0] -= 90.0;
+        assert!(not(spread), "spread fingers");
+    }
+
+    /// The barrel straight into the lens, as landmarked on a duck (one look, 2026-12-30's recording):
+    /// still a gun; with all its fingers out, a hand held out.
+    #[test]
+    fn a_gun_into_the_lens_is_known_by_its_thumb() {
+        let mut h = hand([true, true, false, false], Some(60.0));
+        // Fingers down, the thumb straight up and far from them.
+        for p in &mut h.points {
+            p[1] *= -1.0;
+        }
+        h.points[13 + 3] = h.points[MIDDLE_MCP + 3];
+        let palm = h.palm_px();
+        h.points[THUMB_TIP] = [
+            h.points[INDEX_MCP][0] - 0.5 * palm,
+            h.points[INDEX_MCP][1] - 1.6 * palm,
+            0.0,
+        ];
+        assert!(h.gun_into_lens());
+        for (mcp, x) in [(13, 0.0), (PINKY_MCP, 40.0)] {
+            h.points[mcp + 3] = [x, h.points[MIDDLE_MCP + 3][1], 0.0];
+        }
+        assert_eq!(h.pose(), Pose::Open);
+        // A thumbs up: the fingers do not go down past the wrist.
+        let mut up = hand([false; 4], Some(90.0));
+        up.points[THUMB_TIP][1] = up.points[INDEX_MCP][1] - 1.6 * palm;
+        assert!(!up.gun_into_lens());
     }
 
     /// Thumb and index in a ring with the others out is the circle; the same ring in a fist is not,

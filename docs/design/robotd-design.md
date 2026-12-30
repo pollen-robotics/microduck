@@ -759,6 +759,17 @@ same stand-up watch, retries and park as walking. "Up" is held for a second rath
 back, with the client's command, only once the stand-up has finished. With `roller_getup` off the
 sequence parks straight after the landing, and the watch does not run.
 
+**Playing dead** (`robot.do play_dead`, `play_dead.rs`) is a fall the robot makes itself, and uses the
+end of the same sequence. A quick crouch (0.10 s) and a throw of the hips and ankles (0.15 s) tip it over
+backwards; past the balance point the legs go soft for the landing, then it lies feet up for 7 s, legs
+still but for one kick, while the client keeps the head and the beak. Then the pose ramp, the hand-back
+and the stand-up watch above, as after any fall. The throw was searched in simulation from the
+stances the walking policy really holds, for the lightest knock on the head: under 10 N against about
+55 N for an ordinary backwards fall. If it has not tipped within 1.5 s, or did not land on its back, it
+goes straight to the ramp. It needs `limp_fall`, and is refused on rollers, on the floor, picked up,
+parked, or busy with something else. The robot cannot see behind it: whoever asks looks for the edge of
+the table first, as `autod` does. The vet book counts it as a skill, not a fall.
+
 It runs off the policy's path by construction: `driving` is false for the whole sequence
 (§1.4), so the targets come from the sequence rather than the controller, and they reach the
 motors through `apply` like anything else — no exemption, no back door. Nothing in `safety`

@@ -901,7 +901,16 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`SeenHand::pose`] can be `circle`: thumb and index in a ring, the other fingers out. It used to
 /// be `other` or `open`. Additive; an older `autod` reads it as `other`, and an older `mediad` never
 /// says it, so the duck is never fooled by one.
-pub const API_VERSION: u32 = 94;
+///
+/// # v95 — the finger gun, and playing dead
+///
+/// [`SeenHand::pose`] can be `gun` and `bang`: index and middle aimed down at the duck with the rest
+/// folded, thumb up, then thumb dropped. They used to be `other`. `robot.do` answers to
+/// `play_dead`: over backwards on purpose, seven seconds on its back, up again by itself; the
+/// driving label is `play_dead` meanwhile, and `robot.head` and `robot.mouth` still move the head
+/// and the beak. Additive: an older `robotd` refuses the name, and the duck sits down to die
+/// instead.
+pub const API_VERSION: u32 = 95;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -4478,8 +4487,8 @@ pub struct SeenObject {
 pub struct SeenHand {
     /// What the fingers make: `open` (all four out — a palm held out, a wave), `point` (the index
     /// alone), `thumb_up`, `thumb_down`, `fist`, `circle` (thumb and index in a ring, the others out;
-    /// v94), or `other`. 2D, from straight and curled
-    /// fingers (`duck_detect::hands::Pose`).
+    /// v94), `gun` (index and middle out together pointing down the picture, the thumb up), `bang` (the
+    /// same with the thumb dropped; both v95), or `other`. 2D, from straight and curled fingers (`duck_detect::hands::Pose`).
     pub pose: String,
     /// The landmark model's belief that there is a hand, 0..1.
     pub presence: f32,

@@ -85,6 +85,8 @@ pub struct SkillRequests {
     /// Latched, and driven internally by the shutdown sit as well as by a button, which is why it
     /// is not one of the configurable one-shots either.
     pub sit_toggle: bool,
+    /// Over backwards on purpose ([`crate::play_dead`]). No network: the fall sequence runs it.
+    pub play_dead: bool,
     /// The configurable one-shots, as a mask over the resolved skill list.
     ///
     /// A mask and not a queue for the same reason the whole set was one before: two buttons in
@@ -112,7 +114,7 @@ impl SkillRequests {
     }
 
     pub fn any(&self) -> bool {
-        self.ground_pick || self.sit_toggle || self.skills != 0
+        self.ground_pick || self.sit_toggle || self.play_dead || self.skills != 0
     }
 
     /// The indices requested, lowest first — which is priority order, since the skill list is
@@ -226,6 +228,8 @@ pub struct Intents {
     /// Pending skill requests, a bitmask taken (swapped to zero) once per tick. A mask
     /// rather than one slot so two different buttons in the same tick both arrive.
     skills: std::sync::atomic::AtomicU32,
+    /// [`SkillRequests::play_dead`]: beside the mask, which is full.
+    play_dead: std::sync::atomic::AtomicBool,
     /// The twist each pending skill request carries, by skill index. Per skill, last writer
     /// wins: a second aim for the same skill before the loop ticks is the same request re-aimed.
     ///
@@ -378,6 +382,7 @@ impl Intents {
             chorale_piece: AtomicU8::new(0),
             chorale_heard: std::sync::Mutex::new(Vec::new()),
             skills: std::sync::atomic::AtomicU32::new(0),
+            play_dead: std::sync::atomic::AtomicBool::new(false),
             skill_command: std::sync::Mutex::new([None; MAX_SKILLS]),
             emotion: std::sync::atomic::AtomicU32::new(EMOTION_NONE),
             shutdown: AtomicBool::new(false),
@@ -468,6 +473,12 @@ impl Intents {
             .fetch_or(SKILL_SIT_TOGGLE, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Queue playing dead, likewise.
+    pub fn request_play_dead(&self) {
+        self.play_dead
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Queue a configurable one-shot by its index in the resolved skill list.
     pub fn request_skill(&self, index: usize) {
         if index >= MAX_SKILLS {
@@ -517,6 +528,9 @@ impl Intents {
         SkillRequests {
             ground_pick: bits & SKILL_GROUND_PICK != 0,
             sit_toggle: bits & SKILL_SIT_TOGGLE != 0,
+            play_dead: self
+                .play_dead
+                .swap(false, std::sync::atomic::Ordering::Relaxed),
             skills: bits >> SKILL_BITS,
             commands: std::mem::take(&mut *slots),
         }

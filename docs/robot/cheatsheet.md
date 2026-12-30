@@ -316,7 +316,7 @@ sudo robotctl detector update [duck|person|object|hand]
 
 **Hands** arrive like the others and run only for the duck on its own with
 `[autonomous] hands = true` — a palm detector and hand landmarks beside a person, the hand
-that reaches out watched, open hands calling the duck over, a finger circle fooling it
+that reaches out watched, open hands calling the duck over, a finger circle fooling it, a finger gun killing it
 (`docs/design/autonomous.md`, §4 "Hands"). The console draws each hand's skeleton and pose while `autod` watches.
 
 **The circle game** takes the duck days to learn. To show a trained duck now, or a gullible one
@@ -324,6 +324,14 @@ that reaches out watched, open hands calling the duck over, a finger circle fool
 
 ```bash
 echo 30 | sudo tee /var/lib/robot/autod/circle.json && sudo systemctl restart autod
+```
+
+**The finger gun** wants two fingers for the barrel (index and middle), the thumb up, aimed down at the
+duck from under 2.5 m; drop the thumb or jerk the hand up to fire. The death alone, on the floor with half a
+metre free behind it, **never on a table**:
+
+```bash
+robotctl robot do play_dead
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
