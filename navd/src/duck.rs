@@ -1120,6 +1120,7 @@ pub fn open(
             dropped.clone(),
             last_look.clone(),
         );
+        let want_gray = cfg.gray_width.is_some();
         feeds.push(Feed::spawn(
             "floor",
             cfg.media_socket.clone(),
@@ -1140,7 +1141,7 @@ pub fn open(
                 {
                     let mut f = lock(&first);
                     if f.is_none() {
-                        if seen.intrinsics.is_some() {
+                        if can_be_first(&seen, want_gray) {
                             *f = Some(seen.clone());
                         }
                         return;
@@ -1298,6 +1299,15 @@ pub fn open(
         }),
     };
     Ok((robot, last_look, chip, first_look))
+}
+
+/// Whether a look can be the run's first one, the one the camera calibration is written from.
+///
+/// It needs the lens; and, when the grey picture was asked for, the picture too. mediad reads the
+/// grey width before each frame, so a look already under way when navd subscribes goes out
+/// without it (Ducky, 2026-12-30): taking that one as the first switched SLAM off for the run.
+fn can_be_first(seen: &proto::FloorSeen, want_gray: bool) -> bool {
+    seen.intrinsics.is_some() && (!want_gray || seen.gray.is_some())
 }
 
 #[cfg(test)]
@@ -1541,6 +1551,28 @@ pub(crate) mod tests {
             .filter(|(m, _)| m == method)
             .map(|(_, p)| p.clone())
             .collect()
+    }
+
+    /// The first look sets the calibration: one that arrives without the grey picture navd asked
+    /// for (mediad's frame already under way at the subscription) must wait for the next.
+    #[test]
+    fn a_first_look_without_its_asked_for_grey_waits_for_the_next() {
+        let lens = proto::FloorSeen {
+            intrinsics: Some(proto::FloorIntrinsics::default()),
+            ..Default::default()
+        };
+        let grey = proto::FloorSeen {
+            gray: Some(proto::FloorGray {
+                width: 2,
+                height: 1,
+                data: "AAA=".into(),
+            }),
+            ..lens.clone()
+        };
+        assert!(!can_be_first(&proto::FloorSeen::default(), false));
+        assert!(can_be_first(&lens, false));
+        assert!(!can_be_first(&lens, true));
+        assert!(can_be_first(&grey, true));
     }
 
     /// Opened on the daemons' streams: looks paired with the state of their instant, the camera
