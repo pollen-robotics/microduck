@@ -925,6 +925,13 @@ fn level_roll(nav: [f64; 4], yaw: f64) -> f64 {
     (yaw.sin() * down.tan()).atan()
 }
 
+/// Whether the measured head is back at the navigation pose: the yaw at the pose's, and the pitch
+/// where it measured before the look-down, if there was one.
+fn head_back(yaw: Option<f64>, pitch: Option<f64>, nav_yaw: f64, pitch_up: Option<f64>) -> bool {
+    yaw.is_some_and(|y| (y - nav_yaw).abs() < HEAD_BACK_RAD)
+        && pitch_up.is_none_or(|up| pitch.is_some_and(|p| (p - up).abs() < HEAD_BACK_RAD))
+}
+
 /// Where the head is asked to be, from the navigation pose (rad).
 #[derive(Clone, Copy, Debug, Default)]
 struct HeadOffset {
@@ -939,9 +946,12 @@ pub struct DuckHead {
     nav: [f64; 4],
     glance_pitch: f64,
     offset: Arc<Mutex<HeadOffset>>,
-    /// The head pitch measured at the end of the look-down: "back" is `glance_pitch` above it.
-    /// Measured, because the encoder's zero is not the command's.
-    pitch_down: Option<f64>,
+    /// The head pitch measured at the navigation pose before the last look-down: "back" is within
+    /// `HEAD_BACK_RAD` of it. Measured, because the encoder's zero is not the command's; and the
+    /// pose before, not the depth reached, because the head does not always get the whole
+    /// `glance_pitch` down (Ducky, 2026-12-30: about 13° of 0.40 rad, so every glance and every
+    /// survey after it waited out its retries).
+    pitch_up: Option<f64>,
 }
 
 impl DuckHead {
@@ -964,30 +974,28 @@ impl Head for DuckHead {
     }
 
     fn look_down(&mut self) {
-        *lock(&self.offset) = HeadOffset {
+        let mut offset = lock(&self.offset);
+        if offset.pitch == 0.0 && offset.yaw == 0.0 {
+            // asked at the navigation pose: where it measures there is "back"
+            if let Some(p) = self.states.latest().and_then(|s| s.head_pitch) {
+                self.pitch_up = Some(p);
+            }
+        }
+        *offset = HeadOffset {
             yaw: 0.0,
             pitch: self.glance_pitch,
         };
     }
 
     fn look_back(&mut self) {
-        let was = std::mem::take(&mut *lock(&self.offset));
-        if was.pitch != 0.0 {
-            self.pitch_down = self.states.latest().and_then(|s| s.head_pitch);
-        }
+        *lock(&self.offset) = HeadOffset::default();
     }
 
     fn is_back(&mut self) -> bool {
         let Some(s) = self.states.latest() else {
             return false;
         };
-        let up = |down: f64| {
-            s.head_pitch
-                .is_some_and(|p| down - p > self.glance_pitch - HEAD_BACK_RAD)
-        };
-        s.head_yaw
-            .is_some_and(|y| (y - self.nav[2]).abs() < HEAD_BACK_RAD)
-            && self.pitch_down.is_none_or(up)
+        head_back(s.head_yaw, s.head_pitch, self.nav[2], self.pitch_up)
     }
 
     fn glances(&self) -> bool {
@@ -1267,7 +1275,7 @@ pub fn open(
             nav,
             glance_pitch: cfg.glance_pitch,
             offset,
-            pitch_down: None,
+            pitch_up: None,
         }) as Box<dyn Head>
     });
     let p = states.latest().expect("waited for");
@@ -1842,6 +1850,7 @@ pub(crate) mod tests {
         let pitch = || told(&t, "robot.head").last().unwrap()["head_pitch"].clone();
         let head = robot.head.as_mut().unwrap();
         assert!(head.glances() && head.glances_without_path());
+        wait(); // at the navigation pose first: where it measures there is "back"
         head.look_down();
         wait();
         assert_eq!(pitch(), 0.35);
@@ -1862,6 +1871,22 @@ pub(crate) mod tests {
         wait();
         assert_eq!(pitch(), 0.1, "back on close");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look-down that only gets part of the way (Ducky, 2026-12-30: 0.23 of 0.40 rad) is back
+    /// once the pitch measures where it was before; the old rule wanted it 0.35 above the depth
+    /// reached and never saw it back.
+    #[test]
+    fn a_shallow_look_down_is_back_where_it_started() {
+        let up = Some(0.48);
+        assert!(!head_back(Some(0.0), Some(0.71), 0.0, up), "still down");
+        assert!(head_back(Some(0.0), Some(0.50), 0.0, up));
+        assert!(!head_back(Some(0.2), Some(0.48), 0.0, up), "yaw off");
+        assert!(
+            head_back(Some(0.0), None, 0.0, None),
+            "no look-down yet: yaw only"
+        );
+        assert!(!head_back(Some(0.0), None, 0.0, up), "no pitch measured");
     }
 
     /// Yaw gained every 0.1 s in real left turns from a stand (Ducky, 2026-12-16): the frozen one is
