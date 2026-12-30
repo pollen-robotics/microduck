@@ -3727,7 +3727,7 @@ impl SetManifest {
 /// has its own arm of the control cascade, so a table entry answering to either name is
 /// unreachable: `robot.do` matches the built-in first, and the entry sits in the list being
 /// offered and never run.
-pub const DAEMON_OWNED_SKILLS: [&str; 2] = ["ground_pick", "sit_toggle"];
+pub const DAEMON_OWNED_SKILLS: [&str; 3] = ["ground_pick", "sit_toggle", "play_dead"];
 
 /// The ground pick hands back at this fraction of its cycle when the set does not say — the
 /// prototype's cutoff. Ending at 100% replays the reach on the way out.

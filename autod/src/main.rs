@@ -32,6 +32,7 @@ mod hand_attention;
 mod map;
 mod obstacle;
 mod personality;
+mod shot;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -1131,6 +1132,19 @@ fn seated(policy: &str) -> bool {
     matches!(policy, "sit" | "seated")
 }
 
+/// `robotd`'s label while the duck plays dead, and the skill's name.
+const PLAY_DEAD: &str = "play_dead";
+
+fn tag_of(sound: brain::Sound) -> proto::SoundTag {
+    match sound {
+        brain::Sound::Chirp => proto::SoundTag::Chirp,
+        brain::Sound::Coo => proto::SoundTag::Coo,
+        brain::Sound::Bwep => proto::SoundTag::Bwep,
+        brain::Sound::Inquire => proto::SoundTag::Inquire,
+        brain::Sound::Alarm => proto::SoundTag::Alarm,
+    }
+}
+
 /// Not driving at all: limp, homing, or the policy is off. The brain sends nothing — it never
 /// re-enables what somebody else disabled.
 fn off(policy: &str) -> bool {
@@ -1412,6 +1426,8 @@ fn drive(
     let mut object_asked: Option<Instant> = None;
     // After a fall: watching the get-up, or resetting it. See [`Recovery`].
     let mut recovery = Recovery::Idle;
+    // Playing dead: since when, and how many of its sounds it has made.
+    let mut dead: Option<(Instant, usize)> = None;
     // The map: the last grid handed to the brain, and the novelty grid kept across reboots.
     let mut grid_seq = 0u64;
     let visits_path = args.state_dir.join("visits.json");
@@ -1789,6 +1805,48 @@ fn drive(
         }
         idle_reason = None;
 
+        // On its back: the brain waits for it to be up, and the death goes on without it. From the
+        // label alone, so it dies the same told from the pad.
+        if state.policy == PLAY_DEAD {
+            let (since, mut said) = *dead.get_or_insert((tick, 0));
+            let t = tick.duration_since(since).as_secs_f64();
+            let f = shot::dead(t);
+            frame.clear();
+            let mut calls = vec![
+                proto::Call::RobotHead(proto::HeadParams {
+                    neck_pitch: f.head[0],
+                    head_pitch: -f.head[1],
+                    head_yaw: f.head[2],
+                    head_roll: f.head[3],
+                    alpha: abilities.head_alpha.then_some(f.alpha),
+                }),
+                proto::Call::RobotMouth(proto::MouthParams { open: f.mouth }),
+            ];
+            if let Some(&(at, sound)) = shot::DEAD_SOUNDS.get(said)
+                && t >= at
+            {
+                said += 1;
+                quiet_until = tick + SELF_AUDIO;
+                calls.push(proto::Call::RobotSound(proto::SoundParams {
+                    tag: tag_of(sound),
+                    hold: None,
+                    muffled: false,
+                }));
+            }
+            for call in &calls {
+                serde_json::to_writer(&mut frame, &proto::Request::notify(call))?;
+                frame.push(b'\n');
+            }
+            commands.write_all(&frame)?;
+            dead = Some((since, said));
+            sleep_rest(period, tick);
+            continue;
+        }
+        if dead.is_some() && standing(&state.policy) && !state.fallen {
+            dead = None;
+            brain.risen();
+        }
+
         let sitting = seated(&state.policy);
         let busy = state.fallen || !(standing(&state.policy) || sitting);
         let (obstacle, ways, footing) = {
@@ -2013,13 +2071,7 @@ fn drive(
         if let Some(sound) = step.sound {
             quiet_until = tick + SELF_AUDIO;
             push(&proto::Call::RobotSound(proto::SoundParams {
-                tag: match sound {
-                    brain::Sound::Chirp => proto::SoundTag::Chirp,
-                    brain::Sound::Coo => proto::SoundTag::Coo,
-                    brain::Sound::Bwep => proto::SoundTag::Bwep,
-                    brain::Sound::Inquire => proto::SoundTag::Inquire,
-                    brain::Sound::Alarm => proto::SoundTag::Alarm,
-                },
+                tag: tag_of(sound),
                 hold: None,
                 muffled: step.muffled,
             }))?;
@@ -2064,6 +2116,9 @@ fn drive(
         }
         if step.sit_toggle {
             skill(commands, next_id, "sit_toggle")?;
+        }
+        if step.play_dead {
+            skill(commands, next_id, PLAY_DEAD)?;
         }
         // A song: the chorale on while the brain wants it, and off again — only the brain's own:
         // one somebody started by hand is theirs.

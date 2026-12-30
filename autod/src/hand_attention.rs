@@ -86,6 +86,15 @@ pub const CIRCLE_HOLD_S: f64 = 0.5;
 const CIRCLE_GAP_S: f64 = 0.6;
 const CIRCLE_MAX_M: f64 = 2.5;
 
+/// The finger gun: aimed for this many looks and this long, nearer than this, and gone after this
+/// long unseen. The hand jumping up this much from one look to the next is the recoil.
+const GUN_LOOKS: u32 = 3;
+const GUN_HOLD_S: f64 = 0.4;
+const GUN_MAX_M: f64 = 2.5;
+const GUN_GONE_S: f64 = 1.0;
+const GUN_KICK_M: f64 = 0.10;
+const GUN_KICK_S: f64 = 0.6;
+
 /// What the fingers make, as `mediad` says it ([`proto::SeenHand::pose`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pose {
@@ -96,6 +105,9 @@ pub enum Pose {
     Fist,
     /// Thumb and index in a ring.
     Circle,
+    /// A finger gun aimed at the duck, and one with its thumb dropped.
+    Gun,
+    Bang,
     Other,
 }
 
@@ -108,6 +120,8 @@ impl Pose {
             "thumb_down" => Self::ThumbDown,
             "fist" => Self::Fist,
             "circle" => Self::Circle,
+            "gun" => Self::Gun,
+            "bang" => Self::Bang,
             _ => Self::Other,
         }
     }
@@ -115,7 +129,7 @@ impl Pose {
     /// How much a hand making this shape is addressing somebody.
     fn intent(self) -> f64 {
         match self {
-            Self::Point | Self::Circle => 0.45,
+            Self::Point | Self::Circle | Self::Gun | Self::Bang => 0.45,
             Self::Open => 0.4,
             Self::ThumbUp | Self::ThumbDown => 0.35,
             Self::Other => 0.15,
@@ -223,6 +237,7 @@ struct Track {
     open_low_since: Option<f64>,
     open_low_at: f64,
     circle: Ring,
+    gun: Gun,
 }
 
 /// A ring being shown by one hand.
@@ -252,6 +267,60 @@ impl Ring {
     fn due(&self) -> bool {
         !self.told && self.looks >= CIRCLE_LOOKS && self.at - self.since >= CIRCLE_HOLD_S
     }
+}
+
+/// A finger gun held by one hand.
+#[derive(Debug, Clone, Copy, Default)]
+struct Gun {
+    since: f64,
+    at: f64,
+    looks: u32,
+    /// How many of those had the thumb up: a gun has to be cocked to fire.
+    cocked: u32,
+    z: f64,
+    fired: bool,
+    /// Already answered.
+    told: bool,
+}
+
+impl Gun {
+    fn look(&mut self, now: f64, pose: Pose, z: f64) {
+        if self.looks > 0 && now - self.at > GUN_GONE_S {
+            *self = Self::default();
+        }
+        if matches!(pose, Pose::Gun | Pose::Bang) {
+            if self.looks == 0 {
+                self.since = now;
+            }
+            self.fired |= pose == Pose::Bang && self.cocked >= 2 || self.kicked(now, z);
+            self.cocked += u32::from(pose == Pose::Gun);
+            self.looks += 1;
+            self.at = now;
+            self.z = z;
+        } else if self.kicked(now, z) {
+            // Kicked up, the fingers point at the ceiling and it is no gun to look at.
+            self.fired = true;
+            self.at = now;
+        }
+    }
+
+    fn kicked(&self, now: f64, z: f64) -> bool {
+        self.looks >= GUN_LOOKS && now - self.at <= GUN_KICK_S && z - self.z > GUN_KICK_M
+    }
+
+    fn due(&self) -> bool {
+        !self.told && self.looks >= GUN_LOOKS && self.at - self.since >= GUN_HOLD_S
+    }
+}
+
+/// What a gun the duck has been told of is doing now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Barrel {
+    /// Still aimed, from here: odometry `[x, y]` and trunk-frame height.
+    Aimed([f64; 2], f64),
+    Fired,
+    /// Lowered, or out of sight.
+    Gone,
 }
 
 impl Track {
@@ -338,6 +407,7 @@ impl HandAttention {
                         open_low_since: None,
                         open_low_at: f64::NEG_INFINITY,
                         circle: Ring::default(),
+                        gun: Gun::default(),
                     };
                     // A new hand starts at half of what it shows: one look is not yet intent.
                     t.intent = 0.5 * t.raw_intent();
@@ -348,6 +418,9 @@ impl HandAttention {
             if let Some(t) = self.tracks.iter_mut().find(|t| Some(&t.id) == taken.last()) {
                 t.circle
                     .look(now, t.pose == Pose::Circle && t.dist <= CIRCLE_MAX_M);
+                if t.dist <= GUN_MAX_M {
+                    t.gun.look(now, t.pose, t.z);
+                }
                 let open_low = t.pose == Pose::Open && t.z < LOW_Z_M && t.dist <= CALL_MAX_M;
                 if open_low {
                     if !t.open_low(now) {
@@ -367,6 +440,22 @@ impl HandAttention {
         let t = self.tracks.iter_mut().find(|t| t.circle.due())?;
         t.circle.told = true;
         Some((t.xy, t.z))
+    }
+
+    /// Somebody is aiming a finger gun at the duck: which hand, and where. Said once per gun.
+    pub fn held_up(&mut self) -> Option<(u32, [f64; 2], f64)> {
+        let t = self.tracks.iter_mut().find(|t| t.gun.due())?;
+        t.gun.told = true;
+        Some((t.id, t.xy, t.z))
+    }
+
+    /// What the gun in hand `id` is doing at `now`.
+    pub fn barrel(&self, id: u32, now: f64) -> Barrel {
+        match self.tracks.iter().find(|t| t.id == id) {
+            Some(t) if t.gun.fired => Barrel::Fired,
+            Some(t) if t.gun.looks > 0 && now - t.gun.at <= GUN_GONE_S => Barrel::Aimed(t.xy, t.z),
+            _ => Barrel::Gone,
+        }
     }
 
     /// Where the low hands around `near` are now, odometry `[x, y]`: the middle of them. Whatever
@@ -683,5 +772,45 @@ mod tests {
         let b = [0.1f64.tan(), 0.0];
         assert!((angle_between(a, b) - 0.1).abs() < 1e-9);
         assert!((PALM_M / angle_between(a, b) - 0.9).abs() < 1e-6);
+    }
+
+    /// One hand's looks, five a second: the pose and how high.
+    fn gun_run(looks: &[(Pose, f64)]) -> (Option<usize>, Barrel) {
+        let (mut h, mut id, mut told) = (HandAttention::default(), None, None);
+        let mut now = 0.0;
+        for (k, (pose, z)) in looks.iter().enumerate() {
+            now = k as f64 * 0.2;
+            let hand = HandSighting {
+                xy: [0.8, 0.0],
+                z: *z,
+                pose: *pose,
+            };
+            h.observe(&[hand], now, [0.0; 3]);
+            if let Some((i, ..)) = h.held_up() {
+                assert!(told.is_none(), "said twice");
+                (id, told) = (Some(i), Some(k));
+            }
+        }
+        (told, id.map_or(Barrel::Gone, |id| h.barrel(id, now)))
+    }
+
+    #[test]
+    fn a_gun_fires_with_its_thumb_or_its_recoil() {
+        use Pose::{Bang, Gun, Open, Other};
+        let aim = [(Gun, 0.3); 4];
+        let with = |more: &[(Pose, f64)]| gun_run(&[&aim[..], more].concat());
+        assert_eq!(with(&[]), (Some(2), Barrel::Aimed([0.8, 0.0], 0.3)));
+        assert_eq!(with(&[(Bang, 0.3)]).1, Barrel::Fired);
+        assert_eq!(with(&[(Open, 0.45)]).1, Barrel::Fired);
+        assert!(matches!(with(&[(Other, 0.32)]).1, Barrel::Aimed(..)));
+        assert_eq!(with(&[(Open, 0.3); 7]).1, Barrel::Gone);
+        // A thumb that was never up has not come down: aimed, not fired.
+        let (told, now) = gun_run(&[(Bang, 0.3); 5]);
+        assert!(told.is_some() && matches!(now, Barrel::Aimed(..)));
+        // Stray looks at a hand doing something else are no gun.
+        assert_eq!(
+            gun_run(&[(Gun, 0.3), (Other, 0.3), (Open, 0.3), (Open, 0.3)]).0,
+            None
+        );
     }
 }

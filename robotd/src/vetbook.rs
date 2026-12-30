@@ -583,6 +583,11 @@ impl Tracker {
                 self.upright_s = 0.0;
             }
         }
+        if f.label == crate::play_dead::NAME {
+            // Down on purpose, and getting up from it is not a fall either.
+            self.upright_s = 0.0;
+            self.can_fall = false;
+        }
         // A skill is judged when it ends: a roulade goes over on purpose and comes back up, a kick
         // that toppled the robot leaves it down.
         if f.fallen && self.can_fall && !is_skill(f.label) {
@@ -950,6 +955,20 @@ mod tests {
         assert_eq!(t.life.falls, 0);
         lie(&mut t, "kick", 90.0, 40);
         assert_eq!(t.life.falls, 0);
+        lie(&mut t, "walk", 90.0, 40);
+        assert_eq!(t.life.falls, 1);
+    }
+
+    #[test]
+    fn playing_dead_is_not_a_fall() {
+        let mut t = Tracker::default();
+        stand(&mut t);
+        lie(&mut t, "play_dead", 90.0, 200);
+        lie(&mut t, "limp_pose", 90.0, 30);
+        lie(&mut t, "walk", 90.0, 40);
+        assert_eq!(t.life.falls, 0);
+        assert_eq!(t.life.skills["play_dead"], 1);
+        stand(&mut t);
         lie(&mut t, "walk", 90.0, 40);
         assert_eq!(t.life.falls, 1);
     }
