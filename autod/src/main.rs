@@ -805,7 +805,7 @@ fn held_of(o: &proto::SeenObject) -> Option<brain::Held> {
     let long = o.axis_rays.and_then(|[a, b, c, d]| {
         let span = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
         let (major, minor) = (span(a, b), span(c, d));
-        (minor > 1e-6).then(|| major / minor)
+        (minor > 1e-6).then_some(major / minor)
     });
     (o.label == "object" && colour.is_some()).then_some(brain::Held { colour, long })
 }
