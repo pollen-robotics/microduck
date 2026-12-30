@@ -56,6 +56,10 @@ near_n = 3
 pose_at_capture = true
 # The core's default: 24 m, +-12 m around where navigation starts.
 map_size_m = 24.0
+# The step check fires on the gait's own sway at Navette's 6 deg: pitch swings 6-29 deg walking on flat tiles, 7
+# false steps in 3 minutes, each a costly strip across the corridor (2026-12-30). Replayed on that run: once at
+# 9-12 deg, never from 13. A real step still pitches the duck further.
+pitch_check_deg = 14.0
 # Goto plans on what is known and 3 m around it, not the whole map: at 24 m the whole-map search of a far goal
 # took up to 1 s on the duck and tripped the 0.6 s watchdog (goto4, 2026-12-17). Same plan unless its way round
 # leaves everything seen by more than 3 m.
@@ -77,6 +81,9 @@ spin_lead_s = 0.5
 # No slowing down at the end of a turn: the gait stops turning below ~0.8-1.0 rad/s.
 spin_accel = 0.0
 spin_w_min = 1.0
+# Navette bans a frontier target after 30 s; the duck closes on its targets at 3-4 cm/s once its turns and looks
+# are counted, so 3-4 m targets were banned on the way and it went back and forth (2026-12-30).
+target_timeout_s = 90.0
 blocked_s = 3.0
 blocked_progress = true
 progress_m = 0.05
