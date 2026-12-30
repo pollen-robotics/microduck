@@ -1176,7 +1176,7 @@ mode = "walk"
 # pad_idle_s = 30.0
 
 # Watch people's hands: the hand that reaches out is looked at, and open hands held out low call
-# the duck over (docs/design/autonomous.md, §4 "Hands"). Off by default while it is new.
+# the duck over, a finger circle fools it (docs/design/autonomous.md, §4 "Hands"). Off by default while it is new.
 # hands = false
 
 # Who this duck is: each trait is drawn from its serial, 0 to 1, and one set here replaces it.

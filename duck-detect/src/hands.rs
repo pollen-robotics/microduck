@@ -184,9 +184,13 @@ impl Crop {
     }
 
     /// The crop the next look should use for a hand already found, so a tracked hand needs no
-    /// palm detector: MediaPipe's `hand_landmark_landmarks_to_roi`, simplified — the box of the
-    /// palm's points (wrist and finger roots), turned wrist-down, grown 2.0×, shifted toward the
-    /// fingers by a tenth.
+    /// palm detector: MediaPipe's `hand_landmark_landmarks_to_roi` — the box of [`CROP_POINTS`],
+    /// turned wrist-down, grown 2.0×, shifted toward the fingers by a tenth.
+    ///
+    /// **Not of every point.** Two times a box that has the fingertips in it is a crop the hand
+    /// fills half of, looser than the model was trained on: it answers with a bigger hand, whose
+    /// box is a bigger crop. On a duck's pictures a hand that did not move grew 1.5× in five looks,
+    /// its fingers scrambled; with these points it settles at 1.07× (2026-12-30, 59 hands).
     pub fn around_hand(points: &[[f32; 3]; 21]) -> Crop {
         let wrist = points[WRIST];
         // MediaPipe aims at the mean of the index and ring roots weighted toward the middle; the
@@ -196,9 +200,9 @@ impl Crop {
             std::f32::consts::FRAC_PI_2 - (-(middle[1] - wrist[1])).atan2(middle[0] - wrist[0]),
         );
         let (s, c) = angle.sin_cos();
-        // The extent of every point along the turned axes.
+        // Their extent along the turned axes.
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-        for p in points {
+        for p in CROP_POINTS.map(|i| points[i]) {
             let (x, y) = (p[0] * c + p[1] * s, -p[0] * s + p[1] * c);
             lo = [lo[0].min(x), lo[1].min(y)];
             hi = [hi[0].max(x), hi[1].max(y)];
@@ -218,6 +222,10 @@ fn normalise(angle: f32) -> f32 {
     use std::f32::consts::PI;
     (angle + PI).rem_euclid(2.0 * PI) - PI
 }
+
+/// What [`Crop::around_hand`] boxes: the wrist, the thumb to its last joint, and each finger from
+/// its root to its middle joint. MediaPipe's own choice.
+const CROP_POINTS: [usize; 12] = [0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18];
 
 /// Landmark indices, MediaPipe's numbering.
 pub const WRIST: usize = 0;
@@ -291,6 +299,10 @@ impl Hand {
         };
         let fingers = [out(INDEX_MCP), out(9), out(13), out(PINKY_MCP)];
         let count = fingers.iter().filter(|f| **f).count();
+        // Before the rest: its other fingers are out, and the index can pass for either.
+        if self.ring() && fingers[1..].iter().filter(|f| **f).count() >= 2 {
+            return Pose::Circle;
+        }
         // The thumb is out when its tip is far from the index root, measured in palms.
         let thumb = dist(p[THUMB_TIP], p[INDEX_MCP]) > 0.5 * self.palm_px()
             && dist(p[THUMB_TIP], p[INDEX_MCP]) > dist(p[3], p[INDEX_MCP])
@@ -313,6 +325,28 @@ impl Hand {
             (0, _, false) => Pose::Fist,
             _ => Pose::Other,
         }
+    }
+
+    /// Thumb and index make a ring: their tips meet, round a hole. The hole is the loop from the
+    /// thumb's root round to the index's, by its area in palms and its roundness (4πA/P², 1 for a
+    /// circle): a pinch shut flat, or a fist whose tips happen to meet, has none.
+    ///
+    /// Measured on a duck, 45 rings and 14 other hands: the tips of a ring are 0.05–0.27 palms
+    /// apart, its loop 0.34–0.47 palms² and 0.71 round or more.
+    fn ring(&self) -> bool {
+        let p = &self.points;
+        let palm = self.palm_px().max(1e-6);
+        let around = [2, 3, THUMB_TIP, INDEX_TIP, 7, 6, INDEX_MCP].map(|i| p[i]);
+        let (mut twice_area, mut length) = (0.0, 0.0);
+        for (i, a) in around.iter().enumerate() {
+            let b = around[(i + 1) % around.len()];
+            twice_area += a[0] * b[1] - b[0] * a[1];
+            length += dist(*a, b);
+        }
+        let area = twice_area.abs() / 2.0;
+        dist(p[THUMB_TIP], p[INDEX_TIP]) < 0.35 * palm
+            && area > 0.2 * palm * palm
+            && 4.0 * std::f32::consts::PI * area > 0.6 * length * length
     }
 
     /// Where the index finger points, as a unit vector in the frame: root to tip.
@@ -338,6 +372,8 @@ pub enum Pose {
     ThumbUp,
     ThumbDown,
     Fist,
+    /// Thumb and index in a ring, the other fingers out.
+    Circle,
     Other,
 }
 
@@ -349,6 +385,7 @@ impl Pose {
             Self::ThumbUp => "thumb_up",
             Self::ThumbDown => "thumb_down",
             Self::Fist => "fist",
+            Self::Circle => "circle",
             Self::Other => "other",
         }
     }
@@ -536,6 +573,41 @@ mod tests {
         assert_eq!(hand([false; 4], Some(-90.0)).pose(), Pose::ThumbDown);
         let point = hand([true, false, false, false], None).pointing();
         assert!(point[1] < -0.99, "{point:?}");
+    }
+
+    /// Thumb and index in a ring with the others out is the circle; the same ring in a fist is not,
+    /// nor are tips that meet with no hole between the fingers.
+    #[test]
+    fn a_ring_is_a_circle_only_with_a_hole_and_the_other_fingers_out() {
+        let ring = |out: [bool; 4], bulge: f32| {
+            let mut h = hand(out, None);
+            // Round from the thumb's root (-55, 45) to the index's (-30, 0), out to the left.
+            h.points[3] = [-62.0 - bulge, 25.0, 0.0];
+            h.points[THUMB_TIP] = [-70.0 - bulge, 0.0, 0.0];
+            h.points[INDEX_TIP] = [-68.0 - bulge, -8.0, 0.0];
+            h.points[7] = [-55.0 - bulge, -30.0, 0.0];
+            h.points[6] = [-32.0, -35.0, 0.0];
+            h.pose()
+        };
+        assert_eq!(ring([false, true, true, true], 20.0), Pose::Circle);
+        assert_ne!(ring([false; 4], 20.0), Pose::Circle);
+        // Flat: thumb laid along the index.
+        let mut flat = hand([true; 4], None);
+        flat.points[3] = [-32.0, -30.0, 0.0];
+        flat.points[THUMB_TIP] = [-33.0, -65.0, 0.0];
+        assert_ne!(flat.pose(), Pose::Circle);
+    }
+
+    /// The next crop does not depend on where the fingertips are: a finger stretched out would
+    /// loosen it, and a loose crop makes the next one looser.
+    #[test]
+    fn the_next_crop_ignores_the_fingertips() {
+        let h = hand([true; 4], Some(40.0));
+        let mut long = h.points;
+        for tip in [7, 8, 11, 12, 15, 16, 19, 20] {
+            long[tip][1] -= 80.0;
+        }
+        assert_eq!(Crop::around_hand(&h.points), Crop::around_hand(&long));
     }
 
     /// Tracking a hand into the next look keeps it upright and around it.

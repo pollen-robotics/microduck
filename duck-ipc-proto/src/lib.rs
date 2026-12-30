@@ -895,7 +895,13 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// NPU beside a person. Its boxes carry [`SeenObject::hand`] — the pose the fingers make and every
 /// landmark as a ray — and their `ray` is the palm's middle. Additive; an older `mediad` names
 /// `hand` in [`ObjectsSeen::missing`] and an older `autod` never asks for it.
-pub const API_VERSION: u32 = 93;
+///
+/// # v94 — the circle
+///
+/// [`SeenHand::pose`] can be `circle`: thumb and index in a ring, the other fingers out. It used to
+/// be `other` or `open`. Additive; an older `autod` reads it as `other`, and an older `mediad` never
+/// says it, so the duck is never fooled by one.
+pub const API_VERSION: u32 = 94;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -4471,7 +4477,8 @@ pub struct SeenObject {
 #[serde(default)]
 pub struct SeenHand {
     /// What the fingers make: `open` (all four out — a palm held out, a wave), `point` (the index
-    /// alone), `thumb_up`, `thumb_down`, `fist`, or `other`. 2D, from straight and curled
+    /// alone), `thumb_up`, `thumb_down`, `fist`, `circle` (thumb and index in a ring, the others out;
+    /// v94), or `other`. 2D, from straight and curled
     /// fingers (`duck_detect::hands::Pose`).
     pub pose: String,
     /// The landmark model's belief that there is a hand, 0..1.
