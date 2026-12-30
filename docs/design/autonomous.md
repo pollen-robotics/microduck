@@ -305,9 +305,14 @@ about 9 cm), and `hand_attention.rs` picks one:
   of it (alpha 0.12), so a switch between two hands is a turn of the head. It takes the head only
   standing about (Chill, LookAround); on a walk the person is watched as before.
 - **Open hands call it over.** An open hand held out low within 2.2 m for 1 s (0.6 s with both
-  hands) — the gesture people make to a pet — is a call (`open hands — going over`): a chirp, and
-  the brain does what it does for a voice, walking over to the person in view. Once, then none for
-  20 s.
+  hands) — the gesture people make to a pet — is a call (`open hands — going over`): a chirp, and it
+  walks to the hands themselves, whether or not it sees the person, and whether or not the map knows
+  where it is. The beak stops 13 cm short of them (`here — at the hands`), it coos and stays 8 s. What
+  the ToF sees ahead is taken for the hands, neither slowed for nor steered round, unless it is over
+  25 cm nearer than they were placed, or an edge. Not when seated, busy or with its beak full, which
+  the log says (`open hands, but it is not going over`). One call, then none for 8 s. (It first went
+  to the person as it does for a voice: that took a person seen that same moment 0.8 m away or more,
+  and the hands counted as their legs, so it stopped a metre off.)
 
 **The circle game.** Somebody makes a ring of thumb and index, the duck looks, the duck has lost. A
 ring (`circle`: the two tips within 0.35 palms round an open loop, at least two other fingers out) seen

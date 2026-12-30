@@ -1005,6 +1005,15 @@ const APPROACH_MAX_S: f64 = 25.0;
 const APPROACH_COOL_S: f64 = 60.0;
 /// Too tired to go over to anybody.
 const APPROACH_MIN_E: f64 = 0.25;
+/// Called by open hands, it walks to the hands themselves, not to the person: the beak stops this
+/// short of them. Hands are placed by how big they look, so what the ToF sees ahead is taken for
+/// them up to this much nearer than they were placed; anything nearer still is in the way.
+const HANDS_SHORT_M: f64 = 0.13;
+const HANDS_SLACK_M: f64 = 0.25;
+/// Lost from sight this near the beak they are under it: arrived.
+const HANDS_UNDER_M: f64 = 0.35;
+/// It stays with them at least this long.
+const HANDS_STAY_S: f64 = 8.0;
 /// Another duck is gone over to out of curiosity, whatever the company: one found by at least
 /// `VISIT_HITS` looks (the duck detector sees ducks that are not there, a look or two at a time),
 /// from `VISIT_MIN_M` away, up to `VISIT_ARRIVE_M` from it, and not again for `VISIT_COOL_S`.
@@ -2839,7 +2848,9 @@ impl Brain {
         }
         // Lost while walking: stop and look instead. Not on the way to somebody with an object:
         // they are in view, which takes no map.
-        let bringing = self.holding.is_some() && self.state == State::Approach;
+        // Nor on the way to hands held out to it, for the same reason.
+        let bringing = self.state == State::Approach
+            && (self.holding.is_some() || self.approach_what == "hands");
         if self.lost_mode()
             && !bringing
             && matches!(self.state, State::Wander | State::Zoomies | State::Approach)
@@ -5112,6 +5123,10 @@ impl Brain {
     /// ToF keeps watching the floor, and done at their feet.
     fn approach(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) {
         let what = self.approach_what;
+        if what == "hands" {
+            self.go_to_hands(dt, world, sound);
+            return;
+        }
         let duck = what == "duck";
         let arrive_m = if duck {
             VISIT_ARRIVE_M
@@ -5424,22 +5439,153 @@ impl Brain {
         true
     }
 
-    /// Open hands held out to it: called, as by a voice, but by somebody it can see — so no looking
-    /// for them; `maybe_approach` walks over to the person in view.
+    /// Open hands held out to it: come here. It goes to the hands, whoever they belong to, seen or
+    /// not.
     fn called_by_hands(&mut self, sound: &mut Option<Sound>) {
-        let free = matches!(
+        let Some(xy) = self
+            .hand_focus
+            .as_ref()
+            .and_then(|h| self.hands.held_out(h.xy, self.clock))
+        else {
+            return;
+        };
+        let [x, y, yaw] = self.last_pose;
+        let (dx, dy) = (xy[0] - x, xy[1] - y);
+        let gap = dx.hypot(dy) - crate::obstacle::BEAK_M;
+        let why_not = if self.seated {
+            Some("seated")
+        } else if self.holding.is_some() {
+            Some("its beak is full")
+        } else if gap <= HANDS_SHORT_M + 0.1 {
+            Some("already there")
+        } else if self.toward_edge(wrap_angle(dy.atan2(dx) - yaw)) {
+            Some("they are past an edge")
+        } else if !matches!(
             self.state,
-            State::Chill | State::LookAround | State::Wander | State::TurnInPlace
-        );
-        if !free || self.seated || self.holding.is_some() || self.clock < self.called_after {
+            State::Chill
+                | State::LookAround
+                | State::Wander
+                | State::TurnInPlace
+                | State::Survey
+                | State::Approach
+        ) {
+            Some("busy")
+        } else {
+            None
+        };
+        if let Some(why) = why_not {
+            tracing::info!(why, state = ?self.state, "open hands, but it is not going over");
             return;
         }
-        tracing::info!("open hands — going over");
-        self.called_until = self.clock + CALLED_S;
-        self.called_looks = 0;
-        self.enter(State::LookAround);
-        self.perk_until = self.clock + 1.0;
+        tracing::info!(gap_m = format_args!("{gap:.2}"), "open hands — going over");
+        // Somebody is calling it: it has been answered, by voice or not.
+        self.called_until = f64::NEG_INFINITY;
+        self.called_after = self.clock + CALLED_AGAIN_S;
+        self.enter(State::Approach);
+        self.approach_what = "hands";
+        self.approach_to = Some((xy, self.clock));
         *sound = Some(Sound::Chirp);
+    }
+
+    /// One tick of walking up to the hands held out to it, to just short of them.
+    fn go_to_hands(&mut self, dt: f64, world: &World, sound: &mut Option<Sound>) {
+        let Some((was, _)) = self.approach_to else {
+            self.enter(State::LookAround);
+            return;
+        };
+        if let Some(xy) = self.hands.held_out(was, self.clock) {
+            self.approach_to = Some((xy, self.clock));
+        }
+        let (xy, seen_at) = self.approach_to.unwrap_or((was, 0.0));
+        let [x, y, yaw] = self.last_pose;
+        let (dx, dy) = (xy[0] - x, xy[1] - y);
+        let gap = dx.hypot(dy) - crate::obstacle::BEAK_M;
+        let bearing = wrap_angle(dy.atan2(dx) - yaw);
+        if gap < self.approach_best.0 - GOAL_PROGRESS_M {
+            self.approach_best = (gap, self.t_state);
+        }
+        // What is ahead is the hands, or whoever is behind them, and no reason to slow or turn; an
+        // edge always is.
+        let obstacle = world.obstacle.map(|o| {
+            let hands =
+                o.drop_m > o.ahead_m && bearing.abs() < 0.6 && o.ahead_m > gap - HANDS_SLACK_M;
+            (o, hands)
+        });
+        let touching = obstacle
+            .is_some_and(|(o, hands)| hands && o.age_s <= FRESH_S && o.ahead_m < HANDS_SHORT_M);
+        let lost = self.clock - seen_at.max(self.round_at) > APPROACH_LOST_S;
+        self.approach_after = self.clock + APPROACH_COOL_S / factor(self.persona.sociable, 2.0);
+        self.follow_after = self.clock + FOLLOW_COOL_S;
+        if gap <= HANDS_SHORT_M || touching || lost && gap < HANDS_UNDER_M {
+            tracing::info!(
+                gap_m = format_args!("{gap:.2}"),
+                touching,
+                lost,
+                "here — at the hands"
+            );
+            self.cmd = [0.0; 3];
+            self.company = (self.company + 0.3).min(1.0);
+            *sound = Some(Sound::Coo);
+            self.enter(State::Chill);
+            self.state_dur = self.state_dur.max(HANDS_STAY_S);
+            return;
+        }
+        let gave_up = if lost {
+            Some("the hands are gone")
+        } else if self.toward_edge(bearing) {
+            Some("they are past an edge")
+        } else if self.t_state - self.approach_best.1 > GOAL_PATIENCE_S {
+            Some("no closer")
+        } else if self.t_state >= self.state_dur - dt {
+            Some("took too long")
+        } else {
+            None
+        };
+        let ahead = obstacle.map(|(o, hands)| Obstacle {
+            ahead_m: if hands { o.drop_m } else { o.ahead_m },
+            ..o
+        });
+        let in_the_way = obstacle.is_some_and(|(_, hands)| !hands) || self.round.is_some();
+        if in_the_way
+            && gave_up.is_none_or(|why| why == "no closer")
+            && self.go_round(dt, world, bearing)
+        {
+            if self.round.is_some() {
+                self.approach_best.1 = self.t_state;
+            }
+            return;
+        }
+        if let Some(why) = gave_up {
+            tracing::info!(
+                why,
+                gap_m = format_args!("{gap:.2}"),
+                "giving up on the hands"
+            );
+            self.cmd = [0.0; 3];
+            self.enter(State::LookAround);
+            return;
+        }
+        let pivoting = bearing.abs() > 0.7;
+        let (vx, wz) = if pivoting {
+            (
+                self.creep(&ahead, dt),
+                0.9 * self.max_turn * bearing.signum(),
+            )
+        } else {
+            let slow = ((gap - HANDS_SHORT_M) / 0.4).clamp(0.3, 1.0);
+            (
+                0.8 * self.max_speed * slow,
+                (1.2 * bearing).clamp(-0.6, 0.6),
+            )
+        };
+        // Eyes on them, but low: the head carries the ToF, which must see the floor ahead.
+        self.head = [0.0, -0.1, (0.8 * bearing).clamp(-0.6, 0.6), 0.0];
+        let (vx, wz, _) = self.apply_obstacle_gate(vx, wz, &ahead);
+        if self.state != State::Approach {
+            return;
+        }
+        let vx = self.walkable(vx, dt);
+        self.cmd = [vx, 0.0, wz];
     }
 
     /// The circle game: somebody made a ring with their fingers, and it looked. Not from the middle
@@ -7324,6 +7470,119 @@ mod tests {
         // Back again soon after: looked at, not walked to.
         let (_, states) = with_somebody(&mut bench, Some([3.0, 0.0]), 5.0, |_| false);
         assert!(!states.contains(&State::Approach));
+    }
+
+    /// Open hands at `hands` until `gone`, seen as a duck's camera and ToF see them: with somebody's
+    /// legs `behind` them, placed `misread` times as far as they are. Returns the states.
+    fn hands_held_out(
+        bench: &mut Bench,
+        hands: &[[f64; 2]],
+        misread: f64,
+        secs: f64,
+        fix: impl Fn(&mut World),
+    ) -> Vec<(State, Step)> {
+        use crate::hand_attention::{HandSighting, Pose};
+        let reach = |p: [f64; 3], h: [f64; 2]| {
+            let (dx, dy) = (h[0] - p[0], h[1] - p[1]);
+            (dx.hypot(dy), wrap_angle(dy.atan2(dx) - p[2]))
+        };
+        (0..(secs * 50.0) as usize)
+            .map(|k| {
+                let p = bench.pose;
+                if k % 12 == 0 {
+                    // The camera loses hands right under the beak.
+                    let seen: Vec<HandSighting> = hands
+                        .iter()
+                        .filter(|h| reach(p, **h).0 > 0.3 && reach(p, **h).1.abs() < 1.0)
+                        .map(|h| HandSighting {
+                            xy: [
+                                p[0] + misread * (h[0] - p[0]),
+                                p[1] + misread * (h[1] - p[1]),
+                            ],
+                            z: 0.1,
+                            pose: Pose::Open,
+                        })
+                        .collect();
+                    bench.brain.see_hands(&seen);
+                }
+                let ahead = hands
+                    .iter()
+                    .map(|h| reach(p, *h))
+                    .filter(|(d, b)| (d * b.sin()).abs() < 0.12 && b.cos() > 0.0)
+                    .map(|(d, _)| d - crate::obstacle::BEAK_M)
+                    .fold(f64::INFINITY, f64::min);
+                let out = bench.tick(|w| {
+                    if let Some(o) = &mut w.obstacle {
+                        o.ahead_m = o.ahead_m.min(ahead.max(0.0));
+                    }
+                    fix(w);
+                });
+                (bench.brain.state(), out)
+            })
+            .collect()
+    }
+
+    /// Open hands call it right up to them, with nobody seen behind them, hands misjudged by a
+    /// quarter either way, and the map lost: it stops short, and does not touch them.
+    #[test]
+    fn open_hands_are_walked_right_up_to() {
+        let pair = [[1.3, 0.35], [1.3, 0.2]];
+        for misread in [0.75, 1.0, 1.25] {
+            for lost in [false, true] {
+                for hands in [&pair[..], &pair[..1]] {
+                    let mut bench = quiet_bench(5, 0.9);
+                    let run = hands_held_out(&mut bench, hands, misread, 20.0, |w| {
+                        if lost {
+                            w.map = MapFix::Lost;
+                        }
+                    });
+                    let case = format!("misread {misread}, lost {lost}, {} hands", hands.len());
+                    let coo = run
+                        .iter()
+                        .position(|(_, o)| o.sound == Some(Sound::Coo))
+                        .unwrap_or_else(|| panic!("never got there: {case}"));
+                    assert!(coo < 12 * 50, "slow: {case}");
+                    let near = hands
+                        .iter()
+                        .map(|h| (h[0] - bench.pose[0]).hypot(h[1] - bench.pose[1]))
+                        .fold(f64::INFINITY, f64::min)
+                        - crate::obstacle::BEAK_M;
+                    assert!((0.0..=0.3).contains(&near), "{near:.2} m short: {case}");
+                    // It stays with them.
+                    let stay = &run[coo..(coo + 6 * 50).min(run.len())];
+                    assert!(
+                        stay.iter().all(|(_, o)| o.cmd[0] <= 0.0),
+                        "walked on: {case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Something between it and the hands is still in the way, and an edge still stops it.
+    #[test]
+    fn hands_do_not_hide_what_is_in_the_way() {
+        for drop in [false, true] {
+            let mut bench = quiet_bench(5, 0.9);
+            let at = 0.6;
+            let mut nearest = f64::INFINITY;
+            for _ in 0..500 {
+                let x = bench.pose[0];
+                nearest = nearest.min(at - x - crate::obstacle::BEAK_M);
+                let gap = at - x - crate::obstacle::BEAK_M;
+                hands_held_out(&mut bench, &[[1.6, 0.0]], 1.0, 0.02, |w| {
+                    if let Some(o) = &mut w.obstacle {
+                        o.ahead_m = gap;
+                        o.drop_m = if drop { gap } else { f64::INFINITY };
+                    }
+                });
+            }
+            assert!(
+                nearest < 0.35,
+                "drop {drop}: never set off, {nearest:.2} m from it"
+            );
+            assert!(nearest > 0.05, "drop {drop}: {nearest:.2} m from it");
+        }
     }
 
     /// Nobody goes over to somebody past an edge.
