@@ -25,6 +25,7 @@
 
 mod attention;
 mod brain;
+mod circle;
 mod ducks;
 mod getup;
 mod hand_attention;
@@ -1056,6 +1057,29 @@ fn load_ducks(path: &Path) -> std::collections::BTreeMap<u16, ducks::Known> {
     })
 }
 
+/// What it learned of the circle game, written through a temporary file like the visits.
+fn save_circle(path: &Path, circle: &circle::Circle) {
+    let tmp = path.with_extension("tmp");
+    let result = serde_json::to_vec(circle)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = result {
+        tracing::warn!(error = %e, path = %path.display(), "the circle game's lesson is not saved");
+    }
+}
+
+/// What it learned before, or nothing: a duck without the file is a gullible one.
+fn load_circle(path: &Path) -> circle::Circle {
+    let Ok(bytes) = std::fs::read(path) else {
+        return circle::Circle::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        tracing::warn!(path = %path.display(), "unreadable circle lessons — gullible again");
+        circle::Circle::default()
+    })
+}
+
 fn save_visits(path: &Path, visits: Vec<((i32, i32), f32)>) {
     let saved = SavedVisits {
         saved_at: unix_now(),
@@ -1405,6 +1429,8 @@ fn drive(
         tracing::info!(ducks = known.len(), "remembering the ducks it has met");
     }
     brain.restore_ducks(known);
+    let circle_path = args.state_dir.join("circle.json");
+    brain.restore_circle(load_circle(&circle_path));
     let mut visits_saved = Instant::now();
     // The flashlight, when the brain lit it: how bright, and when it last wanted it.
     let mut lit: Option<(f64, Instant)> = None;
@@ -1793,6 +1819,9 @@ fn drive(
             if let Some(known) = brain.known_ducks() {
                 save_ducks(&ducks_path, &known);
             }
+        }
+        if let Some(circle) = brain.circle_news() {
+            save_circle(&circle_path, &circle);
         }
         let seen = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).sightings);
         if !seen.is_empty() {

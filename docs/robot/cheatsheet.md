@@ -319,6 +319,13 @@ sudo robotctl detector update [duck|person|object|hand]
 that reaches out watched, open hands calling the duck over, a finger circle fooling it
 (`docs/design/autonomous.md`, §4 "Hands"). The console draws each hand's skeleton and pose while `autod` watches.
 
+**The circle game** takes the duck days to learn. To show a trained duck now, or a gullible one
+(`"lessons": 0`):
+
+```bash
+echo '{"lessons": 30}' | sudo tee /var/lib/robot/autod/circle.json && sudo systemctl restart autod
+```
+
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
 is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
 the Hub a minute after it starts** — after each install of a release and each boot — and fetches the

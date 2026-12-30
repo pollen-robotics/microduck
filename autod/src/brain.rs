@@ -18,8 +18,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::attention::{self, Attention, Focus, Sighting};
+use crate::circle::Circle;
 use crate::ducks::{self, Ducks, Event as DuckEvent};
-use crate::hand_attention::{HandAttention, HandFocus, HandSighting};
+use crate::hand_attention::{HandAttention, HandFocus, HandSighting, Pose};
 use crate::map::{self, Grid, Se2};
 use crate::obstacle::{FRESH_S, Footing, LOOK_S, Obstacle, REACT_M, STALE_S, STOP_M, Ways};
 use crate::personality::{Colour, Form, Personality, factor};
@@ -462,6 +463,9 @@ struct Ring {
     mourned: bool,
     /// When it last asked to stand up.
     up_at: Option<f64>,
+    /// Which way it looks not to see it, in [`State::Innocent`]: 1 left, -1 right.
+    away: f64,
+    hummed: bool,
 }
 
 /// What can stir a feeling.
@@ -640,6 +644,13 @@ const DEVASTATED_S: f64 = 8.5;
 const FOOLED_SULK_S: f64 = 3.0;
 /// Not fooled again for this long after getting up.
 const FOOLED_AGAIN_S: f64 = 15.0;
+/// It saw the ring coming: looks away this long, this far round and up, with an innocent hum this
+/// long in. Then it plays again after this much.
+const INNOCENT_S: f64 = 4.5;
+const INNOCENT_YAW: f64 = 1.0;
+const INNOCENT_UP: f64 = 0.3;
+const INNOCENT_HUM_S: f64 = 1.2;
+const INNOCENT_AGAIN_S: f64 = 5.0;
 /// Asked to stand and still seated after this long, it asks again.
 const FOOLED_UP_AGAIN_S: f64 = 4.0;
 
@@ -1189,6 +1200,8 @@ pub enum State {
     LookBack,
     /// Looked at the circle somebody made with their fingers: shocked, then devastated, sat down.
     Fooled,
+    /// Saw the circle coming: looks elsewhere, as if there were nothing to see.
+    Innocent,
     /// Shines its flashlight on an object, now and then, on the way to smell it.
     Inspect,
     /// Something is held out to the beak: stands still, beak open, and takes it.
@@ -1393,6 +1406,9 @@ pub struct Brain {
     /// The circle game, in [`State::Fooled`], and no more of it before when.
     ring: Ring,
     fooled_after: f64,
+    /// What it learned of the game, and whether that is news for the file.
+    circle: Circle,
+    circle_dirty: bool,
     fk: HeadFk,
     focus: Option<Focus>,
     /// Turning the body toward somebody: the heading to reach (odometry) and until when.
@@ -1683,6 +1699,8 @@ impl Brain {
             hand_focus: None,
             ring: Ring::default(),
             fooled_after: 0.0,
+            circle: Circle::default(),
+            circle_dirty: false,
             fk: HeadFk::alpha(),
             focus: None,
             face: None,
@@ -2971,7 +2989,7 @@ impl Brain {
             self.stop_at_edge(&world.obstacle);
         }
 
-        self.attend(dt, &mut sound);
+        self.attend(dt, world.unix, &mut sound);
         self.keep_company(dt, world, &mut sound);
         self.notice_object(world);
         self.maybe_fetch(world);
@@ -3141,6 +3159,11 @@ impl Brain {
                     mouth_extra = 1.0;
                     head_alpha = 0.5;
                 }
+            }
+            State::Innocent => {
+                sound = None;
+                self.innocent(&mut sound);
+                head_alpha = if self.t_state < 0.6 { 0.4 } else { 0.15 };
             }
             State::Inspect => self.inspect(&mut head_alpha),
             State::LookBack => {
@@ -4880,12 +4903,12 @@ impl Brain {
 
     /// What to look at this tick, and what seeing it does: a hello for somebody new, the body
     /// turned toward a person far off the nose.
-    fn attend(&mut self, dt: f64, sound: &mut Option<Sound>) {
+    fn attend(&mut self, dt: f64, unix: u64, sound: &mut Option<Sound>) {
         self.hand_focus = self.hands.step(dt, self.clock, self.last_pose);
         if self.hand_focus.as_ref().is_some_and(|h| h.calling) {
             self.called_by_hands(sound);
         }
-        self.mind_the_ring();
+        self.mind_the_ring(unix);
         self.focus = self.attention.step(dt, self.clock, self.last_pose);
         let Some(f) = self.focus.clone() else {
             self.looked_at = None;
@@ -5405,7 +5428,8 @@ impl Brain {
 
     /// The circle game: somebody made a ring with their fingers, and it looked. Not from the middle
     /// of a job, nor seated or with the beak full; a ring it is too busy for is a joke that failed.
-    fn mind_the_ring(&mut self) {
+    /// The more it has played, the more often it sees it coming and looks away.
+    fn mind_the_ring(&mut self, unix: u64) {
         let Some((xy, z)) = self.hands.fooled() else {
             return;
         };
@@ -5427,14 +5451,29 @@ impl Brain {
             tracing::info!(state = ?self.state, "a finger circle, but it is not falling for it");
             return;
         }
-        tracing::info!("looked at the circle — fooled!");
-        self.enter(State::Fooled);
+        let chance = self.circle.chance(self.persona.cunning);
+        let wise = self.rng.chance(chance);
+        self.circle.play(unix);
+        self.circle_dirty = true;
+        let [x, y, yaw] = self.last_pose;
+        let bearing = wrap_angle((xy[1] - y).atan2(xy[0] - x) - yaw);
         self.ring = Ring {
             xy,
             z,
+            away: -1f64.copysign(bearing),
             ..Ring::default()
         };
-        self.felt_at = self.clock;
+        let lessons = self.circle.lessons;
+        let chance = format!("{chance:.2}");
+        if wise {
+            tracing::info!(lessons, chance, "a circle? what circle? — looking away");
+            self.enter(State::Innocent);
+            self.fooled_after = self.clock + INNOCENT_S + INNOCENT_AGAIN_S;
+        } else {
+            tracing::info!(lessons, chance, "looked at the circle — fooled!");
+            self.enter(State::Fooled);
+            self.felt_at = self.clock;
+        }
         // Somebody is playing with it, and the show has its own sounds.
         self.contact_at = self.clock;
         self.quacks_left = 0;
@@ -5488,12 +5527,43 @@ impl Brain {
         }
     }
 
+    /// It saw the ring coming: the head whips round to the other side and up, and drifts there
+    /// with an innocent hum.
+    fn innocent(&mut self, sound: &mut Option<Sound>) {
+        self.cmd = [0.0; 3];
+        self.next_quack_in = self.next_quack_in.max(2.0);
+        let t = self.t_state;
+        if t >= INNOCENT_HUM_S && !std::mem::replace(&mut self.ring.hummed, true) {
+            *sound = Some(Sound::Coo);
+        }
+        let drift = (t * 1.6).sin();
+        self.head = [
+            0.0,
+            INNOCENT_UP + 0.06 * drift,
+            self.ring.away * (INNOCENT_YAW + 0.12 * drift),
+            0.1 * self.ring.away,
+        ];
+        if t >= self.state_dur {
+            self.enter(State::LookAround);
+        }
+    }
+
+    /// What it learned of the circle game, for the file, when it has just played.
+    pub fn circle_news(&mut self) -> Option<Circle> {
+        std::mem::take(&mut self.circle_dirty).then(|| self.circle.clone())
+    }
+
+    pub fn restore_circle(&mut self, circle: Circle) {
+        self.circle = circle;
+    }
+
     /// The hand to look at instead of the person it belongs to: only standing about, where the
-    /// head is free to follow it.
+    /// head is free to follow it. Not a ring it has just been shown: it is pretending, or sulking.
     fn watched_hand(&self) -> Option<&HandFocus> {
-        self.hand_focus
-            .as_ref()
-            .filter(|_| matches!(self.state, State::Chill | State::LookAround))
+        self.hand_focus.as_ref().filter(|h| {
+            matches!(self.state, State::Chill | State::LookAround)
+                && !(h.pose == Pose::Circle && self.clock < self.fooled_after)
+        })
     }
 
     /// Called, and not there yet.
@@ -6037,6 +6107,7 @@ impl Brain {
             State::LookBack => LOOK_BACK_S,
             // Ends by standing up; the cap is for a robot that will not.
             State::Fooled => 60.0,
+            State::Innocent => INNOCENT_S,
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
             State::Sniff => SNIFF_WALK_S,
@@ -10128,9 +10199,54 @@ mod tests {
             for (_, o) in &run[honks[0] + 1..up] {
                 assert!(o.sound.is_none() && o.cmd == [0.0; 3], "seed {seed}");
             }
-            assert_eq!(run.iter().filter(|(_, o)| o.sit_toggle).count(), 1);
-            assert!(!bench.sitting, "seed {seed}: still on the floor");
+            // Up again by itself; what it does with its life after that, a nap say, is its own.
+            let ups = run[..=up].iter().filter(|(_, o)| o.sit_toggle).count();
+            assert_eq!(ups, 1, "seed {seed}");
+            assert_eq!(run[up + 1].0, State::LookAround, "seed {seed}");
         }
+    }
+
+    /// A trained duck is fooled about half the time. The rest it turns its head from the ring,
+    /// keeps its feet and beak still, and does not look back at the ring while it is held.
+    #[test]
+    fn a_trained_duck_looks_away_half_the_time() {
+        let (mut fooled, mut wise) = (0, 0);
+        for seed in 1..61 {
+            let mut bench = feeling(seed);
+            bench.brain.restore_circle(Circle {
+                lessons: crate::circle::TRAINED,
+                ..Circle::default()
+            });
+            let run = ring_shown(&mut bench, "circle", 7.0);
+            assert!(bench.brain.circle_news().is_some());
+            if run.iter().any(|(s, _)| *s == State::Fooled) {
+                fooled += 1;
+                continue;
+            }
+            wise += 1;
+            let away: Vec<&Step> = run
+                .iter()
+                .filter(|(s, _)| *s == State::Innocent)
+                .map(|(_, o)| o)
+                .collect();
+            let secs = away.len() as f64 * 0.02;
+            assert!((secs - INNOCENT_S).abs() < 0.1, "seed {seed}: {secs}");
+            assert!(
+                away[50..].iter().all(|o| o.head[2].abs() > 0.7),
+                "seed {seed}"
+            );
+            assert!(
+                away.iter()
+                    .all(|o| o.cmd == [0.0; 3] && o.emotion.is_none())
+            );
+            let hums = away.iter().filter(|o| o.sound == Some(Sound::Coo)).count();
+            assert_eq!(hums, 1, "seed {seed}");
+            assert!(
+                bench.brain.watched_hand().is_none(),
+                "seed {seed}: it looked"
+            );
+        }
+        assert!((18..=42).contains(&fooled), "{fooled} fooled, {wise} not");
     }
 
     /// Any other hand is no joke; nor is a ring while it is seated or has something in its beak.

@@ -177,6 +177,7 @@ states come over:
 | Emote | plays an emotion, standing (below) |
 | LookBack | pushed from behind: looks over its shoulder |
 | Fooled | looked at the finger circle: shocked, then devastated on the floor (below) |
+| Innocent | saw the finger circle coming: looks elsewhere, humming (below) |
 | Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, dropped from standing or gently to the floor with a ground pick, at somebody's feet with a look up and a quack, or wherever it got to |
@@ -317,6 +318,16 @@ not within 15 s of getting up. Only standing about, wandering or walking over to
 not with something in the beak, not with feelings off. Measured on a duck, 45 looks at a ring and 14 at
 other hands: about 36 of the rings seen, none of the others taken for one (2026-12-30). A small thing
 held out between thumb and index, the other fingers spread, can pass for a ring; that is not measured.
+
+It gets better at it (`circle.rs`). Each game, won or lost, is a lesson, three a day at most, so it
+takes days however much it is played with in one. For the first three lessons it falls for it every
+time; from there the chance it sees it coming climbs evenly to its best at 30 lessons, ten days of play
+or weeks of less. Its best is its own: 0.2 + 0.6 × the `cunning` trait, so 26 to 74 % among ducks and
+a coin toss for an ordinary one, never sure either way, or there would be no game. Seeing it coming
+(`a circle? what circle? — looking away`, `Innocent`), it whips its head to the other side and up,
+drifts there 4.5 s with a hum, and does not look at the ring again for 5 s; after that a new ring is a
+new game. The log line has the lessons and the chance. The lessons are kept in
+`/var/lib/robot/autod/circle.json`; deleting it makes a gullible duck again.
 
 Not built on it yet: a point at a thing on the floor to have it fetched, a wave back, thumbs as
 praise, a hand reaching for the head before the mic hears it. The Notion tracker has them.
@@ -494,7 +505,7 @@ flashlight for 3 s and moves its head round the object. Then it walks up and sme
 as the brain stops asking for it, also when the pad takes over. A board without a flashlight refuses,
 and the duck looks without it.
 
-**Who this duck is.** Two ducks do not behave the same: each has six traits from 0 to 1, drawn once
+**Who this duck is.** Two ducks do not behave the same: each has seven traits from 0 to 1, drawn once
 from its own seed, the one its voice comes from (the SoC serial hashed, `DUCK_IDENTITY` in the
 simulator), so a duck keeps its character through updates and reflashes. Traits are drawn between 0.1
 and 0.9. At 0.5 a trait changes nothing, so an ordinary duck is the one this page describes; towards
@@ -510,6 +521,7 @@ take it).
 | energetic | how fast it tires and recovers, walking pace, how often and how long it naps |
 | expressive | how often it quacks, how often a feeling turns into an emotion, and how close together |
 | sweet | which emotion it picks: excited, laugh, yes and mmh at 1; angry, defiant, mock, impatient and no at 0 |
+| cunning | how good it gets at the circle game in the end (§4 "The circle game") |
 
 **What it likes.** From the same seed each duck loves one bright colour and cannot stand another (red,
 orange, yellow, green, blue, purple or pink), and likes long things (a pen, at least twice as long as wide),
