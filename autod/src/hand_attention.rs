@@ -17,6 +17,8 @@
 //!   switch between two hands is a turn of the head, not a cut.
 //! - **A call.** Open hands held out low, near enough, for [`CALL_HOLD_S`] — the gesture people
 //!   make to a pet — is [`HandFocus::calling`], once; the brain goes over as it does to a voice.
+//! - **The circle game.** Thumb and index in a ring, seen for [`CIRCLE_HOLD_S`]: the duck looked,
+//!   so it lost ([`HandAttention::fooled`]). Once per ring made.
 //!
 //! Pure, like the rest of the brain: hands in, a focus out.
 
@@ -72,6 +74,13 @@ const CALL_GAP_S: f64 = 0.6;
 /// One call, then none for this long.
 pub const CALL_AGAIN_S: f64 = 20.0;
 
+/// The circle game: the ring seen this many times and for this long, no gap longer than
+/// [`CIRCLE_GAP_S`], nearer than this.
+const CIRCLE_LOOKS: u32 = 3;
+pub const CIRCLE_HOLD_S: f64 = 0.5;
+const CIRCLE_GAP_S: f64 = 0.6;
+const CIRCLE_MAX_M: f64 = 2.5;
+
 /// What the fingers make, as `mediad` says it ([`proto::SeenHand::pose`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pose {
@@ -80,6 +89,8 @@ pub enum Pose {
     ThumbUp,
     ThumbDown,
     Fist,
+    /// Thumb and index in a ring.
+    Circle,
     Other,
 }
 
@@ -91,6 +102,7 @@ impl Pose {
             "thumb_up" => Self::ThumbUp,
             "thumb_down" => Self::ThumbDown,
             "fist" => Self::Fist,
+            "circle" => Self::Circle,
             _ => Self::Other,
         }
     }
@@ -98,7 +110,7 @@ impl Pose {
     /// How much a hand making this shape is addressing somebody.
     fn intent(self) -> f64 {
         match self {
-            Self::Point => 0.45,
+            Self::Point | Self::Circle => 0.45,
             Self::Open => 0.4,
             Self::ThumbUp | Self::ThumbDown => 0.35,
             Self::Other => 0.15,
@@ -205,6 +217,36 @@ struct Track {
     /// Since when it has been held out open and low; the last look that said so.
     open_low_since: Option<f64>,
     open_low_at: f64,
+    circle: Ring,
+}
+
+/// A ring being shown by one hand.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ring {
+    since: f64,
+    at: f64,
+    looks: u32,
+    /// Already answered: a ring held on is one joke.
+    told: bool,
+}
+
+impl Ring {
+    fn look(&mut self, now: f64, shown: bool) {
+        if self.looks > 0 && now - self.at > CIRCLE_GAP_S {
+            *self = Self::default();
+        }
+        if shown {
+            if self.looks == 0 {
+                self.since = now;
+            }
+            self.at = now;
+            self.looks += 1;
+        }
+    }
+
+    fn due(&self) -> bool {
+        !self.told && self.looks >= CIRCLE_LOOKS && self.at - self.since >= CIRCLE_HOLD_S
+    }
 }
 
 impl Track {
@@ -290,6 +332,7 @@ impl HandAttention {
                         intent: 0.0,
                         open_low_since: None,
                         open_low_at: f64::NEG_INFINITY,
+                        circle: Ring::default(),
                     };
                     // A new hand starts at half of what it shows: one look is not yet intent.
                     t.intent = 0.5 * t.raw_intent();
@@ -298,6 +341,8 @@ impl HandAttention {
                 }
             }
             if let Some(t) = self.tracks.iter_mut().find(|t| Some(&t.id) == taken.last()) {
+                t.circle
+                    .look(now, t.pose == Pose::Circle && t.dist <= CIRCLE_MAX_M);
                 let open_low = t.pose == Pose::Open && t.z < LOW_Z_M && t.dist <= CALL_MAX_M;
                 if open_low {
                     if !t.open_low(now) {
@@ -309,6 +354,14 @@ impl HandAttention {
                 }
             }
         }
+    }
+
+    /// Somebody made the ring and the duck saw it: where, odometry `[x, y]` and trunk-frame height.
+    /// Said once per ring, whether or not the duck is free to answer.
+    pub fn fooled(&mut self) -> Option<([f64; 2], f64)> {
+        let t = self.tracks.iter_mut().find(|t| t.circle.due())?;
+        t.circle.told = true;
+        Some((t.xy, t.z))
     }
 
     /// Forget every hand: a new session, or the duck was carried.
@@ -573,6 +626,32 @@ mod tests {
         assert!(out.iter().flatten().all(|f| !f.calling));
         let out = run(&mut b, 4.0, 4.0, |_| vec![hand(1.2, 0.0, 0.2, Pose::Point)]);
         assert!(out.iter().flatten().all(|f| !f.calling));
+    }
+
+    /// A ring held up fools it once, however long it is held; made again, once more. A ring in one
+    /// look, or a far one, does not.
+    #[test]
+    fn a_ring_fools_it_once_each_time_it_is_made() {
+        let times = |ring: &dyn Fn(f64) -> bool, x: f64| {
+            let mut a = HandAttention::default();
+            let mut n = 0;
+            for k in 0..500 {
+                let now = k as f64 * 0.02;
+                if k % 10 == 0 {
+                    let pose = if ring(now) { Pose::Circle } else { Pose::Other };
+                    a.observe(&[hand(x, 0.0, 0.3, pose)], now, [0.0; 3]);
+                }
+                a.step(0.02, now, [0.0; 3]);
+                n += usize::from(a.fooled().is_some());
+            }
+            n
+        };
+        assert_eq!(times(&|_| true, 0.8), 1);
+        // One look in three misses it.
+        assert_eq!(times(&|t| (t * 5.0).round() as i64 % 3 != 0, 0.8), 1);
+        assert_eq!(times(&|t| t < 2.0 || t > 5.0, 0.8), 2);
+        assert_eq!(times(&|t| (2.0..2.3).contains(&t), 0.8), 0);
+        assert_eq!(times(&|_| true, 3.0), 0);
     }
 
     /// A palm's size in rays is its distance: 9 cm across at 0.1 rad is 0.9 m.

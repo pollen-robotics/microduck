@@ -1983,6 +1983,7 @@ fn drive(
                     brain::Sound::Coo => proto::SoundTag::Coo,
                     brain::Sound::Bwep => proto::SoundTag::Bwep,
                     brain::Sound::Inquire => proto::SoundTag::Inquire,
+                    brain::Sound::Alarm => proto::SoundTag::Alarm,
                 },
                 hold: None,
                 muffled: step.muffled,

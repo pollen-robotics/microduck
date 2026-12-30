@@ -45,6 +45,8 @@ pub enum Sound {
     Bwep,
     /// The rising question: something is being held out.
     Inquire,
+    /// The sharp honk: the shock of having looked at the circle.
+    Alarm,
 }
 
 /// Laser tracking, as `robot.state` reports it.
@@ -449,6 +451,19 @@ struct SingPhase {
     quiet_s: f64,
 }
 
+/// How being fooled is going, in [`State::Fooled`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Ring {
+    /// Where the ring was: odometry `[x, y]` and trunk-frame height.
+    xy: [f64; 2],
+    z: f64,
+    honked: bool,
+    /// The tragedy has been asked for.
+    mourned: bool,
+    /// When it last asked to stand up.
+    up_at: Option<f64>,
+}
+
 /// What can stir a feeling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
@@ -617,6 +632,16 @@ const PET_ASK_QUIET_S: f64 = 0.8;
 const PET_LONG_S: f64 = 20.0;
 /// Petted again within this of the last touch, it starts with the excited wiggle.
 const PET_AGAIN_S: f64 = 45.0;
+
+/// The circle game: it looked at the ring, so it lost. The shock this long, beak wide open; then
+/// `devastated`, which sits it down, and a sulk on the floor before it gets up.
+const FOOLED_SHOCK_S: f64 = 1.1;
+const DEVASTATED_S: f64 = 8.5;
+const FOOLED_SULK_S: f64 = 3.0;
+/// Not fooled again for this long after getting up.
+const FOOLED_AGAIN_S: f64 = 15.0;
+/// Asked to stand and still seated after this long, it asks again.
+const FOOLED_UP_AGAIN_S: f64 = 4.0;
 
 /// How long each lasts (s), as `robotd/emotions/` has them.
 const EMOTION_S: [(&str, f64); 12] = [
@@ -1162,6 +1187,8 @@ pub enum State {
     Emote,
     /// Pushed from behind: looks over its shoulder.
     LookBack,
+    /// Looked at the circle somebody made with their fingers: shocked, then devastated, sat down.
+    Fooled,
     /// Shines its flashlight on an object, now and then, on the way to smell it.
     Inspect,
     /// Something is held out to the beak: stands still, beak open, and takes it.
@@ -1363,6 +1390,9 @@ pub struct Brain {
     /// Which hand in view to watch, and open hands calling ([`crate::hand_attention`]).
     hands: HandAttention,
     hand_focus: Option<HandFocus>,
+    /// The circle game, in [`State::Fooled`], and no more of it before when.
+    ring: Ring,
+    fooled_after: f64,
     fk: HeadFk,
     focus: Option<Focus>,
     /// Turning the body toward somebody: the heading to reach (odometry) and until when.
@@ -1651,6 +1681,8 @@ impl Brain {
             attention: Attention::default(),
             hands: HandAttention::default(),
             hand_focus: None,
+            ring: Ring::default(),
+            fooled_after: 0.0,
             fk: HeadFk::alpha(),
             focus: None,
             face: None,
@@ -2662,7 +2694,7 @@ impl Brain {
         // Seated without having asked to be: someone sat the robot down from the pad and walked
         // away. Adopt it as a nap, so the brain stands it back up eventually instead of animating
         // a seated duck forever as if it were standing.
-        if world.sitting && !matches!(self.state, State::Nap | State::Sing) {
+        if world.sitting && !matches!(self.state, State::Nap | State::Sing | State::Fooled) {
             self.enter(State::Nap);
             self.nap_sit_sent = true;
         }
@@ -2760,8 +2792,10 @@ impl Brain {
             self.backing_logged = false;
         }
         // A fetch steps back on purpose to line up, and a push is not the duck's walking.
-        let its_own = !matches!(self.state, State::Brace | State::Fetch | State::Emote)
-            && self.pushed.is_none();
+        let its_own = !matches!(
+            self.state,
+            State::Brace | State::Fetch | State::Emote | State::Fooled
+        ) && self.pushed.is_none();
         if backing && its_own && self.wall_behind(REAR_M) {
             tracing::warn!(state = ?self.state, "backing into a wall — stopping, stepping away");
             self.enter(State::Brace);
@@ -2862,7 +2896,13 @@ impl Brain {
             && !matches!(
                 self.state,
                 // The giving hand may brush the head.
-                State::Petted | State::Nap | State::Fetch | State::PutDown | State::Offered
+                State::Petted
+                    | State::Nap
+                    | State::Fetch
+                    | State::PutDown
+                    | State::Offered
+                    // The show goes on: `robotd` has the head and beak.
+                    | State::Fooled
             )
         {
             // Flavour by mood: tired → sleepy melt; fresh → often an excited wiggle; petted again
@@ -3092,6 +3132,14 @@ impl Brain {
                 if self.t_state >= self.state_dur - dt {
                     let next = self.emote_next.take().unwrap_or(State::LookAround);
                     self.enter(next);
+                }
+            }
+            State::Fooled => {
+                sound = None;
+                self.fooled(world, &mut sound, &mut sit_toggle);
+                if self.t_state < FOOLED_SHOCK_S {
+                    mouth_extra = 1.0;
+                    head_alpha = 0.5;
                 }
             }
             State::Inspect => self.inspect(&mut head_alpha),
@@ -4837,6 +4885,7 @@ impl Brain {
         if self.hand_focus.as_ref().is_some_and(|h| h.calling) {
             self.called_by_hands(sound);
         }
+        self.mind_the_ring();
         self.focus = self.attention.step(dt, self.clock, self.last_pose);
         let Some(f) = self.focus.clone() else {
             self.looked_at = None;
@@ -5352,6 +5401,91 @@ impl Brain {
         self.enter(State::LookAround);
         self.perk_until = self.clock + 1.0;
         *sound = Some(Sound::Chirp);
+    }
+
+    /// The circle game: somebody made a ring with their fingers, and it looked. Not from the middle
+    /// of a job, nor seated or with the beak full; a ring it is too busy for is a joke that failed.
+    fn mind_the_ring(&mut self) {
+        let Some((xy, z)) = self.hands.fooled() else {
+            return;
+        };
+        let free = matches!(
+            self.state,
+            State::Chill
+                | State::LookAround
+                | State::Wander
+                | State::TurnInPlace
+                | State::Survey
+                | State::Approach
+        );
+        if !free
+            || !self.feels
+            || self.seated
+            || self.holding.is_some()
+            || self.clock < self.fooled_after
+        {
+            tracing::info!(state = ?self.state, "a finger circle, but it is not falling for it");
+            return;
+        }
+        tracing::info!("looked at the circle — fooled!");
+        self.enter(State::Fooled);
+        self.ring = Ring {
+            xy,
+            z,
+            ..Ring::default()
+        };
+        self.felt_at = self.clock;
+        // Somebody is playing with it, and the show has its own sounds.
+        self.contact_at = self.clock;
+        self.quacks_left = 0;
+        self.reply_in = -1.0;
+        self.called_until = f64::NEG_INFINITY;
+    }
+
+    /// Fooled: a jump of the head with the beak wide open and one loud honk, then the tragedy
+    /// (`devastated`, which sits it down), a sulk, and up again.
+    fn fooled(&mut self, world: &World, sound: &mut Option<Sound>, sit_toggle: &mut bool) {
+        self.cmd = [0.0; 3];
+        self.next_quack_in = self.next_quack_in.max(4.0);
+        self.quacks_left = 0;
+        self.reply_in = -1.0;
+        let t = self.t_state;
+        if t < FOOLED_SHOCK_S {
+            if !std::mem::replace(&mut self.ring.honked, true) {
+                *sound = Some(Sound::Alarm);
+            }
+            // Staring at the ring, thrown back from it.
+            let Ring { xy, z, .. } = self.ring;
+            let g = self
+                .fk
+                .look_at(attention::in_trunk(xy, z, self.last_pose), 0.0)
+                .joints;
+            self.head = [0.0, -g[1] + 0.2, g[2], 0.0];
+            return;
+        }
+        if !std::mem::replace(&mut self.ring.mourned, true) {
+            self.emote = Some(("devastated", DEVASTATED_S));
+            self.head = [0.0; 4];
+            return;
+        }
+        let over = FOOLED_SHOCK_S + DEVASTATED_S;
+        // Head hanging.
+        self.head = [0.0, -0.45, 0.0, 0.0];
+        if t < over + FOOLED_SULK_S && (world.sitting || t < over) {
+            return;
+        }
+        if !world.sitting {
+            self.fooled_after = self.clock + FOOLED_AGAIN_S;
+            self.enter(State::LookAround);
+        } else if self
+            .ring
+            .up_at
+            .is_none_or(|at| self.clock - at > FOOLED_UP_AGAIN_S)
+        {
+            tracing::info!("over it — standing up");
+            self.ring.up_at = Some(self.clock);
+            *sit_toggle = true;
+        }
     }
 
     /// The hand to look at instead of the person it belongs to: only standing about, where the
@@ -5901,6 +6035,8 @@ impl Brain {
             State::Emote => 3.0,
             State::Inspect => INSPECT_S,
             State::LookBack => LOOK_BACK_S,
+            // Ends by standing up; the cap is for a robot that will not.
+            State::Fooled => 60.0,
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
             State::Sniff => SNIFF_WALK_S,
@@ -9938,6 +10074,83 @@ mod tests {
             news += usize::from(bench.brain.state() == State::Sniff);
         }
         assert!(news <= 2, "{news} times");
+    }
+
+    /// The circle game, `secs` long: a hand making `pose` in front of the duck, 5 looks a second.
+    /// `robotd` sits the robot down for `devastated`, as the bench is told to.
+    fn ring_shown(bench: &mut Bench, pose: &str, secs: f64) -> Vec<(State, Step)> {
+        use crate::hand_attention::{HandSighting, Pose};
+        (0..(secs * 50.0) as usize)
+            .map(|k| {
+                if k % 10 == 0 {
+                    bench.brain.see_hands(&[HandSighting {
+                        xy: [bench.pose[0] + 0.7, bench.pose[1]],
+                        z: 0.2,
+                        pose: Pose::of(pose),
+                    }]);
+                }
+                let out = bench.tick(|_| {});
+                if out.emotion.is_some_and(|(n, _)| n == "devastated") {
+                    bench.busy_ticks = 100;
+                    bench.sit_flip_pending = true;
+                }
+                (bench.brain.state(), out)
+            })
+            .collect()
+    }
+
+    /// It looks at the ring: one honk with the beak wide open, then devastated and sat down, then
+    /// up again — once, though the ring is still there.
+    #[test]
+    fn the_finger_circle_fools_it() {
+        for seed in 1..12 {
+            let mut bench = feeling(seed);
+            let run = ring_shown(&mut bench, "circle", 40.0);
+            let honks: Vec<usize> = run
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, o))| o.sound == Some(Sound::Alarm))
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(honks.len(), 1, "seed {seed}");
+            assert!(honks[0] < 100, "seed {seed}: slow to see it");
+            assert_eq!(run[honks[0]].1.mouth, 1.0);
+            let tragedy: Vec<usize> = run
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, o))| o.emotion.is_some_and(|(n, _)| n == "devastated"))
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(tragedy.len(), 1, "seed {seed}");
+            assert!(tragedy[0] > honks[0]);
+            // Nothing else is said, and it does not walk, until it is up.
+            let up = run.iter().rposition(|(s, _)| *s == State::Fooled).unwrap();
+            for (_, o) in &run[honks[0] + 1..up] {
+                assert!(o.sound.is_none() && o.cmd == [0.0; 3], "seed {seed}");
+            }
+            assert_eq!(run.iter().filter(|(_, o)| o.sit_toggle).count(), 1);
+            assert!(!bench.sitting, "seed {seed}: still on the floor");
+        }
+    }
+
+    /// Any other hand is no joke; nor is a ring while it is seated or has something in its beak.
+    #[test]
+    fn it_is_not_always_fooled() {
+        let fooled = |bench: &mut Bench, pose| {
+            ring_shown(bench, pose, 8.0)
+                .iter()
+                .any(|(s, _)| *s == State::Fooled)
+        };
+        for pose in ["open", "point", "fist", "other"] {
+            assert!(!fooled(&mut feeling(3), pose), "{pose}");
+        }
+        let mut napping = feeling(3);
+        napping.brain.enter(State::Nap);
+        napping.brain.state_dur = 1e9;
+        assert!(!fooled(&mut napping, "circle"));
+        let mut unfeeling = feeling(3);
+        unfeeling.brain.feels = false;
+        assert!(!fooled(&mut unfeeling, "circle"));
     }
 
     /// The jaw and the hand as a robot reports them: the jaw follows the mouth, stops 2° short of
