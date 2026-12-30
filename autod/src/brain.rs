@@ -1572,9 +1572,21 @@ impl Brain {
                 State::GroundPick | State::Nap | State::Laser | State::BallPlay
             )
         {
-            let can_zoom = world
-                .obstacle
-                .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m > 1.2);
+            //let can_zoom = world
+            //    .obstacle
+            //    .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m > 1.2);
+
+            let [hx, hy, _] = self.here();
+            let near_blocked = self
+                .blocked
+                .iter()
+                .any(|(b, at)| self.clock - at <= BLOCKED_S && (b[0] - hx).hypot(b[1] - hy) < 0.65);
+            let can_zoom = self.state != State::Stretch
+                && !near_blocked
+                && world
+                    .obstacle
+                    .is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m > 1.2);
+
             let can_nap = world.can_sit_stand && !world.sitting;
             let can_ball = self.clock >= self.ball_next_try && self.energy > BALL_MIN_E;
             let next = if std::mem::take(&mut self.survey_next) {
@@ -1762,17 +1774,23 @@ impl Brain {
                     vx *= 0.5;
                 }
                 let away = o.away;
+
                 if o.ahead_m < STOP_M {
                     tracing::info!(ahead_m = o.ahead_m, "obstacle ahead — turning away");
-                    if self.state == State::Wander {
-                        // Remember where the way was shut, so the next goal is not behind the same
-                        // wall. Just past the beak, along the heading the duck was walking.
+                    if matches!(self.state, State::Wander | State::Zoomies) {
+                        // Remember a wide blocked segment where the way was shut, so pick_goal()
+                        // does not immediately pick a new target 30 cm further down the same edge.
                         let [x, y, yaw] = self.here();
-                        let reach = crate::obstacle::BEAK_M + o.ahead_m + 0.1;
-                        self.blocked
-                            .push(([x + reach * yaw.cos(), y + reach * yaw.sin()], self.clock));
+                        let reach = crate::obstacle::BEAK_M + o.ahead_m + 0.12;
+                        let (s, c) = yaw.sin_cos();
+                        for lateral in [-0.25, 0.0, 0.25] {
+                            let bx = x + reach * c - lateral * s;
+                            let by = y + reach * s + lateral * c;
+                            self.blocked.push(([bx, by], self.clock));
+                        }
                     }
                     self.enter(State::TurnInPlace);
+
                     self.turn_rate = self.turn_rate.abs() * away;
                     // Three hard stops while the heat is up means boxed in: an annoyed quack
                     // burst and a decisive spin-out instead of more polite nudging.

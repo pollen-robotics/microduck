@@ -21,6 +21,7 @@
 //! A broken connection to `robotd` ends the process and systemd starts it again, as with `padd`.
 
 mod brain;
+mod cliff;
 mod getup;
 mod map;
 mod obstacle;

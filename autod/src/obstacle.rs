@@ -38,7 +38,9 @@ pub const FRESH_S: f64 = 0.9;
 /// Past this, the path is unobserved: the duck may turn but not advance. Also how long a
 /// confirmed hit is remembered.
 pub const STALE_S: f64 = 1.5;
-
+/// Confirmed cliff barriers stay remembered much longer than dynamic obstacles because cliffs
+/// do not move away while the duck chills or looks around.
+pub const CLIFF_STALE_S: f64 = 5.0;
 /// Trunk origin to the tip of the beak, metres. Avoidance thresholds mean the gap to the *front*
 /// of the robot: without this a 0.15 m stop is behind the beak, and contact happens before it can
 /// fire (the runtime's walked-into-the-wall bug).
@@ -147,10 +149,12 @@ impl History {
 }
 
 /// A confirmed hit, in the odometry frame.
+/// Remember confirmed cliff barriers longer than dynamic obstacles: cliffs do not walk away.
 #[derive(Debug, Clone, Copy)]
 struct Hazard {
     xy: [f64; 2],
     t_s: f64,
+    ttl_s: f64,
 }
 
 /// Where the path was last observed from.
@@ -166,6 +170,7 @@ pub struct Model {
     /// The previous frame's hits, `[x, y, height]` in the odometry frame, for confirmation.
     previous: Vec<[f64; 3]>,
     seen: Option<Seen>,
+    cliff_hits: u8,
 }
 
 impl Default for Model {
@@ -175,6 +180,7 @@ impl Default for Model {
             hazards: Vec::new(),
             previous: Vec::new(),
             seen: None,
+            cliff_hits: 0,
         }
     }
 }
@@ -221,6 +227,47 @@ impl Model {
         let sensor = self.reprojector.sensor_in_trunk(at.head);
         let t_s = secs(frame.t_ns);
 
+        // --- Cliff detection (runs on every frame, confirmed after 2 consecutive hits) ---
+        if let Some(cliff) = crate::cliff::detect_cliff_from_zones(&zones, at.gravity) {
+            self.cliff_hits = self.cliff_hits.saturating_add(1);
+
+            if self.cliff_hits >= 2 {
+                // cliff.distance_m ist der Strahl-Auftreffpunkt unten im Abgrund, nicht die Kante.
+                // Deckele safe_x auf maximal 0.18 m (= BEAK_M), damit ahead_m sofort 0.0 wird
+                // und die Duck in der Ecke keinen Anlauf mehr nimmt.
+                const CLIFF_SAFETY_MARGIN_M: f64 = 0.30;
+                let safe_x = (cliff.distance_m - CLIFF_SAFETY_MARGIN_M).clamp(0.18, 0.26);
+                // Keep center_y inside HALF_WIDTH_M (0.12 m) so ahead_m still triggers,
+                // while preserving the sign (+ left / - right) for summary().away.
+                let center_y = cliff.lateral_offset_m.clamp(-0.08, 0.08);
+
+                // 5-Punkt-Barriere über ±0.20 m Breite schützt auch beim schrägen Entlanglaufen
+                // an einer Wand-Kanten-Ecke.
+                for dy in [-0.12, 0.0, 0.12] {
+                    let cliff_body = [safe_x, center_y + dy];
+                    let cliff_world = to_world(at.pose, cliff_body);
+                    self.hazards.push(Hazard {
+                        xy: cliff_world,
+                        t_s,
+                        ttl_s: CLIFF_STALE_S,
+                    });
+                }
+
+                if self.cliff_hits == 2 {
+                    tracing::warn!(
+                        point_error_m = cliff.point_error_m,
+                        confirmed_columns = cliff.confirmed_columns,
+                        distance_m = cliff.distance_m,
+                        safe_x,
+                        center_y,
+                        "CLIFF-CONFIRMED — added 3-point virtual barrier"
+                    );
+                }
+            }
+        } else {
+            self.cliff_hits = 0;
+        }
+
         let mut forward = 0usize;
         let mut hits: Vec<[f64; 3]> = Vec::new();
         for (i, zone) in zones.iter().enumerate() {
@@ -264,11 +311,12 @@ impl Model {
                 self.hazards.push(Hazard {
                     xy: [hit[0], hit[1]],
                     t_s,
+                    ttl_s: STALE_S,
                 });
             }
         }
         self.previous = hits;
-        self.hazards.retain(|h| t_s - h.t_s <= STALE_S);
+        self.hazards.retain(|h| t_s - h.t_s <= h.ttl_s);
     }
 
     /// The path ahead from `at`, now. `None` until the path has been observed at all.
@@ -286,7 +334,7 @@ impl Model {
         let mut ahead_m = f64::INFINITY;
         // The nearest hazard on each side within a wider fan, to know which way is clearer.
         let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
-        for h in self.hazards.iter().filter(|h| now - h.t_s <= STALE_S) {
+        for h in self.hazards.iter().filter(|h| now - h.t_s <= h.ttl_s) {
             let [x, y] = to_body(at.pose, h.xy);
             if x <= 0.0 {
                 continue;

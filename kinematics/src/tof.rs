@@ -208,7 +208,7 @@ impl Reprojector {
 /// The rotation taking the trunk-frame gravity to straight down. Identity for
 /// a gravity too small to trust — an IMU that has not converged should level
 /// nothing rather than something random.
-fn level_from_gravity(gravity: [f64; 3]) -> Quat {
+pub fn level_from_gravity(gravity: [f64; 3]) -> Quat {
     let n = gravity[2]
         .mul_add(
             gravity[2],
