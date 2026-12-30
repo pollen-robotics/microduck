@@ -465,7 +465,8 @@ struct Ring {
     up_at: Option<f64>,
     /// Which way it looks not to see it, in [`State::Innocent`]: 1 left, -1 right.
     away: f64,
-    hummed: bool,
+    /// How many of [`INNOCENT_SOUNDS`] it has made.
+    said: usize,
 }
 
 /// What can stir a feeling.
@@ -644,13 +645,25 @@ const DEVASTATED_S: f64 = 8.5;
 const FOOLED_SULK_S: f64 = 3.0;
 /// Not fooled again for this long after getting up.
 const FOOLED_AGAIN_S: f64 = 15.0;
-/// It saw the ring coming: looks away this long, this far round and up, with an innocent hum this
-/// long in. Then it plays again after this much.
-const INNOCENT_S: f64 = 4.5;
-const INNOCENT_YAW: f64 = 1.0;
-const INNOCENT_UP: f64 = 0.3;
-const INNOCENT_HUM_S: f64 = 1.2;
+/// It saw the ring coming, and makes a show of not seeing it: frozen until the whip away, a peek
+/// back from here to where it is nearly caught, away again, and then the laugh.
+const INNOCENT_WHIP_S: f64 = 0.45;
+const INNOCENT_PEEK_S: f64 = 3.4;
+const INNOCENT_CAUGHT_S: f64 = 4.6;
+const INNOCENT_S: f64 = 6.4;
+/// How far round and up it looks.
+const INNOCENT_YAW: f64 = 1.5;
+const INNOCENT_UP: f64 = 0.4;
+/// Whistling, as near as a duck gets, and the squawk of nearly looking.
+const INNOCENT_SOUNDS: [(f64, Sound); 4] = [
+    (1.1, Sound::Coo),
+    (2.3, Sound::Coo),
+    (INNOCENT_CAUGHT_S, Sound::Bwep),
+    (5.4, Sound::Coo),
+];
+/// Then, from the end of the laugh, it plays again after this much.
 const INNOCENT_AGAIN_S: f64 = 5.0;
+const INNOCENT_LAUGH_S: f64 = 3.3;
 /// Asked to stand and still seated after this long, it asks again.
 const FOOLED_UP_AGAIN_S: f64 = 4.0;
 
@@ -3162,8 +3175,11 @@ impl Brain {
             }
             State::Innocent => {
                 sound = None;
-                self.innocent(&mut sound);
-                head_alpha = if self.t_state < 0.6 { 0.4 } else { 0.15 };
+                self.innocent(&mut body, &mut head_alpha, &mut sound);
+                body_active = self.state == State::Innocent;
+                if body_active && self.t_state < INNOCENT_WHIP_S {
+                    mouth_extra = 0.6;
+                }
             }
             State::Inspect => self.inspect(&mut head_alpha),
             State::LookBack => {
@@ -5468,7 +5484,7 @@ impl Brain {
         if wise {
             tracing::info!(lessons, chance, "a circle? what circle? — looking away");
             self.enter(State::Innocent);
-            self.fooled_after = self.clock + INNOCENT_S + INNOCENT_AGAIN_S;
+            self.fooled_after = self.clock + INNOCENT_S + INNOCENT_LAUGH_S + INNOCENT_AGAIN_S;
         } else {
             tracing::info!(lessons, chance, "looked at the circle — fooled!");
             self.enter(State::Fooled);
@@ -5527,24 +5543,76 @@ impl Brain {
         }
     }
 
-    /// It saw the ring coming: the head whips round to the other side and up, and drifts there
-    /// with an innocent hum.
-    fn innocent(&mut self, sound: &mut Option<Sound>) {
+    /// It saw the ring coming, and hams it up: frozen at the sight of it, the head whipped round
+    /// the other way with the body leaning after it, whistling at the ceiling, a sneaky peek back,
+    /// away again with a squawk — and then it turns round and laughs at whoever tried.
+    fn innocent(&mut self, body: &mut [f64; 3], alpha: &mut f64, sound: &mut Option<Sound>) {
         self.cmd = [0.0; 3];
         self.next_quack_in = self.next_quack_in.max(2.0);
         let t = self.t_state;
-        if t >= INNOCENT_HUM_S && !std::mem::replace(&mut self.ring.hummed, true) {
-            *sound = Some(Sound::Coo);
+        let Ring { xy, z, away, .. } = self.ring;
+        let g = self
+            .fk
+            .look_at(attention::in_trunk(xy, z, self.last_pose), 0.0)
+            .joints;
+        let at_ring = [0.0, -g[1], g[2], 0.0];
+        // Eases the lean in and out: the feet stay where they are.
+        let lean = ((t - INNOCENT_WHIP_S) / 0.4).clamp(0.0, 1.0)
+            * ((INNOCENT_S - t) / 0.6).clamp(0.0, 1.0);
+        let peeking = (INNOCENT_PEEK_S..INNOCENT_CAUGHT_S).contains(&t);
+        if t < INNOCENT_WHIP_S {
+            // Uh-oh.
+            self.head = at_ring;
+            self.head[1] += 0.15;
+            *alpha = 0.5;
+        } else if peeking {
+            // Slowly back, not all the way to the ring, the head low and cocked.
+            let u = (t - INNOCENT_PEEK_S) / (INNOCENT_CAUGHT_S - INNOCENT_PEEK_S);
+            let from = away * INNOCENT_YAW;
+            let to = 0.7 * at_ring[2] + 0.3 * away * 0.6;
+            self.head = [0.0, -0.05, from + (to - from) * u, 0.3 * away];
+            *alpha = 0.2;
+        } else {
+            // Nothing to see here: swaying to its own tune, eyes on the ceiling.
+            let sway = (std::f64::consts::TAU * 0.8 * t).sin();
+            self.head = [
+                0.0,
+                INNOCENT_UP + 0.10 * sway,
+                away * (INNOCENT_YAW + 0.15 * sway),
+                0.3 * sway,
+            ];
+            let whip = t < INNOCENT_WHIP_S + 0.5 || (0.0..0.5).contains(&(t - INNOCENT_CAUGHT_S));
+            *alpha = if whip { 0.5 } else { 0.2 };
         }
-        let drift = (t * 1.6).sin();
-        self.head = [
-            0.0,
-            INNOCENT_UP + 0.06 * drift,
-            self.ring.away * (INNOCENT_YAW + 0.12 * drift),
-            0.1 * self.ring.away,
-        ];
+        let swing = if peeking {
+            0.0
+        } else {
+            0.05 * (std::f64::consts::TAU * 0.8 * t).sin()
+        };
+        *body = [0.0, -0.06 * lean, lean * (swing - 0.08 * away)];
+        if let Some(&(at, what)) = INNOCENT_SOUNDS.get(self.ring.said)
+            && t >= at
+        {
+            self.ring.said += 1;
+            *sound = Some(what);
+        }
         if t >= self.state_dur {
-            self.enter(State::LookAround);
+            // Got you.
+            let name = if self.persona.sweet >= 0.5 {
+                "laugh"
+            } else {
+                "mock"
+            };
+            let secs = EMOTION_S
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(2.5, |(_, s)| *s);
+            self.enter(State::Emote);
+            self.state_dur = secs + 0.4;
+            self.emote = Some((name, secs));
+            self.emote_next = None;
+            self.felt_at = self.clock;
+            self.next_quack_in = self.next_quack_in.max(secs + 2.0);
         }
     }
 
@@ -10217,7 +10285,7 @@ mod tests {
                 lessons: crate::circle::TRAINED,
                 ..Circle::default()
             });
-            let run = ring_shown(&mut bench, "circle", 7.0);
+            let run = ring_shown(&mut bench, "circle", 12.0);
             assert!(bench.brain.circle_news().is_some());
             if run.iter().any(|(s, _)| *s == State::Fooled) {
                 fooled += 1;
@@ -10231,16 +10299,27 @@ mod tests {
                 .collect();
             let secs = away.len() as f64 * 0.02;
             assert!((secs - INNOCENT_S).abs() < 0.1, "seed {seed}: {secs}");
+            // Well away from it both times, never all the way back to it, and leaning little enough
+            // to stay on its feet.
+            let far = |s: f64| away[(s * 50.0) as usize].head[2].abs() > 1.2;
+            assert!(far(1.5) && far(3.0) && far(5.5), "seed {seed}");
             assert!(
-                away[50..].iter().all(|o| o.head[2].abs() > 0.7),
+                away[60..].iter().all(|o| o.head[2].abs() > 0.1),
                 "seed {seed}"
             );
             assert!(
                 away.iter()
                     .all(|o| o.cmd == [0.0; 3] && o.emotion.is_none())
             );
-            let hums = away.iter().filter(|o| o.sound == Some(Sound::Coo)).count();
-            assert_eq!(hums, 1, "seed {seed}");
+            assert!(
+                away.iter()
+                    .all(|o| o.body[1].abs() <= 0.2 && o.body[2].abs() <= 0.14)
+            );
+            let said: Vec<Sound> = away.iter().filter_map(|o| o.sound).collect();
+            assert_eq!(said, INNOCENT_SOUNDS.map(|(_, s)| s), "seed {seed}");
+            // And then it laughs.
+            let laughs = run.iter().filter_map(|(_, o)| o.emotion).count();
+            assert_eq!(laughs, 1, "seed {seed}");
             assert!(
                 bench.brain.watched_hand().is_none(),
                 "seed {seed}: it looked"

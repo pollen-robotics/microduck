@@ -28,6 +28,17 @@ pub struct Circle {
 }
 
 impl Circle {
+    /// As kept in the file, or only the number of lessons, which is what a person writes there.
+    pub fn read(text: &str) -> Option<Self> {
+        let lessons = |lessons| Self {
+            lessons,
+            ..Self::default()
+        };
+        let text = text.trim();
+        let number = text.parse().ok().map(lessons);
+        number.or_else(|| serde_json::from_str(text).ok())
+    }
+
     /// The chance a duck this cunning (0 to 1) sees the next one coming.
     pub fn chance(&self, cunning: f64) -> f64 {
         let learned = f64::from(self.lessons.saturating_sub(GULLIBLE));
@@ -86,8 +97,10 @@ mod tests {
         let mut c = Circle::default();
         c.play(20_000 * 86_400);
         let text = serde_json::to_string(&c).unwrap();
-        assert_eq!(serde_json::from_str::<Circle>(&text).unwrap(), c);
-        let trained: Circle = serde_json::from_str(r#"{"lessons": 30}"#).unwrap();
-        assert_eq!(trained.lessons, TRAINED);
+        assert_eq!(Circle::read(&text), Some(c));
+        for text in ["30\n", r#"{"lessons": 30}"#] {
+            assert_eq!(Circle::read(text).unwrap().lessons, TRAINED);
+        }
+        assert_eq!(Circle::read("{lessons: 30}"), None);
     }
 }

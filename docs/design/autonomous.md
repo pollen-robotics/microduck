@@ -177,7 +177,7 @@ states come over:
 | Emote | plays an emotion, standing (below) |
 | LookBack | pushed from behind: looks over its shoulder |
 | Fooled | looked at the finger circle: shocked, then devastated on the floor (below) |
-| Innocent | saw the finger circle coming: looks elsewhere, humming (below) |
+| Innocent | saw the finger circle coming: makes a show of looking elsewhere, then laughs (below) |
 | Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, dropped from standing or gently to the floor with a ground pick, at somebody's feet with a look up and a quack, or wherever it got to |
@@ -324,9 +324,11 @@ takes days however much it is played with in one. For the first three lessons it
 time; from there the chance it sees it coming climbs evenly to its best at 30 lessons, ten days of play
 or weeks of less. Its best is its own: 0.2 + 0.6 × the `cunning` trait, so 26 to 74 % among ducks and
 a coin toss for an ordinary one, never sure either way, or there would be no game. Seeing it coming
-(`a circle? what circle? — looking away`, `Innocent`), it whips its head to the other side and up,
-drifts there 4.5 s with a hum, and does not look at the ring again for 5 s; after that a new ring is a
-new game. The log line has the lessons and the chance. The lessons are kept in
+(`a circle? what circle? — looking away`, `Innocent`), it hams it up for 6.4 s: frozen at the
+sight of it, its head whipped round the other way and up with the body leaning after it, swaying and
+humming at the ceiling, a slow peek back that stops short of the ring, away again with a `bwep`; then it
+turns round and laughs (`laugh`, or `mock` for a duck that is not sweet). It does not look at the ring for
+5 s more; after that a new ring is a new game. The log line has the lessons and the chance, and so does one at start. The lessons are kept in
 `/var/lib/robot/autod/circle.json`; deleting it makes a gullible duck again.
 
 Not built on it yet: a point at a thing on the floor to have it fetched, a wave back, thumbs as

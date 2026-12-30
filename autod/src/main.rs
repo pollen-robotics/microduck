@@ -1071,10 +1071,10 @@ fn save_circle(path: &Path, circle: &circle::Circle) {
 
 /// What it learned before, or nothing: a duck without the file is a gullible one.
 fn load_circle(path: &Path) -> circle::Circle {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return circle::Circle::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+    circle::Circle::read(&text).unwrap_or_else(|| {
         tracing::warn!(path = %path.display(), "unreadable circle lessons — gullible again");
         circle::Circle::default()
     })
@@ -1430,7 +1430,13 @@ fn drive(
     }
     brain.restore_ducks(known);
     let circle_path = args.state_dir.join("circle.json");
-    brain.restore_circle(load_circle(&circle_path));
+    let circle = load_circle(&circle_path);
+    tracing::info!(
+        lessons = circle.lessons,
+        chance = format!("{:.2}", circle.chance(persona.cunning)),
+        "the circle game: what it has learned"
+    );
+    brain.restore_circle(circle);
     let mut visits_saved = Instant::now();
     // The flashlight, when the brain lit it: how bright, and when it last wanted it.
     let mut lit: Option<(f64, Instant)> = None;
