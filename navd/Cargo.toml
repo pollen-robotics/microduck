@@ -23,8 +23,8 @@ libc = "0.2"
 # duck does without a change here. No `xfeat`: the SLAM relocalises by ORB votes on the duck, and
 # without an ONNX runtime loaded nothing needs memory both writable and executable
 # (`MemoryDenyWriteExecute`).
-navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "056179b0254e4968570f885140ecb16647acbd3f" }
-navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "056179b0254e4968570f885140ecb16647acbd3f", default-features = false }
+navette-core = { git = "https://github.com/pollen-robotics/Navette", rev = "037aa0c5d1cf49497e5d3151f311117f18a6b16c" }
+navette-runtime = { git = "https://github.com/pollen-robotics/Navette", rev = "037aa0c5d1cf49497e5d3151f311117f18a6b16c", default-features = false }
 toml = "0.8"
 robotd-params = { path = "../robotd-params" }
 serde = { workspace = true }

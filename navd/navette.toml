@@ -160,6 +160,9 @@ still_only = true
 # A local map closes after 100 deg of turn: the survey's +-60 deg head sweeps; at 180 none ever closes (goto6
 # offline: 6 of 60 matches accepted at 100, none at 180).
 spin_deg = 100.0
+# ...counted on the camera's heading, the head's yaw included: the base stays put during a sweep, so on the base
+# heading alone no local map closed and no match was tried in a whole run (2026-12-30).
+spin_camera = true
 # ORB votes: no ONNX runtime in navd (MemoryDenyWriteExecute holds).
 reloc = "votes"
 xfeat_model = ""
