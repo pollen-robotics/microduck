@@ -176,6 +176,8 @@ states come over:
 | RunOff | runs off with what it was given, now and then |
 | Emote | plays an emotion, standing (below) |
 | LookBack | pushed from behind: looks over its shoulder |
+| Fooled | looked at the finger circle: shocked, then devastated on the floor (below) |
+| Innocent | saw the finger circle coming: makes a show of looking elsewhere, then laughs (below) |
 | Inspect | shines its flashlight on an object, now and then, on the way to smell it |
 | BackOff | goes back the way it came, from an edge that stopped it (§5) |
 | PutDown | puts it down, dropped from standing or gently to the floor with a ground pick, at somebody's feet with a look up and a quack, or wherever it got to |
@@ -280,11 +282,13 @@ down to 192 pixels (nearest sampling aliased small hands away: 49 frames of 426 
 against 77), then the landmark model on each palm's crop, turned wrist-down. A hand found once is
 looked for in the next look at the crop its own landmarks give, with no palm detector, as long as
 the landmark model still says it is there; the palm detector runs only while fewer than two are
-followed. On a duck, 15 ms for the palm and 9 ms a hand, about 10 ms of CPU a look. From a duck's
+followed. That crop is cut round the palm and the finger joints, not the tips, as MediaPipe cuts it:
+cut round every point it was too loose, and a hand that did not move grew 1.5× in five looks with its
+fingers scrambled, so poses came and went and hands read nearer than they were (fixed 2026-12-30). On a duck, 15 ms for the palm and 9 ms a hand, about 10 ms of CPU a look. From a duck's
 viewpoint it finds open hands held out every time and labels thumbs and pointing mostly right, and
 misses small far hands — pointing at the floor from 2 m (first measured 2026-12-18 on 426 frames:
 hands in 77–85 against the float model's 100, none in the hundred empty ones). Each hand comes
-with the pose its fingers make (`open`, `point`, `thumb_up`, `thumb_down`, `fist`, `other`) and its
+with the pose its fingers make (`open`, `point`, `thumb_up`, `thumb_down`, `fist`, `circle`, `other`) and its
 landmarks as rays; `autod` places it along the palm's ray at the distance its size gives (a palm is
 about 9 cm), and `hand_attention.rs` picks one:
 
@@ -304,6 +308,28 @@ about 9 cm), and `hand_attention.rs` picks one:
   hands) — the gesture people make to a pet — is a call (`open hands — going over`): a chirp, and
   the brain does what it does for a voice, walking over to the person in view. Once, then none for
   20 s.
+
+**The circle game.** Somebody makes a ring of thumb and index, the duck looks, the duck has lost. A
+ring (`circle`: the two tips within 0.35 palms round an open loop, at least two other fingers out) seen
+three looks over 0.5 s within 2.5 m fools it (`looked at the circle — fooled!`): the head jumps back
+with the beak wide open and one `alarm` honk, 1.1 s of shock, then the `devastated` emotion, which sits
+it down, 3 s more with its head hanging, and up again. Once per ring made, however long it is held, and
+not within 15 s of getting up. Only standing about, wandering or walking over to somebody; not seated,
+not with something in the beak, not with feelings off. Measured on a duck, 45 looks at a ring and 14 at
+other hands: about 36 of the rings seen, none of the others taken for one (2026-12-30). A small thing
+held out between thumb and index, the other fingers spread, can pass for a ring; that is not measured.
+
+It gets better at it (`circle.rs`). Each game, won or lost, is a lesson, three a day at most, so it
+takes days however much it is played with in one. For the first three lessons it falls for it every
+time; from there the chance it sees it coming climbs evenly to its best at 30 lessons, ten days of play
+or weeks of less. Its best is its own: 0.2 + 0.6 × the `cunning` trait, so 26 to 74 % among ducks and
+a coin toss for an ordinary one, never sure either way, or there would be no game. Seeing it coming
+(`a circle? what circle? — looking away`, `Innocent`), it hams it up for 6.4 s: frozen at the
+sight of it, its head whipped round the other way and up with the body leaning after it, swaying and
+humming at the ceiling, a slow peek back that stops short of the ring, away again with a `bwep`; then it
+turns round and laughs (`laugh`, or `mock` for a duck that is not sweet). It does not look at the ring for
+5 s more; after that a new ring is a new game. The log line has the lessons and the chance, and so does one at start. The lessons are kept in
+`/var/lib/robot/autod/circle.json`; deleting it makes a gullible duck again.
 
 Not built on it yet: a point at a thing on the floor to have it fetched, a wave back, thumbs as
 praise, a hand reaching for the head before the mic hears it. The Notion tracker has them.
@@ -481,7 +507,7 @@ flashlight for 3 s and moves its head round the object. Then it walks up and sme
 as the brain stops asking for it, also when the pad takes over. A board without a flashlight refuses,
 and the duck looks without it.
 
-**Who this duck is.** Two ducks do not behave the same: each has six traits from 0 to 1, drawn once
+**Who this duck is.** Two ducks do not behave the same: each has seven traits from 0 to 1, drawn once
 from its own seed, the one its voice comes from (the SoC serial hashed, `DUCK_IDENTITY` in the
 simulator), so a duck keeps its character through updates and reflashes. Traits are drawn between 0.1
 and 0.9. At 0.5 a trait changes nothing, so an ordinary duck is the one this page describes; towards
@@ -497,6 +523,7 @@ take it).
 | energetic | how fast it tires and recovers, walking pace, how often and how long it naps |
 | expressive | how often it quacks, how often a feeling turns into an emotion, and how close together |
 | sweet | which emotion it picks: excited, laugh, yes and mmh at 1; angry, defiant, mock, impatient and no at 0 |
+| cunning | how good it gets at the circle game in the end (§4 "The circle game") |
 
 **What it likes.** From the same seed each duck loves one bright colour and cannot stand another (red,
 orange, yellow, green, blue, purple or pink), and likes long things (a pen, at least twice as long as wide),

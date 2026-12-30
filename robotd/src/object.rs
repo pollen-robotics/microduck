@@ -911,13 +911,13 @@ pub(crate) fn correct([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<
     // Pitch about the camera's x (down is +y in cv2), then yaw about its y.
     let (y1, z1) = (y * cp + sp, -y * sp + cp);
     let (x2, z2) = (x * cy - z1 * sy, x * sy + z1 * cy);
-    (z2 > 1e-6).then(|| [x2 / z2, y1 / z2])
+    (z2 > 1e-6).then_some([x2 / z2, y1 / z2])
 }
 
 /// [`correct`], undone: a ray in the model's camera, as the real camera sees it.
 fn uncorrect([x, y]: [f64; 2], yaw_deg: f64, pitch_deg: f64) -> Option<[f64; 2]> {
     let [x, y, z] = uncorrect3([x, y, 1.0], yaw_deg, pitch_deg);
-    (z > 1e-6).then(|| [x / z, y / z])
+    (z > 1e-6).then_some([x / z, y / z])
 }
 
 /// [`uncorrect`] as the rotation it is: a direction in the model's camera, in the real one's

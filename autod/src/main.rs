@@ -25,6 +25,7 @@
 
 mod attention;
 mod brain;
+mod circle;
 mod ducks;
 mod getup;
 mod hand_attention;
@@ -805,7 +806,7 @@ fn held_of(o: &proto::SeenObject) -> Option<brain::Held> {
     let long = o.axis_rays.and_then(|[a, b, c, d]| {
         let span = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
         let (major, minor) = (span(a, b), span(c, d));
-        (minor > 1e-6).then(|| major / minor)
+        (minor > 1e-6).then_some(major / minor)
     });
     (o.label == "object" && colour.is_some()).then_some(brain::Held { colour, long })
 }
@@ -1053,6 +1054,29 @@ fn load_ducks(path: &Path) -> std::collections::BTreeMap<u16, ducks::Known> {
     serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         tracing::warn!(path = %path.display(), "unreadable ducks — it has met nobody");
         std::collections::BTreeMap::new()
+    })
+}
+
+/// What it learned of the circle game, written through a temporary file like the visits.
+fn save_circle(path: &Path, circle: &circle::Circle) {
+    let tmp = path.with_extension("tmp");
+    let result = serde_json::to_vec(circle)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = result {
+        tracing::warn!(error = %e, path = %path.display(), "the circle game's lesson is not saved");
+    }
+}
+
+/// What it learned before, or nothing: a duck without the file is a gullible one.
+fn load_circle(path: &Path) -> circle::Circle {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return circle::Circle::default();
+    };
+    circle::Circle::read(&text).unwrap_or_else(|| {
+        tracing::warn!(path = %path.display(), "unreadable circle lessons — gullible again");
+        circle::Circle::default()
     })
 }
 
@@ -1405,6 +1429,14 @@ fn drive(
         tracing::info!(ducks = known.len(), "remembering the ducks it has met");
     }
     brain.restore_ducks(known);
+    let circle_path = args.state_dir.join("circle.json");
+    let circle = load_circle(&circle_path);
+    tracing::info!(
+        lessons = circle.lessons,
+        chance = format!("{:.2}", circle.chance(persona.cunning)),
+        "the circle game: what it has learned"
+    );
+    brain.restore_circle(circle);
     let mut visits_saved = Instant::now();
     // The flashlight, when the brain lit it: how bright, and when it last wanted it.
     let mut lit: Option<(f64, Instant)> = None;
@@ -1794,6 +1826,9 @@ fn drive(
                 save_ducks(&ducks_path, &known);
             }
         }
+        if let Some(circle) = brain.circle_news() {
+            save_circle(&circle_path, &circle);
+        }
         let seen = std::mem::take(&mut shared.lock().unwrap_or_else(|p| p.into_inner()).sightings);
         if !seen.is_empty() {
             brain.see(&seen);
@@ -1983,6 +2018,7 @@ fn drive(
                     brain::Sound::Coo => proto::SoundTag::Coo,
                     brain::Sound::Bwep => proto::SoundTag::Bwep,
                     brain::Sound::Inquire => proto::SoundTag::Inquire,
+                    brain::Sound::Alarm => proto::SoundTag::Alarm,
                 },
                 hold: None,
                 muffled: step.muffled,

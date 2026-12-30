@@ -669,6 +669,7 @@ pub fn refresh_of(root: &Path, repo: &str, superseded: &[&str], on_demand: bool)
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

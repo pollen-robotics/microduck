@@ -801,6 +801,8 @@ pub struct PersonalityParams {
     pub expressive: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweet: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cunning: Option<f64>,
     /// The colour it loves and the one it hates: `red`, `orange`, `yellow`, `green`, `blue`,
     /// `purple` or `pink`.
     #[serde(skip_serializing_if = "Option::is_none")]

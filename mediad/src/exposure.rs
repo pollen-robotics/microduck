@@ -212,7 +212,7 @@ pub fn mean_luma(frame: &Frame) -> Option<f64> {
         count += 1;
         index += 16; // every 8th pixel
     }
-    (count > 0).then(|| sum as f64 / count as f64)
+    (count > 0).then_some(sum as f64 / count as f64)
 }
 
 /// Set when the daemon is going away, so the thread does not outlive the pipeline it steers.

@@ -1342,7 +1342,7 @@ impl PadView {
             return None;
         }
         let mean = window.iter().sum::<Duration>().as_secs_f64() / window.len() as f64;
-        (mean > 0.0).then(|| 1.0 / mean)
+        (mean > 0.0).then_some(1.0 / mean)
     }
 
     /// How long since a report, and what that silence means.

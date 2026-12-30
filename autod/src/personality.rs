@@ -23,6 +23,8 @@ pub struct Personality {
     pub expressive: f64,
     /// Which feelings it shows: 1 laughs and says yes, 0 mocks and gets cross.
     pub sweet: f64,
+    /// Not easily tricked: how good it gets at the circle game in the end (`circle.rs`).
+    pub cunning: f64,
     /// The colour it loves, and the one it cannot stand.
     pub loves: Colour,
     pub hates: Colour,
@@ -131,6 +133,7 @@ impl Default for Personality {
             energetic: 0.5,
             expressive: 0.5,
             sweet: 0.5,
+            cunning: 0.5,
             loves: Colour::Yellow,
             hates: Colour::Purple,
             likes: None,
@@ -167,6 +170,8 @@ impl Personality {
             .nth(pick(TASTES.len() - 1))
             .unwrap_or(Colour::Brown);
         let likes = [None, Some(Form::Long), Some(Form::Round)][pick(3)];
+        // Newer than the rest, so drawn last: the others stay what they were.
+        let cunning = draw();
         Self {
             sociable,
             playful,
@@ -174,6 +179,7 @@ impl Personality {
             energetic,
             expressive,
             sweet,
+            cunning,
             loves,
             hates,
             likes,
@@ -203,6 +209,7 @@ impl Personality {
             energetic: pick(set.energetic, self.energetic),
             expressive: pick(set.expressive, self.expressive),
             sweet: pick(set.sweet, self.sweet),
+            cunning: pick(set.cunning, self.cunning),
             loves: set
                 .loves
                 .as_deref()
@@ -232,7 +239,7 @@ impl std::fmt::Display for Personality {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "sociable {:.2}, playful {:.2}, curious {:.2}, energetic {:.2}, expressive {:.2}, sweet {:.2}; \
+            "sociable {:.2}, playful {:.2}, curious {:.2}, energetic {:.2}, expressive {:.2}, sweet {:.2}, cunning {:.2}; \
              loves {}, hates {}, likes {} things",
             self.sociable,
             self.playful,
@@ -240,6 +247,7 @@ impl std::fmt::Display for Personality {
             self.energetic,
             self.expressive,
             self.sweet,
+            self.cunning,
             self.loves.name(),
             self.hates.name(),
             self.likes.map_or("all", Form::name)
@@ -258,7 +266,7 @@ mod tests {
         assert_eq!(a, Personality::from_seed(0xC96F_1146));
         assert_eq!(format!("{a}"), PINNED);
     }
-    const PINNED: &str = "sociable 0.25, playful 0.21, curious 0.17, energetic 0.17, expressive 0.74, sweet 0.63; \
+    const PINNED: &str = "sociable 0.25, playful 0.21, curious 0.17, energetic 0.17, expressive 0.74, sweet 0.63, cunning 0.88; \
          loves pink, hates purple, likes round things";
 
     #[test]
@@ -272,12 +280,13 @@ mod tests {
                 p.energetic,
                 p.expressive,
                 p.sweet,
+                p.cunning,
             ]
         };
         for d in &ducks {
             assert!(traits(d).iter().all(|t| (LOW..=HIGH).contains(t)), "{d}");
         }
-        for i in 0..6 {
+        for i in 0..7 {
             let mean = ducks.iter().map(|d| traits(d)[i]).sum::<f64>() / 200.0;
             assert!((mean - 0.5).abs() < 0.06, "trait {i} averages {mean}");
             let spread = ducks

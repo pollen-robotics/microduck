@@ -1956,6 +1956,11 @@ pub const REGISTRY: &[Entry] = &[
         "The duck on its own: warm feelings at 1, cross ones at 0 (unset: drawn from its serial)",
     ),
     entry(
+        "personality.cunning",
+        Kind::OptionalFloat,
+        "The duck on its own: how good it gets at the circle game, 0 to 1 (unset: drawn from its serial)",
+    ),
+    entry(
         "personality.loves",
         Kind::Text,
         "The duck on its own: the colour it loves — red, orange, yellow, green, blue, purple, pink (unset: drawn from its serial)",
