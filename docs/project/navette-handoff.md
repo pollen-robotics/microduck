@@ -312,13 +312,26 @@ and nothing showed it until SLAM's matches kept contradicting each other: the wa
 picture land too far on one side and too near on the other, so every wall is doubled when the head sweeps.
 A ChArUco board close to the duck had said 1.2°; measure at the navigation head pose and at range.
 
-1. Stand the duck, navigation on **watch** (the head goes to its navigation pose), and lay a straight tape
-   line or a board flat on the floor, square to the duck, at 1.0, 1.5 and 2.0 m.
-2. In the console's map, the line must be straight and square to the duck, and stay put while the survey
-   sweeps the head. A line that tilts (one end nearer) or moves with the head yaw is a roll error: roughly,
-   1° of roll moves the ends of a line at 1.5 m by several centimetres in opposite directions.
-3. Set `[nav] camera_roll_deg` (degrees, clockwise seen from behind; Ducky +2.0) in the duck's
-   `/etc/robot/robotd.toml`, restart navd, and check again.
+What measured Ducky's on 2026-12-30: a tiled floor, its grout lines a grid of known spacing (20 cm tiles,
+5 mm joints: 20.5 cm), recorded at four fixed head poses and fitted offline.
 
-The offline measurement that found Ducky's (image sides against the centre within each sweep, and the head
-ToF's floor plane) is not in a repository yet: making it a tool, like `tof_check.py`, is on the to-do.
+1. Stand the duck on the tiles, toes on a grout line, facing along the grid (a few degrees off is fitted),
+   with the policy enabled (`robotctl robot enable`) so it holds the head.
+2. Record about 30 s at each pose: `robotctl robot look 0.58 0.30 -0.12` (left), `0.58 -0.30 -0.12` (right),
+   `0.30 0 -0.155` (glance, head pitch about 0.85), `0.58 0 -0.12` (straight, near the navigation pose).
+   **Re-send the look about twice a second** while recording: a `look` is set once, and after a short while
+   with no head command robotd's idle look-around takes the head back (random glances and tilts).
+3. Fit, per pose, the grid's yaw and offset plus a roll and pitch correction on top of navd's "up", so the
+   projected grout lines come out straight, square and at their spacing.
+4. A correction that stays the same at every pose belongs to the camera: set `[nav] camera_roll_deg`
+   (degrees, clockwise seen from behind) and `[nav] camera_pitch_deg` in the duck's
+   `/etc/robot/robotd.toml`, and restart navd. Ducky: roll +2.0° at every pose (1.6–2.2°), pitch +0.6° at
+   the navigation pose (±0.5° between left and right, the floor's or the IMU's, not the mount's); no extra
+   3° at the glance pose.
+
+Without tiles: a straight tape line flat on the floor, square to the duck at 1.0, 1.5 and 2.0 m, must stay
+straight, square and put in the console's map while the head turns. 1° of roll moves the ends of a line at
+1.5 m by several centimetres in opposite directions.
+
+The fit (`t8_grid.py`/`t9_grid.py`, and the side-against-centre check that first found the roll on goto6)
+is not in a repository yet: making it a tool, like `tof_check.py`, is on the to-do.
