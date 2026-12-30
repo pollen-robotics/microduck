@@ -71,8 +71,13 @@ pub const CALL_HOLD_S: f64 = 1.0;
 const CALL_HOLD_BOTH_S: f64 = 0.6;
 /// A gap in the open hand this short does not restart the hold: the detector misses looks.
 const CALL_GAP_S: f64 = 0.6;
-/// One call, then none for this long.
-pub const CALL_AGAIN_S: f64 = 20.0;
+/// One call, then none for this long: time to walk over, and it may be called again.
+pub const CALL_AGAIN_S: f64 = 8.0;
+/// Two hands this close to each other are held out together, and a hand this close to where they
+/// were is still theirs.
+const TOGETHER_M: f64 = 0.6;
+/// A hand not seen for this long is not where the hands are now.
+const THERE_S: f64 = 0.5;
 
 /// The circle game: the ring seen this many times and for this long, no gap longer than
 /// [`CIRCLE_GAP_S`], nearer than this.
@@ -362,6 +367,23 @@ impl HandAttention {
         let t = self.tracks.iter_mut().find(|t| t.circle.due())?;
         t.circle.told = true;
         Some((t.xy, t.z))
+    }
+
+    /// Where the low hands around `near` are now, odometry `[x, y]`: the middle of them. Whatever
+    /// their fingers do: walked up to, hands turn, close and beckon.
+    pub fn held_out(&self, near: [f64; 2], now: f64) -> Option<[f64; 2]> {
+        let there: Vec<[f64; 2]> = self
+            .tracks
+            .iter()
+            .filter(|t| now - t.seen_s <= THERE_S && t.hits >= CONFIRM && t.z < LOW_Z_M + 0.1)
+            .map(|t| t.xy)
+            .filter(|p| (p[0] - near[0]).hypot(p[1] - near[1]) <= TOGETHER_M)
+            .collect();
+        let n = there.len() as f64;
+        (n > 0.0).then_some([
+            there.iter().map(|p| p[0]).sum::<f64>() / n,
+            there.iter().map(|p| p[1]).sum::<f64>() / n,
+        ])
     }
 
     /// Forget every hand: a new session, or the duck was carried.
