@@ -64,6 +64,10 @@ pub const HEAD_HZ: f64 = 20.0;
 const HEAD_MOVE_S: f64 = 0.8;
 /// Measured head yaw and pitch this close to the navigation pose: back.
 const HEAD_BACK_RAD: f64 = 0.05;
+/// How long opening the duck waits for the head to settle at the navigation pose before it warns and
+/// goes on: `robotd`'s idle look-around fades out over 1.5 s (`[idle] fade_s`), then a move back
+/// ([`HEAD_MOVE_S`]), then still for [`HEAD_MOVE_S`].
+const HEAD_SETTLE_WAIT: Duration = Duration::from_secs(4);
 /// The head's roll joint goes 25 degrees each way (`kinematics/assets/alpha/robot_walk.xml`), rad.
 const HEAD_ROLL_MAX: f64 = 0.436;
 /// Looks waiting for the runtime; older ones are dropped (counted).
@@ -289,6 +293,24 @@ impl States {
     /// The robot at a look's or an IMU sample's instant: `robot.state` is stamped `lead` earlier.
     pub fn for_capture(&self, t_ns: u64) -> Option<State> {
         self.nearest(t_ns.saturating_sub(self.lead_ns))
+    }
+
+    /// The head pitch, once the head has been still at the navigation pose for the last
+    /// [`HEAD_MOVE_S`]: every measured yaw within [`HEAD_BACK_RAD`] of `nav_yaw`, every pitch within
+    /// it of the newest. None while it moves, and with less history than that.
+    fn settled_pitch(&self, nav_yaw: f64) -> Option<f64> {
+        let h = lock(&self.hist);
+        let new = h.back()?;
+        let pitch = new.head_pitch;
+        for s in h.iter().rev() {
+            if !head_back(s.head_yaw, s.head_pitch, nav_yaw, pitch) {
+                return None;
+            }
+            if new.t_ns.saturating_sub(s.t_ns) as f64 * 1e-9 >= HEAD_MOVE_S {
+                return pitch;
+            }
+        }
+        None
     }
 
     pub fn stale(&self) -> bool {
@@ -950,7 +972,10 @@ pub struct DuckHead {
     /// `HEAD_BACK_RAD` of it. Measured, because the encoder's zero is not the command's; and the
     /// pose before, not the depth reached, because the head does not always get the whole
     /// `glance_pitch` down (Ducky, 2026-12-30: about 13° of 0.40 rad, so every glance and every
-    /// survey after it waited out its retries).
+    /// survey after it waited out its retries). Only taken from a head that has been still at the
+    /// pose ([`States::settled_pitch`]): Ducky's START look-down (2026-12-31) came while the head
+    /// still rose to it, and the pitch taken mid-rise left every later return "not back". None
+    /// until then: `is_back` reads the yaw alone.
     pitch_up: Option<f64>,
 }
 
@@ -976,8 +1001,9 @@ impl Head for DuckHead {
     fn look_down(&mut self) {
         let mut offset = lock(&self.offset);
         if offset.pitch == 0.0 && offset.yaw == 0.0 {
-            // asked at the navigation pose: where it measures there is "back"
-            if let Some(p) = self.states.latest().and_then(|s| s.head_pitch) {
+            // asked at the navigation pose and settled there: where it measures is "back";
+            // still on its way, the last reference stands
+            if let Some(p) = self.states.settled_pitch(self.nav[2]) {
                 self.pitch_up = Some(p);
             }
         }
@@ -1075,7 +1101,7 @@ impl std::fmt::Display for OpenError {
 }
 
 /// Subscribe, wait for the first state, look and IMU sample, and hand the runtime its robot. The
-/// legs only move after a START; the head is held at `head_nav` from here on.
+/// legs only move after a START; the head is held at `head_nav` from here on, and waited for there.
 /// Also returns the newest floor look's capture time (`CLOCK_MONOTONIC` ns), for `nav.status`, the
 /// chip's "up", for the runtime's attitude filter, and the first look's camera, for the SLAM's
 /// calibration (`crate::slam::write_calib`).
@@ -1278,6 +1304,24 @@ pub fn open(
             pitch_up: None,
         }) as Box<dyn Head>
     });
+    // Until now the head was `robotd`'s: its idle look-around has it 2 s after the duck stands, and
+    // `explore` from `off` STARTs right after this returns. On Ducky (2026-12-31) the first look
+    // then saw the camera 17° off the base's axis and the START look-down came while the head
+    // still rose. So the runtime gets the robot once the head is still at the navigation pose; a
+    // head that never gets there is a warning, not a refusal.
+    if let Some(nav) = cfg.head_nav {
+        let end = Instant::now() + HEAD_SETTLE_WAIT;
+        while states.settled_pitch(nav[2]).is_none() {
+            if Instant::now() > end {
+                tracing::warn!(
+                    wait_s = HEAD_SETTLE_WAIT.as_secs(),
+                    "the head is not still at the navigation pose: navigating anyway"
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let p = states.latest().expect("waited for");
     let meta = serde_json::json!({
         "adapter": "navd (microduck)",
@@ -1887,6 +1931,58 @@ pub(crate) mod tests {
             "no look-down yet: yaw only"
         );
         assert!(!head_back(Some(0.0), None, 0.0, up), "no pitch measured");
+    }
+
+    /// Ducky, 2026-12-31: the START look-down came 0.3 s into a head still rising to the
+    /// navigation pose. That pitch is not the reference; the return to the settled pose is back.
+    /// Robot time is faked, a state every 20 ms; the head as `robotd` measures it.
+    #[test]
+    fn a_look_down_while_the_head_rises_is_judged_from_where_it_settles() {
+        let states = Arc::new(States::new(0.0, 0.0, 0.0));
+        let joint = |n: &str| proto::JOINT_NAMES.iter().position(|j| *j == n).unwrap();
+        let mut t_ns = 10_000_000_000u64;
+        let mut push = |yaw: f64, pitch: f64| {
+            let mut s = state(t_ns, "stand", 0.0);
+            s.joints[joint("head_yaw")] = yaw;
+            s.joints[joint("head_pitch")] = pitch;
+            states.push(&s);
+            t_ns += 20_000_000;
+        };
+        let mut head = DuckHead {
+            states: states.clone(),
+            nav: [0.0, 0.48, 0.0, 0.0],
+            glance_pitch: 0.4,
+            offset: Arc::default(),
+            pitch_up: None,
+        };
+        // rising 0.30 -> 0.48 over 0.5 s; asked to look down 0.3 s in, at 0.40
+        for i in 0..15 {
+            push(0.0, 0.30 + 0.18 * f64::from(i) / 25.0);
+        }
+        head.look_down();
+        assert_eq!(
+            head.pitch_up, None,
+            "the pitch mid-rise is not the reference"
+        );
+        for _ in 0..20 {
+            push(0.0, 0.62); // part of the way down
+        }
+        head.look_back();
+        for _ in 0..50 {
+            push(0.0, 0.48);
+        }
+        assert!(
+            head.is_back(),
+            "the old rule wanted 0.40 and never saw it back"
+        );
+        // still at the pose for HEAD_MOVE_S: that one counts
+        head.look_down();
+        assert_eq!(head.pitch_up, Some(0.48));
+        // yawed away, as by the idle look-around, and still there: not the pose
+        for _ in 0..50 {
+            push(0.3, 0.48);
+        }
+        assert_eq!(states.settled_pitch(0.0), None);
     }
 
     /// Yaw gained every 0.1 s in real left turns from a stand (Ducky, 2026-12-16): the frozen one is

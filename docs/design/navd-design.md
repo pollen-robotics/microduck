@@ -140,7 +140,10 @@ the adapter.
     IMU's timing, so one value serves both.
   - Everything is `CLOCK_MONOTONIC`, the runtime's clock too.
 - **The head.** `robotd`'s idle look-around starts after 2 s without a head command, so `navd`
-  resends the navigation pose at 20 Hz while the runtime is up.
+  resends the navigation pose at 20 Hz while the runtime is up. Until the runtime is up the head
+  is `robotd`'s, so opening the duck waits, up to 4 s, for the head to be still at the navigation
+  pose before the runtime gets it: on Ducky (2026-12-31) an `explore` from `off` had the first
+  look 17° off the base's axis and the START look-down on a head still rising.
   - The survey turns the head. The yaw joint sits after the pitches, so on a lowered head the turn
     also rolls the camera: 20-33° at 60-75° of yaw with the head 0.48 rad down (measured on Ducky,
     2026-12-16). There the floor model called up to 20 % of the floor an obstacle, against 1-2 %
@@ -151,7 +154,9 @@ the adapter.
     for a false obstacle mapped at the picture's bottom edge, which blocks every path from where the
     duck stands (Ducky, 2026-12-16). Not tried on a duck yet, so no angle is recommended.
   - `is_back` reads the measured head yaw, and after a look-down the head pitch, against the pitch
-    measured at the end of the look.
+    measured before it, once the head had been still at the navigation pose for 0.8 s (yaw and
+    pitch within 0.05 rad). A look-down asked of a head still moving keeps the last such pitch, or
+    reads the yaw alone if there is none yet.
 - **The head IMU's "up" settled** by about 0.6° over its first ~10 s with Navette's own filter;
   the chip's fusion that replaced it is not measured. Give a fresh `watch` that long before
   trusting far ranges.
