@@ -47,6 +47,7 @@ fn overrides(nav: &NavParams) -> Vec<(&'static str, &'static str, Value)> {
             out.push(("slam", "enabled", Value::Boolean(false)));
             out.push(("slam", "still_only", Value::Boolean(false)));
             out.push(("slam", "reloc_look", Value::String("turn".into())));
+            out.push(("slam", "look_sweeps", Value::Integer(0)));
         }
     }
     if let Some(on) = nav.map_moving {
@@ -180,7 +181,15 @@ mod tests {
         assert!((duck.state_lead_s - 0.021).abs() < 1e-12);
         // the SLAM in shadow, from the still looks, relocalising from the head sweep first
         assert!(cfg.slam.enabled && !cfg.slam.live && cfg.slam.still_only);
-        assert_eq!((cfg.slam.spin_deg, cfg.slam.look_deg), (100.0, 180.0));
+        assert_eq!((cfg.slam.spin_deg, cfg.slam.look_deg), (100.0, 120.0));
+        assert_eq!(
+            (
+                cfg.slam.sweep_view_deg,
+                cfg.slam.look_net,
+                cfg.slam.look_sweeps
+            ),
+            (15.0, true, 3)
+        );
         assert_eq!(
             (cfg.slam.reloc.as_str(), cfg.slam.reloc_look.as_str()),
             ("votes", "sweep")
@@ -208,8 +217,8 @@ mod tests {
         };
         let (cfg, _, said) = build(&nav, &r, &m).unwrap();
         assert!(!cfg.survey.enabled && !cfg.slam.enabled);
-        assert!(!cfg.slam.still_only && cfg.slam.reloc_look == "turn");
-        assert_eq!(said.len(), 4);
+        assert!(!cfg.slam.still_only && cfg.slam.reloc_look == "turn" && cfg.slam.look_sweeps == 0);
+        assert_eq!(said.len(), 5);
     }
 
     /// A key `[nav]` sets is written over the file's, everywhere it belongs; an unset one is not.

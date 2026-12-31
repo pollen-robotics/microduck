@@ -185,11 +185,17 @@ reloc = "votes"
 xfeat_model = ""
 xfeat_width = 320
 # Relocalise from the START survey's head sweep, and turn in place only if that is not accepted (goto6 offline:
-# a sweep alone 7 of 10, sweep + turn 9 of 10, no false match). The turn: 180 deg at 0.4 rad/s, a view every 30.
+# a sweep alone 7 of 10, sweep + turn 9 of 10, no false match). Each turn: 120 deg at 0.4 rad/s, a view every 30.
 reloc_look = "sweep"
-look_deg = 180.0
+look_deg = 120.0
 look_w = 0.4
 view_deg = 30.0
+# Sweep, turn 120 deg, stop, sweep again: 3 head sweeps of +-60 deg cover the whole turn. A view every 15 deg of the
+# sweep, and the turn judged on its net heading: the START of 2026-12-31 (mark 2) gave 5 views in 3 directions, and
+# the walk's sway counted 222 deg for a 142 deg turn, so the nearest map images were never faced.
+sweep_view_deg = 15.0
+look_net = true
+look_sweeps = 3
 
 [adapter]
 # navd's own: its sockets come from its command line (robotd's and mediad's, on the duck).
