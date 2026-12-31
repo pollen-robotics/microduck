@@ -84,6 +84,12 @@ spin_w_min = 1.0
 # Navette bans a frontier target after 30 s; the duck closes on its targets at 3-4 cm/s once its turns and looks
 # are counted, so 3-4 m targets were banned on the way and it went back and forth (2026-12-30).
 target_timeout_s = 90.0
+# A target the duck keeps failing to reach (a dog bed's carpet seen behind its rim, 2026-12-31: four approaches in
+# a minute) is banned after two "no way forward" looks toward it, not after a timeout.
+blocked_ban_n = 2
+# Slow down near an obstacle ahead: full speed from 0.45 m, the slowest gait speed at the clearance. The duck walked
+# into the rim at 0.3 m/s every time.
+slow_m = 0.45
 blocked_s = 3.0
 blocked_progress = true
 progress_m = 0.05
@@ -170,6 +176,10 @@ spin_deg = 100.0
 # ...counted on the camera's heading, the head's yaw included: the base stays put during a sweep, so on the base
 # heading alone no local map closed and no match was tried in a whole run (2026-12-30).
 spin_camera = true
+# An image vote takes the view's yaw relative to the map image it matched: from a spot the map saw from other
+# directions the votes disagreed by 30-66 deg and relocalisation failed (2026-12-31, mark 2; offline: accepted
+# within 0.14 m with this, nothing accepted with the nearby map images removed).
+vote_yaw = true
 # ORB votes: no ONNX runtime in navd (MemoryDenyWriteExecute holds).
 reloc = "votes"
 xfeat_model = ""
