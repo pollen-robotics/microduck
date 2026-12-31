@@ -31,6 +31,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_millis(500);
 /// How long a STOP may take before a START in another mode.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a START waits for a runtime just spawned to step its first frame.
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 /// Run folders kept under the runs directory (each a few MB without pictures).
 const KEEP_RUNS: usize = 10;
 
@@ -215,6 +217,7 @@ impl Session {
             }
             stop_and_wait(h);
         }
+        wait_first_frame(h);
         let r = h.control(Control::Start {
             mode: Some(mode.to_owned()),
         });
@@ -295,6 +298,22 @@ pub fn mode_of(s: &StatusReply) -> proto::NavMode {
     }
 }
 
+/// A START sent before the runtime's loop has stepped a frame is never seen as one: the loop takes the
+/// controller's run as it finds it, so off -> explore began without the START's relocalisation, glance and
+/// survey (2026-12-31). Watch -> explore never raced: the loop was up long before.
+fn wait_first_frame(h: &RuntimeHandle) {
+    let end = Instant::now() + FIRST_FRAME_WAIT;
+    while h.snapshot().run.frames == 0 {
+        if Instant::now() >= end {
+            tracing::warn!(
+                "the runtime stepped no frame in {FIRST_FRAME_WAIT:?}: START sent anyway"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn stop_and_wait(h: &RuntimeHandle) {
     if h.snapshot().ctrl.state == CtrlState::Idle {
         return;
@@ -344,6 +363,30 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["20261202-100000", "20261203-100000"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Explore straight from off: the START reaches the runtime after its loop stepped a frame, or the
+    /// loop never sees it as one (no relocalisation, glance or survey; Ducky, 2026-12-31).
+    #[test]
+    fn explore_from_off_starts_after_the_first_frame() {
+        let dir = std::env::temp_dir().join(format!("navd-session-off-{}", std::process::id()));
+        let (duck_cfg, policy, _told) = crate::duck::tests::duck(&dir, 0.81);
+        *lock(&policy) = "walk".to_owned();
+        let nav = robotd_params::NavParams {
+            survey: Some(false),
+            ..Default::default()
+        };
+        let (cfg, _, _) =
+            crate::config::build(&nav, &duck_cfg.robot_socket, &duck_cfg.media_socket).unwrap();
+        let s = Session::with_open_timeout(cfg, duck_cfg, dir.join("runs"), Duration::from_secs(3));
+        s.set_mode(proto::NavMode::Explore).unwrap();
+        let h = s.handle().unwrap();
+        assert!(
+            h.snapshot().run.frames >= 1,
+            "START sent before the first frame"
+        );
+        s.set_mode(proto::NavMode::Off).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
