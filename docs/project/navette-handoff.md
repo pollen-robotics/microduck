@@ -16,6 +16,49 @@ How it works is [`navd-design.md`](../design/navd-design.md)'s; the model on the
 - **The duck maps only while standing still**, because the camera shakes too much when it walks.
 - Nothing is merged: two pull requests are waiting for you on Navette, and the microduck branch has none.
 
+## Runs on Ducky, 2026-12-30 and 31: branch `navette-proto`
+
+This section supersedes the ones below where they disagree. The Navette commits are on its
+`microduck-proto` branch. Each is behind a setting whose default keeps the old behaviour, and
+`navd/navette.toml` turns it on.
+
+**Fixed, and checked on Ducky:**
+
+- **The map no longer takes the walking frames.** With a saved map, Navette's relocalisation wrapper
+  (`RelocLook`) did not pass the "map only when still" switch to the navigator. That added about 1,000
+  shaky frames to the map in 3 minutes. Fixed in Navette 9c2cb70; the 31st's run added none.
+- **`[explore] target_timeout_s = 90`**: the duck gets more time per exploration target.
+- **`[perception] pitch_check_deg = 14`**: the duck's camera pitches 13-29° while it walks, so the default
+  check (6°) fired on almost every frame.
+- **The head settle (navd)**: a look down now judges the head from where it settled, and the start waits
+  up to 4 s for the head to reach the navigation pose.
+
+**Built, not yet checked on Ducky:**
+
+- **`[slam] vote_yaw`**: an image vote now takes the yaw between the view and the map image it matched.
+  From mark 2 the votes had disagreed by 30-66° and relocalisation failed. Offline it is accepted within
+  0.14 m, with no false accept once the nearby map images are removed.
+- **Relocalisation: sweep, turn, sweep** (`sweep_view_deg = 15`, `look_net`, `look_sweeps = 3`,
+  `look_deg = 120`). The head sweep had given only 3 directions, and the walk's sway made the turn
+  count 222° for a 142° turn. The duck now takes a view every 15° of a ±60° head sweep, turns 120° by
+  net heading, stops, and sweeps again, up to 3 sweeps (360°). The turn is capped (logged).
+- **The dog bed loop**: a low plastic rim with carpet inside. The rim is dotted in the grid, so targets
+  behind it look reachable. `[explore] blocked_ban_n = 2` bans a target blocked twice, and
+  `slow_m = 0.45` slows down when an obstacle lies within 0.45 m along the chosen path (only the path,
+  so passage walls don't slow it in doorways).
+- **After a carry the duck relocalises.** Turning navigation off and on restarts Navette's runtime, so
+  the next START relocalises. "START: keeps this session's map" only keeps the cells seen in watch mode
+  since that restart.
+
+**Open:**
+
+- **The rim gaps themselves**: free-space tracing likely erases the rim's cells. The fix is in the grid
+  (Navette's `NEAR_M`, today a constant), not in the planner.
+- **"no way forward" in doorways**: likely the near band at the image corners. Not proven.
+- A carry while navigation stays on relies on Navette's head-IMU handling detector. robotd's `[pickup]`
+  detector could feed it instead.
+- SLAM live, the ToF, and per-duck settings in the user layer (`robotctl configure`).
+
 ## SLAM in shadow, 2026-12-26: branch `navette-proto`
 
 This section supersedes the rest of the page where they disagree. How it works is
