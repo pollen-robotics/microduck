@@ -196,6 +196,10 @@ view_deg = 30.0
 sweep_view_deg = 15.0
 look_net = true
 look_sweeps = 3
+# Map images (for relocalisation) from walking frames too, one per 0.5 m or 30 deg; the scans stay still-only.
+# The map had images from the stops only, ~5 each facing forward; walking frames were as sharp as still ones
+# (2026-12-31), and 28 of them took a mark-2 head sweep from 0 votes to accepted (offline).
+places_moving = true
 
 [adapter]
 # navd's own: its sockets come from its command line (robotd's and mediad's, on the duck).
