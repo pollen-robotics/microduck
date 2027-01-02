@@ -685,7 +685,7 @@ impl Model {
 type Lock = std::fs::File;
 
 /// The file an edit to the config at `path` actually writes: the user layer, when it has one.
-fn written_path(path: &Path) -> PathBuf {
+pub fn written_path(path: &Path) -> PathBuf {
     crate::user_layer_for(path).unwrap_or_else(|| path.to_path_buf())
 }
 

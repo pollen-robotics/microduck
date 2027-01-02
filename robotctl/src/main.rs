@@ -2618,7 +2618,7 @@ fn offer_to_declare_board(path: &Path) {
     let Some(detected) = Board::detected() else {
         return;
     };
-    if std::fs::OpenOptions::new().append(true).open(path).is_err() {
+    if ensure_recordable(path).is_err() {
         eprintln!(
             "\nThis robot does not declare its board; the device tree says {detected}. \
              Run this as root to be asked to declare it."
@@ -4472,15 +4472,16 @@ fn slot_of(name: &str) -> Result<Slot, Failure> {
 /// here too.
 /// Fail before the robot changes anything, when config could not be recorded anyway.
 ///
-/// The daemon call needs only the socket's group; writing `/etc/robot/robotd.toml` needs root.
-/// Without this check a non-root `policy load` would swap the running policy and *then* fail to
-/// record it, leaving a robot running something its own config does not name — which comes back
-/// at the next reboot as a surprise instead of as the error it was.
+/// The daemon call needs only the socket's group; recording the change writes the user layer
+/// (`/var/lib/robot/robotd.toml` when `config` is `/etc/robot/robotd.toml`), which needs root.
+/// Probing `config` directly would fail with `EROFS` on the shipping read-only `/` even under
+/// `sudo`, because [`robotd_params::edit`] never writes the base file.
 ///
-/// The probe is the write `save` actually performs: create the staged file beside the target,
-/// which is what both the rename and the create need permission for.
+/// The probe is the write `save` actually performs: create the staged file beside the written
+/// target, which is what both the rename and the create need permission for.
 fn ensure_recordable(config: &Path) -> Result<(), Failure> {
-    let staged = config.with_extension("toml.new");
+    let target = robotd_params::edit::written_path(config);
+    let staged = target.with_extension("toml.new");
     match std::fs::File::create(&staged) {
         Ok(_) => {
             let _ = std::fs::remove_file(&staged);
@@ -4491,7 +4492,7 @@ fn ensure_recordable(config: &Path) -> Result<(), Failure> {
             format!(
                 "cannot write {}: {e}\ntry sudo — a policy change has to be recorded, \
                  not just made",
-                config.display()
+                target.display()
             ),
         )),
     }
@@ -7563,6 +7564,44 @@ mod tests {
         must(ensure_recordable(&config));
         assert!(!config.with_extension("toml.new").exists());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "[policy]\n");
+    }
+
+    /// **On a read-only `/`, the writability probe must check the user layer, not `/etc`.**
+    ///
+    /// `robotd_params::edit` writes `/var/lib/robot/robotd.toml` when asked to edit
+    /// `/etc/robot/robotd.toml`, because `/` is mounted read-only on the shipping image. Probing
+    /// `config` directly made `sudo robotctl policy add/remove` and `sudo robotctl pad bind/reset`
+    /// fail with `Read-only file system (os error 30)` even as root.
+    #[test]
+    fn the_writability_probe_targets_the_user_layer_for_default_config() {
+        assert_eq!(
+            robotd_params::edit::written_path(Path::new(robotd_params::DEFAULT_PATH)),
+            Path::new(robotd_params::USER_PATH),
+        );
+        let custom = Path::new("/tmp/duck-sim/robotd.toml");
+        assert_eq!(robotd_params::edit::written_path(custom), custom);
+
+        // On a host without `/var/lib/robot`, probe `DEFAULT_PATH` end-to-end so a regression
+        // that drops `written_path` from `ensure_recordable` fails here without touching any
+        // real robot state directory.
+        let user_dir = Path::new(robotd_params::USER_PATH)
+            .parent()
+            .expect("USER_PATH has a parent directory");
+        if !user_dir.exists() {
+            let failure = ensure_recordable(Path::new(robotd_params::DEFAULT_PATH))
+                .expect_err("user layer dir does not exist on a dev host");
+            assert_eq!(failure.code, exit::DENIED);
+            assert!(
+                failure.message.contains(robotd_params::USER_PATH),
+                "{}",
+                failure.message
+            );
+            assert!(
+                !failure.message.contains(robotd_params::DEFAULT_PATH),
+                "{}",
+                failure.message
+            );
+        }
     }
 
     /// **A reset must report the slots it changed, not the slots it asked about.**
