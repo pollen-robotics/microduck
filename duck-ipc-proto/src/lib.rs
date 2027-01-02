@@ -787,7 +787,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// Such an entry used to take every policy down with it; now it costs its own skill, and this is
 /// where `robot.skills` says so. Absent when the skill is fine. A v78 client reading a robot with
 /// such an entry refuses the unknown field, and needs this release to list that robot's skills.
-pub const API_VERSION: u32 = 79;
+///
+/// # v80 — body-pose visibility in `robot.state`
+///
+/// [`RobotState::body_active`]: true while a held body pose (`robot.pose` with `active: true`, or
+/// an emotion holding the body) is zeroing velocity and holding the standing pose. Absent while
+/// false, so a v79 client reading a v80 `robotd` ignores it, and a v80 client reading a v79
+/// `robotd` reads it as false.
+pub const API_VERSION: u32 = 80;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -5863,6 +5870,11 @@ pub struct RobotState {
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
+    /// A held body pose is active ([`method::ROBOT_POSE`] with `active: true`, or an emotion
+    /// holding the body): velocity is zeroed and the standing network drives until released.
+    /// Absent while false. (v80)
+    #[serde(default, skip_serializing_if = "not")]
+    pub body_active: bool,
     /// What the chorale is doing, when one is running. Absent otherwise, which is the ordinary
     /// state of a duck — see [`ChoraleState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9364,6 +9376,7 @@ mod tests {
             soccer: None,
             follow: None,
             autonomous: false,
+            body_active: false,
             chorale: None,
             t_ns: 0,
             imu: None,
@@ -9385,6 +9398,33 @@ mod tests {
         };
         let line = serde_json::to_string(&movement).unwrap();
         assert!(!line.contains("limited_by"), "{line}");
+    }
+
+    /// `body_active` is omitted while false so ordinary frames stay unchanged, and round-trips
+    /// when true so a client watching `robot.state` can see that a held pose is locking movement.
+    #[test]
+    fn body_active_is_omitted_when_false_and_round_trips_when_true() {
+        let idle = serde_json::to_string(&Request::notify_state(&a_state())).unwrap();
+        assert!(!idle.contains("body_active"), "{idle}");
+        let decoded_idle = serde_json::from_str::<Request>(&idle)
+            .unwrap()
+            .as_state()
+            .unwrap()
+            .clone();
+        assert!(!decoded_idle.body_active);
+
+        let posing = RobotState {
+            body_active: true,
+            ..a_state()
+        };
+        let line = serde_json::to_string(&Request::notify_state(&posing)).unwrap();
+        assert!(line.contains(r#""body_active":true"#), "{line}");
+        let decoded = serde_json::from_str::<Request>(&line)
+            .unwrap()
+            .as_state()
+            .unwrap()
+            .clone();
+        assert!(decoded.body_active);
     }
 
     /// `degraded` must default to false, so an older `robotd` that never sends the field

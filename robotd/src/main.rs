@@ -4226,11 +4226,18 @@ async fn control_loop<T: RobotIo>(
             None => false,
         };
 
-        // Smooth the command. The limp-fall sequence holds the twist at zero outright, so
-        // the robot is not handed back mid-command; and leaving body-pose mode snaps the
-        // body back to nominal rather than gliding, which is its B-button exit.
-        let twist_target = if in_limp_fall { [0.0; 3] } else { gated.twist };
-        if in_limp_fall {
+        // Smooth the command. The limp-fall sequence and an active body pose both hold the twist
+        // at zero outright — `control.rs` zeroes twist while `body_active` is set, so zeroing
+        // before the EMA keeps `command.twist`, `robot.state`'s `move.applied`, and `moving`
+        // honest, and stops the EMA from winding up behind a held pose and lurching on release.
+        // Leaving body-pose mode snaps the body back to nominal rather than gliding (its B-button
+        // exit).
+        let twist_target = if in_limp_fall || snapshot.pose.active {
+            [0.0; 3]
+        } else {
+            gated.twist
+        };
+        if in_limp_fall || snapshot.pose.active {
             twist_ema = [0.0; 3];
         }
         for ((ema, target), accel) in twist_ema
@@ -4260,6 +4267,7 @@ async fn control_loop<T: RobotIo>(
             && was_driving
             && !in_limp_fall
             && !pickup_paused
+            && !snapshot.pose.active
             && twist_target == [0.0; 3]
             && twist_ema.iter().all(|v| v.abs() < 1e-3)
             && snapshot.head_age >= idle_head.after()
@@ -5004,13 +5012,18 @@ async fn control_loop<T: RobotIo>(
                 }
                 _ => Vec::new(),
             };
+            let mut limited_by: Vec<String> =
+                limits.iter().map(|l| limit_name(*l).to_owned()).collect();
+            if !in_limp_fall && snapshot.pose.active && gated.twist.iter().any(|v| *v != 0.0) {
+                limited_by.push("body_pose".to_owned());
+            }
             let _ = state.state_tx.send(proto::RobotState {
                 t: state.started.elapsed().as_secs_f64(),
                 movement: proto::MoveState {
                     requested: snapshot.command.twist,
                     applied: command.twist,
                     source: intents.twist_source(),
-                    limited_by: limits.iter().map(|l| limit_name(*l).to_owned()).collect(),
+                    limited_by,
                 },
                 head: command.head,
                 policy: policy_label.into_owned(),
@@ -5055,6 +5068,7 @@ async fn control_loop<T: RobotIo>(
                 soccer: soccer_state.clone(),
                 follow: follow_state.clone(),
                 autonomous: intents.autonomous(),
+                body_active: snapshot.pose.active,
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
                 imu: Some(proto::ImuState {
@@ -5581,6 +5595,42 @@ impl Decimator {
     }
 }
 
+/// Releases a connection's held body pose when its socket task ends, so a client that
+/// disconnects mid-pose does not leave walking locked until a restart.
+struct PoseOwnerGuard {
+    intents: Arc<Intents>,
+    owner: u64,
+}
+
+impl Drop for PoseOwnerGuard {
+    fn drop(&mut self) {
+        if self.intents.release_pose_if_owner(self.owner) {
+            tracing::warn!("client disconnected while holding body pose — releasing");
+        }
+    }
+}
+
+/// Answer a `robot.move` request.
+///
+/// While a client holds body-pose mode (`robot.pose` with `active: true`), the control loop
+/// zeroes velocity and drives the standing network instead. A non-zero request is refused with
+/// the reason rather than answering `accepted: true` and silently standing still; a zero twist
+/// is still accepted because asking to stop agrees with holding the pose.
+fn apply_move_request(
+    intents: &Intents,
+    p: &proto::MoveParams,
+    client: Option<Arc<str>>,
+) -> proto::IntentResult {
+    let twist = [p.vx, p.vy, p.vyaw];
+    if intents.pose_active() && twist.iter().any(|v| *v != 0.0) {
+        return proto::IntentResult::refused(
+            "body pose is active — send robot.pose with active: false before moving",
+        );
+    }
+    intents.set_twist_from(twist, client);
+    proto::IntentResult::accepted()
+}
+
 async fn handle(
     state: Arc<RobotState>,
     intents: Arc<Intents>,
@@ -5588,6 +5638,11 @@ async fn handle(
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
+    let conn_id = intents.next_pose_owner();
+    let _pose_guard = PoseOwnerGuard {
+        intents: Arc::clone(&intents),
+        owner: conn_id,
+    };
 
     // `None` until the client subscribes. Once set, the connection is both a request
     // channel and a state stream, so the loop below waits on whichever speaks first.
@@ -5710,9 +5765,30 @@ async fn handle(
             client = hello.client.as_deref().map(Arc::from);
         }
         // The twist is stamped with who sent it, so it is set here, where the connection is known,
-        // rather than in `apply_intent`, which serves every connection alike.
+        // rather than in `apply_intent`, which serves every connection alike. Requests also check
+        // for a held body pose so a caller gets an explicit refusal rather than `accepted: true`
+        // followed by a frozen robot; notifications still land in the slot so `robot.state` can
+        // report `requested` vs `applied` and `limited_by: ["body_pose"]`.
         if let Ok(proto::Call::RobotMove(p)) = &call {
-            intents.set_twist_from([p.vx, p.vy, p.vyaw], client.clone());
+            if let Some(id) = request.id.clone() {
+                let result = apply_move_request(&intents, p, client.clone());
+                let response = proto::Response::ok(Some(id), &result);
+                write_line(&mut write_half, &response).await?;
+            } else {
+                intents.set_twist_from([p.vx, p.vy, p.vyaw], client.clone());
+            }
+            continue;
+        }
+        // Tag body pose with this connection's id so `_pose_guard` releases it if the peer drops
+        // before sending `active: false`.
+        if let Ok(proto::Call::RobotPose(p)) = &call {
+            intents.set_pose_from(
+                intents::PoseIntent {
+                    body: [p.z, p.roll, p.pitch],
+                    active: p.active,
+                },
+                conn_id,
+            );
             if let Some(id) = request.id.clone() {
                 let response = proto::Response::ok(Some(id), &proto::IntentResult::accepted());
                 write_line(&mut write_half, &response).await?;
@@ -6556,10 +6632,11 @@ fn dispatch(
     call: &proto::Call,
 ) -> proto::Response {
     match call {
-        proto::Call::RobotMove(_)
-        | proto::Call::RobotHead(_)
-        | proto::Call::RobotPose(_)
-        | proto::Call::RobotMouth(_) => {
+        proto::Call::RobotMove(p) => {
+            let result = apply_move_request(intents, p, None);
+            proto::Response::ok(Some(id), &result)
+        }
+        proto::Call::RobotHead(_) | proto::Call::RobotPose(_) | proto::Call::RobotMouth(_) => {
             apply_intent(state, intents, call);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
@@ -10092,6 +10169,288 @@ mod tests {
         );
         assert_eq!(frame.policy, "held", "no policy was loaded");
         assert_eq!(frame.joints.len(), NUM_JOINTS);
+    }
+
+    /// **A held body pose zeroes velocity, and telemetry must say so.**
+    ///
+    /// Previously `control.rs` zeroed `c.twist` internally while `robot.state` still reported
+    /// `move.applied` at the requested velocity with an empty `limited_by` and no `body_active`
+    /// flag — so a robot locked by a forgotten `robot.pose` looked healthy and moving on the wire.
+    #[tokio::test]
+    async fn the_state_stream_surfaces_a_held_body_pose_blocking_movement() {
+        let params = Params {
+            policy: params::PolicyParams {
+                enabled: false,
+                ..params::PolicyParams::default()
+            },
+            ..Params::default()
+        };
+        let s = Arc::new(RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let mut states = s.state_tx.subscribe();
+
+        let intents = Arc::new(Intents::new());
+        intents.set_enabled(true);
+        intents.set_pose(intents::PoseIntent {
+            body: [-0.02, 0.0, 0.1],
+            active: true,
+        });
+        // Fresh twist (well inside deadman), so only `body_pose` zeroes it.
+        intents.set_twist([0.4, 0.0, 0.0]);
+
+        let loop_state = Arc::clone(&s);
+        let loop_handle = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION),
+            loop_state,
+            Arc::clone(&intents),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(2),
+            noop_poweroff(),
+        ));
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), states.recv())
+            .await
+            .expect("a frame within five seconds")
+            .expect("the stream stayed open");
+
+        s.shutdown.store(true, Ordering::Relaxed);
+        loop_handle.await.unwrap();
+
+        assert!(
+            frame.body_active,
+            "held body pose must appear in robot.state"
+        );
+        assert_eq!(frame.movement.requested, [0.4, 0.0, 0.0]);
+        assert_eq!(
+            frame.movement.applied, [0.0; 3],
+            "applied twist must match what the policy actually receives"
+        );
+        assert!(
+            frame.movement.limited_by.contains(&"body_pose".to_owned()),
+            "limited_by must name body_pose, got {:?}",
+            frame.movement.limited_by
+        );
+    }
+
+    /// **A non-zero `robot.move` request must not return `accepted: true` while a body pose holds
+    /// velocity at zero.** A zero twist is still accepted (stopping agrees with holding the pose),
+    /// and movement resumes as soon as `active: false` releases the pose.
+    #[tokio::test]
+    async fn robot_move_request_is_refused_while_body_pose_is_active() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let s = Arc::new(RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server));
+        let (read, mut write) = client.into_split();
+        let mut replies = tokio::io::BufReader::new(read).lines();
+
+        let send = |id: u64, call: proto::Call| {
+            format!(
+                "{}\n",
+                serde_json::to_string(&proto::Request::call(proto::Id::Number(id), &call)).unwrap()
+            )
+        };
+
+        // Hold body pose.
+        write
+            .write_all(
+                send(
+                    1,
+                    proto::Call::RobotPose(proto::PoseParams {
+                        z: -0.02,
+                        roll: 0.0,
+                        pitch: 0.1,
+                        active: true,
+                    }),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let r: proto::Response =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(r.result_as::<proto::IntentResult>().unwrap().accepted);
+
+        // Non-zero move request is refused with a reason and does not write the twist slot.
+        write
+            .write_all(
+                send(
+                    2,
+                    proto::Call::RobotMove(proto::MoveParams {
+                        vx: 0.3,
+                        vy: 0.0,
+                        vyaw: 0.0,
+                    }),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let r: proto::Response =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        let refused = r.result_as::<proto::IntentResult>().unwrap();
+        assert!(
+            !refused.accepted,
+            "non-zero move must be refused while posing"
+        );
+        assert!(
+            refused
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.contains("body pose")),
+            "refusal should name body pose: {:?}",
+            refused.reason
+        );
+        assert_eq!(
+            intents.snapshot().command.twist,
+            [0.0; 3],
+            "a refused request must not stage a twist to fire on release"
+        );
+
+        // Zero move request is still accepted while posing.
+        write
+            .write_all(send(3, proto::Call::RobotMove(proto::MoveParams::default())).as_bytes())
+            .await
+            .unwrap();
+        let r: proto::Response =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(r.result_as::<proto::IntentResult>().unwrap().accepted);
+
+        // Release pose; non-zero move is accepted again.
+        write
+            .write_all(
+                send(
+                    4,
+                    proto::Call::RobotPose(proto::PoseParams {
+                        active: false,
+                        ..Default::default()
+                    }),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        replies
+            .next_line()
+            .await
+            .unwrap()
+            .expect("pose off answered");
+
+        write
+            .write_all(
+                send(
+                    5,
+                    proto::Call::RobotMove(proto::MoveParams {
+                        vx: 0.3,
+                        vy: 0.0,
+                        vyaw: 0.0,
+                    }),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let r: proto::Response =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(r.result_as::<proto::IntentResult>().unwrap().accepted);
+        assert_eq!(intents.snapshot().command.twist, [0.3, 0.0, 0.0]);
+
+        drop(write);
+        served.await.unwrap().unwrap();
+    }
+
+    /// **A client disconnecting mid-pose must not leave the robot locked in body-pose mode.**
+    /// And if a second client took over posing before the first dropped, the first's disconnect
+    /// leaves the second's pose alone.
+    #[tokio::test]
+    async fn disconnecting_mid_pose_releases_body_active() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let s = Arc::new(RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+
+        let pose_req = |id: u64, z: f64| {
+            format!(
+                "{}\n",
+                serde_json::to_string(&proto::Request::call(
+                    proto::Id::Number(id),
+                    &proto::Call::RobotPose(proto::PoseParams {
+                        z,
+                        roll: 0.0,
+                        pitch: 0.0,
+                        active: true,
+                    }),
+                ))
+                .unwrap()
+            )
+        };
+
+        // Single client holds pose and drops without sending `active: false`.
+        let (client_a, server_a) = tokio::net::UnixStream::pair().unwrap();
+        let served_a = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server_a));
+        let (read_a, mut write_a) = client_a.into_split();
+        let mut replies_a = tokio::io::BufReader::new(read_a).lines();
+        write_a
+            .write_all(pose_req(1, -0.02).as_bytes())
+            .await
+            .unwrap();
+        replies_a.next_line().await.unwrap().expect("pose answered");
+        assert!(intents.pose_active());
+
+        drop(write_a);
+        drop(replies_a);
+        served_a.await.unwrap().unwrap();
+        assert!(
+            !intents.pose_active(),
+            "disconnecting mid-pose must release body_active"
+        );
+
+        // Two clients: A poses, B takes over, A drops — B's pose survives until B drops.
+        let (client_a, server_a) = tokio::net::UnixStream::pair().unwrap();
+        let served_a = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server_a));
+        let (read_a, mut write_a) = client_a.into_split();
+        let mut replies_a = tokio::io::BufReader::new(read_a).lines();
+        write_a
+            .write_all(pose_req(1, -0.02).as_bytes())
+            .await
+            .unwrap();
+        replies_a.next_line().await.unwrap().expect("A answered");
+
+        let (client_b, server_b) = tokio::net::UnixStream::pair().unwrap();
+        let served_b = tokio::spawn(handle(Arc::clone(&s), Arc::clone(&intents), server_b));
+        let (read_b, mut write_b) = client_b.into_split();
+        let mut replies_b = tokio::io::BufReader::new(read_b).lines();
+        write_b
+            .write_all(pose_req(1, -0.01).as_bytes())
+            .await
+            .unwrap();
+        replies_b.next_line().await.unwrap().expect("B answered");
+
+        drop(write_a);
+        drop(replies_a);
+        served_a.await.unwrap().unwrap();
+        assert!(intents.pose_active(), "A dropping must not clear B's pose");
+        assert_eq!(intents.snapshot().pose.body, [-0.01, 0.0, 0.0]);
+
+        drop(write_b);
+        drop(replies_b);
+        served_b.await.unwrap().unwrap();
+        assert!(!intents.pose_active(), "B dropping releases B's pose");
     }
 
     /// Samples `n` ticks of a 50 Hz loop with ±0.4 ms of jitter, through a decimator for `hz`:
