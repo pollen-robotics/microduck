@@ -12,7 +12,7 @@
 //! Every slot is stamped, because the loop's real question is never "what is the value" but
 //! "how old is it". That is what the deadman reads.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// "No mode switch pending" in [`Intents::mode_switch`].
@@ -71,6 +71,17 @@ impl Default for PoseIntent {
             active: false,
         }
     }
+}
+
+/// [`PoseIntent`] paired with the connection that holds it.
+///
+/// Kept together inside one [`ArcSwap`] so a client disconnecting mid-pose can release its own
+/// hold atomically without ever clobbering a second client that took over in the meantime.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct OwnedPose {
+    intent: PoseIntent,
+    /// Connection id that set `intent.active = true`, or `0` for none / direct callers.
+    owner: u64,
 }
 
 /// Pending one-shot skill requests, taken once per tick.
@@ -171,8 +182,12 @@ pub struct Intents {
     /// The head smoothing rate the latest `robot.head` asked for, as `f64::to_bits`; NaN for
     /// "the shared rate".
     head_alpha: std::sync::atomic::AtomicU64,
-    /// Standing body pose. Unstamped: `active: false` is its own "nobody is posing".
-    pose: ArcSwap<PoseIntent>,
+    /// Standing body pose, tagged with the connection holding it so a disconnect mid-pose
+    /// releases the hold instead of leaving velocity locked until a restart.
+    pose: ArcSwap<OwnedPose>,
+    /// Monotonic id handed to each IPC connection so [`Self::release_pose_if_owner`] only clears
+    /// the pose that connection actually owns. Starts at 1 (`0` = no connection owner).
+    next_pose_owner: AtomicU64,
     /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
     /// the pose — a mouth left open by a dead client is exactly what the prototype does.
     mouth: std::sync::atomic::AtomicU64,
@@ -334,7 +349,8 @@ impl Intents {
                 at_us: 0,
             }),
             head_alpha: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
-            pose: ArcSwap::from_pointee(PoseIntent::default()),
+            pose: ArcSwap::from_pointee(OwnedPose::default()),
+            next_pose_owner: AtomicU64::new(1),
             mouth: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             enabled: AtomicBool::new(false),
             power: AtomicU8::new(POWER_NONE),
@@ -408,8 +424,53 @@ impl Intents {
         self.set_twist([0.0; 3]);
     }
 
+    /// Allocate a unique id for an IPC connection that may hold a body pose.
+    pub fn next_pose_owner(&self) -> u64 {
+        self.next_pose_owner.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn set_pose(&self, pose: PoseIntent) {
-        self.pose.store(Arc::new(pose));
+        self.set_pose_from(pose, 0);
+    }
+
+    /// Record a body-pose intent along with the connection holding it (`0` when released or
+    /// called outside a connection).
+    pub fn set_pose_from(&self, pose: PoseIntent, owner: u64) {
+        self.pose.store(Arc::new(OwnedPose {
+            intent: pose,
+            owner: if pose.active { owner } else { 0 },
+        }));
+    }
+
+    /// Whether a client currently holds body-pose mode (`robot.pose` with `active: true`).
+    pub fn pose_active(&self) -> bool {
+        self.pose.load().intent.active
+    }
+
+    /// Release the held body pose if `owner` is still the connection holding it.
+    ///
+    /// Returns `true` when this call actually cleared an active pose — used on socket EOF so a
+    /// client that crashes or drops mid-pose does not leave walking locked. A second client that
+    /// took over the pose in the meantime keeps it untouched.
+    pub fn release_pose_if_owner(&self, owner: u64) -> bool {
+        if owner == 0 {
+            return false;
+        }
+        let current = self.pose.load();
+        if !current.intent.active || current.owner != owner {
+            return false;
+        }
+        let mut released = false;
+        self.pose.rcu(|current| {
+            if current.intent.active && current.owner == owner {
+                released = true;
+                Arc::new(OwnedPose::default())
+            } else {
+                released = false;
+                Arc::clone(current)
+            }
+        });
+        released
     }
 
     pub fn set_mouth(&self, open: f64) {
@@ -760,7 +821,7 @@ impl Intents {
         let now = self.now_us();
         let twist = self.twist.load();
         let head = self.head.load();
-        let pose = **self.pose.load();
+        let pose = self.pose.load().intent;
         Snapshot {
             command: Command {
                 twist: twist.value,
@@ -948,5 +1009,42 @@ mod tests {
         let intents = Intents::new();
         intents.set_twist([1.0, 0.0, 0.0]);
         assert_eq!(intents.snapshot().command.body, BodyPose::default());
+    }
+
+    /// Disconnecting mid-pose must clear the owner's hold, without disturbing a second client
+    /// that took over posing in the meantime.
+    #[test]
+    fn releasing_a_pose_owner_clears_only_that_owners_hold() {
+        let intents = Intents::new();
+        let a = intents.next_pose_owner();
+        let b = intents.next_pose_owner();
+        assert_ne!(a, b);
+
+        intents.set_pose_from(
+            PoseIntent {
+                body: [-0.02, 0.0, 0.1],
+                active: true,
+            },
+            a,
+        );
+        assert!(intents.pose_active());
+
+        // Client B takes over; client A disconnecting must not clear B's pose.
+        intents.set_pose_from(
+            PoseIntent {
+                body: [-0.01, 0.05, 0.0],
+                active: true,
+            },
+            b,
+        );
+        assert!(!intents.release_pose_if_owner(a));
+        assert!(intents.pose_active());
+        assert_eq!(intents.snapshot().pose.body, [-0.01, 0.05, 0.0]);
+
+        // Client B disconnecting releases the hold and snaps body back to nominal.
+        assert!(intents.release_pose_if_owner(b));
+        assert!(!intents.pose_active());
+        assert_eq!(intents.snapshot().pose, PoseIntent::default());
+        assert!(!intents.release_pose_if_owner(b), "already released");
     }
 }

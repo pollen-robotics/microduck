@@ -3441,6 +3441,7 @@ fn explain_limit(limit: &str) -> String {
         "joint_range" => "joint_range — a target was outside the actuator's travel".to_owned(),
         "not_finite" => "not_finite — a target was NaN or infinite".to_owned(),
         "fallen" => "fallen — the robot is down, the policy is not driving".to_owned(),
+        "body_pose" => "body_pose — a held body pose is zeroing velocity".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -5319,6 +5320,7 @@ mod tests {
             soccer: None,
             follow: None,
             autonomous: false,
+            body_active: false,
             chorale: None,
             t_ns: 0,
             imu: None,
