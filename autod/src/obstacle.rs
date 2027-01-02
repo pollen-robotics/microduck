@@ -40,7 +40,7 @@ pub const FRESH_S: f64 = 0.9;
 pub const STALE_S: f64 = 1.5;
 /// Confirmed cliff barriers stay remembered much longer than dynamic obstacles because cliffs
 /// do not move away while the duck chills or looks around.
-pub const CLIFF_STALE_S: f64 = 5.0;
+pub const CLIFF_STALE_S: f64 = 15.0;
 /// Trunk origin to the tip of the beak, metres. Avoidance thresholds mean the gap to the *front*
 /// of the robot: without this a 0.15 m stop is behind the beak, and contact happens before it can
 /// fire (the runtime's walked-into-the-wall bug).
@@ -91,6 +91,8 @@ pub struct Sample {
     pub trunk_height_m: Option<f64>,
     /// Odometry `[x, y, yaw]`.
     pub pose: [f64; 3],
+    /// Estimated forward body speed (m/s), used to compensate ToF sensor latency.
+    pub vx_mps: f64,
 }
 
 impl Sample {
@@ -118,6 +120,7 @@ impl Sample {
                 state.odom.position[1],
                 state.odom.yaw,
             ],
+            vx_mps: 0.0,
         }
     }
 }
@@ -136,7 +139,18 @@ impl Default for History {
 const HISTORY: usize = 50;
 
 impl History {
-    pub fn push(&mut self, sample: Sample) {
+    pub fn push(&mut self, mut sample: Sample) {
+        if let Some(prev) = self.0.back() {
+            let dt = (sample.t_ns.saturating_sub(prev.t_ns)) as f64 * 1e-9;
+            if dt > 1e-3 && dt < 0.5 {
+                let dx = sample.pose[0] - prev.pose[0];
+                let dy = sample.pose[1] - prev.pose[1];
+                let (s, c) = sample.pose[2].sin_cos();
+                sample.vx_mps = (dx * c + dy * s) / dt;
+            } else {
+                sample.vx_mps = prev.vx_mps;
+            }
+        }
         if self.0.len() == HISTORY {
             self.0.pop_front();
         }
@@ -233,17 +247,19 @@ impl Model {
 
             if self.cliff_hits >= 2 {
                 // cliff.distance_m ist der Strahl-Auftreffpunkt unten im Abgrund, nicht die Kante.
-                // Deckele safe_x auf maximal 0.18 m (= BEAK_M), damit ahead_m sofort 0.0 wird
-                // und die Duck in der Ecke keinen Anlauf mehr nimmt.
+                // Berücksichtige zusätzlich den Latenzweg (~60 ms Sensor + 2 Frames bei 15 Hz ≈ 0.22 s).
                 const CLIFF_SAFETY_MARGIN_M: f64 = 0.30;
-                let safe_x = (cliff.distance_m - CLIFF_SAFETY_MARGIN_M).clamp(0.18, 0.26);
+                const CLIFF_LATENCY_S: f64 = 0.22;
+                let latency_margin = at.vx_mps.max(0.0) * CLIFF_LATENCY_S;
+                let safe_x =
+                    (cliff.distance_m - CLIFF_SAFETY_MARGIN_M - latency_margin).clamp(0.16, 0.26);
                 // Keep center_y inside HALF_WIDTH_M (0.12 m) so ahead_m still triggers,
                 // while preserving the sign (+ left / - right) for summary().away.
-                let center_y = cliff.lateral_offset_m.clamp(-0.08, 0.08);
+                let center_y = cliff.lateral_offset_m.clamp(-0.10, 0.10);
 
-                // 5-Punkt-Barriere über ±0.20 m Breite schützt auch beim schrägen Entlanglaufen
+                // 5-Punkt-Barriere über ±0.18 m Breite schützt auch beim schrägen Entlanglaufen
                 // an einer Wand-Kanten-Ecke.
-                for dy in [-0.12, 0.0, 0.12] {
+                for dy in [-0.18, -0.09, 0.0, 0.09, 0.18] {
                     let cliff_body = [safe_x, center_y + dy];
                     let cliff_world = to_world(at.pose, cliff_body);
                     self.hazards.push(Hazard {
@@ -260,7 +276,7 @@ impl Model {
                         distance_m = cliff.distance_m,
                         safe_x,
                         center_y,
-                        "CLIFF-CONFIRMED — added 3-point virtual barrier"
+                        "CLIFF-CONFIRMED — added 5-point virtual barrier"
                     );
                 }
             }
@@ -368,6 +384,7 @@ mod tests {
             gravity: [0.0, 0.0, -1.0],
             trunk_height_m: None,
             pose,
+            vx_mps: 0.0,
         }
     }
 

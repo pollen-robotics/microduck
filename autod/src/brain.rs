@@ -583,20 +583,19 @@ impl Brain {
         }
     }
 
-    /// A turn's forward speed: zero, except with a wall close behind and clear floor ahead, where
-    /// the slowest walk keeps the policy's backward drift off the wall.
+    /// A turn's forward speed: zero, except with a physical wall close behind and clear floor
+    /// ahead, where the slowest walk keeps the policy's backward drift off the wall.
     fn creep(&mut self, obstacle: &Option<Obstacle>, dt: f64) -> f64 {
         let clear = obstacle.is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m > REACT_M);
-        if clear && self.wall_behind(CREEP_REAR_M) {
+        if clear && self.grid_wall_behind(CREEP_REAR_M) {
             self.walkable(MIN_WALK_VX.min(self.max_speed), dt)
         } else {
             0.0
         }
     }
 
-    /// A wall the map knows, or a spot where the ToF stopped the duck, within `d` behind it. Never
-    /// without the map's grid: nothing else knows what is behind.
-    fn wall_behind(&self, d: f64) -> bool {
+    /// Physical wall from the SLAM grid within `d` behind the robot.
+    fn grid_wall_behind(&self, d: f64) -> bool {
         let Some(grid) = self.grid.as_ref().filter(|g| self.in_map && g.has_floor()) else {
             return false;
         };
@@ -605,11 +604,29 @@ impl Brain {
         let mut r = 0.10;
         while r <= d + 1e-9 {
             let p = [x - r * c, y - r * s];
-            if grid.wall_near(p, 0.08)
-                || self
-                    .blocked
-                    .iter()
-                    .any(|(b, _)| (b[0] - p[0]).hypot(b[1] - p[1]) < 0.15)
+            if grid.wall_near(p, 0.08) {
+                return true;
+            }
+            r += 0.05;
+        }
+        false
+    }
+
+    /// A wall the map knows, or a spot where the ToF stopped the duck, within `d` behind it.
+    fn wall_behind(&self, d: f64) -> bool {
+        if self.grid_wall_behind(d) {
+            return true;
+        }
+        let now = self.clock;
+        let [x, y, yaw] = self.here();
+        let (s, c) = yaw.sin_cos();
+        let mut r = 0.10;
+        while r <= d + 1e-9 {
+            let p = [x - r * c, y - r * s];
+            if self
+                .blocked
+                .iter()
+                .any(|(b, at)| now - at <= BLOCKED_S && (b[0] - p[0]).hypot(b[1] - p[1]) < 0.18)
             {
                 return true;
             }
@@ -839,10 +856,12 @@ impl Brain {
         } else if self.back_v > BACK_V / 2.0 {
             self.backing_logged = false;
         }
-        if backing && self.state != State::Brace && self.wall_behind(REAR_M) {
+
+        if backing && !matches!(self.state, State::Brace | State::Nap) && self.wall_behind(REAR_M) {
             tracing::warn!(state = ?self.state, "backing into a wall — stopping, stepping away");
             self.enter(State::Brace);
         }
+
         // Not while lost: where the robot is in the map is exactly what is not known.
         if !matches!(self.fix, MapFix::Lost | MapFix::Unsure) {
             let [x, y, _] = self.here();
@@ -1735,9 +1754,9 @@ impl Brain {
 
     /// A forward command the gait will act on: zero, or at least `MIN_WALK_VX`, and full speed for
     /// the first `START_KICK_S` of a walk.
+    /// Kein Vollgas-START_KICK_S, wenn die Duck innerhalb von 0.65 m an einer
+    /// gespeicherten Klippen-/Hindernis-Sperre (self.blocked) losläuft:
     fn walkable(&mut self, vx: f64, dt: f64) -> f64 {
-        // `self.cmd` is still last tick's here. Whatever stopped the walk — a pivot, a gate, or a
-        // whole other state — the next forward command is a start, and gets the kick.
         if vx <= 0.01 || self.cmd[0] <= 0.01 {
             self.walking_s = 0.0;
         }
@@ -1745,7 +1764,12 @@ impl Brain {
             return 0.0;
         }
         self.walking_s += dt;
-        if self.walking_s < START_KICK_S {
+        let [hx, hy, _] = self.here();
+        let near_blocked = self
+            .blocked
+            .iter()
+            .any(|(b, at)| self.clock - at <= BLOCKED_S && (b[0] - hx).hypot(b[1] - hy) < 0.65);
+        if self.walking_s < START_KICK_S && !near_blocked {
             self.max_speed
         } else {
             vx.max(MIN_WALK_VX.min(self.max_speed))
